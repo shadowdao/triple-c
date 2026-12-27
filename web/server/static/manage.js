@@ -294,6 +294,18 @@ function addChoice(place, type, title, about, why = "") {
   return input;
 }
 
+// Voice services
+
+const KINDS_OF_VOICES = new Map([["elevenlabs", "ElevenLabs"]]);
+const REGIONS_OF_VOICES = new Map([
+  ["global", ""],
+  ["eu", "in the EU"],
+  ["in", "in India"],
+  ["sg", "in Singapore"],
+]);
+const inNumbers = (number) => number.toLocaleString("en");
+const whereIs = ({ kind, region }) => [KINDS_OF_VOICES.get(kind) ?? kind, REGIONS_OF_VOICES.get(region)].filter(Boolean).join(" ");
+
 // Secrets
 
 function describeSecret({ kind, scope, meta, variable }) {

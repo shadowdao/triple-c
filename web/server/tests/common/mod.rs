@@ -24,6 +24,7 @@ pub mod by_hand;
 pub mod cases;
 pub mod creation;
 pub mod docker;
+pub mod elevenlabs;
 pub mod enrol;
 pub mod gate;
 pub mod https;
@@ -292,10 +293,11 @@ pub struct Client {
 }
 
 /// All areas, to change where that can be.
-pub const ALL_AREAS: [(&str, bool); 7] = [
+pub const ALL_AREAS: [(&str, bool); 8] = [
     ("teams", true),
     ("limits", true),
     ("backends", true),
+    ("backend_rules", true),
     ("secrets", true),
     ("platforms", true),
     ("users", true),

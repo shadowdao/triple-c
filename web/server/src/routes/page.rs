@@ -32,10 +32,12 @@ const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
 const WRITE: &str = include_str!("../../static/write.js");
 const DICTATE: &str = include_str!("../../static/dictate.js");
+const ALOUD: &str = include_str!("../../static/aloud.js");
 const CAPTURE: &str = include_str!("../../static/capture.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const UPDATES: &str = include_str!("../../static/updates.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
+const BACKEND_RULES: &str = include_str!("../../static/backend-rules.js");
 const SETTINGS: &str = include_str!("../../static/settings.js");
 /// With the names that not everybody may set.
 static VARIABLES: LazyLock<String> = LazyLock::new(|| {
@@ -96,6 +98,7 @@ pub fn version() -> &'static str {
             CAPTURE,
             MANAGE,
             BACKENDS,
+            BACKEND_RULES,
             SETTINGS,
             &VARIABLES,
             MEMORY,
@@ -201,7 +204,12 @@ pub async fn capture_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, CAPTURE)
 }
 
-/// The part of the page for admins that is about dictation.
+/// Reading answers aloud, and saying which terminal is done.
+pub async fn aloud_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, ALOUD)
+}
+
+/// The part of the page for admins that is about dictation and reading aloud.
 pub async fn voice_admin_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, VOICE_ADMIN)
 }
@@ -214,6 +222,10 @@ pub async fn manage_script(headers: HeaderMap) -> Response {
 /// The lists, forms and choices of backends, for both pages that have them.
 pub async fn backends_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, BACKENDS)
+}
+
+pub async fn backend_rules_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, BACKEND_RULES)
 }
 
 pub async fn settings_script(headers: HeaderMap) -> Response {

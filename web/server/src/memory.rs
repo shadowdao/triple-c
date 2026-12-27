@@ -180,6 +180,7 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_LOOKS * LOOK
     + MOST_SENT * SENT
     + WAITING
+    + MOST_READINGS * READING
     + ANSWERS;
 /// What the allocator cannot give back or use again, because something small is
 /// still in use between what is free. No bound follows from anything: this is a
@@ -197,8 +198,9 @@ const WITHOUT_PORTS: usize = HEAP + fragmentation(HEAP) + SOCKETS + REST;
 /// And what they add.
 const OF_PORTS: usize = PORTS + fragmentation(PORTS) + MOST_PORT_REQUESTS * SOCKET;
 
-/// And what dictation adds.
-const VOICE: usize = MOST_DICTATIONS * DICTATION;
+/// And what dictation and voice services add.
+const VOICE: usize =
+    MOST_DICTATIONS * DICTATION + MOST_KEPT_READINGS * KEPT_READING + MOST_SPEAKING * SPEAKING;
 const OF_VOICE: usize = VOICE + fragmentation(VOICE) + MOST_DICTATIONS * DICTATION_SOCKET;
 
 const _: () = assert!(
@@ -413,6 +415,38 @@ impl Large {
     }
 }
 
+/// How many answers are made into sentences at once: that takes milliseconds.
+pub const MOST_READINGS: usize = 2;
+/// What each takes: the answer, of up to 60,000 bytes, a few times, and the pieces of it.
+pub const READING: usize = 512 * KIB;
+/// The room for them: one at a time for each user.
+pub struct Readings(Places);
+
+impl Default for Readings {
+    fn default() -> Readings {
+        Readings(Places::new(MOST_READINGS, 1))
+    }
+}
+
+impl Readings {
+    pub(crate) fn of(&self, user: Uuid) -> UserPlaces {
+        self.0.of(user)
+    }
+}
+
+/// How many readings by voice services are kept, for ten minutes at most.
+pub const MOST_KEPT_READINGS: usize = 16;
+/// What each takes: an answer in pieces.
+pub const KEPT_READING: usize = 64 * KIB;
+/// How many pieces of sound can be on their way from voice services. One takes some seconds,
+/// and is heard for most of a minute.
+pub const MOST_SPEAKING: usize = 3;
+/// The most of a piece: two minutes with 64 kbit/s.
+pub const MOST_SOUND: usize = MIB;
+/// What each takes, with what the kernel holds of it: the sound, wherever that is on its way,
+/// and its connection with TLS. A list of voices takes no more.
+pub const SPEAKING: usize = MOST_SOUND + 256 * KIB;
+
 /// How many sign-ins can be finished at once on a system. They are requests like
 /// others: this keeps one that hangs from being tried again and again.
 const MOST_FINISHING: usize = 2;
@@ -496,10 +530,13 @@ mod tests {
             ("Credentials of AWS", 100, 0),
             ("[Notifications]", MOST_SENT, SENT),
             ("Notifications that wait", 0, 0),
+            ("Answers that are", MOST_READINGS, READING),
             ("Requests to [ports]", MOST_PORT_REQUESTS, PORT_REQUEST),
             ("Streams to programs", MOST_PORT_STREAMS, PORT_STREAM),
             ("What is remembered", 200, 0),
             ("[Dictation]", MOST_DICTATIONS, DICTATION),
+            ("Answers that voice", MOST_KEPT_READINGS, KEPT_READING),
+            ("Sound of", MOST_SPEAKING, SPEAKING),
             ("Reserve", 0, 0),
             ("What the kernel", sockets, SOCKET),
             (

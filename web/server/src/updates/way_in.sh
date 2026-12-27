@@ -3,10 +3,12 @@
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset DOCKER_HOST DOCKER_CONTEXT DOCKER_CONFIG DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_API_VERSION DOCKER_DEFAULT_PLATFORM
 command -v docker > /dev/null && [ -S /var/run/docker.sock ] || exit 96
-own=$(mktemp -d) || exit 1
-trap 'rm -rf "$own"' EXIT
-# `timeout` ends it with a signal, and then the shell does not do that by itself.
+own=
+# `timeout` ends it with signals, to each process, and then the shell does not do this by
+# itself. What makes or removes the directory is not ended, or it would be left behind.
+trap 'trap "" HUP INT TERM; [ -z "$own" ] || rm -rf "$own"' EXIT
 trap 'exit 143' HUP INT TERM
+own=$(trap "" HUP INT TERM; mktemp -d) || exit 1
 mkdir "$own/config" || exit 1
 ask() { docker --config "$own/config" -H unix:///var/run/docker.sock "$@" < /dev/null; }
 image=$(ask container inspect -f '{{.Image}}' workspace 2> "$own/said") || {

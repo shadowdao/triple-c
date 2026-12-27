@@ -106,6 +106,7 @@ func (*triplec) Resources(context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		func() resource.Resource { return &teamResource{} },
 		func() resource.Resource { return &backendResource{} },
+		func() resource.Resource { return &backendRuleResource{} },
 		func() resource.Resource { return &limitsResource{kind: ofDefault} },
 		func() resource.Resource { return &limitsResource{kind: ofGroup} },
 		func() resource.Resource { return &limitsResource{kind: ofUser} },

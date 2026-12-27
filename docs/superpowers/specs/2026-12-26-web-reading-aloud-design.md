@@ -9,7 +9,7 @@ Builds on the rules of dictation (`2026-12-26-web-dictation-design.md`) and its 
 
 1. A switch **Read aloud on this device**. With it, the page says when a terminal of Claude is done, failed or needs the person: "Tests, on dev box: done."
 2. At a Claude terminal, **Read the last answer** reads what Claude said last, when asked.
-3. The voices are those of the device at first: free, and nothing leaves it. If an admin allows it, also those of ElevenLabs or Amazon Polly.
+3. The voices are those of the device at first: free, and the service sends the text to nobody else for them. If an admin allows it, also those of ElevenLabs or Amazon Polly.
 4. **One device speaks for a person, and one tab on it.** Switching it on somewhere else moves it there.
 5. **Stop** ends it at once, and what was not spoken yet is not paid for.
 6. Code, tables, addresses and what looks like a secret are left out. That is a filter and not a promise.
@@ -36,7 +36,7 @@ Builds on the rules of dictation (`2026-12-26-web-dictation-design.md`) and its 
 
 | | Device | ElevenLabs | Amazon Polly |
 |---|---|---|---|
-| Text leaves the house | no | yes | yes |
+| Text leaves the house | not by us; a device can use a server of its maker, and browsers do not always say so | yes | yes |
 | Call | [`speechSynthesis`](https://developer.mozilla.org/en-US/docs/Web/API/SpeechSynthesis) in the browser | [`POST /v1/text-to-speech/{voice}/stream`](https://elevenlabs.io/docs/api-reference/text-to-speech/stream) | [`POST /v1/speech`](https://docs.aws.amazon.com/polly/latest/APIReference/API_SynthesizeSpeech.html), signed |
 | Price | none | [Flash $40, v4 $80](https://elevenlabs.io/pricing/api) | [standard $4, neural $16, generative $30, long-form $100](https://aws.amazon.com/polly/pricing/) |
 | Free | all | 20,000 characters a month with Flash. Whether the free plan may be used at work is not on that page: look in its terms | 5 million a month standard; 1 million neural in the first 12 months |
@@ -76,7 +76,7 @@ Where its text comes from:
 | what is on the terminal's screen | no: frames, colours, cut lines |
 | **the hook that is there** | yes. *Read*: `last_assistant_message` of `Stop` is meant for "read-aloud or notification hooks" |
 
-The hook writes a second file next to its report, with at most **15,000 characters**, readable only by the system's user and gone with the terminal. The service reads it only when somebody asks for it, and not with each look. It stays in the system's memory until the next answer. **If `agent_messages` is off, there is none**, and the page says so. An answer from before the update of the service is not there either: only terminals that were opened after it write it.
+The hook writes a second file next to its report, with at most **15,000 characters**, readable only by the system's user and gone with the terminal. The service reads it only when somebody asks for it, and not with each look. It stays in the system's memory until the next answer. **If `agent_messages` is off, or reading aloud is forbidden to the owner, there is none**, and the page says so. An answer from before the update of the service is not there either: only terminals that were opened after it write it.
 
 ## 4. What is left out
 
@@ -168,7 +168,7 @@ A rule (everybody's or a group's, the table of dictation) gets four parts. With 
 | which voice services | all |
 | characters a month, for each person | 100,000: $4 with Flash, $1.60 with neural Polly. 0 for no limit |
 
-**To enforce one provider**, the list has only that one. To enforce that nothing leaves the house: voices of voice services off. An admin's page shows next to the number what that is in dollars, with the prices above and their date. That is an estimate and says so.
+**To enforce one provider**, the list has only that one. To enforce that we send nothing out of the house: voices of voice services off. An admin's page shows next to the number what that is in dollars, with the prices above and their date. That is an estimate and says so.
 
 Characters are counted before each piece is asked for, and taken off again if it was not made. **Two pieces at once are counted one after the other**, under a lock on the person's row: *tried* in Postgres 18, one statement that sums and adds let 120 of 100 through. Announcements count too. When the month is used up, the page goes on **with a voice of the device** and says so once. For answers it asks first, since the voice changes.
 

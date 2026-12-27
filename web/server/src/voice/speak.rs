@@ -1,0 +1,586 @@
+//! Asks voice services for sound and for their voices. The one place that does.
+//!
+//! What they are given and what they say goes into no log, no error and no `Debug`: of a
+//! trouble only what kind it was. Sound is passed on as it comes, and kept nowhere.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use futures_util::stream::{self, Stream};
+use reqwest::{header, redirect, Certificate, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{timeout_at, Instant};
+use url::Url;
+use uuid::Uuid;
+
+use super::counts::Begun;
+use super::services::{Kind, Open};
+use crate::crypto::Sealer;
+use crate::memory::{Minutely, NoPlace, Places, Taken, MOST_SOUND, MOST_SPEAKING};
+
+/// The most of an answer that is read, where it is no sound.
+const MOST_ANSWER: usize = MOST_SOUND;
+/// How many voices are asked for: the most that ElevenLabs gives at once.
+const MOST_VOICES: usize = 100;
+/// The longest ID of a voice.
+const MAX_VOICE: usize = 64;
+const MAX_NAME: usize = 100;
+/// The kind of sound that is asked for.
+pub const SOUND: &str = "audio/mpeg";
+
+/// How long things take. The defaults, except in tests.
+#[derive(Clone, Copy)]
+pub struct SpeakTiming {
+    /// How long somebody waits for a place.
+    pub queue: Duration,
+    /// How long it may take until sound begins, or a list is there.
+    pub first: Duration,
+    /// How long a piece of sound may take in all, also to a browser that reads slowly.
+    pub whole: Duration,
+    /// How long a list of voices is good. An older one is used until there is a new one.
+    pub list: Duration,
+    /// How long a reading waits for a list, if none is known.
+    pub wait: Duration,
+    /// How long nobody waits again after a service gave none.
+    pub pause: Duration,
+}
+
+impl Default for SpeakTiming {
+    fn default() -> SpeakTiming {
+        SpeakTiming {
+            queue: Duration::from_secs(10),
+            first: Duration::from_secs(15),
+            whole: Duration::from_secs(60),
+            list: Duration::from_secs(60 * 60),
+            wait: Duration::from_secs(2),
+            pause: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Where the hosts are in tests, and what they are known by.
+pub struct Elsewhere {
+    pub address: SocketAddr,
+    pub ca: String,
+}
+
+/// Why there is no sound, or no list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// There was no connection, so it was asked nothing.
+    NotReached,
+    /// The connection broke before it answered.
+    CutOff,
+    /// The key is not good, or may not do this.
+    KeyRefused,
+    /// The account may not use this voice or model.
+    NotAllowed,
+    /// It has too much to do, or the account has nothing left.
+    Busy,
+    Refused(u16),
+    TooSlow,
+    /// It answered something else.
+    Broken,
+}
+
+impl Trouble {
+    /// Whether it was asked nothing, or said clearly that it does not do it. Of all else
+    /// nobody knows whether it was made, and is paid for.
+    pub fn made_nothing(self) -> bool {
+        match self {
+            Trouble::NotReached => true,
+            Trouble::KeyRefused | Trouble::NotAllowed | Trouble::Busy => true,
+            Trouble::Refused(status) => (400..500).contains(&status),
+            Trouble::CutOff | Trouble::TooSlow | Trouble::Broken => false,
+        }
+    }
+
+    /// By which a page chooses its words.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Trouble::NotReached | Trouble::CutOff => "not_reached",
+            Trouble::KeyRefused => "key_refused",
+            Trouble::NotAllowed => "not_allowed",
+            Trouble::Busy => "busy",
+            Trouble::Refused(_) => "refused",
+            Trouble::TooSlow => "slow",
+            Trouble::Broken => "broken",
+        }
+    }
+}
+
+/// One of a service's voices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
+    pub language: Option<String>,
+}
+
+/// The voices of a service, and whether there are more than these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct List {
+    pub voices: Vec<Named>,
+    pub has_more: bool,
+}
+
+impl List {
+    fn has(&self, voice: &str) -> bool {
+        self.voices.iter().any(|one| one.id == voice)
+    }
+}
+
+/// What is known of the voices of one version of a service.
+#[derive(Default)]
+struct Known {
+    list: Option<(Instant, Arc<List>)>,
+    /// Why there was none, the last time.
+    failed: Option<(Instant, Trouble)>,
+    is_asked: bool,
+}
+
+/// The way to all voice services.
+pub struct Clients {
+    client: reqwest::Client,
+    pub(crate) timing: SpeakTiming,
+    places: Places,
+    /// By service and its version.
+    lists: Mutex<HashMap<(Uuid, i32), Known>>,
+    /// Told whenever a service was asked for its list.
+    news: watch::Sender<()>,
+    troubles: Minutely,
+}
+
+/// Whether this can be the ID of a voice, which is put into a path.
+pub fn is_voice(id: &str) -> bool {
+    (1..=MAX_VOICE).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+impl Clients {
+    pub fn new(timing: SpeakTiming, elsewhere: Option<Elsewhere>) -> Result<Clients> {
+        let mut client = reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(5))
+            // A key and what people read go there and nowhere else.
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .referer(false)
+            // Whatever is kept takes memory.
+            .pool_max_idle_per_host(0);
+        if let Some(Elsewhere { address, ca }) = elsewhere {
+            for region in ["global", "eu", "in", "sg"] {
+                let host = Kind::Elevenlabs.host(region).context("no such region")?;
+                client = client.resolve(host, address);
+            }
+            client = client.tls_certs_only([Certificate::from_pem(ca.as_bytes())?]);
+        }
+        Ok(Clients {
+            client: client.build().context("cannot set up voice services")?,
+            timing,
+            places: Places::new(MOST_SPEAKING, 1),
+            lists: Mutex::default(),
+            news: watch::Sender::default(),
+            troubles: Minutely::default(),
+        })
+    }
+
+    /// Leave for `user` to have one piece spoken, until it is dropped.
+    pub(crate) async fn place(&self, user: Uuid) -> Result<Taken, NoPlace> {
+        let end = Instant::now() + self.timing.queue;
+        self.places.of(user).wait_until(end).await
+    }
+
+    /// The sound of `text`, whose characters were counted. `voice` is one of [`is_voice`].
+    pub(crate) async fn speak(
+        &self,
+        begun: &Begun,
+        key: &str,
+        voice: &str,
+        text: &str,
+    ) -> Result<Sound, Trouble> {
+        self.sound(&begun.open, key, voice, text).await
+    }
+
+    /// The same for a sentence of ours that an admin tries a service with. It counts for
+    /// nobody.
+    pub(crate) async fn try_out(
+        &self,
+        open: &Open,
+        key: &str,
+        voice: &str,
+        text: &'static str,
+    ) -> Result<usize, Trouble> {
+        let mut sound = self.sound(open, key, voice, text).await?;
+        let mut length = 0;
+        while let Some(piece) = sound.next().await {
+            length += piece?.len();
+        }
+        Ok(length)
+    }
+
+    async fn sound(
+        &self,
+        open: &Open,
+        key: &str,
+        voice: &str,
+        text: &str,
+    ) -> Result<Sound, Trouble> {
+        /// Without `Debug`, which would show the text.
+        #[derive(Serialize)]
+        struct Asked<'a> {
+            text: &'a str,
+            model_id: &'a str,
+        }
+
+        let now = Instant::now();
+        let service = &open.service;
+        if !is_voice(voice) {
+            return Err(Trouble::Broken);
+        }
+        let mut url = address(open, &format!("v1/text-to-speech/{voice}/stream"))?;
+        // 64 kbit in a second: enough for a voice.
+        let mut query = "output_format=mp3_44100_64".to_owned();
+        if service.no_logging {
+            query += "&enable_logging=false";
+        }
+        url.set_query(Some(&query));
+        let asked = Asked {
+            text,
+            model_id: &service.model,
+        };
+        let body = serde_json::to_vec(&asked).map_err(|_| Trouble::Broken)?;
+        let request = self.client.post(url);
+        let request = request
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, SOUND)
+            .body(body);
+        let answer = self.ask(request, key, now + self.timing.first).await?;
+        let kind = answer.headers().get(header::CONTENT_TYPE);
+        let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
+        if kind.split(';').next() != Some(SOUND) {
+            return Err(Trouble::Broken);
+        }
+        Ok(Sound {
+            answer,
+            left: MOST_SOUND,
+            end: now + self.timing.whole,
+        })
+    }
+
+    async fn ask(
+        &self,
+        request: reqwest::RequestBuilder,
+        key: &str,
+        end: Instant,
+    ) -> Result<reqwest::Response, Trouble> {
+        let mut key = header::HeaderValue::from_str(key).map_err(|_| Trouble::KeyRefused)?;
+        key.set_sensitive(true);
+        let answer = timeout_at(end, request.header("xi-api-key", key).send()).await;
+        let answer = answer.map_err(|_| Trouble::TooSlow)?;
+        // Its error has the address in it, and with that the voice.
+        let answer = answer.map_err(|error| match error.is_connect() {
+            true => Trouble::NotReached,
+            false => Trouble::CutOff,
+        })?;
+        match answer.status() {
+            StatusCode::OK => Ok(answer),
+            StatusCode::UNAUTHORIZED => Err(Trouble::KeyRefused),
+            StatusCode::FORBIDDEN => Err(Trouble::NotAllowed),
+            StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS => Err(Trouble::Busy),
+            other => Err(Trouble::Refused(other.as_u16())),
+        }
+    }
+
+    fn known<T>(&self, open: &Open, does: impl FnOnce(&mut Known) -> T) -> T {
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        let of = (open.service.id, open.service.version);
+        does(lists.entry(of).or_default())
+    }
+
+    /// What was known of a service that was changed or deleted.
+    pub(crate) fn forget(&self, service: Uuid) {
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        lists.retain(|(id, _), _| *id != service);
+    }
+
+    /// Asks a service for its voices, unless that is under way, and waits for nothing.
+    pub(crate) fn learn(self: &Arc<Self>, open: Open, sealer: &Sealer) -> Result<()> {
+        let key = open.key(sealer)?;
+        if self.known(&open, |known| std::mem::replace(&mut known.is_asked, true)) {
+            return Ok(());
+        }
+        let clients = self.clone();
+        tokio::spawn(async move {
+            // For itself: whoever waits for it can have something read meanwhile.
+            let found = match clients.place(open.service.id).await {
+                Ok(_place) => clients.list(&open, &key).await,
+                Err(_) => Err(Trouble::Busy),
+            };
+            if let Err(trouble) = found {
+                clients.note(open.service.kind, trouble);
+            }
+            let now = Instant::now();
+            clients.known(&open, |known| {
+                known.is_asked = false;
+                match found {
+                    Ok(list) => (known.list, known.failed) = (Some((now, Arc::new(list))), None),
+                    Err(trouble) => known.failed = Some((now, trouble)),
+                }
+            });
+            clients.news.send_replace(());
+        });
+        Ok(())
+    }
+
+    /// The voices that the account of a service has. They are asked for once in an hour, and
+    /// again after the service was changed.
+    pub(crate) async fn voices(
+        self: &Arc<Self>,
+        open: &Open,
+        sealer: &Sealer,
+    ) -> Result<Result<Arc<List>, Trouble>> {
+        let began = Instant::now();
+        // It gives up by itself before that.
+        let end = began + self.timing.queue + self.timing.first + Duration::from_secs(1);
+        let fresh = |known: &Known| {
+            let list = known.list.as_ref();
+            let list = list.filter(|(at, _)| *at >= began || at.elapsed() < self.timing.list);
+            let failed = known.failed.filter(|(at, _)| *at >= began);
+            list.map(|(_, list)| Ok(list.clone()))
+                .or(failed.map(|(_, trouble)| Err(trouble)))
+        };
+        self.wait_for(open, sealer, end, fresh).await
+    }
+
+    /// The same for a reading, which must not wait long: an old list is good enough, and a
+    /// service that gave none is not asked again at once.
+    async fn voices_soon(
+        self: &Arc<Self>,
+        open: &Open,
+        sealer: &Sealer,
+    ) -> Result<Result<Arc<List>, Trouble>> {
+        let timing = self.timing;
+        let end = Instant::now() + timing.wait;
+        let recent = |known: &Known| known.failed.filter(|(at, _)| at.elapsed() < timing.pause);
+        let any = |known: &Known| match &known.list {
+            Some((_, list)) => Some(Ok(list.clone())),
+            None => recent(known).map(|(_, trouble)| Err(trouble)),
+        };
+        let found = self.wait_for(open, sealer, end, any).await?;
+        let is_old = self.known(open, |known| {
+            if found == Err(Trouble::TooSlow) && known.list.is_none() && recent(known).is_none() {
+                known.failed = Some((Instant::now(), Trouble::TooSlow));
+            }
+            let is_old = |(at, _): &(Instant, _)| at.elapsed() >= timing.list;
+            known.list.as_ref().is_some_and(is_old) && recent(known).is_none()
+        });
+        if is_old {
+            self.learn(open.clone(), sealer)?;
+        }
+        Ok(found)
+    }
+
+    /// Has a service asked, until `look` finds something or it is `end`.
+    async fn wait_for(
+        self: &Arc<Self>,
+        open: &Open,
+        sealer: &Sealer,
+        end: Instant,
+        look: impl Fn(&Known) -> Option<Result<Arc<List>, Trouble>>,
+    ) -> Result<Result<Arc<List>, Trouble>> {
+        // First, or what comes between looking and waiting would be missed.
+        let mut news = self.news.subscribe();
+        loop {
+            if let Some(found) = self.known(open, |known| look(known)) {
+                return Ok(found);
+            }
+            self.learn(open.clone(), sealer)?;
+            if !matches!(timeout_at(end, news.changed()).await, Ok(Ok(()))) {
+                return Ok(Err(Trouble::TooSlow));
+            }
+        }
+    }
+
+    /// Whether a service has this voice: people may use those that it lists, and no others.
+    pub(crate) async fn has(
+        self: &Arc<Self>,
+        open: &Open,
+        sealer: &Sealer,
+        voice: &str,
+    ) -> Result<Result<bool, Trouble>> {
+        let list = self.voices(open, sealer).await?;
+        Ok(list.map(|list| list.has(voice)))
+    }
+
+    /// The same for a reading: see [`Clients::voices_soon`].
+    pub(crate) async fn has_soon(
+        self: &Arc<Self>,
+        open: &Open,
+        sealer: &Sealer,
+        voice: &str,
+    ) -> Result<Result<bool, Trouble>> {
+        let list = self.voices_soon(open, sealer).await?;
+        Ok(list.map(|list| list.has(voice)))
+    }
+
+    async fn list(&self, open: &Open, key: &str) -> Result<List, Trouble> {
+        #[derive(Deserialize)]
+        struct Answer {
+            voices: Vec<Voice>,
+            has_more: bool,
+        }
+        #[derive(Deserialize)]
+        struct Voice {
+            voice_id: String,
+            name: Option<String>,
+            labels: Option<Labels>,
+        }
+        #[derive(Deserialize)]
+        struct Labels {
+            language: Option<String>,
+        }
+
+        let end = Instant::now() + self.timing.first;
+        let mut url = address(open, "v2/voices")?;
+        let query = format!("page_size={MOST_VOICES}&include_total_count=false");
+        url.set_query(Some(&query));
+        let answer = self.ask(self.client.get(url), key, end).await;
+        // No voice was named here.
+        let answer = answer.map_err(|trouble| match trouble {
+            Trouble::NotAllowed => Trouble::KeyRefused,
+            other => other,
+        })?;
+        let mut sound = Sound {
+            answer,
+            left: MOST_ANSWER,
+            end,
+        };
+        let mut whole = Vec::new();
+        while let Some(piece) = sound.next().await {
+            whole.extend_from_slice(&piece?);
+        }
+        let answer: Answer = serde_json::from_slice(&whole).map_err(|_| Trouble::Broken)?;
+        let mut voices: Vec<Named> = answer
+            .voices
+            .into_iter()
+            .filter(|voice| is_voice(&voice.voice_id))
+            // The first page can have some more.
+            .take(2 * MOST_VOICES)
+            .map(|voice| Named {
+                name: clean(&voice.name.unwrap_or_default()).unwrap_or(voice.voice_id.clone()),
+                language: voice
+                    .labels
+                    .and_then(|labels| clean(&labels.language.unwrap_or_default())),
+                id: voice.voice_id,
+            })
+            .collect();
+        voices.sort_by(|one, other| (&one.name, &one.id).cmp(&(&other.name, &other.id)));
+        Ok(List {
+            voices,
+            has_more: answer.has_more,
+        })
+    }
+
+    /// Says in the log that there was trouble, but nothing of what was to be spoken.
+    pub(crate) fn note(&self, kind: Kind, trouble: Trouble) {
+        if self.troubles.may_say() {
+            let kind = kind.as_str();
+            tracing::warn!("a voice service ({kind}) did not do its part: {trouble:?}");
+        }
+    }
+}
+
+/// Of a host that is one of ours, and nothing that somebody typed.
+fn address(open: &Open, path: &str) -> Result<Url, Trouble> {
+    let host = open.service.kind.host(&open.service.region);
+    let host = host.ok_or(Trouble::Broken)?;
+    Url::parse(&format!("https://{host}/{path}")).map_err(|_| Trouble::Broken)
+}
+
+/// A name that somebody chose at the service.
+fn clean(name: &str) -> Option<String> {
+    let is_odd = |c: &char| c.is_control() || crate::backends::is_unseen(*c);
+    let name: String = name.chars().filter(|c| !is_odd(c)).take(MAX_NAME).collect();
+    Some(name.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+/// Sound as it comes. Dropped, the service is left alone.
+pub(crate) struct Sound {
+    answer: reqwest::Response,
+    left: usize,
+    end: Instant,
+}
+
+impl Sound {
+    /// Passes it on to whoever listens, and holds `place` no longer than its time is: also
+    /// if the listener does not take what is there. `note` is told of trouble.
+    pub(crate) fn passed_on<P: Send + 'static>(
+        mut self,
+        place: P,
+        note: impl FnOnce(Trouble) + Send + 'static,
+    ) -> impl Stream<Item = Result<Bytes, std::io::Error>> {
+        // `None` is its good end. Without that it broke off.
+        let (listener, pieces) = mpsc::channel::<Option<Bytes>>(1);
+        tokio::spawn(async move {
+            let _place = place;
+            loop {
+                let piece = tokio::select! {
+                    piece = self.next() => piece,
+                    () = listener.closed() => return,
+                };
+                let piece = match piece.transpose() {
+                    Ok(piece) => piece,
+                    Err(trouble) => return note(trouble),
+                };
+                let is_end = piece.is_none();
+                match timeout_at(self.end, listener.send(piece)).await {
+                    Err(_) => return note(Trouble::TooSlow),
+                    Ok(Ok(())) if !is_end => {}
+                    Ok(_) => return,
+                }
+            }
+        });
+        stream::unfold(Some(pieces), |pieces| async move {
+            let mut pieces = pieces?;
+            match pieces.recv().await {
+                Some(Some(piece)) => Some((Ok(piece), Some(pieces))),
+                Some(None) => None,
+                None => Some((Err(std::io::Error::other("the sound broke off")), None)),
+            }
+        })
+    }
+
+    /// `None` at its good end.
+    pub(crate) async fn next(&mut self) -> Option<Result<Bytes, Trouble>> {
+        let piece = match timeout_at(self.end, self.answer.chunk()).await {
+            Err(_) => return Some(Err(Trouble::TooSlow)),
+            Ok(Err(_)) => return Some(Err(Trouble::Broken)),
+            Ok(Ok(piece)) => piece?,
+        };
+        Some(match self.left.checked_sub(piece.len()) {
+            Some(left) => {
+                self.left = left;
+                Ok(piece)
+            }
+            None => Err(Trouble::Broken),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No address is made without it, and none ever is to be.
+    #[tokio::test]
+    async fn nothing_goes_anywhere_unencrypted() {
+        let clients = Clients::new(SpeakTiming::default(), None).unwrap();
+        let error = clients.client.get("http://127.0.0.1:1").send().await;
+        assert!(error.unwrap_err().is_builder());
+    }
+}

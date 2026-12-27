@@ -164,8 +164,8 @@ func addUser(name, groups string, isAdmin bool) string {
 }
 
 const (
-	all      = "teams limits backends secrets platforms users"
-	allAreas = 6
+	all      = "teams limits backends backend_rules secrets platforms users"
+	allAreas = 7
 )
 
 // newToken makes a token for these areas, to change, that works for so many days, as an admin would on the page.

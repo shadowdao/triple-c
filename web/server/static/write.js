@@ -83,6 +83,7 @@ function pastedPictures({ clipboardData }) {
 // `mine` is the terminal that is shown, once it is known what runs in it.
 function startWriting(mine, kind) {
   if (kind !== "claude" || writing?.mine === mine) return;
+  offerAnswers(mine);
   const place = element("writing");
   const toggle = element("write");
   place.replaceChildren();
@@ -406,6 +407,7 @@ function startWriting(mine, kind) {
 
 function stopWriting() {
   stopDictating();
+  stopOfferingAnswers();
   writing = null;
   element("write").hidden = true;
   element("writing").hidden = true;

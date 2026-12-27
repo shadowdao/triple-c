@@ -440,6 +440,11 @@ esac
         "bin/docker",
         "#!/bin/sh\n: > \"$HOME/calls\"; exec sleep 60\n",
     );
+    // The call can end at any moment, also right after the directory was made.
+    let slow_mktemp = "#!/bin/sh\nown=$(/usr/bin/mktemp \"$@\"); sleep 1; echo \"$own\"\n";
+    write("bin/mktemp", slow_mktemp);
+    let mode = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(bin.join("mktemp"), mode).unwrap();
     let mut slow = std::process::Command::new("timeout")
         .args(["-k", "30", "60", "sh", "-c", &script, "triple-c-update"])
         .env("HOME", &home)

@@ -6,7 +6,8 @@ import { readFileSync } from "node:fs";
 
 import { button, check, dialog, elsewhere, focused, isRead, pause, sees, setHidden, start, state, until } from "./browser.mjs";
 
-const MOST = 60_000;
+// Late answers take their time: see browser.mjs.
+const MOST = 60_000 + 100 * Number(process.env.SLOW ?? 0);
 
 const settingsOf = (id) => `#system=${id}`;
 const nameField = (page) => page.getByLabel("Name", { exact: true });
@@ -17,6 +18,29 @@ const hasFocus = (page, ...wanted) =>
   until(`the focus is on "${wanted.join('" or "')}"`, async () => wanted.includes(await focused(page)));
 // How often something was asked.
 const count = (way, method, path) => way.asked.filter((asked) => asked.method === method && asked.path === path).length;
+
+// In the page, before its scripts: how many of its questions it has not worked through yet.
+const noteAnswers = () => {
+  const { fetch } = window;
+  globalThis.unanswered = 0;
+  window.fetch = async (...asked) => {
+    globalThis.unanswered += 1;
+    try {
+      const answer = await fetch(...asked);
+      // The page reads it too, and goes on before a message to itself arrives.
+      await answer.clone().arrayBuffer();
+      return answer;
+    } finally {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => {
+        globalThis.unanswered -= 1;
+        port1.close();
+      };
+      port2.postMessage("");
+    }
+  };
+};
+const isThrough = (page) => until("the page has worked through its answers", () => page.evaluate(() => globalThis.unanswered === 0));
 
 const bring = async ({ context, way }, address, hasClock = false) => {
   const page = await context.newPage();
@@ -585,6 +609,169 @@ const peakOf = (bytes) => {
 };
 
 const titleIs = (page, wanted) => until(`the tab is "${wanted}"`, async () => (await page.title()) === wanted);
+
+// Reading aloud. The browser's voices are ones that only write down what they are to say.
+const ANNOUNCEMENTS = "/api/voice/announcements";
+const withVoices = (context, how = {}) =>
+  context.addInitScript(
+    ({ voices, isHeld, isBlocked, isMute, comeLate }) => {
+      const loud = (globalThis.loud = { spoken: [], isHeld, isBlocked, isMute, cancels: 0 });
+      let queue = [];
+      const all = voices.map(([name, lang, localService = true]) => ({ name, lang, localService, default: false, voiceURI: name }));
+      globalThis.SpeechSynthesisUtterance = class {
+        constructor(text) {
+          this.text = text;
+        }
+      };
+      const synthesis = new EventTarget();
+      const next = () => {
+        const [one] = queue;
+        if (!one || one.entry || (loud.isMute && one.text)) return;
+        if (loud.isBlocked) {
+          queue = [];
+          return one.onerror?.({ error: "not-allowed" });
+        }
+        one.entry = { text: one.text, voice: one.voice?.name, begun: Date.now(), ended: null };
+        if (one.text) loud.spoken.push(one.entry);
+        one.onstart?.({});
+        if (!loud.isHeld || !one.text) setTimeout(() => finish(one), 20);
+      };
+      const finish = (one) => {
+        if (queue[0] !== one) return;
+        one.entry.ended = Date.now();
+        queue.shift();
+        one.onend?.({});
+        next();
+      };
+      loud.next = () => finish(queue[0]);
+      Object.assign(synthesis, {
+        getVoices: () => (comeLate && !loud.areThere ? [] : all),
+        resume: () => {},
+        speak: (one) => {
+          queue.push(one);
+          setTimeout(next, 0);
+        },
+        cancel: () => {
+          loud.cancels += 1;
+          const gone = queue;
+          queue = [];
+          for (const one of gone) {
+            if (one.entry) one.entry.ended = Date.now();
+            one.onerror?.({ error: "canceled" });
+          }
+        },
+      });
+      Object.defineProperties(synthesis, { speaking: { get: () => queue.length > 0 }, pending: { get: () => queue.length > 1 } });
+      Object.defineProperty(globalThis, "speechSynthesis", { value: synthesis, configurable: true });
+      if (comeLate) {
+        setTimeout(() => {
+          loud.areThere = true;
+          synthesis.dispatchEvent(new Event("voiceschanged"));
+        }, comeLate);
+      }
+      // What a test looks up in the page would count as a press.
+      let hasBeenActive = false;
+      for (const kind of ["pointerdown", "keydown"]) window.addEventListener(kind, () => (hasBeenActive = true), true);
+      Object.defineProperty(navigator, "userActivation", { value: { get hasBeenActive() { return hasBeenActive; } }, configurable: true });
+    },
+    { voices: [["Anna", "de-DE"], ["Samantha", "en-US"], ["Far away", "en-GB", false]], isHeld: false, isBlocked: false, isMute: false, comeLate: 0, ...how },
+  );
+const spokenBy = (page) => page.evaluate(() => loud.spoken.map(({ text }) => text));
+const isSpoken = (page, ...wanted) =>
+  until(`"${wanted.join('", "')}" is spoken`, async () => JSON.stringify(await spokenBy(page)) === JSON.stringify(wanted));
+const isSilent = (page) => page.evaluate(() => !speechSynthesis.speaking);
+const saidAloud = (page, text) => until(`"${text}" is said`, async () => (await page.locator(".aloud-says").textContent()) === text);
+const aloudButton = (page) => page.locator("#aloud");
+const isOffered = async (page, name) => {
+  await page.getByRole("button", { name, exact: true }).waitFor();
+};
+// The service's answers: these agents, and a sentence for each change that it is asked about.
+// `way.answer` is what it says of the last answer of a terminal.
+const newsIs = (way, ...agents) => {
+  way.agents = agents;
+  way.meddle = ({ path, body }) => {
+    if (path === "/api/agents") return { status: 200, body: { agents: way.agents, all: way.agents.length, count: 0, left_out: 0 } };
+    if (path.endsWith("/reading")) return way.answer;
+    if (path !== ANNOUNCEMENTS) return undefined;
+    if (way.announce) return way.announce;
+    const texts = JSON.parse(body).of.map(({ terminal, change }) => {
+      const { name, state } = way.agents.find((one) => one.terminal === terminal && one.change === change);
+      return `${name}: ${state}.`;
+    });
+    return { status: 200, body: { texts, why: null } };
+  };
+};
+const answerIs = (way, ...texts) => (way.answer = { status: 200, body: { texts, why: null } });
+const announced = (way) => bodies(way, "POST", ANNOUNCEMENTS);
+const speaksNow = (page) => until("it is the tab that speaks", () => page.evaluate(() => speaksHere() && knownChanges !== null && chosenStates !== null));
+// The sound of a voice service, which the browser itself decodes and plays.
+const withSound = (context) =>
+  context.addInitScript(() => {
+    const played = (globalThis.played = []);
+    const { start, stop } = AudioBufferSourceNode.prototype;
+    const entries = new WeakMap();
+    AudioBufferSourceNode.prototype.start = function () {
+      const one = { length: this.buffer.duration, isRunning: this.context.state === "running", isOver: false, isStopped: false };
+      entries.set(this, one);
+      played.push(one);
+      this.addEventListener("ended", () => (one.isOver = true));
+      start.call(this);
+    };
+    AudioBufferSourceNode.prototype.stop = function () {
+      const one = entries.get(this);
+      one.isStopped = !one.isOver;
+      stop.call(this);
+    };
+  });
+const hasPlayed = (page, count) =>
+  until(`${count} pieces are played`, async () => (await page.evaluate(() => played.filter(({ isOver }) => isOver).length)) === count, 20_000);
+const begunToPlay = (page, count) => until(`piece ${count} is played`, () => page.evaluate((count) => played.length >= count, count));
+// Chooses a voice of the service for the person, who has agreed or not.
+const usesOffice = async ({ api }, hasAgreed = true) => {
+  const { services: [office] } = await api("GET", "/api/me/voice");
+  const { voices: [anna] } = await api("GET", `/api/voice/services/${office.service}/voices`);
+  await api("PUT", "/api/me/voice", { speak: { voice: null, states: ["done", "needs_you", "failed"], service: { service: office.service, voice: anna.id } } });
+  if (hasAgreed) await api("PUT", "/api/me/voice/told", { service: office.service, told: office.told });
+  return office;
+};
+const asAnAdmin = async ({ way, api }, ...asked) => {
+  way.session = process.env.ADMIN_SESSION;
+  const answer = await api(...asked);
+  way.session = process.env.SESSION;
+  return answer;
+};
+const spokenPieces = (way) => way.asked.map(({ path }) => /^\/api\/voice\/readings\/[^/]+\/(\d+)$/.exec(path)?.[1]).filter(Boolean);
+const question = (page) => page.getByRole("dialog");
+// At a terminal whose last answer has three pieces.
+const atAnAnswer = async (world, how = {}) => {
+  await withVoices(world.context, how);
+  await withSound(world.context);
+  const { part, ...rest } = await withClaude(world);
+  const page = await world.open(part);
+  await isAttached(page);
+  await isOffered(page, "Read the last answer");
+  return { page, ...rest };
+};
+const WHERE = "What is read aloud is sent to ElevenLabs (“Office”), which may keep it.";
+
+const switchOn = async (page) => {
+  await button(page, "Switch on for this device").click();
+  await isSpoken(page, "Reading aloud is on.");
+  await speaksNow(page);
+  await page.evaluate(() => (loud.spoken.length = 0));
+};
+// On, with the page of it before somebody.
+const readsAloud = async ({ way, open, context }, how = {}) => {
+  await withVoices(context, how);
+  newsIs(way, agent("talk", "working", { change: 1 }));
+  const page = await open("#aloud");
+  await switchOn(page);
+  return page;
+};
+const becomes = async (way, page, ...agents) => {
+  way.agents = agents;
+  await lookNow(page);
+};
 
 // Variables and secrets.
 const HIDDEN = "fake-hidden-value";
@@ -2048,7 +2235,7 @@ const TESTS = {
     check((await nameField(page).inputValue()) === "next", "the page was reloaded by itself");
 
     // Each of them can be missing.
-    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/write.js", "/dictate.js", "/manage.js", "/backends.js", "/memory.js", "/sign-in.js", "/systems.js"]) {
+    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/write.js", "/dictate.js", "/aloud.js", "/manage.js", "/backends.js", "/memory.js", "/sign-in.js", "/systems.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await open();
       await broken.waitForLoadState();
@@ -3717,7 +3904,7 @@ const TESTS = {
       return way.asked.slice(from);
     };
     // Each question counts as use of the session, which has to end some time.
-    for (const part of ["", "#limits", "#limits-group=qa", "#backends", "#new-backend=everybody", "#all-systems", "#updates"]) {
+    for (const part of ["", "#limits", "#limits-group=qa", "#backends", "#new-backend=everybody", "#backend-rules", "#backend-rule=everybody", "#all-systems", "#updates"]) {
       const page = await openAsAdmin(world, part, true);
       await isThere(page);
       const asked = await asks(page, 12);
@@ -3737,7 +3924,7 @@ const TESTS = {
     check((await asks(page, 5)).length === 5, "it does not go on for somebody who is there");
 
     // Each of its scripts can be missing.
-    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/memory.js", "/updates.js", "/voice-admin.js", "/admin.js"]) {
+    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/backend-rules.js", "/memory.js", "/updates.js", "/voice-admin.js", "/admin.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await openAsAdmin(world);
       await broken.waitForLoadState();
@@ -4229,6 +4416,262 @@ const TESTS = {
     await save.click();
     await until("it is saved", async () => (await now()).max_running_cores === 9);
   },
+  async only_these_backends_are_allowed(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#backends");
+    await isAt(page, "Backends");
+    await sees(page, "This is off: nobody is limited.");
+    await page.getByRole("link", { name: "Show the rules" }).click();
+    await isAt(page, "Only these backends");
+    await sees(page, "There is no rule, so nobody is limited.");
+    // Honest about what it is.
+    await sees(page, "It does not stop somebody who wants to get around it.");
+    await sees(page, "they can start claude in a shell with a login or key of their own");
+    await sees(page, "limit the network of the systems");
+    await sees(page, "such as HTTPS_PROXY, NODE_EXTRA_CA_CERTS or CLAUDE_CONFIG_DIR, reach terminals as before");
+    await sees(page, "one of them is enough to allow a backend, and all of them have to allow the rest.");
+    await sees(page, "A user's own rule takes the place of all others.");
+    await isWithin(page, "the list of rules");
+
+    const add = (name) => api("POST", "/api/backends", { scope: "global", kind: "ollama", name, address: "http://192.0.2.1", model: "m" });
+    const [house, other] = [await add("House"), await add("Other")];
+    const team = await api("POST", "/api/teams", { name: "<b>Dev</b>", oidc_group: "dev" });
+    await api("POST", "/api/backends", { scope: "team", team_id: team.id, kind: "ollama", name: "Theirs", address: "http://192.0.2.2", model: "m" });
+    await button(page, "Make a rule for everybody").click();
+    await isAt(page, "Rule for everybody");
+    await hasFocus(page, "title");
+    await sees(page, "It is for administrators too, so also for you.");
+    await sees(page, "It does not stop somebody who wants to get around it.");
+    // It begins with nothing allowed, and says what that means.
+    const nothing = "With this they open Claude Code only with Claude and a key that an administrator has shared with them.";
+    await sees(page, nothing);
+    await sees(page, "Ollama at http://192.0.2.2, model m. For the team <b>Dev</b>.");
+    await sees(page, "only an administrator can change more than its name");
+    await sees(page, "if people have saved it themselves, or a team's manager for the team");
+    const takesTheirPlace = "It takes the place of all other rules for this user, also of stricter ones that are made later.";
+    check(!(await page.getByText(takesTheirPlace).isVisible()), "that is said of everybody's rule");
+    const box = (name) => page.getByRole("checkbox", { name });
+    const boxes = [/^House/, /^Other/, /^Backends of their own/, /^Keys of their own/, /^Claude with a login of their own/];
+    const areChecked = async (...wanted) => {
+      const now = await Promise.all(boxes.map((name) => box(name).isChecked()));
+      check(JSON.stringify(now) === JSON.stringify(wanted), `chosen are ${now}`);
+    };
+    await areChecked(false, false, false, false, false);
+    await box(/^House/).check();
+    check(!(await page.getByText(nothing).isVisible()), "it still says that nothing is allowed");
+    await isWithin(page, "the form of a rule");
+    await page.getByRole("link", { name: "Limits", exact: true }).click();
+    await sees(page, "Leave without saving?");
+    await button(dialog(page), "Cancel").click();
+    await button(page, "Save rule").click();
+    await isAt(page, "Only these backends");
+    await sees(page, "Allows House. Not their own backends, their own keys and their own login at Claude.");
+    const rules = async () => (await api("GET", "/api/backend-rules")).rules.map(({ version, label, ...rule }) => rule);
+    const everybody = { name: null, backends: [house.id], own_backends: false, own_keys: false, claude_login: false, group: null, user: null };
+    const isNow = async (...wanted) => {
+      const now = inOrder(await rules());
+      check(JSON.stringify(now) === JSON.stringify(inOrder(wanted)), JSON.stringify(now));
+    };
+    await isNow(everybody);
+    check(!(await button(page, "Make a rule for everybody").isVisible()), "there can be two for everybody");
+
+    // Somebody else changes it meanwhile: nothing of theirs is undone unseen.
+    await page.getByRole("link", { name: "Change the rule for everybody" }).click();
+    await isAt(page, "Rule for everybody");
+    await areChecked(true, false, false, false, false);
+    const { group, user, ...body } = everybody;
+    await api("PUT", "/api/backend-rules?everybody", { ...body, backends: [house.id, other.id] });
+    await box(/^Keys of their own/).check();
+    await button(page, "Save rule").click();
+    await sees(page, "Nothing was saved: it was changed meanwhile, in another window or by somebody else.");
+    await isNow({ ...everybody, backends: [house.id, other.id].sort() });
+    await button(page, "Load what is saved").click();
+    await until("it is loaded", () => box(/^Other/).isChecked());
+    await areChecked(true, true, false, false, false);
+    await box(/^Other/).uncheck();
+    await button(page, "Save rule").click();
+    await isAt(page, "Only these backends");
+    await isNow(everybody);
+
+    // For a group, whose name can hold anything.
+    const odd = "a=b & c/ü%20";
+    await field(page, "Group").fill(odd);
+    await button(page, "Make a rule for this group").click();
+    await isAt(page, `Rule for group ${odd}`);
+    await sees(page, "Nobody had this group when they last signed in.");
+    await field(page, "Name of the group (optional)").fill("Odd ones");
+    await box(/^Claude with a login/).check();
+    await button(page, "Save rule").click();
+    await isAt(page, "Only these backends");
+    await sees(page, `Group Odd ones (${odd})`);
+    const ofGroup = { ...everybody, name: "Odd ones", backends: [], claude_login: true, group: odd };
+    await isNow(everybody, ofGroup);
+    await page.reload();
+    await page.getByRole("link", { name: `Change the rule for group Odd ones (${odd})` }).click();
+    await isAt(page, `Rule for group Odd ones (${odd})`);
+    await areChecked(false, false, false, false, true);
+    check((await field(page, "Name of the group (optional)").inputValue()) === "Odd ones", "the name is gone");
+
+    // For one user.
+    await page.goto(`${way.origin}/admin#backend-rules`);
+    await isAt(page, "Only these backends");
+    await page.getByRole("combobox", { name: "User", exact: true }).selectOption("ann@example.com");
+    await button(page, "Make a rule for this user").click();
+    await isAt(page, "Rule for ann@example.com");
+    await sees(page, takesTheirPlace);
+    for (const name of boxes.slice(2)) await box(name).check();
+    await button(page, "Save rule").click();
+    await isAt(page, "Only these backends");
+    await sees(page, "Allows their own backends, their own keys and their own login at Claude.");
+    const ofAnn = (await rules()).find((rule) => rule.user !== null);
+    check(ofAnn.own_backends && ofAnn.own_keys && ofAnn.claude_login && ofAnn.backends.length === 0, JSON.stringify(ofAnn));
+    const users = await page.getByRole("combobox", { name: "User", exact: true }).locator("option").allTextContents();
+    check(users.length > 0 && !users.includes("ann@example.com"), `a second one can be made for ${users}`);
+
+    // Whoever removes a backend is told whom that leaves without it.
+    await api("PUT", `/api/backend-rules?group=${encodeURIComponent(odd)}`, { ...body, name: "Odd ones" });
+    await page.goto(`${way.origin}/admin#backends`);
+    await button(page, "Remove House").click();
+    await sees(page, `The rules for everybody and group Odd ones (${odd}) name it. Whoever they are for may have nothing left then to open Claude Code with.`);
+    await button(dialog(page), "Cancel").click();
+    // Five are named at most.
+    const more = ["A", "B", "C", "D"].map((name) => [`/api/backend-rules?group=${name}`, { ...body, name: null }]);
+    const isSaid = async (names) => {
+      await page.reload();
+      await button(page, "Remove House").click();
+      await sees(page, `The rules for ${names} name it.`);
+      await button(dialog(page), "Cancel").click();
+    };
+    for (const [path, rule] of more.slice(0, 3)) await api("PUT", path, rule);
+    await isSaid(`everybody, group A, group B, group C and group Odd ones (${odd})`);
+    await api("PUT", ...more[3]);
+    await isSaid("everybody, group A, group B, group C and 2 more");
+    for (const [path] of more) await api("DELETE", path);
+    await button(page, "Remove Other").click();
+    await sees(page, "Systems that have it do not open Claude Code");
+    check(!/names? it\./.test(await dialog(page).textContent()), "it says so of one that no rule names");
+    await button(dialog(page), "Cancel").click();
+    await api("PUT", `/api/backend-rules?group=${encodeURIComponent(odd)}`, { ...body, name: "Odd ones", backends: [], claude_login: true });
+    await page.goto(`${way.origin}/admin#backend-rules`);
+    await isAt(page, "Only these backends");
+
+    // Asked first. What was changed since is said before it goes.
+    await button(page, "Remove the rule for everybody").click();
+    await api("PUT", "/api/backend-rules?everybody", { ...body, own_keys: true });
+    await button(dialog(page), "Remove it").click();
+    await sees(page, "It now says: Allows House and their own keys. Not their own backends and their own login at Claude.");
+    await isNow({ ...everybody, own_keys: true }, ofGroup, ofAnn);
+    // It has to be read first.
+    await pause(600);
+    await button(dialog(page), "Remove it").click();
+    await button(page, "Make a rule for everybody").waitFor();
+    await isNow(ofGroup, ofAnn);
+    await page.goto(`${way.origin}/admin#backends`);
+    await sees(page, "This is on: there are 2 rules.");
+    for (const part of ["#backend-rule=nobody", "#backend-rule=group", "#backend-rule=%"]) {
+      await page.goto(`${way.origin}/admin${part}`);
+      await isAt(page, "Only these backends");
+    }
+  },
+
+  async a_teams_manager_reads_that_a_rule_names_a_backend(world) {
+    const { way, api } = world;
+    const own = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const team = await api("POST", "/api/teams", { name: "Dev", oidc_group: "developers", manager_group: "qa" });
+    way.session = own;
+    const cloud = { kind: "ollama_cloud", model: "m", small_model: null };
+    const more = { ...cloud, scope: "team", team_id: team.id, key: "made-up" };
+    const named = await api("POST", "/api/backends", { ...more, name: "Named" });
+    await api("POST", "/api/backends", { ...more, name: "Free" });
+    way.session = process.env.ADMIN_SESSION;
+    const rule = { backends: [named.id], own_backends: true, own_keys: true, claude_login: true };
+    await api("PUT", "/api/backend-rules?everybody", rule);
+    way.session = own;
+
+    const page = await world.open("#backends");
+    const why = "A rule of an administrator names this backend. As long as it does, only an administrator can change more than its name.";
+    await page.getByRole("link", { name: "Change Free" }).click();
+    await isAt(page, "Free");
+    check(!(await page.getByText(why).isVisible()), "it says so of one that no rule names");
+    await page.getByRole("link", { name: "Cancel" }).click();
+    await page.getByRole("link", { name: "Change Named" }).click();
+    await isAt(page, "Named");
+    await sees(page, why);
+    await isWithin(page, "the form of a backend that a rule names");
+    for (const title of ["Model", "Smaller model (optional)"]) {
+      check(!(await field(page, title).isEditable()), `${title} can be changed`);
+      await says(field(page, title), "Only an administrator can change it while a rule names this backend.");
+    }
+    check(!(await field(page, "Key").isVisible()), "a key can be entered");
+    await field(page, "Name").fill("Ours");
+    await button(page, "Save backend").click();
+    await isAt(page, "Backends");
+    await sees(page, "Ours");
+    const shown = (await api("GET", "/api/backends")).find(({ id }) => id === named.id);
+    check(shown.name === "Ours" && shown.model === "m" && shown.has_key, JSON.stringify(shown));
+
+    await button(page, "Remove Ours").click();
+    await sees(page, "A rule of an administrator names it. Whoever it is for may have nothing left then to open Claude Code with.");
+    await button(dialog(page), "Cancel").click();
+
+    // The rule is made while the form is open.
+    await page.getByRole("link", { name: "Change Free" }).click();
+    await isAt(page, "Free");
+    const free = (await api("GET", "/api/backends")).find(({ name }) => name === "Free");
+    way.session = process.env.ADMIN_SESSION;
+    await api("PUT", "/api/backend-rules?everybody", { ...rule, backends: [free.id] });
+    way.session = own;
+    await field(page, "Model").fill("other");
+    await button(page, "Save backend").click();
+    await sees(page, "The backend was not saved: a rule names this backend: only an admin may change more than its name.");
+  },
+
+  async who_may_not_use_a_backend_is_told(world) {
+    const { way, api, create } = world;
+    const more = { kind: "ollama", address: "http://192.0.2.1", model: "m" };
+    const mine = await api("POST", "/api/backends", { ...more, scope: "user", name: "Mine" });
+    const id = await create("box", { backend_id: mine.id });
+    const session = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const house = await api("POST", "/api/backends", { ...more, scope: "global", name: "House" });
+    const nothing = { backends: [house.id], own_backends: false, own_keys: false, claude_login: false };
+    await api("PUT", "/api/backend-rules?everybody", nothing);
+    way.session = session;
+
+    const page = await world.open("#backends");
+    await sees(page, "An administrator does not allow backends of your own at the moment.");
+    await sees(page, "An administrator does not allow it at the moment, so no terminal opens Claude Code with it.");
+    await page.getByRole("link", { name: "Change Mine" }).waitFor();
+    check(!(await page.getByText("You cannot use it yourself").isVisible()), "it says both");
+
+    await page.goto(`${way.origin}/terminal`);
+    await button(page, "New terminal").click();
+    const choice = backendField(page);
+    await until("it is marked", async () => (await chosenIn(choice)) === "One that is gone");
+    await sees(page, "It was removed, an administrator does not allow it, or you cannot use it at the moment.");
+    await nameField(page).fill("agent");
+    await button(page, "Create terminal").click();
+    await sees(page, "The terminal was not created: an admin does not allow you the backend that was chosen: choose another.");
+    await choice.selectOption("Claude");
+    await sees(page, "An administrator does not allow Claude with a login of your own.");
+    await button(page, "Create terminal").click();
+    await sees(page, "The terminal was not created: an admin does not allow Claude with a login of your own: choose a backend.");
+    await choice.selectOption("House, for everybody");
+    check(!(await page.getByText("An administrator does not allow Claude").isVisible()), "it is still said of House");
+    await button(page, "Create terminal").click();
+    await isAt(page, "agent");
+
+    // Also where there is nothing else to choose: whoever sees no field would not know why.
+    way.session = process.env.ADMIN_SESSION;
+    await api("PUT", "/api/backend-rules?everybody", { ...nothing, backends: [] });
+    way.session = session;
+    await api("PUT", `/api/systems/${id}/backend`, { backend_id: null });
+    const settings = await world.open(settingsOf(id));
+    await isAt(settings, "box");
+    await settings.locator("#systems p:visible", { hasText: "An administrator does not allow Claude with a login" }).waitFor();
+  },
+
   async limits_of_a_group_are_set_changed_and_removed(world) {
     const { way, api } = world;
     const page = await openAsAdmin(world, "#limits");
@@ -4619,7 +5062,7 @@ const TESTS = {
     await sees(page, "at http://llm.example.com, model big:cloud, smaller model small. Without a key.");
 
     // Somebody else changes it meanwhile.
-    const { id: _, scope, team_id, has_key, version, can_use, can_manage, is_private, is_plain, ...now } = (await all())[0];
+    const { id: _, scope, team_id, has_key, version, can_use, is_allowed, can_manage, is_in_a_rule, is_private, is_plain, ...now } = (await all())[0];
     await page.getByRole("link", { name: "Change Home" }).click();
     await field(page, "Model").fill("mine");
     await api("PUT", path, { ...now, model: "theirs", key: KEY });
@@ -4938,7 +5381,9 @@ const TESTS = {
     await isAt(page, "Backends");
     check(bodies(way, "PUT", path).at(-1).key === null && !(await all())[0].has_key, "the key is there still");
 
-    // Whoever uses it reads what it costs whom, and of an own login.
+    // Whoever uses it reads what it costs whom, and of an own login. The admin's page has
+    // its list by then.
+    await button(page, "Remove House").waitFor();
     way.session = own;
     const theirs = await world.open("#new");
     await backendField(theirs).selectOption("House, for everybody");
@@ -5215,6 +5660,7 @@ const TESTS = {
       ["Activity", /email and IP addresses.*backends/],
       ["Users", /no administrator/],
       ["Teams", /secrets and backends/],
+      ["Rules for backends", /everybody, groups and users.*administrators too/],
     ]) {
       const said = await levelOf(page, area).evaluate((one) => one.ariaDescription);
       check(words.test(said), `${area}: ${said}`);
@@ -6104,7 +6550,7 @@ const TESTS = {
     await sees(page, "The terminal was not created: the backend that was chosen was removed, or you cannot use it at the moment; choose another.");
     check((await nameField(page).inputValue()) === "agent", "the name is gone");
     await until("it is marked", async () => (await chosenIn(choice)) === "One that is gone");
-    await sees(page, "It was removed, or you cannot use it at the moment.");
+    await sees(page, "It was removed, an administrator does not allow it, or you cannot use it at the moment.");
     await choice.selectOption("Next, yours");
     await button(page, "Create terminal").click();
     await isAt(page, "agent");
@@ -6124,7 +6570,7 @@ const TESTS = {
     await api("PUT", `${path}/setup`, { repos: [], script: "make", version: (await api("GET", `${path}/setup`)).version });
     await page.goto(`${way.origin}/terminal${settingsOf(id)}`);
     await isAt(page, "box");
-    await sees(page, "It was removed, or you cannot use it at the moment.");
+    await sees(page, "It was removed, an administrator does not allow it, or you cannot use it at the moment.");
     check((await chosenIn(choice)) === "One that is gone", "it is not said which is chosen");
     await button(page, "Run set-up again").click();
     await sees(page, "It went without its backend: the backend that was chosen was removed");
@@ -6133,7 +6579,7 @@ const TESTS = {
     await button(page, "Save backend").click();
     await sees(page, "Saved.");
     check((await api("GET", path)).backend.id === next.id, "it was not saved");
-    check(!(await page.getByText("It was removed, or you cannot").isVisible()), "it is still said to be gone");
+    check(!(await page.getByText("It was removed, an administrator").isVisible()), "it is still said to be gone");
     // Also if there is no other left: Claude can be chosen.
     await api("DELETE", `/api/backends/${next.id}`);
     await page.reload();
@@ -7032,6 +7478,7 @@ const TESTS = {
     await reads(page.locator(".changed"), "In: The third.");
     await reads(page.locator(".note-text").first(), "The third.");
     await button(page, "Version 1").click();
+    await button(page, "Bring this version back").waitFor();
     await pause(600);
     await button(page, "Bring this version back").click();
     await until("it is back", async () => (await api("GET", path)).text === "It needs the second tray.");
@@ -7344,6 +7791,8 @@ const TESTS = {
     await sees(page, "There are none.");
     await linkTo(page, "Change").click();
     await isAt(page, "Change a note");
+    // It has what is there now.
+    await field(page, "Text").waitFor();
     const { id } = await noteCalled(api, "Printer");
     await api("PUT", `/api/notes/${id}`, { version: 1, title: "Printer", text: "The third tray." });
     await field(page, "Text").fill("The first tray.");
@@ -7372,12 +7821,14 @@ const TESTS = {
     // Somebody deletes it, while another writes.
     await linkTo(page, "Change").click();
     await isAt(page, "Change a note");
+    await field(page, "Text").waitFor();
     await api("DELETE", `/api/notes/${id}`, { version: 4 });
     await field(page, "Text").fill("The fourth tray.");
     await button(page, "Save note").click();
     await button(page, "Load what is saved").click();
     await button(dialog(page), "Load it").click();
     await isAt(page, "Printer");
+    await button(page, "Bring it back").waitFor();
     await pause(600);
     await button(page, "Bring it back").click();
     await linkTo(page, "Change").waitFor();
@@ -8208,6 +8659,64 @@ const TESTS = {
     await isAt(page, "Systems");
   },
 
+  async an_answer_from_before_the_sign_in_does_not_leave_the_page_signed_out({ way, open, create, api }) {
+    const id = await create("box");
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const { session } = way;
+    const comesToIt = (page) => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    // The page asks for `path`, and nobody is signed in. By the time that it hears of it
+    // somebody has signed in in another window and come back, and does not come again.
+    const hearsLate = async (page, path, asks) => {
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      const before = way.asked.length;
+      way.session = "over";
+      way.meddle = (asked) => {
+        if (asked.path !== path || way.asked.indexOf(asked) < before) return undefined;
+        way.meddle = () => undefined;
+        return async (whole) => {
+          await held;
+          return whole;
+        };
+      };
+      await page.evaluate(asks);
+      await until("it has asked", () => way.asked.slice(before).some((asked) => asked.path === path && asked.status === 401));
+      way.session = session;
+      await comesToIt(page);
+      release();
+    };
+    const list = await open();
+    await sees(list, "logs");
+    await list.evaluate(() => {
+      globalThis.wasSignedOut = false;
+      const link = document.getElementById("sign-in");
+      new MutationObserver(() => (globalThis.wasSignedOut ||= !link.hidden)).observe(link, { attributes: true });
+    });
+    await hearsLate(list, "/api/systems", () => void lookAgain());
+    await until("it has heard of it", () => list.evaluate(() => globalThis.wasSignedOut));
+    await until("the list goes on", async () => !(await list.locator("#sign-in").isVisible()));
+    await sees(list, "logs");
+
+    const page = await open(`#terminal=${id}/${shell}`);
+    await isAttached(page);
+    await hearsLate(page, "/api/me", () => shown.socket.close());
+    await isAttached(page);
+    check(!(await page.locator("#sign-in").isVisible()), "the terminal still says that nobody is signed in");
+
+    // Whoever is signed out all the same is told so, and asked for no more.
+    way.session = "over";
+    await comesToIt(list);
+    await list.evaluate(() => void lookAgain());
+    await sees(list, "You are not signed in.");
+    const before = count(way, "GET", "/api/systems");
+    await comesToIt(list);
+    await until("it has looked", () => count(way, "GET", "/api/systems") > before);
+    await pause(1000);
+    check(count(way, "GET", "/api/systems") === before + 1, "it asks again and again");
+    check(await list.locator("#sign-in").isVisible(), "it does not say that nobody is signed in");
+    way.session = session;
+  },
+
   // With the browser's own cookies, and a provider on another site.
   async a_sign_in_leads_to_the_provider_and_back(world) {
     const { way, context } = world;
@@ -8335,7 +8844,7 @@ const TESTS = {
     await sees(page, "Shell on box");
   },
 
-  async a_system_that_is_starting_is_asked_seldom_and_not_for_ever({ way, open, create }) {
+  async a_system_that_is_starting_is_asked_seldom_and_not_for_ever({ way, context, open, create }) {
     const id = await create("box");
     const path = `/api/systems/${id}/terminals`;
     const STARTING = { status: 503, body: { error: "it is still starting", code: "starting" } };
@@ -8347,7 +8856,16 @@ const TESTS = {
       return method === "GET" && asked === path ? instead : undefined;
     };
     const looks = () => count(way, "GET", path);
+    await context.addInitScript(noteAnswers);
     const page = await open("", true);
+    // Its time goes on only here, and only once the page has worked through its answers.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+    const passes = async (ms) => {
+      await isThrough(page);
+      await page.clock.runFor(ms);
+      await isThrough(page);
+    };
+    const comes = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
     const waits = "The workspace of this system is still starting.";
     const problem = page.getByRole("alert").getByText("The terminals cannot be listed: its workspace does not answer.");
     await sees(page, waits);
@@ -8355,9 +8873,7 @@ const TESTS = {
     const at = [];
     for (let second = 0; second < 100; second += 1) {
       const before = looks();
-      await page.clock.runFor(1000);
-      // Whatever it has asked for has been answered, and so has this.
-      await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+      await passes(1000);
       if (looks() > before) at.push(second);
     }
     check(at.length >= 7 && at.length <= 13, `it asked at ${at}`);
@@ -8371,16 +8887,16 @@ const TESTS = {
     await sees(page, waits);
     isOut = true;
     await until("it is signed out", async () => {
-      await page.clock.runFor(5000);
+      await passes(5000);
       return page.locator("#sign-in").isVisible();
     });
     const out = looks();
-    await page.clock.runFor(60_000);
+    await passes(60_000);
     check(looks() <= out + 1, "it asks for nobody");
     isOut = false;
-    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await comes();
     await until("it goes on", async () => {
-      await page.clock.runFor(1000);
+      await passes(1000);
       return looks() > out + 1;
     });
 
@@ -8389,9 +8905,9 @@ const TESTS = {
     for (const now of [instead, STARTING]) {
       instead = now;
       const so = looks();
-      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await comes();
       await until("it asks", async () => {
-        await page.clock.runFor(1000);
+        await passes(1000);
         return looks() > so;
       });
     }
@@ -8400,22 +8916,24 @@ const TESTS = {
     await page.reload();
     await sees(page, waits);
     await setHidden(page, true);
-    await page.clock.runFor(30_000);
+    await passes(30_000);
     const before = looks();
-    await page.clock.runFor(60_000);
+    await passes(60_000);
     check(looks() === before, "it asked in the background");
     instead = ABSENT;
     await setHidden(page, false);
     await problem.waitFor();
     check((await page.getByText(waits).count()) === 0, "it still says that it is starting");
     const after = looks();
-    await page.clock.runFor(60_000);
+    await passes(60_000);
     check(looks() === after, "it goes on asking");
+    await passes(1000);
     await button(page, "Try again").click();
     await until("it is tried", () => looks() === after + 1);
     await problem.waitFor();
     check((await focused(page)) === "Try again", `the focus is on ${await focused(page)}`);
     instead = undefined;
+    await passes(1000);
     await button(page, "Try again").click();
     await sees(page, "No terminals.");
     await hasFocus(page, "New terminal");
@@ -9141,9 +9659,9 @@ const TESTS = {
     // Off for everybody, until somebody changes that.
     const everybody = partOf(page, "For everybody");
     await reads(everybody, "Nobody may dictate, except where a group may.");
-    await everybody.getByRole("button", { name: "Allow it for everybody" }).click();
+    await everybody.getByRole("button", { name: "Allow dictation for everybody" }).click();
     await reads(everybody, "Everybody may dictate, except where a group may not.");
-    await hasFocus(page, "Forbid it for everybody");
+    await hasFocus(page, "Forbid dictation for everybody");
     await sees(page, "No group has a rule.");
 
     const groups = partOf(page, "For groups");
@@ -9214,9 +9732,32 @@ const TESTS = {
     await sees(page, "No group has a rule.");
     // The one for everybody too.
     await api("PUT", "/api/admin/voice/everybody", { dictation: true });
-    await button(page, "Allow it for everybody").click();
+    await button(page, "Allow dictation for everybody").click();
     await reads(partOf(page, "For everybody"), "This rule was not changed: ");
-    await button(page, "Forbid it for everybody").waitFor();
+    await button(page, "Forbid dictation for everybody").waitFor();
+  },
+
+  async two_admins_do_not_undo_each_other_about_reading_aloud(world) {
+    const { api } = world;
+    const path = "/api/admin/voice/groups?group=qa";
+    const page = await openAsAdmin(world, "#voice");
+    await isAt(page, "Voice");
+    await api("PUT", path, { dictation: false, reading: true });
+    await button(page, "Refresh").click();
+    await button(page, "Forbid reading aloud for qa").waitFor();
+    const now = async () => {
+      const { everybody, groups } = await api("GET", "/api/admin/voice");
+      return [everybody, ...groups].map(({ dictation, reading }) => `${dictation} ${reading}`).join();
+    };
+    // Dictation was changed by somebody else, which this page does not show yet.
+    await api("PUT", path, { dictation: true, reading: true });
+    await button(page, "Forbid reading aloud for qa").click();
+    await sees(page, "This rule was not changed: ");
+    check((await now()).endsWith(",true true"), await now());
+    await api("PUT", "/api/admin/voice/everybody", { dictation: true, reading: true });
+    await button(page, "Forbid reading aloud for everybody").click();
+    await reads(partOf(page, "For everybody"), "This rule was not changed: ");
+    check((await now()) === "true true,true true", await now());
   },
 
   async dictation_says_in_one_sentence_how_it_is(world) {
@@ -9687,6 +10228,8 @@ const TESTS = {
     const page = await openBox(open, part);
     // Straight on to the service, which answers before it has all.
     way.pipes = ({ url }) => url === TRANSCRIPTIONS;
+    // The page has heard that it may.
+    await dictateButton(page).waitFor();
     way.session = process.env.ADMIN_SESSION;
     await api("PUT", "/api/admin/voice/everybody", { dictation: false });
     way.session = process.env.SESSION;
@@ -9866,6 +10409,906 @@ const TESTS = {
       await isInside("failed", width);
       await page.locator("#writing").getByRole("button", { name: "Discard" }).click();
     }
+  },
+
+  async it_is_off_until_somebody_switches_it_on({ way, open, context, api }) {
+    await withVoices(context);
+    newsIs(way, agent("talk", "working"));
+    const page = await open();
+    await lookNow(page);
+    await page.locator("h1").click();
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    await pause(300);
+    check((await spokenBy(page)).length === 0, "it speaks without being asked");
+    check(way.asked.every(({ path }) => !path.startsWith("/api/me/voice")), "it asks for what nobody wants");
+    await page.locator("#account summary, #account button").first().click();
+    await page.getByRole("link", { name: "Reading aloud", exact: true }).click();
+    await isAt(page, "Reading aloud");
+    await reads(partOf(page, "Announcements"), "They are off.");
+    await switchOn(page);
+    await reads(partOf(page, "Announcements"), "This device says them.");
+    // What there was already is no news.
+    await lookNow(page);
+    await pause(200);
+    check(announced(way).length === 0, "it announces what is old");
+    await becomes(way, page, agent("talk", "needs_you", { change: 3 }));
+    await isSpoken(page, "talk: needs_you.");
+    check((await api("GET", "/api/me/voice")).speaks === "elsewhere", "the service does not know that a device speaks");
+    await button(page, "Switch off").click();
+    await reads(partOf(page, "Announcements"), "They are off.");
+    await becomes(way, page, agent("talk", "done", { change: 4 }));
+    await pause(300);
+    await isSpoken(page, "talk: needs_you.");
+    check((await api("GET", "/api/me/voice")).speaks === "nowhere", "the service still counts on it");
+  },
+
+  async done_needs_you_and_failed_are_said_once(world) {
+    const { way } = world;
+    const page = await readsAloud(world);
+    await becomes(way, page, agent("talk", "done", { change: 2 }), agent("other", "failed", { change: 5 }), agent("third", "working", { change: 6 }));
+    await isSpoken(page, "talk: done.", "other: failed.");
+    await lookNow(page);
+    await lookNow(page);
+    await becomes(way, page, agent("talk", "working", { change: 3 }), agent("other", "failed", { change: 5 }));
+    await becomes(way, page, agent("talk", "needs_you", { change: 4 }), agent("other", "failed", { change: 5 }));
+    await isSpoken(page, "talk: done.", "other: failed.", "talk: needs_you.");
+    // Only what somebody wants to hear.
+    const part = partOf(page, "Announcements");
+    await part.getByLabel("A terminal is done").uncheck();
+    await reads(part, "Saved.");
+    await becomes(way, page, agent("talk", "done", { change: 7 }), agent("other", "needs_you", { change: 8 }));
+    await isSpoken(page, "talk: done.", "other: failed.", "talk: needs_you.", "other: needs_you.");
+    // Asked with what is new, and nothing else.
+    const asked = announced(way);
+    check(asked.length === 3 && asked.every(({ of }) => of.every((one) => Object.keys(one).sort().join() === "change,system,terminal")), JSON.stringify(asked));
+    // What is over while something else is said is not said any more.
+    await page.evaluate(() => (loud.isHeld = true));
+    await becomes(way, page, agent("talk", "failed", { change: 9 }));
+    await until("it speaks", async () => (await spokenBy(page)).length === 5);
+    await becomes(way, page, agent("other", "failed", { change: 10 }), agent("third", "failed", { change: 11 }));
+    await becomes(way, page, agent("other", "working", { change: 12 }), agent("third", "failed", { change: 11 }));
+    await page.evaluate(() => {
+      loud.isHeld = false;
+      loud.next();
+    });
+    await until("the rest is said", async () => (await spokenBy(page)).length === 6);
+    check((await spokenBy(page)).at(-1) === "third: failed.", String(await spokenBy(page)));
+  },
+
+  async what_comes_while_a_voice_is_tried_is_said_after_it(world) {
+    const { way } = world;
+    const page = await readsAloud(world);
+    await page.evaluate(() => (loud.isHeld = true));
+    await button(page, "Try it").click();
+    const tried = "This is how it sounds when something is read aloud.";
+    await isSpoken(page, tried);
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    // It does not take another look to say it.
+    const { meddle } = way;
+    way.meddle = (asked) => (asked.path === "/api/agents" ? "hang" : meddle(asked));
+    await page.evaluate(() => {
+      loud.isHeld = false;
+      loud.next();
+    });
+    await isSpoken(page, tried, "talk: done.");
+  },
+
+  async signing_out_or_leaving_the_page_is_a_stop(world) {
+    const { way, open, create, api, context } = world;
+    await withVoices(context, { isHeld: true });
+    const { part } = await withClaude({ create, api });
+    newsIs(way);
+    answerIs(way, "One.", "Two.");
+    const page = await open(part);
+    await isAttached(page);
+    await button(page, "Read the last answer").click();
+    await isSpoken(page, "One.");
+    // As when somebody closes it, or a phone puts it aside.
+    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    check(await isSilent(page), "a page that is left still speaks");
+    await button(page, "Read the last answer").click();
+    await isSpoken(page, "One.", "One.");
+    await page.evaluate(() => window.dispatchEvent(new Event("signedout")));
+    check(await isSilent(page), "it speaks to somebody who is not signed in");
+  },
+
+  async news_wait_until_another_tab_has_read(world) {
+    const { way, open, create, api } = world;
+    const speaker = await readsAloud(world);
+    const { part } = await withClaude({ create, api });
+    answerIs(way, "One.");
+    const page = await open(part);
+    await isAttached(page);
+    await page.evaluate(() => (loud.isHeld = true));
+    await button(page, "Read the last answer").click();
+    await isSpoken(page, "One.");
+    await becomes(way, speaker, agent("talk", "done", { change: 2 }));
+    await pause(500);
+    check((await spokenBy(speaker)).length === 0, "two tabs speak at once");
+    await page.evaluate(() => loud.next());
+    await isSpoken(speaker, "talk: done.");
+  },
+
+  async a_voice_that_never_begins_is_given_up(world) {
+    const { way, open, create, api, context } = world;
+    await withVoices(context, { isMute: true });
+    const { part } = await withClaude({ create, api });
+    newsIs(way);
+    answerIs(way, "One.");
+    const page = await open(part);
+    await isAttached(page);
+    await button(page, "Read the last answer").click();
+    const words = "The voice of this browser does not speak. Try another one under “Reading aloud”.";
+    await until("it says so", async () => (await page.locator(".aloud-says").textContent()) === words, 15_000);
+    await isOffered(page, "Read the last answer");
+  },
+
+  async one_tab_speaks(world) {
+    const { way, open } = world;
+    const first = await readsAloud(world);
+    const second = await open();
+    await second.locator("h1").click();
+    const both = async () => (await Promise.all([first, second].map(spokenBy))).flat();
+    // So that also the second would know what is new.
+    await Promise.all([lookNow(first), lookNow(second)]);
+    way.agents = [agent("talk", "done", { change: 2 })];
+    await Promise.all([lookNow(first), lookNow(second)]);
+    await isSpoken(first, "talk: done.");
+    await pause(300);
+    check((await both()).length === 1, `it is said by both: ${await both()}`);
+    // It asks also where nobody looks, as often as before.
+    await setHidden(first, true);
+    check(await first.evaluate(() => needsAgents()), "it does not listen while it is hidden");
+    // The other one takes over when it is closed.
+    await first.close();
+    await speaksNow(second);
+    await becomes(way, second, agent("talk", "failed", { change: 3 }));
+    await isSpoken(second, "talk: failed.");
+  },
+
+  async without_locks_the_tab_in_front_speaks(world) {
+    const { way, context } = world;
+    await context.addInitScript(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+    const page = await readsAloud(world);
+    await reads(partOf(page, "Announcements"), "This device says them.");
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    await isSpoken(page, "talk: done.");
+    await setHidden(page, true);
+    await becomes(way, page, agent("talk", "failed", { change: 3 }));
+    await pause(300);
+    await isSpoken(page, "talk: done.");
+    await isAt(page, "Reading aloud");
+  },
+
+  async one_device_speaks(world) {
+    const { way, api } = world;
+    const page = await readsAloud(world);
+    const other = "00000000-0000-4000-8000-00000000000d";
+    await api("PUT", "/api/me/voice/speaker", { device: other, speaks: true });
+    // The service says so when this one asks.
+    way.announce = { status: 200, body: { texts: [], why: "elsewhere" } };
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    await saidAloud(page, "Reads aloud on another device now.");
+    check((await spokenBy(page)).length === 0, "it speaks");
+    way.announce = null;
+    await becomes(way, page, agent("talk", "failed", { change: 3 }));
+    await pause(300);
+    check(announced(way).length === 1, "it asks again");
+    // And it can be taken back.
+    await page.reload();
+    const part = partOf(page, "Announcements");
+    await reads(part, "Reads aloud on another device now.");
+    await button(page, "Speak here").click();
+    await isSpoken(page, "Reading aloud is on.");
+    await reads(part, "This device says them.");
+    // Found out when the page is opened, too.
+    await api("PUT", "/api/me/voice/speaker", { device: other, speaks: true });
+    await page.reload();
+    await reads(part, "Reads aloud on another device now.");
+    check((await page.evaluate(() => localStorage.getItem("aloud"))) === null, "it still thinks that it speaks");
+  },
+
+  async stop_is_at_once(world) {
+    const { way, open, create, api, context } = world;
+    await withVoices(context, { isHeld: true });
+    const { part } = await withClaude({ create, api });
+    newsIs(way);
+    answerIs(way, "One.", "Two.", "Three.");
+    const page = await open(part);
+    await isAttached(page);
+    await button(page, "Read the last answer").click();
+    await isSpoken(page, "One.");
+    await aloudButton(page).getByText("1 of 3").waitFor();
+    await page.evaluate(() => loud.next());
+    await isSpoken(page, "One.", "Two.");
+    await page.getByRole("button", { name: "Stop reading", exact: true }).click();
+    check(await isSilent(page), "it still speaks");
+    await isOffered(page, "Read the last answer");
+    await saidAloud(page, "Stopped.");
+    await pause(200);
+    await isSpoken(page, "One.", "Two.");
+    // An answer that arrives after that is not read.
+    let go = null;
+    const meddle = way.meddle;
+    way.meddle = (asked) => (asked.path.endsWith("/reading") ? () => new Promise((resolve) => (go = () => resolve(JSON.stringify({ texts: ["Late."], why: null })))) : meddle(asked));
+    await button(page, "Read the last answer").click();
+    await until("it was asked", () => go !== null);
+    await page.getByRole("button", { name: "Stop reading", exact: true }).click();
+    go();
+    await pause(300);
+    await isSpoken(page, "One.", "Two.");
+    // Leaving the terminal is a stop as well.
+    way.meddle = meddle;
+    await button(page, "Read the last answer").click();
+    await isSpoken(page, "One.", "Two.", "One.");
+    await page.evaluate(() => (location.hash = "#aloud"));
+    await isAt(page, "Reading aloud");
+    check(await isSilent(page), "it speaks about a terminal that is not shown");
+    check(await aloudButton(page).isHidden(), "the button is still there");
+  },
+
+  async dictating_makes_it_silent(world) {
+    const { way, open, create, api, context } = world;
+    await withVoices(context, { isHeld: true });
+    await withMicrophone(context, { isFed: true });
+    const { part } = await withClaude({ create, api });
+    newsIs(way, agent("talk", "working", { change: 1 }));
+    const speaker = await open("#aloud");
+    await button(speaker, "Switch on for this device").click();
+    await isSpoken(speaker, "Reading aloud is on.");
+    await speaker.evaluate(() => loud.next());
+    await speaksNow(speaker);
+    const page = await openBox(open, part);
+    answerIs(way, "One.", "Two.");
+    await button(page, "Read the last answer").click();
+    await isSpoken(page, "One.");
+    await dictateButton(page).click();
+    await boxSays(page, "Recording.");
+    check(await isSilent(page), "the microphone hears the voice");
+    // Nor in another tab, and it is not made up for.
+    way.agents = [agent("talk", "done", { change: 2 })];
+    await lookNow(speaker);
+    await pause(300);
+    await isSpoken(speaker, "Reading aloud is on.");
+    await aloudButton(page).click();
+    await saidAloud(page, "Nothing is read aloud while you dictate.");
+    await hear(page, 1);
+    await stopButton(page).click();
+    await until("the microphone is off", () => isOff(page));
+    await becomes(way, speaker, agent("talk", "failed", { change: 3 }));
+    await isSpoken(speaker, "Reading aloud is on.", "talk: failed.");
+    // What another tab says ends as well.
+    await dictateButton(page).click();
+    await until("the other tab is silent", () => isSilent(speaker));
+  },
+
+  async stopped_before_there_are_voices_it_stays_silent(world) {
+    const { way, open, create, api, context } = world;
+    // They come when the test says so.
+    await withVoices(context, { comeLate: 3_600_000 });
+    const { part } = await withClaude({ create, api });
+    newsIs(way);
+    answerIs(way, "One.");
+    const page = await open(part);
+    await isAttached(page);
+    await button(page, "Read the last answer").click();
+    await until("it was asked", () => way.asked.some(({ path }) => path.endsWith("/reading")));
+    await pause(200);
+    await page.getByRole("button", { name: "Stop reading", exact: true }).click();
+    await page.evaluate(() => {
+      loud.areThere = true;
+      speechSynthesis.dispatchEvent(new Event("voiceschanged"));
+    });
+    await pause(300);
+    check((await spokenBy(page)).length === 0, "it speaks after it was stopped");
+    await saidAloud(page, "Stopped.");
+  },
+
+  async after_loading_again_it_asks_for_a_press(world) {
+    const { way } = world;
+    const page = await readsAloud(world);
+    way.agents = [agent("talk", "working", { change: 2 })];
+    await page.reload();
+    await saidAloud(page, "Click or press a key, so that this page may speak.");
+    await becomes(way, page, agent("talk", "done", { change: 3 }));
+    check((await spokenBy(page)).length === 0, "it speaks where it may not");
+    await page.keyboard.press("Tab");
+    await saidAloud(page, "");
+    await speaksNow(page);
+    // What was before is known from the page, and is no news.
+    await becomes(way, page, agent("talk", "failed", { change: 4 }));
+    await isSpoken(page, "talk: failed.");
+    // A browser that still does not let it says so, and it is tried again.
+    await page.evaluate(() => (loud.isBlocked = true));
+    await becomes(way, page, agent("talk", "done", { change: 5 }));
+    await saidAloud(page, "Click or press a key, so that this page may speak.");
+  },
+
+  async the_answer_is_read_in_pieces(world) {
+    const { way, open, create, api, context } = world;
+    await withVoices(context);
+    const { id, claude, part } = await withClaude({ create, api });
+    newsIs(way);
+    const long = `${"A sentence with some words in it. ".repeat(9)}${"word ".repeat(60)}`.trim();
+    answerIs(way, long, "The end.");
+    const page = await open(part);
+    await isAttached(page);
+    await button(page, "Read the last answer").click();
+    await until("all is read", async () => (await spokenBy(page)).at(-1) === "The end.");
+    await isOffered(page, "Read the last answer");
+    const parts = await spokenBy(page);
+    check(parts.every((one) => one.length <= 200), `one has ${Math.max(...parts.map((one) => one.length))} characters`);
+    check(parts.slice(0, -1).join(" ") === long, "something is missing");
+    check(parts[0].endsWith("in it."), `it is cut within a sentence: ${parts[0]}`);
+    const asked = way.asked.filter(({ path }) => path.endsWith("/reading"));
+    check(asked.length === 1 && asked[0].path === `/api/systems/${id}/terminals/${claude}/reading`, JSON.stringify(asked));
+    // What there is to say instead of an answer.
+    for (const [why, words] of [
+      ["none", "There is no answer to read yet."],
+      ["off", "Claude's answers are not passed on: the setting “Messages in the overview” is off."],
+      ["code", "The answer has only code."],
+    ]) {
+      way.answer = { status: 200, body: { texts: [], why } };
+      await button(page, "Read the last answer").click();
+      await until(`"${words}" is said`, async () => (await page.locator(".aloud-says").textContent()).startsWith(words));
+      await isOffered(page, "Read the last answer");
+    }
+    way.answer = { status: 500, body: { error: "it is broken" } };
+    await button(page, "Read the last answer").click();
+    await saidAloud(page, "The answer cannot be read: it is broken.");
+    // Nothing of an answer is on the page or kept.
+    await isNowhere(page, "A sentence with some words");
+    // The service itself, which has none of this terminal.
+    way.meddle = () => undefined;
+    await button(page, "Read the last answer").click();
+    await until("the service answers", async () => (await page.locator(".aloud-says").textContent()).startsWith("There is no answer to read yet."));
+  },
+
+  async a_tab_that_sleeps_loses_the_lock(world) {
+    const { way, open } = world;
+    const first = await readsAloud(world);
+    const second = await open();
+    await second.locator("h1").click();
+    // One that is awake keeps it.
+    await second.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await pause(2500);
+    check(!(await second.evaluate(() => speaksHere())), "it was taken from one that is awake");
+    await first.evaluate(() => (aloudTabs.onmessage = null));
+    await second.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await speaksNow(second);
+    await until("the first knows", () => first.evaluate(() => !speaksHere()));
+    way.agents = [agent("talk", "done", { change: 2 })];
+    await Promise.all([lookNow(first), lookNow(second)]);
+    await isSpoken(second, "talk: done.");
+    check((await spokenBy(first)).length === 0, "both speak");
+  },
+
+  async there_is_no_speed_and_no_voice_for_a_terminal(world) {
+    const { open, create, api, context, way } = world;
+    await withVoices(context);
+    const { part, id } = await withClaude({ create, api });
+    const page = await open("#aloud");
+    await listOf(page, "Voice").waitFor();
+    check((await page.locator("#systems input[type=range], #systems input[type=number]").count()) === 0, "there is a number to set");
+    check((await page.locator("#systems select").count()) === 1, "there is more than one thing to choose");
+    await open(part).then(isAttached);
+    // Not offered at a shell.
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "work" });
+    const other = await open(`#terminal=${id}/${shell}`);
+    await isAttached(other);
+    await pause(200);
+    check(await aloudButton(other).isHidden(), "it is offered at a shell");
+    const before = way.asked.length;
+    await other.keyboard.press("Control+Shift+Comma");
+    await pause(200);
+    check(!way.asked.slice(before).some(({ path }) => path.endsWith("/reading")), "it asks for the answer of a shell");
+  },
+
+  async voices_that_are_not_of_the_device_are_not_offered(world) {
+    const { open, context, api } = world;
+    await withVoices(context, { comeLate: 300 });
+    const page = await open("#aloud");
+    const part = partOf(page, "Voice");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    const offered = await optionsOf(select);
+    check(String(offered) === "The browser's own choice,American English: Samantha,German (Germany): Anna", String(offered));
+    // Nothing is promised that a page cannot know.
+    await reads(part, "what speaks on a device may use a server of its maker, as on some Android phones, and browsers do not always say so.");
+    check(!(await page.locator("#systems").innerText()).includes("leave"), "it says that nothing leaves the device");
+    await button(page, "Try it").click();
+    await isSpoken(page, "This is how it sounds when something is read aloud.");
+    await select.selectOption("German (Germany): Anna");
+    await reads(part, "Saved.");
+    const { speak } = await api("GET", "/api/me/voice");
+    check(speak.voice.name === "Anna" && speak.voice.language === "de-DE", JSON.stringify(speak));
+    await button(page, "Try it").click();
+    await until("Anna speaks", () => page.evaluate(() => loud.spoken.at(-1).voice === "Anna"));
+    // One that another device has.
+    await api("PUT", "/api/me/voice", { speak: { ...speak, voice: { name: "Petra", language: "de-AT" } } });
+    await page.reload();
+    await reads(part, "“Petra” is not on this device. “Anna” reads instead.");
+    // And what is chosen besides does not change it.
+    await partOf(page, "Announcements").getByLabel("A terminal has failed").uncheck();
+    await reads(partOf(page, "Announcements"), "Saved.");
+    const after = (await api("GET", "/api/me/voice")).speak;
+    check(after.voice.name === "Petra" && String(after.states) === "done,needs_you", JSON.stringify(after));
+    // In vain.
+    world.way.meddle = ({ method, path }) => (method === "PUT" && path === "/api/me/voice" ? { status: 500, body: { error: "it is broken" } } : undefined);
+    await select.selectOption("American English: Samantha");
+    await reads(part, "This was not saved: it is broken.");
+    check((await chosenIn(select)) === "The browser's own choice", await chosenIn(select));
+  },
+
+  async without_voices_the_page_says_so(world) {
+    const { way, open, context, create, api } = world;
+    await withVoices(context, { voices: [["Far away", "en-GB", false]] });
+    const { part } = await withClaude({ create, api });
+    newsIs(way);
+    answerIs(way, "One.");
+    const page = await open("#aloud");
+    await reads(partOf(page, "Voice"), "This browser has no voices of its own.");
+    const terminal = await open(part);
+    await isAttached(terminal);
+    await button(terminal, "Read the last answer").click();
+    await saidAloud(terminal, "This browser has no voices of its own.");
+    check((await spokenBy(terminal)).length === 0, "a voice of others was used");
+  },
+
+  async reading_aloud_works_by_keys_and_says_how_it_is(world) {
+    const { way, open, create, api, context } = world;
+    await withVoices(context, { isHeld: true });
+    const { part } = await withClaude({ create, api });
+    newsIs(way);
+    answerIs(way, "One.", "Two.");
+    const page = await open(part);
+    await isAttached(page);
+    await button(page, "Read the last answer").waitFor();
+    const typed = await notesWhatIsTyped(page);
+    await page.locator("#terminal").click();
+    await page.keyboard.press("Control+Shift+Comma");
+    await isSpoken(page, "One.");
+    await saidAloud(page, "Reading.");
+    check(await page.locator(".aloud-says").evaluate((one) => one.role === "status" && one.classList.contains("unheard")), "it is shown");
+    await page.keyboard.press("Control+Shift+Comma");
+    await saidAloud(page, "Stopped.");
+    check(await isSilent(page), "it still speaks");
+    check((await typed()) === "", "Claude got the keys");
+    const { "aria-keyshortcuts": keys } = await aloudButton(page).evaluate((one) => ({ "aria-keyshortcuts": one.getAttribute("aria-keyshortcuts") }));
+    check(keys === "Control+Shift+,", String(keys));
+    // On a phone, with the box and without, in light and dark.
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 640 });
+      for (const isOpen of [false, true]) {
+        if (isOpen) await writeButton(page).click();
+        await button(page, "Read the last answer").click();
+        await until("it says how far it is", async () => (await aloudButton(page).locator(".count").textContent()) === "1 of 2");
+        await fitsIn(page, width);
+        const [box, last] = [await aloudButton(page).boundingBox(), await page.locator("#finish").boundingBox()];
+        check(last.x + last.width <= width - 16 && box.height >= 24 && box.width >= 24, `${JSON.stringify([box, last])} at ${width}`);
+        const lies = await page.evaluate(() => {
+          const buttons = [...document.querySelectorAll(".bar button, .bar a, #aloud, #write")].filter((one) => one.checkVisibility()).map((one) => one.getBoundingClientRect());
+          return buttons.some((a, at) => buttons.slice(at + 1).some((b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1));
+        });
+        check(!lies, `buttons lie on each other at ${width}`);
+        for (const colorScheme of process.env.SHOTS ? ["light", "dark"] : []) {
+          await page.emulateMedia({ colorScheme });
+          await page.screenshot({ path: `${process.env.SHOTS}/aloud-${width}-${isOpen ? "box" : "terminal"}-${colorScheme}.png` });
+        }
+        await page.getByRole("button", { name: "Stop reading", exact: true }).click();
+        if (isOpen) await writeButton(page).click();
+      }
+    }
+  },
+
+  async the_part_about_reading_aloud_fits(world) {
+    const page = await readsAloud(world);
+    await isWithin(page, "reading aloud");
+    for (const colorScheme of process.env.SHOTS ? ["light", "dark"] : []) {
+      await page.emulateMedia({ colorScheme });
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 720 });
+        await page.screenshot({ path: `${process.env.SHOTS}/aloud-part-${width}-${colorScheme}.png`, fullPage: true });
+      }
+    }
+  },
+
+  async switching_it_off_for_everybody_makes_it_silent(world) {
+    const { way, open, create, api, context } = world;
+    await withVoices(context);
+    const { part } = await withClaude({ create, api });
+    const page = await open(part);
+    await isAttached(page);
+    await button(page, "Read the last answer").waitFor();
+    way.session = process.env.ADMIN_SESSION;
+    await api("PUT", "/api/admin/voice/everybody", { dictation: false, reading: false });
+    way.session = process.env.SESSION;
+    // A page that was open finds out when it asks.
+    await button(page, "Read the last answer").click();
+    await saidAloud(page, "Reading aloud was switched off by an admin.");
+    await page.reload();
+    await isAttached(page);
+    await pause(200);
+    check(await aloudButton(page).isHidden(), "it is still offered");
+    const about = await open("#aloud");
+    await sees(about, "Reading aloud was switched off by an admin.");
+    check((await about.getByRole("button", { name: "Switch on for this device" }).count()) === 0, "it can be switched on");
+  },
+
+  async reading_aloud_is_switched_off_and_on_for_a_group(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#voice");
+    await isAt(page, "Voice");
+    const everybody = partOf(page, "For everybody");
+    await reads(everybody, "Everybody may have answers read aloud, except where a group may not.");
+    await button(page, "Forbid reading aloud for everybody").click();
+    await reads(everybody, "Nobody may have answers read aloud, except where a group may.");
+    await hasFocus(page, "Allow reading aloud for everybody");
+    const [{ dictation, reading }] = bodies(way, "PUT", "/api/admin/voice/everybody");
+    check(dictation === false && reading === false, "something else was changed");
+    const groups = partOf(page, "For groups");
+    await field(page, "Group").fill("developers");
+    await listOf(page, "Its members").selectOption("may not dictate");
+    await listOf(page, "Reading aloud").selectOption("is allowed");
+    await button(page, "Add this rule").click();
+    await reads(groups, "Its members may not dictate. They may have answers read aloud.");
+    const mine = async () => {
+      way.session = process.env.SESSION;
+      const found = await api("GET", "/api/me/voice");
+      way.session = process.env.ADMIN_SESSION;
+      return found.reading;
+    };
+    check((await mine()) === true, "a member may not");
+    await button(page, "Forbid reading aloud for developers").click();
+    await reads(groups, "They may not have answers read aloud.");
+    check((await mine()) === false, "a member still may");
+    await isWithin(page, "the page about voice");
+  },
+
+  async a_voice_service_reads_after_somebody_has_agreed(world) {
+    const { way, open, api } = world;
+    const { page: terminal } = await atAnAnswer(world);
+    const page = await open("#aloud");
+    const part = partOf(page, "Voice");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    const offered = await optionsOf(select);
+    check(String(offered.slice(-2)) === "Bert,English: Anna", String(offered));
+    check(offered.includes("American English: Samantha"), "those of the device are gone");
+    await reads(part, `“Office”: ${WHERE}`);
+    await reads(part, "This month voice services have read 0 of 100,000 characters for you.");
+    await select.selectOption("English: Anna");
+    await reads(part, "Saved.");
+    // Before it is known where that goes, nothing is sent.
+    await button(page, "Try it").click();
+    await reads(question(page), WHERE);
+    check(way.asked.every(({ path }) => !path.startsWith("/api/voice/readings")), "sound was asked for");
+    await isRead(page);
+    await question(page).getByRole("button", { name: "I know, use it" }).click();
+    await hasPlayed(page, 1);
+    check((await spokenBy(page)).length === 0, "the device spoke as well");
+    // In another tab, which knows of it.
+    await button(terminal, "Read the last answer").click();
+    await aloudButton(terminal).getByText("1 of 3").waitFor();
+    check(spokenPieces(way).filter((at) => at === "2").length === 0, "all is asked for at once");
+    await hasPlayed(terminal, 3);
+    await saidAloud(terminal, "That was all.");
+    const lengths = await terminal.evaluate(() => played.map(({ length, isRunning }) => isRunning && length > 1.9 && length < 2.2));
+    check(String(lengths) === "true,true,true", `not all of it was heard: ${lengths}`);
+    check((await question(terminal).count()) === 0, "it asks again");
+    await until("the sound rests", () => terminal.evaluate(() => sounds.state === "suspended"));
+    const { characters } = await api("GET", "/api/me/voice");
+    check(characters.used > 2500 && characters.used < 2800, `${characters.used} were counted`);
+    const admin = await openAsAdmin(world, "#voice");
+    const used = characters.used.toLocaleString("en");
+    await reads(partOf(admin, "Read this month"), `${used} characters in all, about $0.1`);
+    await reads(partOf(admin, "Read this month"), `${used} characters by “Office”.`);
+  },
+
+  async who_does_not_agree_hears_the_device(world) {
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world, false);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    for (const turn of [1, 2]) {
+      await button(page, "Read the last answer").click();
+      await reads(question(page), WHERE);
+      await isRead(page);
+      await button(page, "Use a voice of this device").click();
+      await isOffered(page, "Read the last answer");
+      await until("the device has read it", async () => (await spokenBy(page)).filter((text) => text.startsWith("Third")).length === turn);
+    }
+    const before = (await spokenBy(page)).length;
+    await button(page, "Read the last answer").click();
+    await reads(question(page), WHERE);
+    await page.keyboard.press("Escape");
+    await isOffered(page, "Read the last answer");
+    check((await spokenBy(page)).length === before, "it reads though nobody agreed");
+    // The key stops it as well.
+    await button(page, "Read the last answer").click();
+    await question(page).waitFor();
+    await page.keyboard.press("Control+Shift+Comma");
+    await question(page).waitFor({ state: "detached" });
+    await isOffered(page, "Read the last answer");
+    check((await page.evaluate(() => played.length)) === 0, "something was played");
+  },
+
+  async a_voice_service_that_fails_offers_the_device(world) {
+    const { way } = world;
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    const fails = (at, status, code) =>
+      (way.meddle = ({ path }) => (/readings/.test(path) && path.endsWith(`/${at}`) ? { status, body: { error: "it does not", code } } : undefined));
+    fails(1, 502, "key_refused");
+    await button(page, "Read the last answer").click();
+    await reads(question(page), "“Office” refuses the key of this installation. An admin can enter another. Shall a voice of this device go on?");
+    await hasPlayed(page, 1);
+    await isRead(page);
+    await button(page, "Go on with this device").click();
+    await until("the device has read the rest", async () => (await spokenBy(page)).some((text) => text.startsWith("Third")));
+    await saidAloud(page, "That was all.");
+    const spoken = await spokenBy(page);
+    check(spoken[0].startsWith("Second"), `it goes on with ${spoken[0]}`);
+    fails(0, 502, "not_allowed");
+    await button(page, "Read the last answer").click();
+    await reads(question(page), "“Office” does not let this installation use this voice, or its model. Choose another voice, or ask an admin.");
+    await isRead(page);
+    await question(page).getByRole("button", { name: "Stop", exact: true }).click();
+    await isOffered(page, "Read the last answer");
+    fails(0, 402, "used_up");
+    await button(page, "Read the last answer").click();
+    await reads(question(page), "Your characters for this month are used up.");
+    await isRead(page);
+    await question(page).getByRole("button", { name: "Stop", exact: true }).click();
+    await isOffered(page, "Read the last answer");
+    check((await spokenBy(page)).length === spoken.length, "it goes on");
+    // An admin has switched it off.
+    fails(0, 403, undefined);
+    await button(page, "Read the last answer").click();
+    await saidAloud(page, "Reading aloud was switched off by an admin.");
+  },
+
+  async a_question_is_not_answered_by_a_press_for_something_else(world) {
+    const { way } = world;
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world, false);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    // Pressed in the moment in which it appears.
+    await page.evaluate(() => {
+      new MutationObserver((_, observer) => {
+        const button = document.querySelector("dialog[open] button");
+        if (!button) return;
+        observer.disconnect();
+        button.click();
+        globalThis.isPressed = true;
+      }).observe(document.body, { childList: true, subtree: true, attributes: true });
+    });
+    await button(page, "Read the last answer").click();
+    await until("it was pressed", () => page.evaluate(() => globalThis.isPressed));
+    await pause(200);
+    await reads(question(page), "What may be a secret is left out, but that does not find everything.");
+    check(way.asked.every(({ path }) => !path.endsWith("/told")), "that counts as a yes");
+  },
+
+  async sound_that_did_not_arrive_is_asked_for_once_more(world) {
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    let lost = 0;
+    await page.route(/readings\/[^/]+\/0$/, (route) => (lost++ === 0 ? route.abort() : route.continue()));
+    await button(page, "Read the last answer").click();
+    await hasPlayed(page, 3);
+    check((await question(page).count()) === 0 && lost === 2, `it was asked for ${lost} times`);
+  },
+
+  async where_sound_may_not_run_the_page_asks_for_a_press(world) {
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    await page.evaluate(() => Object.defineProperty(BaseAudioContext.prototype, "state", { get: () => "suspended" }));
+    await button(page, "Read the last answer").click();
+    await saidAloud(page, "Click or press a key, so that this page may speak.");
+    check((await page.evaluate(() => played.length)) === 0, "it plays into nothing");
+    await isOffered(page, "Read the last answer");
+  },
+
+  async stopping_asks_for_no_more(world) {
+    const { way } = world;
+    const { page } = await atAnAnswer(world);
+    await usesOffice(world);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    await button(page, "Read the last answer").click();
+    await begunToPlay(page, 1);
+    await until("the second is there", () => way.asked.some(({ path, status }) => /readings\/[^/]+\/1$/.test(path) && status === 200));
+    await page.getByRole("button", { name: "Stop reading", exact: true }).click();
+    const [first] = await page.evaluate(() => played);
+    check(first.isStopped, "it was not stopped, or had ended before");
+    await pause(2500);
+    check((await page.evaluate(() => played.length)) === 1, "it goes on");
+    check(String(spokenPieces(way)) === "0,1", `asked for were ${spokenPieces(way)}`);
+  },
+
+  async another_region_is_asked_about_in_the_middle(world) {
+    const { way, api } = world;
+    const { page } = await atAnAnswer(world);
+    const { service } = await usesOffice(world);
+    await page.reload();
+    await isOffered(page, "Read the last answer");
+    let isHeld = true;
+    way.meddle = ({ path }) => (isHeld && /readings\/[^/]+\/1$/.test(path) ? 1500 : undefined);
+    await button(page, "Read the last answer").click();
+    await begunToPlay(page, 1);
+    const changed = { kind: "elevenlabs", name: "Office", region: "eu", model: "eleven_flash_v2_5", no_logging: false, key: "not-a-real-key-of-elevenlabs" };
+    await asAnAdmin(world, "PUT", `/api/admin/voice/services/${service}`, changed);
+    isHeld = false;
+    await reads(question(page), "What is read aloud is sent to ElevenLabs in the EU (“Office”), which may keep it.");
+    await isRead(page);
+    await button(page, "I know, use it").click();
+    await hasPlayed(page, 3);
+    await saidAloud(page, "That was all.");
+    check((await api("GET", "/api/me/voice")).services[0].is_told, "it is not remembered");
+  },
+
+  async a_voice_service_says_announcements(world) {
+    const { way, open, context, api } = world;
+    await withVoices(context);
+    await withSound(context);
+    const { service } = await usesOffice(world);
+    newsIs(way, agent("talk", "working", { change: 1 }));
+    const page = await open("#aloud");
+    await button(page, "Switch on for this device").click();
+    await hasPlayed(page, 1);
+    await speaksNow(page);
+    // The service makes the sentences. Here it is one that it has.
+    const made = async () => ({ status: 200, body: await api("POST", "/api/voice/try", { service, voice: (await api("GET", "/api/me/voice")).speak.service.voice }) });
+    way.announce = await made();
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    await hasPlayed(page, 2);
+    check((await spokenBy(page)).length === 0, "the device spoke as well");
+    check(await page.evaluate(() => sounds.state === "running"), "it may not wake without a press");
+    // Nobody is asked anything when it fails.
+    way.announce = await made();
+    const { meddle } = way;
+    way.meddle = (asked) => (/readings\/[^/]+\/0$/.test(asked.path) ? { status: 503, body: { error: "it does not", code: "busy" } } : meddle(asked));
+    await becomes(way, page, agent("talk", "failed", { change: 3 }));
+    await isSpoken(page, "This is how it sounds when something is read aloud.");
+    await saidAloud(page, "“Office” is busy. A voice of this device says this.");
+    check((await question(page).count()) === 0, "it asks somebody who may not be there");
+    // Or when it was not to be had from the first.
+    way.announce = { status: 200, body: { texts: ["talk: done."], why: null, instead: "slow", service: "Office" } };
+    await becomes(way, page, agent("talk", "done", { change: 4 }));
+    await isSpoken(page, "This is how it sounds when something is read aloud.", "talk: done.");
+    await saidAloud(page, "“Office” does not answer. A voice of this device says this.");
+  },
+
+  async a_voice_that_is_gone_says_so(world) {
+    const { open } = world;
+    const { page } = await atAnAnswer(world, { isHeld: true });
+    const { service } = await usesOffice(world);
+    await asAnAdmin(world, "DELETE", `/api/admin/voice/services/${service}`);
+    await button(page, "Read the last answer").click();
+    await until("the device reads", async () => (await spokenBy(page)).length === 1);
+    await saidAloud(page, "The voice that you have chosen is not there any more. A voice of this device reads.");
+    const about = await open("#aloud");
+    await reads(partOf(about, "Voice"), "The voice that you have chosen is not there now.");
+    check((await optionsOf(listOf(about, "Voice"))).length === 3, "there are other voices");
+  },
+
+  async a_voice_service_that_gives_no_list_is_replaced_by_the_device(world) {
+    const { way } = world;
+    const { page } = await atAnAnswer(world, { isHeld: true });
+    await usesOffice(world);
+    const instead = { texts: ["In its place."], why: null, instead: "slow", service: "Office" };
+    way.meddle = ({ method, path }) => (method === "POST" && path.endsWith("/reading") ? { status: 200, body: instead } : undefined);
+    await button(page, "Read the last answer").click();
+    await isSpoken(page, "In its place.");
+    await saidAloud(page, "“Office” does not answer. A voice of this device reads.");
+    check((await question(page).count()) === 0, "it asks as well");
+  },
+
+  async a_voice_service_is_added_tried_and_removed(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#voice");
+    const part = partOf(page, "Voice services");
+    await reads(part, "ElevenLabs, model eleven_flash_v2_5. It may keep what it is sent.");
+    const add = button(page, "Add this voice service");
+    await isRead(page);
+    await add.click();
+    await mustFill(field(page, "Name"));
+    await field(page, "Name").fill("Home");
+    await field(page, "Key of ElevenLabs").fill("not-a-real-key-either");
+    await part.getByText("Region, model and what it keeps").click();
+    await listOf(page, "Region").selectOption("in the EU");
+    await part.getByLabel("It is not to keep what it is sent").check();
+    await add.click();
+    await reads(part, "ElevenLabs in the EU, model eleven_flash_v2_5. It is not to keep what it is sent.");
+    await isNowhere(page, "not-a-real-key-either");
+    const [sent] = bodies(way, "POST", "/api/admin/voice/services");
+    check(sent.key === "not-a-real-key-either" && sent.region === "eu" && sent.no_logging, JSON.stringify(sent));
+    await button(page, "Test Home").click();
+    await reads(part, "“Home” does not work. It refuses the key, or the key has not the rights for this.");
+    await button(page, "Test Office").click();
+    await reads(part, "“Office” works. It has 2 voices.");
+    // Another region needs the key again, and a new name does not.
+    await button(page, "Change Office").click();
+    check(await field(page, "Name").evaluate((one) => one === document.activeElement && one.value === "Office"), "it is not there to be changed");
+    check((await field(page, "Key of ElevenLabs").inputValue()) === "", "the key is there");
+    await listOf(page, "Region").selectOption("in India");
+    await isRead(page);
+    await button(page, "Save").click();
+    await reads(part, "This was not saved: the kind or region is another one, so the key must be entered again.");
+    await listOf(page, "Region").selectOption("Anywhere");
+    await field(page, "Name").fill("Work");
+    await button(page, "Save").click();
+    await reads(part, "“Work” is saved.");
+    await isWithin(page, "the page about voice");
+    for (const colorScheme of process.env.SHOTS ? ["light", "dark"] : []) {
+      await page.emulateMedia({ colorScheme });
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 720 });
+        await page.screenshot({ path: `${process.env.SHOTS}/services-${width}-${colorScheme}.png`, fullPage: true });
+      }
+    }
+    await button(page, "Remove Home").click();
+    await isRead(page);
+    await question(page).getByRole("button", { name: "Remove", exact: true }).click();
+    await until("it is gone", async () => (await api("GET", "/api/admin/voice/services")).length === 1);
+    await until("it is not shown", async () => !(await part.innerText()).includes("Home"));
+    await reads(part, "Work");
+  },
+
+  async voice_services_are_allowed_and_limited(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#voice");
+    const everybody = partOf(page, "For everybody");
+    const summary = everybody.getByText("Voices of voice services:");
+    await reads(everybody, "Voices of voice services: up to 100,000 characters a month");
+    await summary.click();
+    await reads(everybody, "That is $4.00 a month for each person at most. An estimate");
+    const number = everybody.getByLabel("Characters a month for each person");
+    await number.fill("0");
+    await reads(everybody, "Without a limit there is no bound to what it costs");
+    await number.fill("5000");
+    await reads(everybody, "That is $0.20 a month");
+    check(await everybody.getByLabel("Office").isHidden(), "it is offered though all are chosen");
+    await everybody.getByLabel("All voice services").uncheck();
+    await everybody.getByLabel("Office").uncheck();
+    const save = button(page, "Save the voices for everybody");
+    await isRead(page);
+    await save.click();
+    await reads(everybody, "Voices of voice services: up to 5,000 characters a month");
+    const rule = async () => (await api("GET", "/api/admin/voice")).everybody;
+    let now = await rule();
+    check(now.speak_characters === 5000 && String(now.services) === "" && now.service_voices && now.reading, JSON.stringify(now));
+    // It stays open, and what else is set there does not change it.
+    check(await number.isVisible(), "it was closed");
+    await button(page, "Forbid reading aloud for everybody").click();
+    await reads(everybody, "Nobody may have answers read aloud");
+    now = await rule();
+    check(now.speak_characters === 5000 && !now.reading, JSON.stringify(now));
+    await everybody.getByLabel("They are allowed").uncheck();
+    await save.click();
+    await reads(everybody, "Voices of voice services: not allowed");
+    // A group has its own.
+    await field(page, "Group").fill("developers");
+    await button(page, "Add this rule").click();
+    const groups = partOf(page, "For groups");
+    await reads(groups, "Voices of voice services: not allowed");
+    await groups.getByText("Voices of voice services:").click();
+    await groups.getByLabel("They are allowed").check();
+    await isRead(page);
+    await button(page, "Save the voices for developers").click();
+    await reads(groups, "Voices of voice services: up to 100,000 characters a month");
+    await reads(partOf(page, "Read this month"), "Nothing.");
+    await isWithin(page, "the page about voice");
+    if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/voice-rules.png`, fullPage: true });
+    way.session = process.env.SESSION;
   },
 };
 

@@ -7,54 +7,31 @@ use crate::backends::is_unseen;
 pub(super) const LONGEST: usize = 200;
 /// Instead of what is left out.
 const LEFT_OUT: char = '\u{2026}';
-const ITEMS: [&str; 3] = ["- ", "* ", "+ "];
+pub(crate) const ITEMS: [&str; 3] = ["- ", "* ", "+ "];
+
+/// What a message is made of.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Part<'a> {
+    /// A line of text, without what quotes it.
+    Line(&'a str),
+    /// One that is empty, or only drawn.
+    Empty,
+    /// A line of a block of code, or a sign at its ends.
+    Code,
+    /// A line of a table.
+    Table,
+}
 
 /// Without code, tables and addresses, which say little in one line and are where
 /// a password is most likely. `None` if nothing is left.
 pub(super) fn of(message: &str) -> Option<String> {
-    let message: String = message
-        .chars()
-        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control() && !is_unseen(*c))
-        .collect();
+    let message = clean(message);
     let mut words = String::new();
-    let mut fence: Option<&str> = None;
-    // Lines that begin far to the right are code after an empty line, unless they
-    // belong to a list.
-    let mut is_after_empty = true;
-    let mut is_in_list = false;
-    let mut is_code = false;
-    let mut lines = message.lines().peekable();
-    let mut is_table = false;
-    while let Some(line) = lines.next() {
-        let is_far = line.starts_with("    ") || line.starts_with('\t');
-        let line = line.trim_start_matches([' ', '\t', '>']);
-        if let Some(open) = fence {
-            if closes(line, open) {
-                fence = None;
-            }
-            continue;
+    for part in parts(&message) {
+        if let Part::Line(line) = part {
+            words.push_str(&plain(line));
+            words.push(' ');
         }
-        fence = opens(line);
-        if fence.is_some() {
-            continue;
-        }
-        if line.is_empty() {
-            is_after_empty = true;
-            continue;
-        }
-        is_code = is_far && !is_in_list && (is_after_empty || is_code);
-        is_after_empty = false;
-        if is_code {
-            continue;
-        }
-        is_in_list = is_item(line) || is_in_list && is_far;
-        // The line under the head of a table says that it is one.
-        is_table = line.contains('|') && (is_table || lines.peek().is_some_and(|l| is_rule(l)));
-        if is_table || line.starts_with('|') || is_rule(line) {
-            continue;
-        }
-        words.push_str(&plain(line));
-        words.push(' ');
     }
     let words: Vec<&str> = words.split_whitespace().collect();
     let words = words.join(" ");
@@ -69,6 +46,56 @@ pub(super) fn of(message: &str) -> Option<String> {
         short.push(LEFT_OUT);
     }
     Some(short)
+}
+
+/// Without what nobody sees.
+pub(crate) fn clean(message: &str) -> String {
+    let is_seen = |c: &char| matches!(c, '\n' | '\t') || !c.is_control() && !is_unseen(*c);
+    message.chars().filter(is_seen).collect()
+}
+
+/// The lines of a message by what they are.
+pub(crate) fn parts(message: &str) -> impl Iterator<Item = Part<'_>> {
+    let mut fence: Option<&str> = None;
+    // Lines that begin far to the right are code after an empty line, unless they
+    // belong to a list.
+    let mut is_after_empty = true;
+    let mut is_in_list = false;
+    let mut is_code = false;
+    let mut lines = message.lines().peekable();
+    let mut is_table = false;
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        let is_far = line.starts_with("    ") || line.starts_with('\t');
+        let line = line.trim_start_matches([' ', '\t', '>']);
+        if let Some(open) = fence {
+            if closes(line, open) {
+                fence = None;
+            }
+            return Some(Part::Code);
+        }
+        fence = opens(line);
+        if fence.is_some() {
+            return Some(Part::Code);
+        }
+        if line.is_empty() {
+            is_after_empty = true;
+            return Some(Part::Empty);
+        }
+        is_code = is_far && !is_in_list && (is_after_empty || is_code);
+        is_after_empty = false;
+        if is_code {
+            return Some(Part::Code);
+        }
+        is_in_list = is_item(line) || is_in_list && is_far;
+        // The line under the head of a table says that it is one.
+        is_table = line.contains('|') && (is_table || lines.peek().is_some_and(|l| is_rule(l)));
+        Some(match line {
+            _ if is_table || line.starts_with('|') => Part::Table,
+            _ if is_rule(line) => Part::Empty,
+            _ => Part::Line(line),
+        })
+    })
 }
 
 /// The signs that a block of code begins with, if this line does. What comes after
@@ -90,7 +117,7 @@ fn closes(line: &str, open: &str) -> bool {
 }
 
 /// Such as `- one` or `2. two`.
-fn is_item(line: &str) -> bool {
+pub(crate) fn is_item(line: &str) -> bool {
     let number = line.trim_start_matches(|c: char| c.is_ascii_digit());
     let is_numbered = number.len() < line.len() && number.starts_with([')', '.']);
     is_numbered || ITEMS.iter().any(|mark| line.starts_with(mark))
@@ -149,7 +176,7 @@ fn without_code(line: &str) -> String {
 }
 
 /// `[text](address)` becomes the text.
-fn without_links(line: &str) -> String {
+pub(crate) fn without_links(line: &str) -> String {
     let mut kept = String::new();
     let mut rest = line;
     while let Some(at) = rest.find("](") {

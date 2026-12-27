@@ -121,6 +121,25 @@ async fn check_key_refuses_keys_of_backends_without_a_key_check() {
     common::drop_test_db(pool).await;
 }
 
+#[tokio::test]
+async fn check_key_refuses_keys_of_voice_services_without_a_key_check() {
+    let pool = common::test_db().await;
+    sqlx::query(
+        "INSERT INTO voice_services (id, kind, name, region, model, no_logging, sealed, told)
+         VALUES (gen_random_uuid(), 'elevenlabs', 'one', 'global', 'm', false, '\\x01',
+             gen_random_uuid())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = refusal(&pool, &Sealer::new(&[7; 32])).await;
+    assert!(
+        error.contains("TCW_MASTER_KEY cannot be verified"),
+        "{error}"
+    );
+    common::drop_test_db(pool).await;
+}
+
 /// The service's port is taken, so a check made only after listening, or not
 /// made at all, shows up as a failure to listen instead of serving forever.
 #[tokio::test]
