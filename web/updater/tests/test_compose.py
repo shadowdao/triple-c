@@ -80,7 +80,7 @@ def docker(*command, **more):
     return subprocess.run(["docker", *command], check=True, capture_output=True, text=True, **more).stdout
 
 
-class Test(unittest.TestCase):
+class Test(kit.Case):
     maxDiff = 2000
 
     @classmethod

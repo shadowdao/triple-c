@@ -7,16 +7,46 @@ import http.server
 import importlib.machinery
 import importlib.util
 import json
+import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 NAME = "registry.example/tcw"
 DIGEST = "@sha256:" + "a1" * 32
+
+
+class Case(unittest.TestCase):
+    """The updater is for Python 3.10 too, whose tests cannot enter a context yet."""
+
+    if sys.version_info < (3, 11):
+
+        def enterContext(self, context):
+            entered = context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+            return entered
+
+        @classmethod
+        def enterClassContext(cls, context):
+            entered = context.__enter__()
+            cls.addClassCleanup(context.__exit__, None, None, None)
+            return entered
+
+
+@contextlib.contextmanager
+def chdir(directory):
+    before = os.getcwd()
+    os.chdir(directory)
+    try:
+        yield
+    finally:
+        os.chdir(before)
 
 
 def load(directory):
