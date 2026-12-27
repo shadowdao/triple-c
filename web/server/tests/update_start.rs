@@ -272,6 +272,29 @@ async fn another_job_keeps_nobody_out_for_long() {
     site.finish().await;
 }
 
+/// That one ends while the doors are compared with the database.
+#[tokio::test]
+async fn a_start_has_one_update_and_no_second_one() {
+    let (site, system) = on().await;
+    starts_again(&site, system).await;
+    assert_eq!(notes(&site, system).await, (true, true, false));
+    let mut hold = site.pool().begin().await.unwrap();
+    let holder = common::process_id(&mut hold).await;
+    let lock = sqlx::query("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE");
+    lock.execute(&mut *hold).await.unwrap();
+    let state = site.state().clone();
+    let once = tokio::spawn(async move { door::once(&state).await });
+    // It has seen that the system waits, and asks for its job.
+    common::wait_for_blocked(site.pool(), holder, 1).await;
+    let is_over = "UPDATE system_updates SET off_since = NULL, waits_since = NULL";
+    sqlx::query(is_over).execute(&mut *hold).await.unwrap();
+    hold.commit().await.unwrap();
+    once.await.unwrap().unwrap();
+    assert_eq!(updates_of(&site, system).await, []);
+    assert_eq!(site.state().hub.shut(system), None);
+    site.finish().await;
+}
+
 /// Whoever waits need not any more.
 #[tokio::test]
 async fn switched_off_meanwhile_people_get_in() {

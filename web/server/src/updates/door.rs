@@ -348,8 +348,11 @@ async fn begin_starts(state: &AppState, connected: &[SystemId]) -> Result<()> {
             looked(&state.pool, one.system).await?;
             continue;
         }
-        let waited = has_waited(&state.pool, one.system).await?;
-        if waited.is_some_and(|waited| waited >= state.update_timing.start) {
+        // Its update may have ended since it was looked for: that is not begun a second time.
+        let Some(waited) = has_waited(&state.pool, one.system).await? else {
+            continue;
+        };
+        if waited >= state.update_timing.start {
             // Another job was in the way, or there was no place.
             save_failure(&state.pool, one.system, Failure::NotBegun).await?;
             looked(&state.pool, one.system).await?;
