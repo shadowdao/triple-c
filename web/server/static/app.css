@@ -391,7 +391,7 @@ button[aria-disabled="true"] {
   z-index: 20;
   top: calc(100% + var(--space-2));
   right: 0;
-  width: min(22rem, calc(100vw - 2 * var(--space-4)));
+  width: min(16rem, calc(100vw - 2 * var(--space-4)));
   max-height: calc(100dvh - var(--top-height) - var(--space-4));
   padding: var(--space-4);
   overflow-y: auto;
@@ -399,26 +399,6 @@ button[aria-disabled="true"] {
   border-radius: var(--radius-panel);
   background: var(--bg-overlay);
   box-shadow: var(--shadow-overlay);
-}
-
-.menu dl {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: var(--space-2) var(--space-4);
-  margin-bottom: var(--space-4);
-}
-
-.menu dl:empty {
-  display: none;
-}
-
-.menu dt {
-  color: var(--text-secondary);
-}
-
-.menu dd {
-  min-width: 0;
-  overflow-wrap: anywhere;
 }
 
 .menu button,

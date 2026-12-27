@@ -1663,7 +1663,7 @@ const TESTS = {
         await page.goto(`${way.origin}${path}`);
         // Then the page knows who this is, and what the service offers.
         await page.locator("#account summary").click();
-        await page.locator("#me dd").first().waitFor();
+        await until("who it is", async () => (await page.locator("#who").textContent()) !== "");
         await isOffered(page.locator("#account"), link);
         await page.keyboard.press("Escape");
         // The same words are in the menu, which is closed.
@@ -1675,7 +1675,7 @@ const TESTS = {
       const page = await own.newPage();
       await page.goto(`${way.origin}/terminal`);
       await page.getByRole("button", { name: "Finish a sign-in on box" }).click();
-      await page.locator("#me dd").first().waitFor({ state: "attached" });
+      await until("who it is", async () => (await page.locator("#who").textContent()) !== "");
       await isOffered(dialog(page), link);
       await hasFocus(page, "INPUT");
       way.session = process.env.ADMIN_SESSION;
@@ -8576,6 +8576,22 @@ const TESTS = {
     await button(page, "Turn off").click();
     await sees(page, "Notifications are off in this browser.");
     check((await devicesOf(api)).length === 0 && !(await hasAddress(page)), "it is still on");
+  },
+
+  async the_menu_of_the_account_says_nothing_of_ones_rights({ way, context }) {
+    const parts = "Backends Settings Variables and secrets Memory Reading aloud Sign out";
+    for (const session of [process.env.SESSION, process.env.ADMIN_SESSION]) {
+      way.session = session;
+      for (const path of ["/terminal", "/admin"]) {
+        const page = await context.newPage();
+        await page.goto(`${way.origin}${path}`);
+        await until("who it is", async () => (await page.locator("#who").textContent()) !== "");
+        await page.locator("#account summary").click();
+        const said = (await page.locator("#account .menu").innerText()).trim().split(/\s+/).join(" ");
+        check(said === parts, `the menu says ${said}`);
+        await page.close();
+      }
+    }
   },
 
   async signing_out_ends_the_notifications_of_a_browser({ way, context, open, api }) {
