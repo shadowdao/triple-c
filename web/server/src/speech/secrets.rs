@@ -4,7 +4,7 @@
 use super::{CLOSE, OPEN};
 
 /// What speaks of a secret, also within a longer word, as [`fold`] leaves it.
-const TERMS: [&str; 20] = [
+const TERMS: [&str; 37] = [
     "password",
     "passwd",
     "pwd",
@@ -25,9 +25,34 @@ const TERMS: [&str; 20] = [
     "zugang",
     "privatekey",
     "accesskey",
+    "creds",
+    "geheimzahl",
+    "geheimwort",
+    "losungswort",
+    "one time code",
+    "one time pass",
+    "onetime code",
+    "onetime pass",
+    "einmalcode",
+    "einmaliger code",
+    "bestatigungscode",
+    "sicherheitscode",
+    "zugangscode",
+    "wiederherstellungscode",
+    "recovery code",
+    "backup code",
+    "verification code",
 ];
 /// Only as whole words or as parts of a name: they are in "keyboard" and "spinning" too.
-const WORDS: [&str; 4] = ["pin", "pins", "key", "keys"];
+const WORDS: [&str; 9] = [
+    "pin", "pins", "key", "keys", "pw", "otp", "totp", "tan", "tans",
+];
+/// Before "pass" these say that it is something that tests do.
+const DOES: [&str; 34] = [
+    "test", "tests", "check", "checks", "suite", "suites", "case", "cases", "build", "builds",
+    "all", "both", "they", "you", "we", "i", "must", "should", "can", "could", "will", "would",
+    "may", "might", "to", "not", "now", "still", "again", "do", "does", "and", "then", "that",
+];
 /// For a password in other languages. Sentences with one are left out whatever else they say.
 const ELSEWHERE: [&str; 19] = [
     "mot de passe",
@@ -63,12 +88,20 @@ const GOES_ON: [&str; 18] = [
     "sie", "das", "dies", "diese", "dieses", "hier",
 ];
 /// What says that it comes next.
-const COMES: [&str; 6] = [
+const COMES: [&str; 14] = [
     "below",
     "following",
     "follows",
     "folgt",
     "folgende",
+    "folgender",
+    "folgendes",
+    "folgenden",
+    "folgendem",
+    "nachstehend",
+    "nachstehende",
+    "nachfolgend",
+    "darunter",
     "unten",
 ];
 /// How keys of vendors begin: see `scripts/scan-secrets.sh`.
@@ -130,7 +163,12 @@ pub(super) fn about(sentence: &str, was_about_one: bool) -> About {
             .any(|term| texts.iter().any(|t| t.contains(term)))
     };
     let is_elsewhere = has(&ELSEWHERE);
-    let speaks = is_elsewhere || has(&TERMS) || names(sentence).any(|n| WORDS.contains(&&*n));
+    let is_code = is_code(&folded);
+    let speaks = is_elsewhere
+        || has(&TERMS)
+        || names(sentence).any(|n| WORDS.contains(&&*n))
+        || is_of_a_pass(sentence)
+        || is_code;
 
     let all: Vec<&str> = folded
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
@@ -152,7 +190,7 @@ pub(super) fn about(sentence: &str, was_about_one: bool) -> About {
         || body.contains(|c: char| SIGNS.contains(c) || c.is_numeric() || c == OPEN);
     // Nothing but the word itself, with "the" or "your new".
     let is_about = |word: &&&str| {
-        let about = [&TERMS[..], &ELSEWHERE, &WORDS];
+        let about = [&TERMS[..], &ELSEWHERE, &WORDS, &["pass"]];
         !about
             .into_iter()
             .flatten()
@@ -165,11 +203,62 @@ pub(super) fn about(sentence: &str, was_about_one: bool) -> About {
     let is_only_that = !may_have && all.len() <= 6 && others.count() == 0;
     About {
         speaks: true,
-        has_one: is_elsewhere || may_have || is_only_that || goes_on,
+        has_one: is_elsewhere || is_code || may_have || is_only_that || goes_on,
         announces_one: end.ends_with([':', '?', '\u{ff1a}', '\u{ff1f}'])
             || is_only_that
-            || says(&COMES),
+            || says(&COMES)
+            // Such as "The password is now", and nothing after it.
+            || all.last().is_some_and(|word| SAYS.contains(word)),
     }
+}
+
+/// Whether "pass" is in it as a name for a password, and not as what tests do.
+fn is_of_a_pass(sentence: &str) -> bool {
+    let words: Vec<&str> = sentence.split_whitespace().collect();
+    let is_plain = |c: char| c.is_alphanumeric() || SIGNS.contains(c);
+    words.iter().enumerate().any(|(at, word)| {
+        let parts: Vec<String> = names(word).filter(|part| !part.is_empty()).collect();
+        if !parts.iter().any(|part| part == "pass") {
+            return false;
+        }
+        // A part of `DB_PASS` or `user/pass`.
+        if parts.len() > 1 {
+            return !parts.iter().any(|part| part == "fail");
+        }
+        let before = at.checked_sub(1).and_then(|at| names(words[at]).last());
+        let does = before.as_ref().is_some_and(|word| DOES.contains(&&**word));
+        let next = words.get(at + 1).map(|next| fold(next)).unwrap_or_default();
+        let is_said = ["is", "was", "ist", "war", "lautet"].contains(&&*next)
+            || word
+                .trim_end_matches(|c| !is_plain(c))
+                .ends_with([':', '='])
+            || next.starts_with([':', '=']);
+        match before {
+            // "Pass the name", or "Pass: ".
+            None => is_said,
+            Some(_) => !does,
+        }
+    })
+}
+
+/// Whether it has a number to type in, as "482 913": beside the word, or alone.
+fn is_code(folded: &str) -> bool {
+    let is_between = |c: char| " -.\u{a0}\u{202f}".contains(c);
+    let mut digits = 0;
+    let mut longest = 0;
+    let mut gap = 0;
+    for character in folded.chars() {
+        match character {
+            c if c.is_numeric() => (digits, gap) = (digits + 1, 0),
+            c if is_between(c) && gap == 0 => gap = 1,
+            _ => (digits, gap) = (0, 0),
+        }
+        longest = longest.max(digits);
+    }
+    let mut words = folded.split(|c: char| !c.is_alphanumeric());
+    let is_alone = !folded.contains(char::is_alphabetic);
+    (4..=10).contains(&longest)
+        && (is_alone || words.any(|word| word.ends_with("code") || word.ends_with("codes")))
 }
 
 /// In small letters, without accents and what else makes the same word look different.

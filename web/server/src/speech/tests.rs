@@ -395,3 +395,65 @@ fn each_state_has_its_sentence() {
 fn more_than_three_are_one_sentence() {
     assert_eq!(summary(5), "5 terminals need you, or are done.");
 }
+
+#[test]
+fn a_pass_a_code_and_what_is_said_in_the_next_paragraph_are_not_read() {
+    for (answer, hidden) in [
+        ("I made it: the pass is correcthorse", "correcthorse"),
+        ("Set DB_PASS to letmein.", "letmein"),
+        ("Set `dbPass` to letmein.", "letmein"),
+        ("user/pass are ann and letmein.", "letmein"),
+        ("Pass: letmein", "letmein"),
+        ("Der Pass lautet sommerregen.", "sommerregen"),
+        ("The pw is letmein.", "letmein"),
+        ("My creds are ann and letmein.", "letmein"),
+        ("Your one-time code is 482 913.", "913"),
+        ("The code is 482-913.", "913"),
+        ("Der Einmalcode lautet 482 913.", "913"),
+        ("Dein Bestätigungscode: 4829", "4829"),
+        ("Die TAN ist 482 913.", "913"),
+        ("Your recovery codes are apple, pear.", "pear"),
+        ("Here is your code:\n\n482 913", "913"),
+        ("Das Passwort ist jetzt\n\nsommerregen", "sommerregen"),
+        (
+            "The new password for the database is now\n\nsommerregen",
+            "sommerregen",
+        ),
+        ("The pass is\n\nsommerregen", "sommerregen"),
+        (
+            "Das Passwort für die Datenbank lautet wie folgt\n\nsommerregen",
+            "sommerregen",
+        ),
+        (
+            "Ich habe folgendes Kennwort gesetzt\n\nsommerregen",
+            "sommerregen",
+        ),
+        (
+            "Nachstehend das Passwort der Datenbank\n\nsommerregen",
+            "sommerregen",
+        ),
+        ("Die Geheimzahl ist sommerregen.", "sommerregen"),
+    ] {
+        let said = spoken(answer);
+        assert!(!said.contains(hidden), "{answer}: {said}");
+        assert!(said.contains(SECRET), "{answer}: {said}");
+    }
+}
+
+/// What Claude says most often of all has "pass" and "code" in it.
+#[test]
+fn tests_pass_and_code_is_changed() {
+    for answer in [
+        "All tests pass now.",
+        "All 1555 tests pass with the fix.",
+        "The checks pass as before.",
+        "Both pass, and they still pass with one thread.",
+        "It has to pass before the merge.",
+        "Pass the name as before.",
+        "The exit code is 101.",
+        "I changed the code as you said, in 12 files.",
+        "The code is now in two files.",
+    ] {
+        assert_eq!(spoken(answer), answer);
+    }
+}
