@@ -123,6 +123,29 @@ pub async fn until_waits_for(site: &Site, system: SystemId, step: &str, what: &s
     .await;
 }
 
+/// Waits until the job does not wait for `what` any more.
+pub async fn until_waits_no_more_for(site: &Site, system: SystemId, what: &str) {
+    let key = format!("waits for {what}");
+    soon(async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT coalesce(data -> $2 <> 'null', false) FROM jobs
+                 WHERE system_id = $1 AND state = 'waiting'",
+            )
+            .bind(system)
+            .bind(&key)
+            .fetch_one(site.pool())
+            .await
+            .unwrap();
+            if !waits {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+}
+
 /// The job goes on for some looks, and is not over.
 pub async fn stays_a_while(site: &Site, system: SystemId, step: &str) {
     let asked = || site.setup.fake.tmux().kit.asked.len();

@@ -564,7 +564,11 @@ impl MachineWork {
                 return go(job, WAIT);
             }
             if waited(job, "the kit") >= ANSWERS {
-                note(job, FAILURE, &Failure::NoAnswer);
+                let failure = match has_not_begun(job) {
+                    Failure::NotBegun => Failure::NoAnswer,
+                    other => other,
+                };
+                note(job, FAILURE, &failure);
                 return go(job, OPEN);
             }
             return self.asks_again();
@@ -613,7 +617,7 @@ impl MachineWork {
                 }
                 // The kit remembers it, should it still come.
                 return match self.tell_kit(job, cancel).await? {
-                    Some(_) => self.came_to(job, Some(Failure::NotBegun), None),
+                    Some(_) => self.came_to(job, Some(has_not_begun(job)), None),
                     None => self.asks_again(),
                 };
             }
@@ -648,14 +652,7 @@ impl MachineWork {
                 }
                 self.asks_again()
             }
-            Step::Cancelled => {
-                // What was cut off before is still so.
-                let failure = match noted(job, SECOND) {
-                    Some(true) => Failure::CutOff,
-                    _ => Failure::NotBegun,
-                };
-                self.came_to(job, Some(failure), None)
-            }
+            Step::Cancelled => self.came_to(job, Some(has_not_begun(job)), None),
             Step::Installing if waited(job, "the installation") >= INSTALLS => {
                 self.gives_no_sign(job)
             }
@@ -864,6 +861,14 @@ impl MachineWork {
             Some(failure) => Err(StepError::Fail(failure.with_number(noted(job, STAYED)))),
             None => Ok(self.end()),
         }
+    }
+}
+
+/// What there is to say of a run that is called off. What was cut off before is still so.
+fn has_not_begun(job: &Running) -> Failure {
+    match noted(job, SECOND) {
+        Some(true) => Failure::CutOff,
+        _ => Failure::NotBegun,
     }
 }
 

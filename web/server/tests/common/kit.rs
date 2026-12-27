@@ -54,6 +54,8 @@ pub struct Kit {
     pub breaks: Option<(usize, Trouble)>,
     /// No call gets an answer, nor reaches the kit.
     pub is_silent: bool,
+    /// The same from the moment on at which it has said that a run was cut off.
+    pub is_silent_after_cut_off: bool,
     /// It is made up by somebody who does not want the job to end.
     pub lies: Option<Lie>,
     /// What `check` says besides the rest.
@@ -86,6 +88,7 @@ impl Default for Kit {
             trouble: VecDeque::new(),
             breaks: None,
             is_silent: false,
+            is_silent_after_cut_off: false,
             lies: None,
             facts: Value::Null,
             boot: Uuid::new_v4(),
@@ -182,6 +185,7 @@ impl Kit {
             None => {}
         }
         let said = self.obey(&call);
+        self.is_silent |= self.is_silent_after_cut_off && said["run"]["result"] == "cut_off";
         Some((format!("{said}\n"), 0))
     }
 

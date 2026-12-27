@@ -7,6 +7,7 @@ import fcntl
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -316,6 +317,12 @@ class Test(unittest.TestCase):
         self.assertEqual(set(self.said["left_out"].values()), {"no_answer"})
         # When the time is over, the rest is not even asked for.
         self.assertLess(len({path for path in self.forge.asked if "/web-v9" in path}), 9)
+
+    def test_the_limit_of_a_download_ends_with_it(self):
+        self.forge.release(self.key, "1.1.0")
+        self.assertEqual(self.run_it(), ["1.1.0"])
+        # Else it would end whatever comes later, such as the update.
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
     def test_a_critical_one_that_is_known_is_asked_for_before_the_others(self):
         self.row = self.switches(**self.open(False))
@@ -948,6 +955,16 @@ class FullDisk(unittest.TestCase):
         state = self.decide("go-on")
         self.assertEqual((state["step"], state["result"], state["off"], state["current"]["version"]), (None, "updated", None, "1.1.0"))
         self.assertTrue(self.runs("1.1.0"))
+
+    def test_what_a_person_chose_has_room_on_a_full_disk(self):
+        for given in (("go-on",), ("restore", None)):
+            with self.subTest(given[0]):
+                self.setUp()
+                self.stuck()
+                Path(self.updater.RESERVE).write_bytes(b"x" * 4000)
+                self.full -= self.room()
+                state = self.decide(given[0], *([self.older.name] if given[0] == "restore" else []))
+                self.assertEqual((state["step"], state["off"]), (None, None))
 
     def test_a_person_takes_an_older_backup(self):
         self.stuck()

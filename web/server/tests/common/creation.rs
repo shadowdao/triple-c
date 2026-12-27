@@ -69,6 +69,8 @@ pub fn with_addresses(platform: &mut Value) {
 /// What the VMs have, and what is wrong with them.
 #[derive(Default)]
 pub struct Inside {
+    /// It has no network: its connection ends, and none is made.
+    pub is_cut_off: bool,
     /// Every `enrol.json` that a VM has read.
     pub files: Vec<Value>,
     /// So many files are deleted without a word, as if they were bad.
@@ -336,7 +338,11 @@ async fn run_vm(started: Started, address: SocketAddr, well: Agent, inside: Arc<
         let mut credential = known;
         let mut machine: Option<Machine> = None;
         loop {
-            if let Some(mine) = &credential {
+            let is_cut_off = inside.lock().unwrap().is_cut_off;
+            if is_cut_off {
+                drop(machine.take());
+            }
+            if let Some(mine) = credential.as_ref().filter(|_| !is_cut_off) {
                 if !machine.as_ref().is_some_and(Machine::is_connected) {
                     match connect(address, &with_credential(mine), &agent).await {
                         Ok(new) => machine = new,
