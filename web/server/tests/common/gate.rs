@@ -764,8 +764,20 @@ struct AskedFor {
 pub enum Meddle {
     /// The service gets no answer.
     LoseAnswer,
-    /// Its task is stopped as soon as the VM is locked for it.
-    Stop,
+    /// Its task is stopped so long after Proxmox has named it, without another look: from
+    /// the lock to the end are only one to three tenths of a second.
+    Stop(Duration),
+}
+
+/// Whether this is the task of a rollback of this VM, which this token has begun: Proxmox
+/// says all of that in its name.
+pub fn is_rollback_of(task: &str, node: &str, vmid: u32, token: &str) -> bool {
+    let user = token.split('=').next().unwrap_or_default();
+    let parts: Vec<_> = task.split(':').collect();
+    let vmid = vmid.to_string();
+    let is_so =
+        |of: &[&str]| of[..2] == ["UPID", node] && of[5..] == ["qmrollback", &vmid, user, ""];
+    !user.is_empty() && parts.len() == 9 && is_so(&parts)
 }
 
 /// A rollback that was let through, as the gate has seen it: how long after the call.
@@ -773,6 +785,7 @@ pub enum Meddle {
 pub struct Rollback {
     /// `None` also if the lock was gone before anybody looked.
     pub locked: Option<Duration>,
+    /// When Proxmox had answered that. It may have been too late.
     pub stopped: Option<Duration>,
     pub ended: Option<(Duration, String)>,
 }
@@ -910,10 +923,29 @@ impl Gate {
         self.made.lock().unwrap().starts
     }
 
-    /// Looks at a rollback until it ends, and stops it if that is wanted. A token may stop
-    /// the tasks that it has begun (`stop_task` in `API2/Tasks.pm`). It is a call of the
-    /// gate's own, so nobody can ask for another task to be stopped.
-    async fn follow(self, at: usize, vmid: u32, task: String, begun: Instant, stops: bool) {
+    /// Stops a rollback. A token may stop the tasks that it has begun (`stop_task` in
+    /// `API2/Tasks.pm`). It is a call of the gate's own, so nobody can ask for another task
+    /// to be stopped.
+    async fn stop(self, at: usize, vmid: u32, task: String, begun: Instant, wait: Duration) {
+        let node = &self.rules.node;
+        if !is_rollback_of(&task, node, vmid, &self.to.token) {
+            return eprintln!("not stopped: it is not the task of this rollback");
+        }
+        let url = format!("/api2/json/nodes/{node}/tasks/{task}");
+        let stop = self.http.delete(self.to.url.join(&url).unwrap());
+        let stop = stop.header(header::AUTHORIZATION, self.token());
+        tokio::time::sleep(wait).await;
+        match stop.send().await {
+            Ok(answer) if answer.status().is_success() => {
+                self.made.lock().unwrap().rollbacks[at].stopped = Some(begun.elapsed());
+            }
+            Ok(answer) => eprintln!("stopping a task: {}", answer.status()),
+            Err(_) => eprintln!("stopping a task: no answer"),
+        }
+    }
+
+    /// Looks at a rollback until it ends.
+    async fn follow(self, at: usize, vmid: u32, task: String, begun: Instant) {
         let note = |what: &dyn Fn(&mut Rollback)| {
             what(&mut self.made.lock().unwrap().rollbacks[at]);
         };
@@ -925,18 +957,6 @@ impl Gate {
                 is_locked = config["lock"] == "rollback";
                 if is_locked {
                     note(&|one| one.locked = Some(begun.elapsed()));
-                }
-                if is_locked && stops {
-                    let url = self.to.url.join(&format!("/api2/json/{path}")).unwrap();
-                    let stop = self.http.delete(url);
-                    let stop = stop.header(header::AUTHORIZATION, self.token()).send();
-                    match stop.await {
-                        Ok(answer) if answer.status().is_success() => {
-                            note(&|one| one.stopped = Some(begun.elapsed()))
-                        }
-                        Ok(answer) => eprintln!("stopping a task: {}", answer.status()),
-                        Err(_) => eprintln!("stopping a task: no answer"),
-                    }
                 }
             }
             if let Ok((_, bytes)) = self.ask(&format!("{path}/status")).await {
@@ -1060,8 +1080,10 @@ impl Gate {
                     made.rollbacks.push(Rollback::default());
                     (made.rollbacks.len() - 1, made.meddle.take())
                 };
-                let stops = meddle == Some(Meddle::Stop);
-                tokio::spawn(self.clone().follow(at, vmid, task.into(), begun, stops));
+                if let Some(Meddle::Stop(wait)) = meddle {
+                    tokio::spawn(self.clone().stop(at, vmid, task.into(), begun, wait));
+                }
+                tokio::spawn(self.clone().follow(at, vmid, task.into(), begun));
                 if meddle == Some(Meddle::LoseAnswer) {
                     return Err(io::Error::other("the answer is lost"));
                 }

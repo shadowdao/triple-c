@@ -208,6 +208,8 @@ struct State {
     snaps: Snaps,
     makes_volumes_anew: bool,
     waits_to_be_stopped: bool,
+    /// Whether whoever stops a task comes too late, which changes nothing.
+    stops_come_too_late: bool,
     /// After how many disks the next task for a snapshot ends, and how.
     next_break: Option<(usize, Break)>,
     /// See [`FakeProxmox::hide_snapshot_in_next_rollback`].
@@ -372,6 +374,7 @@ impl FakeProxmox {
                 snaps: Snaps::NewestOnly,
                 makes_volumes_anew: false,
                 waits_to_be_stopped: false,
+                stops_come_too_late: false,
                 next_break: None,
                 hides_later: None,
                 snapped_at: 1_766_000_000,
@@ -914,10 +917,16 @@ impl FakeProxmox {
         self.lock().next_break = Some((disks, Break::Cut));
     }
 
-    /// The next task that comes to its third part waits there until somebody stops it. A
-    /// rollback has the lock by then, and has taken the first disk back.
+    /// The next task that comes to its third part waits there until somebody stops it, and
+    /// dies there also if that was done earlier. A rollback has the lock by then, and has
+    /// taken the first disk back.
     pub fn next_task_waits_to_be_stopped(&self) {
         self.lock().waits_to_be_stopped = true;
+    }
+
+    /// From now on each task has ended before it can be stopped.
+    pub fn stops_come_too_late(&self) {
+        self.lock().stops_come_too_late = true;
     }
 
     /// The next such task has an error in these words: with 0 before it locks the VM,
@@ -1368,7 +1377,7 @@ impl FakeProxmox {
             }
         };
         // The worker is sent a signal, and dies of that (`fork_worker`).
-        if state.tasks[task].is_stopped {
+        if state.tasks[task].is_stopped && !state.waits_to_be_stopped {
             clean_up(&mut state);
             return Err("received interrupt".into());
         }
@@ -1728,12 +1737,12 @@ impl State {
             // whoever began its own.
             ("DELETE", ["nodes", NODE, "tasks", upid]) => {
                 only(p, &[])?;
-                let upid = percent_decoded(upid);
+                let (upid, is_late) = (percent_decoded(upid), self.stops_come_too_late);
                 let mut tasks = self.tasks.iter_mut();
                 match tasks.find(|task| task.upid == upid && !task.is_forgotten) {
                     None => refused(400, "Parameter verification failed. upid: no such task"),
                     Some(task) => {
-                        task.is_stopped = true;
+                        task.is_stopped = !is_late;
                         data(Value::Null)
                     }
                 }

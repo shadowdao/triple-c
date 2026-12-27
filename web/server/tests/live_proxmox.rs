@@ -87,24 +87,37 @@
 //!
 //! ```sh
 //! mkdir /tmp/live-by-hand && export TCW_LIVE_BY_HAND=/tmp/live-by-hand
-//! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="prlimit --data=3221225472 -- timeout 3h" \
+//! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="prlimit --data=3221225472 -- timeout 5h" \
 //!     cargo test --locked --test live_proxmox a_snapshot_from_first_to_last -- --ignored --exact --nocapture
 //! ```
 //!
 //! **Some of it needs somebody who is root on the node**, as no API token can do it: `qm
 //! unlock` after a rollback that was cut off, backups, and a snapshot that is not in Proxmox's
 //! list. For each of these the test writes `NAME.sh` in the empty directory
-//! `TCW_LIVE_BY_HAND`, and shows it. It names only the VM of this test. Run it on the node
-//! within half an hour, and then make a file `NAME.done` beside it, or `NAME.skip` to leave it
-//! out (not one that unlocks: then the test fails, and leaves the VM). Without that variable all this is
-//! left out, also the rollback that is cut off, since the VM would stay locked.
+//! `TCW_LIVE_BY_HAND`, and says so (see `common/by_hand.sh`). Run it on the node with
+//! `ssh NODE bash -s < NAME.sh`, and make a file `NAME.done` beside it within five minutes, or
+//! `NAME.skip` to leave it out (not one that unlocks: then the test fails, and leaves the VM).
+//! Without that variable all this is left out, also the rollback that is cut off, since the VM
+//! would stay locked.
 //!
-//! That one is cut off by stopping its task, which the gate does and the service cannot ask for.
-//! A quick storage may be quicker than that; the test tries it five times, and otherwise says
-//! that it did not work.
+//! - Each script does something only if the VM with this number is the one of this run, by its
+//!   description, and looks again right before each change. It ends with `DONE`, or with
+//!   `NOT DONE`, the reason and an error.
+//! - **The two backups last some minutes, and say `NOW` when `NAME.done` has to be made**, which
+//!   is before they end. `backup-once-it-is-off` waits until the test switches the VM off. If it
+//!   comes too late then and says `NOT DONE`, that is no failure of the test.
+//! - A backup goes nowhere, has the lock and the speed of an ordinary one, and does not begin
+//!   beside another one on the node. It leaves only its line in Proxmox's list of tasks. No script
+//!   waits longer than a quarter of an hour, or leaves anything running when it is ended.
 //!
-//! If a run fails while the VM is locked, the clean-up cannot remove it: run `qm unlock VMID`,
-//! and then what is below.
+//! That rollback is cut off by stopping its task, which the gate does and the service cannot ask for.
+//! A rollback of ZFS works on the disks for only some tenths of a second. The test tries it ten
+//! times, stops it each time after another wait, and otherwise says `not shown`. Which disk had gone back
+//! by then is said by the script that unlocks: after the next rollback both have.
+//!
+//! If a run fails while a backup has the VM locked, the clean-up waits for its end. If a
+//! rollback or a snapshot has left a lock, it cannot remove the VM, and names the lock: run
+//! `qm unlock VMID`, and then what is below.
 //!
 //! # What it may do, and what it leaves
 //!
@@ -136,6 +149,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -163,6 +177,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::by_hand;
 use common::creation::{patient, run_vms, Inside};
 use common::gate::{Behind, Gate, Meddle, Rules, RULES};
 use common::jobs::{age, expire_leases, quick, Worker, HOUR};
@@ -184,6 +199,13 @@ const WORKSPACE: u32 = 2_000_000;
 const HOME: u32 = 300_000;
 /// Then the test has failed, and cleans up.
 const LONGEST: Duration = Duration::from_secs(2 * 60 * 60);
+/// The same with somebody at the node: with all the waiting for them.
+const LONGEST_BY_HAND: Duration = Duration::from_secs(
+    LONGEST.as_secs()
+        + by_hand::ALL.len() as u64 * BY_HAND.as_secs()
+        + 2 * BACKUP.as_secs()
+        + 2 * CUTS.len() as u64 * A_CUT.as_secs(),
+);
 /// How long anything else may take.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// How long a service may take to stop: more than its own limits together.
@@ -732,6 +754,7 @@ impl Live {
             gate: self.gate.clone(),
             proxmox: self.proxmox.clone(),
             poll: self.timing.poll,
+            of_backup: BACKUP,
         };
         let left = AssertUnwindSafe(cleaner.clean_up()).catch_unwind().await;
         println!("made: {:?}", self.gate.made());
@@ -975,17 +998,20 @@ impl Hands {
     }
 }
 
-/// Removes the VMs that the gate knows of, through the gate.
 /// Who can do on the node what no API token can.
 struct OnTheNode {
     /// Where they are told, and say that it is done. `None` if there is nobody.
     by_hand: Option<PathBuf>,
     /// Called before a rollback is to be cut off.
     before_a_cut: Box<dyn Fn() + Send + Sync>,
+    /// How long to wait each time before it is asked for, in milliseconds.
+    waits: Vec<u64>,
 }
 
 /// How long somebody may take for that.
-const BY_HAND: Duration = Duration::from_secs(30 * 60);
+const BY_HAND: Duration = Duration::from_secs(5 * 60);
+/// How long a backup may take: more than its script lets it.
+const BACKUP: Duration = Duration::from_secs(20 * 60);
 /// From the call to the lock: the service relies on it (`MachineTiming::untouched`).
 const LOCKED_IN: Duration = Duration::from_secs(30);
 
@@ -993,6 +1019,9 @@ const LOCKED_IN: Duration = Duration::from_secs(30);
 /// `/etc`, which is on the other. The large ones give Proxmox something to do, right before
 /// the VM is switched off.
 fn write_moment(moment: &str) -> String {
+    if moment == CUT {
+        return write_scattered();
+    }
     format!(
         "for f in /workspace/live ~/live /etc/live; do echo {moment} | sudo tee $f; done; \
          for d in /workspace /var/tmp; do \
@@ -1000,6 +1029,27 @@ fn write_moment(moment: &str) -> String {
          sync; echo wrote-$((40+2))"
     )
 }
+
+/// What is written before a rollback that is to be cut off. ZFS frees by blocks, so it is slower
+/// with many small changes than with a large one: 4 KiB in every 16 of 2 GiB, whose place on the
+/// disk is given out before.
+fn write_scattered() -> String {
+    format!(
+        "for f in /workspace/live ~/live /etc/live; do echo {CUT} | sudo tee $f; done; \
+         for d in /workspace /var/tmp; do sudo fallocate -l 2G $d/bulk-{CUT}; \
+         sudo perl -e 'open(R,\"<\",\"/dev/urandom\");read(R,$b,4096);open(F,\"+<\",$ARGV[0]);\
+         for($i=0;$i<131072;$i++){{seek(F,$i*16384,0);print F $b}}' $d/bulk-{CUT}; done; \
+         sync; echo wrote-$((40+2))"
+    )
+}
+
+/// The moment before a rollback that is to be cut off.
+const CUT: &str = "cut";
+/// The waits before that is asked for, in milliseconds. One of 300 MB had
+/// locked the VM after 84 to 177, and ended after 271 to 515.
+const CUTS: [u64; 10] = [100, 150, 50, 200, 0, 300, 125, 175, 75, 250];
+/// How long one of these tries may take on average. It needs some 40 seconds.
+const A_CUT: Duration = Duration::from_secs(2 * 60);
 
 /// What the files say, and how many large ones there are.
 const MOMENT: &str = "echo is-$(cat /workspace/live ~/live /etc/live | tr -d '\\n')\
@@ -1170,30 +1220,32 @@ impl Kept<'_> {
         assert_eq!(self.lock().await, None);
     }
 
-    /// Whether somebody has done it. `command` is only about this test's VM.
-    async fn by_hand(&self, name: &str, command: &str) -> bool {
+    /// Whether somebody has done it.
+    async fn by_hand(&self, name: &str) -> bool {
         let Some(to) = &self.node.by_hand else {
             self.live
                 .says(&format!("left out, as nobody is there for it: {name}"));
             return false;
         };
         let file = |end: &str| to.join(format!("{name}.{end}"));
-        println!(
-            "BY HAND, on the node, and then `touch {}`:",
-            file("done").display()
-        );
-        println!("{command}");
+        let installation = self.live.setup.state.installation;
+        let snapshot = self.snapshot.name();
+        let script = by_hand::script(name, self.vmid, installation, self.system, &snapshot);
         // Whole at once: somebody may be a program.
-        std::fs::write(file("new"), format!("{command}\n")).unwrap();
+        std::fs::write(file("new"), script).unwrap();
         std::fs::rename(file("new"), file("sh")).unwrap();
+        self.live.says(&format!(
+            "BY HAND: run {} on the node, and make {}",
+            file("sh").display(),
+            file("done").display()
+        ));
         let is_over = async || file("done").exists() || file("skip").exists();
         self.live.until_in(BY_HAND, name, is_over).await;
         file("done").exists()
     }
 
     async fn unlock(&self, name: &str) {
-        let command = format!("qm unlock {}", self.vmid);
-        assert!(self.by_hand(name, &command).await, "it stays locked");
+        assert!(self.by_hand(name).await, "it stays locked");
         assert_eq!(self.lock().await, None, "it is not unlocked");
     }
 
@@ -1220,14 +1272,10 @@ impl Kept<'_> {
         assert_eq!(listed, [json!(self.snapshot.0)]);
 
         // The storage has it, and Proxmox does not know it.
-        let volume = format!("vm-{}-disk", self.vmid);
-        let find = format!("zfs list -H -o name | grep -E '/{volume}-[0-9]+$'");
-        let command = format!("{find} | while read v; do zfs snapshot \"$v@by-hand\"; done");
-        if self.by_hand("hidden-snapshot", &command).await {
+        if self.by_hand("hidden-snapshot").await {
             let hidden = "Proxmox has a newer snapshot of the machine's disks";
             self.is_refused(self.snapshot, hidden).await;
-            let command = command.replace("zfs snapshot", "zfs destroy");
-            let is_gone = self.by_hand("no-hidden-snapshot", &command).await;
+            let is_gone = self.by_hand("no-hidden-snapshot").await;
             assert!(is_gone, "it stays in the way");
         }
     }
@@ -1252,18 +1300,12 @@ impl Kept<'_> {
     /// One of a system that is stopped, and one that begins when it is switched off.
     async fn backups(&self) {
         let vmid = self.vmid;
-        let backup = format!("vzdump {vmid} --mode stop --bwlimit 102400 --dumpdir /var/tmp");
         let (state, gate) = (&self.live.setup.state, &self.live.gate);
         self.live
             .ask(&self.ann, Method::POST, &self.path("/stop"), None)
             .await;
         assert_eq!(self.over().await["state"], "stopped");
-        let command = format!(
-            "nohup {backup} > /var/tmp/live-{vmid}.log 2>&1 &\n\
-             until qm config {vmid} | grep -q '^lock: backup'; do sleep 0.2; done\n\
-             # rm /var/tmp/vzdump-qemu-{vmid}-* once the test has ended"
-        );
-        if self.by_hand("backup-of-one-that-is-off", &command).await {
+        if self.by_hand("backup-of-one-that-is-off").await {
             let started = gate.starts();
             let node = &self.live.platform.node;
             assert_eq!(
@@ -1293,11 +1335,7 @@ impl Kept<'_> {
         self.starts().await;
         self.is_of_then().await;
 
-        let command = format!(
-            "nohup sh -c 'until qm status {vmid} | grep -q stopped; do sleep 0.1; done; {backup}' \
-             > /var/tmp/live-{vmid}.log 2>&1 &"
-        );
-        if self.by_hand("backup-once-it-is-off", &command).await {
+        if self.by_hand("backup-once-it-is-off").await {
             self.types(&write_moment("backup"), "wrote-42").await;
             let asked = gate.rollbacks().len();
             self.asks_to_go_back(self.snapshot).await;
@@ -1306,6 +1344,11 @@ impl Kept<'_> {
             self.live
                 .says(&format!("with a backup in between: {error:?}"));
             self.is_running().await;
+            // It may have begun only once the VM was on again, which it leaves on.
+            let is_free = async || self.lock().await.is_none();
+            self.live
+                .until_in(BACKUP, "the backup is over", is_free)
+                .await;
             // It depends on which was first.
             if error.is_empty() {
                 assert_eq!(gate.rollbacks().len(), asked + 1);
@@ -1319,17 +1362,21 @@ impl Kept<'_> {
         }
     }
 
-    /// Whether a rollback was cut off in the middle. The VM is locked then.
-    async fn is_cut_off(&self) -> bool {
-        for _ in 0..5 {
-            self.types(&write_moment("cut"), "wrote-42").await;
+    /// Has a rollback cut off in the middle, and says after how many milliseconds that worked.
+    /// The VM is locked then. Begins with `first`, which has worked before.
+    async fn is_cut_off(&self, first: Option<u64>) -> Option<u64> {
+        for wait in first.iter().chain(&self.node.waits).copied() {
+            self.types(&write_moment(CUT), "wrote-42").await;
             let before = self.generation().await;
             (self.node.before_a_cut)();
-            self.live.gate.meddle(Meddle::Stop);
+            let stop = Meddle::Stop(Duration::from_millis(wait));
+            self.live.gate.meddle(stop);
             self.asks_to_go_back(self.snapshot).await;
             let shown = self.over().await;
             let last = self.last_rollback().await;
-            self.live.says(&format!("to be cut off: {last:?}"));
+            self.live
+                .says(&format!("to be cut off after {wait} ms: {last:?}"));
+            // It was stopped too late, or before it had locked the VM.
             if shown["is_between"] == false {
                 self.is_running().await;
                 continue;
@@ -1354,9 +1401,9 @@ impl Kept<'_> {
             let mut all = all.as_array().unwrap().iter();
             let ours = all.find(|one| one["id"] == json!(self.system.0)).unwrap();
             assert_eq!(ours["lock"]["name"], "rollback", "{ours}");
-            return true;
+            return Some(wait);
         }
-        false
+        None
     }
 }
 
@@ -1426,9 +1473,11 @@ impl Live {
         kept.refusals().await;
         kept.backups().await;
         if node.by_hand.is_some() {
-            let is_cut_off = kept.is_cut_off().await;
-            facts.push(("a token can stop its rollback in time", is_cut_off));
-            if is_cut_off {
+            let is_cut_off = kept.is_cut_off(None).await;
+            if is_cut_off.is_none() {
+                self.says("not shown: no rollback could be cut off in the middle");
+            }
+            if is_cut_off.is_some() {
                 kept.unlock("unlock-to-go-back").await;
                 kept.asks_to_go_back(kept.snapshot).await;
                 let shown = kept.over().await;
@@ -1439,7 +1488,7 @@ impl Live {
                 kept.is_of_then().await;
                 self.says("everything went back after it was cut off");
             }
-            if is_cut_off && kept.is_cut_off().await {
+            if is_cut_off.is_some() && kept.is_cut_off(is_cut_off).await.is_some() {
                 let unlock = kept.unlock("unlock-to-delete");
                 tokio::join!(self.delete(&kept.ann, system), unlock);
             } else {
@@ -1449,9 +1498,7 @@ impl Live {
             self.says("left out, as nobody is there for it: a rollback that is cut off");
             self.delete(&kept.ann, system).await;
         }
-        let vmid = kept.vmid;
-        let nothing = format!("! (zfs list -H -t all -o name; lvs --noheadings) | grep vm-{vmid}-");
-        kept.by_hand("look-whether-nothing-is-left", &nothing).await;
+        kept.by_hand("look-whether-nothing-is-left").await;
 
         let all = self.gate.rollbacks();
         for one in &all {
@@ -1477,7 +1524,11 @@ impl Live {
 
     async fn run_snapshots(self, node: OnTheNode) -> Facts {
         let mut worker = Some(self.start_worker());
-        let test = tokio::time::timeout(LONGEST, self.snapshots(&node, &mut worker));
+        let longest = match node.by_hand {
+            Some(_) => LONGEST_BY_HAND,
+            None => LONGEST,
+        };
+        let test = tokio::time::timeout(longest, self.snapshots(&node, &mut worker));
         let done = AssertUnwindSafe(test).catch_unwind().await;
         if let Some(worker) = worker {
             worker.kill().await;
@@ -1493,13 +1544,25 @@ impl Live {
 /// What is so and what is not.
 type Facts = Vec<(&'static str, bool)>;
 
+/// Removes the VMs that the gate knows of, through the gate.
 struct Cleaner {
     gate: Gate,
     proxmox: Proxmox,
     poll: Duration,
+    /// How long to wait for the end of a backup.
+    of_backup: Duration,
 }
 
-const LEFT_LOCKED: &str = "it is locked: run `qm unlock` on the node, and clean up again";
+/// No token can unlock a VM. These locks stay if their task was cut off, and others belong to
+/// somebody who is at work.
+fn locked(lock: &str) -> String {
+    let what = match lock {
+        "rollback" | "snapshot" | "snapshot-delete" => "run `qm unlock` on the node",
+        "backup" => "wait until the backup is over",
+        _ => "look in Proxmox who has locked it",
+    };
+    format!("it is locked (`{lock}`): {what}, and clean up again")
+}
 
 impl Cleaner {
     /// For what a killed run left, without a service.
@@ -1511,6 +1574,7 @@ impl Cleaner {
             gate,
             proxmox,
             poll,
+            of_backup: BACKUP,
         }
     }
 
@@ -1526,14 +1590,16 @@ impl Cleaner {
             pool: rules.pool.clone(),
         };
         let (node, marks) = (&expected.node, Marks::TagsOrDescription);
-        let (start, mut is_locked, mut looks) = (Instant::now(), false, 0);
+        let (start, mut lock, mut looks) = (Instant::now(), None::<String>, 0);
         loop {
             sleep(self.poll).await;
-            if start.elapsed() > PATIENCE {
-                return Err(match is_locked {
-                    true => LEFT_LOCKED.into(),
-                    false => "it takes too long".into(),
-                });
+            let patience = match lock.as_deref() {
+                Some("backup") => self.of_backup,
+                _ => PATIENCE,
+            };
+            if start.elapsed() > patience {
+                let lock = lock.as_deref().map(locked);
+                return Err(lock.unwrap_or_else(|| "it takes too long".into()));
             }
             let running = self.proxmox.running_tasks(node, expected.vmid).await;
             let cloning = self.proxmox.running_tasks(node, vmid(rules.template_vmid));
@@ -1547,14 +1613,14 @@ impl Cleaner {
                 Err(error) => return Err(error.to_string()),
             };
             let config = owned.config();
-            is_locked = config.lock.is_some();
-            if is_locked {
-                // No task runs, and only a snapshot leaves these. No token can unlock it.
-                let is_left =
-                    |lock: &String| ["snapshot", "snapshot-delete", "rollback"].contains(&&**lock);
-                looks += u32::from(config.lock.as_ref().is_some_and(is_left));
+            lock = config.lock.clone();
+            if let Some(lock) = &lock {
+                // No task runs, so one whose task has begun here was left.
+                if ["snapshot", "snapshot-delete", "rollback"].contains(&&**lock) {
+                    looks += 1;
+                }
                 if looks >= 10 {
-                    return Err(LEFT_LOCKED.into());
+                    return Err(locked(lock));
                 }
                 continue;
             }
@@ -1821,6 +1887,7 @@ async fn a_snapshot_from_first_to_last() {
     let node = OnTheNode {
         by_hand,
         before_a_cut: Box::new(|| {}),
+        waits: CUTS.to_vec(),
     };
     let facts = live.run_snapshots(node).await;
     let wrong: Vec<_> = facts.iter().filter(|(_, is_so)| !is_so).collect();
@@ -2102,7 +2169,13 @@ async fn asked_to_go_back(pool: &PgPool) -> i64 {
 }
 
 /// Does on the fake what the test wants done by hand, and says what that was.
-async fn act_as_root(fake: FakeProxmox, pool: PgPool, to: PathBuf, seen: Arc<Mutex<Vec<String>>>) {
+async fn act_as_root(
+    fake: FakeProxmox,
+    pool: PgPool,
+    to: PathBuf,
+    seen: Arc<Mutex<Vec<String>>>,
+    unlocks: bool,
+) {
     loop {
         sleep(Duration::from_millis(5)).await;
         let files = std::fs::read_dir(&to)
@@ -2114,7 +2187,7 @@ async fn act_as_root(fake: FakeProxmox, pool: PgPool, to: PathBuf, seen: Arc<Mut
                 continue;
             }
             let command = std::fs::read_to_string(&file).unwrap();
-            assert!(command.contains(&FIRST.to_string()), "{command}");
+            assert!(command.contains(&format!("vmid={FIRST} ")), "{command}");
             match &*name {
                 "hidden-snapshot" => fake.hide_snapshot(FIRST, "by-hand"),
                 "no-hidden-snapshot" => fake.remove_hidden_snapshot(FIRST, "by-hand"),
@@ -2141,6 +2214,7 @@ async fn act_as_root(fake: FakeProxmox, pool: PgPool, to: PathBuf, seen: Arc<Mut
                         });
                     },
                 ),
+                "unlock-to-go-back" | "unlock-to-delete" if !unlocks => {}
                 "unlock-to-go-back" | "unlock-to-delete" => fake.unlock(FIRST),
                 "look-whether-nothing-is-left" => {
                     assert_eq!(fake.volume(FIRST, "scsi0"), None);
@@ -2153,8 +2227,21 @@ async fn act_as_root(fake: FakeProxmox, pool: PgPool, to: PathBuf, seen: Arc<Mut
     }
 }
 
-/// Whether the test of snapshots did all with the fake, with somebody at the node or without.
-async fn snapshots_with_the_fake(has_somebody: bool) {
+/// Who is at the node of the fake.
+#[derive(Clone, Copy, PartialEq)]
+enum There {
+    Nobody,
+    Somebody,
+    /// Who says that the VM is unlocked, and it is not.
+    Careless,
+    /// And its storage goes back before anybody can stop it.
+    SomebodyWhoseStorageIsQuick,
+}
+
+/// Whether the test of snapshots did all with the fake.
+async fn snapshots_with_the_fake(there: There) {
+    let has_somebody = there != There::Nobody;
+    let is_quick = there == There::SomebodyWhoseStorageIsQuick;
     let (fake, gate, platform, from) = behind_a_gate().await;
     fake.grant(&format!("/pool/{POOL}"), "VM.Snapshot");
     let setup = Setup::empty(|state| {
@@ -2168,12 +2255,28 @@ async fn snapshots_with_the_fake(has_somebody: bool) {
     let to = directory.path().to_owned();
     let seen = Arc::<Mutex<Vec<String>>>::default();
     let shells = act_as_shells_with_disks(fake.clone(), setup.fake.clone());
-    let root = act_as_root(fake.clone(), setup.pool.clone(), to.clone(), seen.clone());
+    let root = act_as_root(
+        fake.clone(),
+        setup.pool.clone(),
+        to.clone(),
+        seen.clone(),
+        there != There::Careless,
+    );
     let helpers = [tokio::spawn(shells), tokio::spawn(root)];
     let of_node = fake.clone();
+    let tries = AtomicUsize::new(0);
     let node = OnTheNode {
         by_hand: has_somebody.then_some(to),
-        before_a_cut: Box::new(move || of_node.next_task_waits_to_be_stopped()),
+        before_a_cut: Box::new(move || {
+            match (is_quick, tries.fetch_add(1, Ordering::Relaxed)) {
+                (true, _) => of_node.stops_come_too_late(),
+                // It is stopped before it has locked the VM.
+                (false, 0) => of_node.fail_next_task(0, "received interrupt"),
+                (false, _) => of_node.next_task_waits_to_be_stopped(),
+            }
+        }),
+        // Not all of them: a system may connect only ten times in a minute.
+        waits: CUTS[..3].to_vec(),
     };
     let live = Live::new(setup, gate.clone(), platform, quick()).await;
     let facts = live.run_snapshots(node).await;
@@ -2184,23 +2287,17 @@ async fn snapshots_with_the_fake(has_somebody: bool) {
     }
     let wrong: Vec<_> = facts.iter().filter(|(_, is_so)| !is_so).collect();
     assert!(wrong.is_empty(), "{wrong:?}");
-    let by_hand = [
-        "hidden-snapshot",
-        "no-hidden-snapshot",
-        "backup-of-one-that-is-off",
-        "backup-once-it-is-off",
-        "unlock-to-go-back",
-        "unlock-to-delete",
-        "look-whether-nothing-is-left",
-    ];
-    let by_hand = by_hand.map(str::to_owned).to_vec();
-    match has_somebody {
-        true => assert_eq!((facts.len(), &*seen.lock().unwrap()), (5, &by_hand)),
-        false => assert_eq!((facts.len(), seen.lock().unwrap().len()), (4, 0)),
-    }
+    assert_eq!(facts.len(), 4);
+    let all = by_hand::ALL.iter().map(|(name, _)| (*name).to_owned());
+    let all = all.filter(|name| has_somebody && !(is_quick && name.starts_with("unlock")));
+    assert_eq!(*seen.lock().unwrap(), all.collect::<Vec<_>>());
     let rollbacks = gate.rollbacks();
-    let stopped = rollbacks.iter().filter(|one| one.stopped.is_some()).count();
-    assert_eq!(stopped, if has_somebody { 2 } else { 0 });
+    let stopped = |one: &&common::gate::Rollback| {
+        let ended = one.ended.as_ref();
+        ended.is_some_and(|(_, how)| how == "received interrupt")
+    };
+    let stopped = rollbacks.iter().filter(stopped).count();
+    assert_eq!(stopped, if there == There::Somebody { 3 } else { 0 });
     assert_eq!(vmids(&gate), [FIRST]);
     assert_eq!(noted(&from), [Value::Null; 0]);
     assert_eq!(gate.refused(), [""; 0]);
@@ -2209,7 +2306,53 @@ async fn snapshots_with_the_fake(has_somebody: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_test_of_snapshots_works_with_the_fake() {
-    snapshots_with_the_fake(true).await;
+    snapshots_with_the_fake(There::Somebody).await;
+}
+
+/// That it was not shown is no failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_test_of_snapshots_works_with_a_storage_that_is_too_quick() {
+    snapshots_with_the_fake(There::SomebodyWhoseStorageIsQuick).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whether_the_vm_was_unlocked_is_looked_at() {
+    let test = AssertUnwindSafe(snapshots_with_the_fake(There::Careless));
+    let failed = test.catch_unwind().await.unwrap_err();
+    let said = failed.downcast::<String>().unwrap();
+    assert!(said.contains("it is not unlocked"), "{said}");
+}
+
+/// A backup is somebody's work, and is over some time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_clean_up_waits_for_a_backup() {
+    let (fake, gate, platform, from) = behind_a_gate().await;
+    let setup = Setup::empty(|state| state.machine_timing = patient()).await;
+    run_vms(&fake, &setup);
+    let live = Live::new(setup, gate.clone(), platform, quick()).await;
+    let ann = live.setup.ann().await;
+    let worker = live.start_worker();
+    live.create(&ann).await;
+    worker.kill().await;
+    let end = fake.back_up(FIRST);
+
+    let mut cleaner = Cleaner::new(gate, Duration::from_millis(1));
+    cleaner.of_backup = Duration::from_secs(2);
+    let left = cleaner.clean_up().await;
+    assert_eq!(left.len(), 1);
+    assert!(left[0].contains(&locked("backup")), "{left:?}");
+    assert!(!left[0].contains("unlock"), "{left:?}");
+
+    cleaner.of_backup = BACKUP;
+    let ends = async {
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(fake.guests(), [FIRST, TEMPLATE]);
+        end();
+    };
+    let (left, ()) = tokio::join!(cleaner.clean_up(), ends);
+    assert_eq!(left, [""; 0]);
+    assert_eq!(noted(&from).len(), 0);
+    live.setup.finish().await;
 }
 
 /// Nobody unlocks the VM, and no token can. That is said at once, and the VM stays noted.
@@ -2229,7 +2372,8 @@ async fn a_vm_that_stays_locked_is_named() {
         .catch_unwind()
         .await;
     let said = failed.unwrap_err().downcast::<String>().unwrap();
-    assert!(said.contains(LEFT_LOCKED), "{said}");
+    assert!(said.contains(&locked("rollback")), "{said}");
+    assert!(said.contains("qm unlock"), "{said}");
     assert_eq!(noted(&from).len(), 1);
     assert_eq!(fake.guests(), [FIRST, TEMPLATE]);
 
@@ -2241,7 +2385,7 @@ async fn a_vm_that_stays_locked_is_named() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_test_of_snapshots_works_without_somebody_at_the_node() {
-    snapshots_with_the_fake(false).await;
+    snapshots_with_the_fake(There::Nobody).await;
 }
 
 /// What the shells of the fake are like. It has no VM's programs: it knows the

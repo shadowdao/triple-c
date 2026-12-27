@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 mod common;
 
-use common::gate::{Behind, Gate, Meddle, Rules, MOST_VMS};
+use common::gate::{is_rollback_of, Behind, Gate, Meddle, Rules, MOST_VMS};
 use common::https::Https;
 use common::journal::{Journal, MADE};
 use common::machine::until;
@@ -526,8 +526,32 @@ async fn whether_there_can_be_snapshots_may_be_asked() {
     }
 }
 
-/// The task of a rollback is stopped by the gate itself, if the test wants that, once the VM
-/// is locked. Nobody can ask for it, of whatever task.
+#[test]
+fn only_the_task_of_ones_own_rollback_is_stopped() {
+    let is_ours = |task: &str| is_rollback_of(task, "node1", 7200, "tcw@pve!web=not-a-real-secret");
+    let task = "UPID:node1:000ABCDE:00000001:6B2A0000:qmrollback:7200:tcw@pve!web:";
+    assert!(is_ours(task));
+    for (from, to) in [
+        ("node1", "node2"),
+        ("qmrollback", "qmsnapshot"),
+        ("7200", "7201"),
+        ("tcw@pve!web", "tcw@pve!other"),
+        ("tcw@pve!web", "root@pam"),
+        ("tcw@pve!web:", "tcw@pve!web"),
+        ("UPID", "PID"),
+        ("7200", "7200:7200"),
+    ] {
+        assert!(!is_ours(&task.replace(from, to)), "{to}");
+    }
+    assert!(!is_rollback_of(
+        &task.replace("tcw@pve!web", ""),
+        "node1",
+        7200,
+        ""
+    ));
+}
+
+/// The task of a rollback is stopped by the gate itself, if the test wants that. Nobody can ask for it, of whatever task.
 #[tokio::test]
 async fn a_rollback_can_be_cut_off() {
     let (fake, gate, _directory) = before_a_fake().await;
@@ -554,12 +578,12 @@ async fn a_rollback_can_be_cut_off() {
     let changed = generation();
     assert_ne!(changed, before);
 
-    gate.meddle(Meddle::Stop);
+    gate.meddle(Meddle::Stop(Duration::from_millis(50)));
     fake.next_task_waits_to_be_stopped();
     assert_eq!(call(&gate, "POST", &back, "").await, 200);
     until(|| has_ended(2)).await;
     let second = gate.rollbacks()[1].clone();
-    assert!(second.locked.unwrap() <= second.stopped.unwrap());
+    assert!(second.stopped.unwrap() >= Duration::from_millis(50));
     assert_eq!(second.ended.unwrap().1, "received interrupt");
     assert_eq!(fake.config(7200)["lock"], "rollback");
     assert_eq!(generation(), changed);
