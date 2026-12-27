@@ -2,7 +2,8 @@
 //! update that nobody would notice for long.
 
 use serde_json::{json, Value};
-use triple_c_web::systems::SystemId;
+use triple_c_web::agent::AgentToken;
+use triple_c_web::systems::{Caller, CredentialId, State, SystemId};
 use triple_c_web::updates::Failure;
 use uuid::Uuid;
 
@@ -11,9 +12,9 @@ mod common;
 use common::creation::Site;
 use common::jobs::{ended, Worker};
 use common::kit::{Stage, Trouble};
-use common::machine::until;
+use common::machine::{until, wire, AGENT_TOKEN};
 use common::managed::{done, until_it_waits};
-use common::proxmox::{How, FIRST};
+use common::proxmox::FIRST;
 use common::snapshots::{asks_to_take, failed, run, to_the_end};
 use common::updates::{
     asks_to_update, goes_to, known, page, passes, plays, site, stays_a_while, switched,
@@ -132,24 +133,38 @@ async fn without_a_connection_nobody_waits_for_the_kit() {
     ends_well(site, system, worker).await;
 }
 
-/// It could not be started, and somebody has done that at Proxmox since.
+/// It cannot be started yet, and somebody does that at Proxmox.
 #[tokio::test]
 async fn one_that_was_switched_off_is_not_switched_off_again() {
     let (site, system, worker) = installing().await;
-    // So that it cannot come back by itself.
-    run(&site, "UPDATE credentials SET state = 'revoked'").await;
-    assert!(site.state().hub.is_connected(system));
-    site.proxmox.fail_each("/status/start", How::Refuse(500));
+    // A connection that nobody has closed when the plug was pulled.
+    is_cut_off(&site, true);
+    until(|| !site.state().hub.is_connected(system)).await;
+    let caller = Caller {
+        owner: site.setup.ann,
+        system,
+        credential: CredentialId(Uuid::new_v4()),
+        state: State::Active,
+    };
+    let token = AgentToken::new(AGENT_TOKEN).unwrap();
+    let opener = wire(site.setup.fake.agent());
+    let _open = site.state().hub.register(caller, opener, token).unwrap();
+    until_waits_no_more_for(&site, system, "a connection").await;
+
+    site.proxmox.set_pending(FIRST, "scsi1", "local:other");
     passes(&site, system, 91).await;
     until_it_waits(&site, system, "back").await;
-    // Its plug was pulled, and it has not said goodbye.
     assert!(!site.state().hub.is_connected(system));
     let off = switched(&site).0;
-    assert!(off > 0);
+    assert!(off > 0 && !site.proxmox.is_running(FIRST));
     site.proxmox.power_on(FIRST);
+    let calls = || site.proxmox.calls().len();
+    let before = calls();
+    until(|| calls() > before + 40).await;
+    assert_eq!(switched(&site).0, off);
+    site.proxmox.unset_pending(FIRST, "scsi1");
     until_waits_for(&site, system, "wait", "the end").await;
     assert_eq!(switched(&site).0, off);
-    site.proxmox.recover();
     worker.stop().await;
     site.finish().await;
 }
