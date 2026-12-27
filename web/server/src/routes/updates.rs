@@ -1,0 +1,137 @@
+//! What owners see of the updates of their systems, and "Update now". The rules are in
+//! [`crate::updates`].
+
+use std::time::Instant;
+
+use anyhow::Context;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+
+use super::commit_then;
+use super::extract::Id;
+use crate::activity::{self, Actor, Entry, Outcome};
+use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::error::ApiError;
+use crate::jobs::{self, JobKind};
+use crate::machines::{self, update};
+use crate::systems::{self, SystemId};
+use crate::updates::facts::{Facts, Packages};
+use crate::updates::{self, Known};
+use crate::AppState;
+
+/// Of a system of the user's own.
+pub async fn show(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Value>, ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    Ok(Json(of(&state, system.id).await?))
+}
+
+/// What the owner is told of the updates of `system`. Nothing for one that somebody
+/// connected by hand, which is theirs to update.
+pub(super) async fn of(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
+    if machines::find(&state.pool, system).await?.is_none() {
+        return Ok(Value::Null);
+    }
+    // The job first: one that ends in between has then left its result.
+    let job = jobs::unfinished(&state.pool, system).await?;
+    let job = job.filter(|job| job.kind == JobKind::Update);
+    let known = updates::known(&state.pool, system).await?;
+    let mut shown = described(known.as_ref(), Utc::now());
+    shown["job"] = job.as_ref().map(update::progress).into();
+    Ok(shown)
+}
+
+/// All that the page needs, without a word that a system could have made up.
+fn described(known: Option<&Known>, now: DateTime<Utc>) -> Value {
+    let time = |at: Option<DateTime<Utc>>| at.map(|at| at.to_rfc3339());
+    let facts = known.and_then(|known| known.facts.as_deref());
+    let sum = |of: fn(&Packages) -> Option<u32>| facts.and_then(|facts| facts.sum(of));
+    let stayed = facts.and_then(|facts| facts.stayed);
+    json!({
+        "is_up_to_date": facts.and_then(|facts| facts.is_up_to_date(now)),
+        "waiting": sum(|place| place.waiting),
+        "security": sum(|place| place.security),
+        "kept_back": sum(|place| place.kept_back),
+        "held": sum(|place| place.held),
+        "needs_restart": facts.and_then(|facts| facts.old_runs),
+        "is_downloaded": facts.is_some_and(|facts| facts.is_prepared(now)),
+        "facts": facts.map(facts_of),
+        "checked_at": known.and_then(|known| time(known.checked_at)),
+        "updated_at": known.and_then(|known| time(known.updated_at)),
+        "failure": known.and_then(|known| known.failure).map(|failure| json!({
+            "kind": failure,
+            "text": failure.with_number(stayed),
+            "at": known.and_then(|known| time(known.failed_at)),
+        })),
+        "terminals_ended": known.and_then(|known| known.terminals_ended),
+    })
+}
+
+/// For whoever wants to know it exactly. Versions are in a small alphabet, see
+/// [`crate::updates::facts`].
+fn facts_of(facts: &Facts) -> Value {
+    let place = |place: &Packages| {
+        json!({
+            "release": place.release,
+            "waiting": place.waiting,
+            "security": place.security,
+            "kept_back": place.kept_back,
+            "held": place.held,
+            "lists_at": place.lists_at.map(|at| at.to_rfc3339()),
+        })
+    };
+    json!({
+        "vm": facts.vm.as_ref().map(|vm| {
+            let mut shown = place(&vm.state);
+            shown["kernel"] = json!(vm.kernel);
+            shown["kernel_new"] = json!(vm.kernel_new);
+            shown["kernel_failed"] = json!(vm.kernel_failed);
+            shown["docker"] = json!(vm.docker);
+            shown["docker_ce"] = json!(vm.docker_ce);
+            shown
+        }),
+        "workspace": facts.workspace.as_ref().map(|workspace| {
+            let mut shown = place(&workspace.state);
+            shown["claude"] = json!(workspace.claude);
+            shown
+        }),
+        "still_old": facts.still_old,
+        "free_mib": facts.free_mib,
+        "boot_free_mib": facts.boot_free_mib,
+    })
+}
+
+/// **All terminals of the system end**, and it may start anew. Answers before that is done,
+/// and the job says what is in the way, such as that the system is not connected.
+pub async fn update(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let context = "cannot update a system";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    let actor = Actor::from(user);
+    let job = updates::ask_update(&mut tx, &system, actor.clone()).await?;
+    let entry = Entry {
+        actor,
+        action: "update_system",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({}),
+    };
+    activity::record(&mut tx, entry).await?;
+    let wake = state.wake_jobs.clone();
+    commit_then(tx, move || wake.notify_one())
+        .await
+        .context(context)?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job.0 }))))
+}

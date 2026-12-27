@@ -7,7 +7,7 @@ use triple_c_web::machines::Wanted;
 use triple_c_web::reconcile;
 use triple_c_web::systems::SystemId;
 use triple_c_web::updates::facts::{self, Facts, Outcome};
-use triple_c_web::updates::{self, look, Failure, Known, UpdateTiming};
+use triple_c_web::updates::{self, look, Failure, Known};
 
 mod common;
 
@@ -17,42 +17,7 @@ use common::machine::until;
 use common::managed::{does, done, Does};
 use common::proxmox::FIRST;
 use common::snapshots::{goes_back, run, taken, to_the_end};
-
-/// Asks again at once, and long enough for a busy machine.
-fn quick() -> UpdateTiming {
-    UpdateTiming {
-        every: Duration::from_millis(20),
-        again: Duration::from_millis(1),
-        answer: Duration::from_secs(60),
-        prepare: Duration::from_secs(60),
-    }
-}
-
-/// Ann's system, connected, with one update waiting.
-async fn site() -> (Site, SystemId) {
-    let mut site = Site::new().await;
-    site.setup.state.update_timing = quick();
-    let system = site.created("box").await;
-    until(|| site.state().hub.is_connected(system)).await;
-    site.setup.fake.tmux().kit.waits(1);
-    // Nobody's window begins soon, whatever time it is.
-    window_in(&site, TimeDelta::hours(12)).await;
-    (site, system)
-}
-
-/// The window for everybody begins so long from now.
-async fn window_in(site: &Site, time: TimeDelta) {
-    sqlx::query("UPDATE update_windows SET starts = ((now() + $1) AT TIME ZONE 'UTC')::time")
-        .bind(time)
-        .execute(site.pool())
-        .await
-        .unwrap();
-}
-
-async fn known(site: &Site, system: SystemId) -> Known {
-    let known = updates::known(site.pool(), system).await.unwrap();
-    known.expect("nobody has asked it")
-}
+use common::updates::{known, site, window_in};
 
 fn waiting(known: &Known) -> Option<u64> {
     known.facts.as_ref()?.sum(|place| place.waiting)

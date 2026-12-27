@@ -47,6 +47,7 @@ mod systems;
 mod teams;
 mod terminals;
 mod tokens;
+mod updates;
 mod users;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
@@ -160,6 +161,12 @@ pub fn table() -> Vec<Route> {
             "/manage.js",
             Access::Public,
             get(page::manage_script),
+        ),
+        route(
+            Method::GET,
+            "/updates.js",
+            Access::Public,
+            get(page::updates_script),
         ),
         route(
             Method::GET,
@@ -861,6 +868,25 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/snapshots/{snapshot}",
                 Access::SignedIn,
                 delete(snapshots::delete),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/updates",
+                Access::SignedIn,
+                get(updates::show),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/update",
+                Access::SignedIn,
+                post(updates::update),
             )
         },
         route(

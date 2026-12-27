@@ -7,10 +7,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use serde_json::json;
 use sqlx::types::Json;
-use sqlx::PgExecutor;
+use sqlx::{PgExecutor, Postgres, Transaction};
 
-use crate::systems::SystemId;
+use crate::activity::Actor;
+use crate::error::ApiError;
+use crate::jobs::{self, JobId, JobKind};
+use crate::machines::{self, set_up, Power, Wanted};
+use crate::snapshots;
+use crate::systems::{self, System, SystemId};
 use facts::{Facts, Outcome, Said};
 
 pub mod facts;
@@ -114,6 +120,21 @@ impl Failure {
     }
 }
 
+impl Failure {
+    /// [`Self::sentence`], with how many packages stayed old, if that is known.
+    pub fn with_number(self, stayed: Option<u32>) -> String {
+        match (self, stayed) {
+            (Failure::Dpkg, Some(1)) => {
+                "One update could not be installed. The system can be used.".into()
+            }
+            (Failure::Dpkg, Some(count @ 2..)) => {
+                format!("{count} updates could not be installed. The system can be used.")
+            }
+            _ => self.sentence().into(),
+        }
+    }
+}
+
 /// How long things are waited for. The defaults are for everything but tests.
 #[derive(Debug, Clone, Copy)]
 pub struct UpdateTiming {
@@ -161,9 +182,14 @@ pub async fn known(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<K
     .context("cannot look up what is known of a system's updates")
 }
 
-/// Saves what a system has said about itself. One that has nothing to install has no
-/// failure any more, whoever installed it.
-pub(crate) async fn save(db: impl PgExecutor<'_>, system: SystemId, said: &Said) -> Result<()> {
+/// Saves what a system has said about itself. If it has nothing to install and that
+/// `counts`, it has no failure any more, whoever installed it.
+pub(crate) async fn save(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    said: &Said,
+    counts: bool,
+) -> Result<()> {
     let now = Utc::now();
     let facts = Facts::of(said, now);
     sqlx::query(
@@ -179,7 +205,7 @@ pub(crate) async fn save(db: impl PgExecutor<'_>, system: SystemId, said: &Said)
     )
     .bind(system)
     .bind(Json(&facts))
-    .bind(facts.is_up_to_date(now) == Some(true))
+    .bind(counts && facts.is_up_to_date(now) == Some(true))
     .bind(Failure::NoDocker)
     .execute(db)
     .await
@@ -205,6 +231,69 @@ pub(crate) async fn save_failure(
     .await
     .context("cannot save why a system was not updated")?;
     Ok(())
+}
+
+/// Saves what came of an update that had begun, or was to. One that `counts` may still have
+/// a failure, which is a hint then.
+pub(crate) async fn save_end(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+    failure: Option<Failure>,
+    counts: bool,
+    terminals_ended: i32,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO system_updates AS u
+             (system_id, failure, failed_at, updated_at, terminals_ended)
+         VALUES ($1, $2, CASE WHEN $2 IS NOT NULL THEN clock_timestamp() END,
+                 CASE WHEN $3 THEN clock_timestamp() END, $4)
+         ON CONFLICT (system_id) DO UPDATE SET
+             failure = excluded.failure,
+             failed_at = excluded.failed_at,
+             updated_at = coalesce(excluded.updated_at, u.updated_at),
+             put_off_since = CASE WHEN $3 THEN NULL ELSE u.put_off_since END,
+             terminals_ended = excluded.terminals_ended",
+    )
+    .bind(system)
+    .bind(failure)
+    .bind(counts)
+    .bind(terminals_ended)
+    .execute(db)
+    .await
+    .context("cannot save what came of an update")?;
+    Ok(())
+}
+
+/// Adds the job that updates this system now, for its owner, who knows that all terminals
+/// end. What only Proxmox or the system knows, the job asks first.
+pub async fn ask_update(
+    tx: &mut Transaction<'_, Postgres>,
+    system: &System,
+    actor: Actor,
+) -> Result<JobId, ApiError> {
+    let conflict = |text: &str| Err(ApiError::Conflict(text.into()));
+    systems::lock(tx, system.id).await?;
+    let Some(machine) = machines::find(&mut **tx, system.id).await? else {
+        return conflict(
+            "This service did not make this system, so it does not update it either. Update it \
+             yourself, as you set it up.",
+        );
+    };
+    if machine.restore_unfinished {
+        return Err(snapshots::not_whole(tx, system.id).await?);
+    }
+    if !machine.data_ready || machine.failure.is_some() {
+        return conflict("This system cannot be used, so it is not updated.");
+    }
+    if machine.wanted == Wanted::Stopped || machine.power == Some(Power::Stopped) {
+        return conflict("This system is off. Start it first, then update it.");
+    }
+    // It is not ended for this: its repositories would never be cloned.
+    let job = jobs::unfinished(&mut **tx, system.id).await?;
+    if job.is_some_and(|job| set_up::is_for(&job)) {
+        return conflict("Its set-up has not begun yet. Try again in a few minutes.");
+    }
+    jobs::enqueue(tx, system.id, JobKind::Update, json!({}), actor).await
 }
 
 /// The system has another disk than before, so nothing that was known holds. Only since

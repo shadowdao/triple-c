@@ -25,10 +25,11 @@ const STATES = new Map([
   ["stopped", "Stopped"],
   ["rebuilding", "Being rebuilt"],
   ["restoring", "Going back"],
+  ["updating", "Being updated"],
   ["deleting", "Being deleted"],
   ["failed", "Cannot be used"],
 ]);
-const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "deleting"]);
+const UNDER_WAY = new Set(["creating", "starting", "stopping", "rebuilding", "restoring", "updating", "deleting"]);
 
 // What the API says of a platform besides its settings. All else is sent back
 // when it is changed, also what this page does not know: the service refuses

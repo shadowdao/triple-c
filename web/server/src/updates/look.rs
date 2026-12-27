@@ -258,7 +258,7 @@ async fn save(state: &AppState, due: Due, said: &Said) -> Result<(), Ended> {
     if jobs::was_busy(&state.pool, due.system, due.now).await? {
         return Err(Ended::Busy);
     }
-    Ok(super::save(&state.pool, due.system, said).await?)
+    Ok(super::save(&state.pool, due.system, said, true).await?)
 }
 
 /// Docker may be starting anew, or systemd: whatever is no answer is asked again.

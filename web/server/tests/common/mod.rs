@@ -45,6 +45,7 @@ pub mod service;
 pub mod sign_in;
 pub mod snapshots;
 pub mod terminals;
+pub mod updates;
 
 const URL_VARIABLE: &str = "TCW_TEST_DATABASE_URL";
 

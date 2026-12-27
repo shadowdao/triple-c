@@ -13,12 +13,16 @@ mod common;
 
 use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
+use common::kit::Stage;
+use common::machine::until;
 use common::notes::{add_team, add_team_note, id_of, Agent};
 use common::provider::Provider;
 use common::proxmox::{FIRST, STORAGE};
 use common::rebuild::{in_use, set_image, WORK};
 use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
 use common::snapshots::{failed, goes_back, taken};
+use common::updates::{plays, quick};
+use triple_c_web::updates::look;
 
 /// Does what is called `name` in `tests.mjs`, which has to end well.
 async fn browse(name: &'static str) {
@@ -375,6 +379,35 @@ async fn an_error_stays_until_the_next_try() {
     site.finish().await;
 }
 
+/// The kit installs until the script has a secret with this name.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_update_from_the_first_click_to_the_end() {
+    let name = "an_update_from_the_first_click_to_the_end";
+    let mut site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.state.update_timing = quick();
+    let system = site.created("box").await;
+    until(|| site.state().hub.is_connected(system)).await;
+    site.setup.fake.add(Uuid::new_v4());
+    site.setup.fake.tmux().kit.waits(12);
+    look::once(site.state()).await.unwrap();
+    plays(&site, &[&[Stage::Installing]]);
+    let (fake, pool) = (site.setup.fake.clone(), site.pool().clone());
+    tokio::spawn(async move {
+        let query = "SELECT EXISTS (SELECT 1 FROM secrets WHERE name = 'Go on')";
+        let has_come = async || sqlx::query_scalar(query).fetch_one(&pool).await;
+        while !matches!(has_come().await, Ok(true)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut tmux = fake.tmux();
+        let (_, _, script) = tmux.kit.run.as_mut().unwrap();
+        script.extend([Stage::Restarting, Stage::Ended("ok", Some(0))]);
+    });
+    browse_on(&site, name).await;
+    assert_eq!(site.setup.fake.tmux().kit.installed, 1);
+    site.finish().await;
+}
+
 macro_rules! with_a_system_in_a_browser {
     ($($name:ident)*) => {$(
         #[tokio::test(flavor = "multi_thread")]
@@ -389,6 +422,8 @@ macro_rules! with_a_system_in_a_browser {
 with_a_system_in_a_browser! {
     the_name_of_a_snapshot_is_only_text
     snapshots_need_no_mouse_and_fit_a_small_screen
+    what_is_known_of_updates_is_said_in_words
+    updates_need_no_mouse_and_fit_a_small_screen
     an_admin_sees_snapshots_and_deletes_them
 }
 

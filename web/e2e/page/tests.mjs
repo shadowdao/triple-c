@@ -2270,6 +2270,122 @@ const TESTS = {
     await until("it is not said any more", async () => !(await page.getByText(said).first().isVisible()));
   },
 
+  async an_update_from_the_first_click_to_the_end({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const path = `/api/systems/${id}`;
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Updates");
+    await reads(part, "12 updates can be installed. All of them close security holes.");
+    await reads(part, "The system was last asked less than an hour ago, and this is what it says.");
+    const now = button(part, "Update now");
+    await now.click();
+    const question = dialog(page);
+    for (const text of ["This terminal ends, with what runs in it: work.", "it is not interrupted", "Your files are kept."]) {
+      await reads(question, text);
+    }
+    await isWithin(page, "the question", "dialog");
+    await button(question, "Cancel").click();
+    check(count(way, "POST", `${path}/update`) === 0, "it was asked for");
+    await now.click();
+    await button(question, "Update now").click();
+    await isIn(page, "Being updated");
+    await reads(part, "Installing 12 updates. It began less than a minute ago, and goes on if you close this page.");
+    for (const name of ["Stop", "Rebuild", "Delete this system", "Update now", "Snapshot first"]) {
+      check(!(await button(page, name).isVisible()), `${name} can be pressed meanwhile`);
+    }
+    await page.reload();
+    await isIn(page, "Being updated");
+    // The kit has waited for this: see browser.rs.
+    await api("POST", "/api/secrets", { scope: "user", name: "Go on", value: { env: { variable: "GO_ON", value: "x" } } });
+    await isIn(page, "Running");
+    await reads(part, "Up to date: there is nothing to install.");
+    await reads(part, "It was last known to be up to date on");
+    await reads(part, "1 terminal ended for the last update.");
+    check(count(way, "POST", `${path}/update`) === 1, "it was asked for more than once");
+  },
+
+  async what_is_known_of_updates_is_said_in_words({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const at = new Date(Date.now() - 30 * 3600_000).toISOString();
+    const old = {
+      is_up_to_date: null, waiting: null, security: null, kept_back: null, held: null, needs_restart: null, is_downloaded: false,
+      facts: null, checked_at: at, updated_at: null, failure: null, terminals_ended: null, job: null,
+    };
+    const says = (updates, more = {}) => {
+      const now = updates && { ...old, ...updates };
+      way.meddle = ({ method, path }) =>
+        method === "GET" && path === `/api/systems/${id}` ? (body) => JSON.stringify({ ...JSON.parse(body), updates: now, ...more }) : undefined;
+    };
+    says({ checked_at: null });
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Updates");
+    await reads(part, "Whether there are updates is not known yet.");
+    const look = () => setHidden(page, false);
+    for (const [updates, ...texts] of [
+      [{}, "is not known for sure", "The system was last asked 30 hours ago"],
+      [{ is_up_to_date: false, waiting: 1, security: 1 }, "1 update can be installed. It closes a security hole."],
+      [{ is_up_to_date: false, waiting: 5, security: 1 }, "5 updates can be installed. 1 of them closes a security hole."],
+      [{ is_up_to_date: false, waiting: 5, security: 2 }, "5 updates can be installed. 2 of them close security holes."],
+      [{ is_up_to_date: false, waiting: 5, security: 0 }, "5 updates can be installed."],
+      [{ is_up_to_date: false, waiting: 0, needs_restart: true }, "some programs still run in their old version"],
+      [{ is_up_to_date: true, waiting: 0, kept_back: 3, held: 1 }, "Up to date", "3 updates are given out by Ubuntu bit by bit", "1 update is left out"],
+      [{ failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
+    ]) {
+      says(updates);
+      await look();
+      for (const text of texts) await reads(part, text);
+    }
+    says({}, { state: "stopped", connected: false });
+    await look();
+    await reads(part, "It is off. Start it first, then update it.");
+    await button(part, "Update now").click({ force: true });
+    await pause(300);
+    check((await dialog(page).count()) === 0, "one that is off can be updated");
+    says({}, { state: "unreachable", connected: false });
+    await look();
+    await reads(part, "Possible once the system is connected.");
+    // Each word of the job.
+    for (const [step, text] of [
+      ["downloading", "You can go on working in the system meanwhile"],
+      ["restarting", "Starting the system anew"],
+      ["starting_again", "is being switched off and on again"],
+    ]) {
+      says({ job: { step, count: null, since: at } }, { step: "wait", doing: { kind: "update", since: at } });
+      await look();
+      await reads(part, text);
+    }
+    says(null);
+    await look();
+    await until("it is not shown", async () => !(await part.isVisible()));
+  },
+
+  async updates_need_no_mouse_and_fit_a_small_screen({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open(settingsOf(id));
+    const part = partOf(page, "Updates");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the settings");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    await button(part, "Snapshot first").focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await reads(partOf(page, "Snapshots"), "Before an update");
+    const now = button(part, "Update now");
+    await until("it can be updated", async () => (await now.isVisible()) && (await now.getAttribute("aria-disabled")) !== "true");
+    await now.focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await reads(dialog(page), "No terminal is open.");
+    await isRead(page);
+    await page.keyboard.press("Escape");
+    await dialog(page).waitFor({ state: "detached" });
+    check(await now.evaluate((one) => one === document.activeElement), "the focus is lost");
+    check(count(way, "POST", `/api/systems/${id}/update`) === 0, "it was asked for");
+  },
+
   async the_name_of_a_snapshot_is_only_text({ open, api }) {
     const [{ id }] = await api("GET", "/api/systems");
     const label = "<img src=x onerror=document.title='owned'>";

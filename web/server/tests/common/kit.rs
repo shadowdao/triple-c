@@ -42,6 +42,8 @@ pub struct Kit {
     pub asked: Vec<Vec<String>>,
     /// The next call with this verb goes wrong.
     pub trouble: VecDeque<(&'static str, Trouble)>,
+    /// The call with this number goes wrong, counted from 1.
+    pub breaks: Option<(usize, Trouble)>,
     /// No call gets an answer, nor reaches the kit.
     pub is_silent: bool,
     /// What `check` says besides the rest.
@@ -61,6 +63,8 @@ pub struct Kit {
     cancelled: Vec<String>,
     /// How often it has begun to install.
     pub installed: usize,
+    /// The ID of each run that it took.
+    pub runs: Vec<String>,
 }
 
 impl Default for Kit {
@@ -69,6 +73,7 @@ impl Default for Kit {
         let mut kit = Kit {
             asked: Vec::new(),
             trouble: VecDeque::new(),
+            breaks: None,
             is_silent: false,
             facts: Value::Null,
             boot: Uuid::new_v4(),
@@ -81,6 +86,7 @@ impl Default for Kit {
             run: None,
             cancelled: Vec::new(),
             installed: 0,
+            runs: Vec::new(),
         };
         kit.waits(0);
         kit
@@ -148,7 +154,9 @@ impl Kit {
             return None;
         }
         let trouble = self.trouble.iter().position(|(of, _)| *of == verb);
-        match trouble.and_then(|at| self.trouble.remove(at)) {
+        let trouble = trouble.and_then(|at| self.trouble.remove(at));
+        let breaks = self.breaks.filter(|(call, _)| *call == self.asked.len());
+        match trouble.or(breaks.map(|(_, trouble)| ("", trouble))) {
             Some((_, Trouble::Code(code))) => return Some((String::new(), code)),
             Some((_, Trouble::Says(text))) => return Some((text.into(), 0)),
             Some((_, Trouble::Lost)) => {
@@ -219,6 +227,7 @@ impl Kit {
             true => Vec::new(),
             false => self.scripts.pop_front().unwrap_or(WELL.to_vec()),
         };
+        self.runs.push(id.into());
         self.run = Some((id.into(), said, script.into()));
     }
 

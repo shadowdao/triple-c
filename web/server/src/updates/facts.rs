@@ -56,7 +56,7 @@ impl TryFrom<String> for Text {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     /// It has not begun, and can be called off.
@@ -210,6 +210,8 @@ pub struct Facts {
     )]
     pub prepared_at: Option<DateTime<Utc>>,
     pub prepare_failed: Option<Outcome>,
+    /// How many packages the last run did not install, though it should have.
+    pub stayed: Option<u32>,
 }
 
 /// How long a list of packages says what there is. There is a look each day.
@@ -237,6 +239,7 @@ impl Facts {
             boot_free_mib: said.boot_free_mib,
             prepared_at: ours(said.prepared_at),
             prepare_failed: said.prepare_failed,
+            stayed: said.run.as_ref().and_then(|run| run.stayed),
         };
         if let Some(vm) = &mut facts.vm {
             vm.state.lists_at = ours(vm.state.lists_at);

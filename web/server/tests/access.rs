@@ -185,7 +185,11 @@ async fn fixture_for(
             };
             (path.replace("{id}", &system.0.to_string()), body)
         }
-        "/api/systems/{id}/start" | "/api/systems/{id}/stop" | "/api/systems/{id}/rebuild" => {
+        "/api/systems/{id}/start"
+        | "/api/systems/{id}/stop"
+        | "/api/systems/{id}/rebuild"
+        | "/api/systems/{id}/update"
+        | "/api/systems/{id}/updates" => {
             let name = Uuid::new_v4().simple().to_string();
             let system = add_system(pool, owner, &name).await;
             add_machine(pool, system).await;
@@ -473,6 +477,8 @@ async fn every_object_route_hides_other_peoples_objects() {
             ATTACH => reply.status == ADMITTED,
             // Nothing is sent from a test.
             "/api/me/devices/{id}/test" => reply.text().contains("could not be reached"),
+            // It is off, which is said only to whom it belongs.
+            "/api/systems/{id}/update" => reply.text().contains("Start it first"),
             // It takes no JSON.
             "/api/systems/{id}/terminals/{terminal}/pictures" => {
                 reply.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
@@ -760,6 +766,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems",
         "GET /api/systems/{id}",
         "GET /api/systems/{id}/snapshots",
+        "GET /api/systems/{id}/updates",
         "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
