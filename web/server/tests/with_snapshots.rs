@@ -127,7 +127,21 @@ async fn deleting_a_system_takes_its_snapshots_with_it() {
     let ann = site.setup.ann().await;
     let reply = ann.send(Method::DELETE, &path, body()).await;
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    let said = reply.text();
+    assert!(
+        said.contains("a snapshot of this system is being deleted (since 20"),
+        "{said}"
+    );
     assert_eq!(site.good_credentials(system).await, 1);
+    assert_eq!(to_the_end(&site, system).await, done());
+    let reply = take_as(&ann, system, json!({})).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    let reply = ann.send(Method::DELETE, &path, body()).await;
+    let said = reply.text();
+    assert!(
+        said.contains("a snapshot of this system is being taken (since 20"),
+        "{said}"
+    );
     assert_eq!(to_the_end(&site, system).await, done());
 
     let before = site.proxmox.calls().len();

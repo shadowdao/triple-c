@@ -274,6 +274,7 @@ async fn a_backup_that_begins_once_it_went_back() {
         asks_to_go_back(&site, system, id).await;
         let worker = site.worker();
         until_it_waits(&site, system, step).await;
+        let first = site.row(system).await.seen_lock.unwrap();
         for _ in 0..3 {
             age(site.pool(), system, HOUR).await;
             more_tries(&site, 3).await;
@@ -282,9 +283,18 @@ async fn a_backup_that_begins_once_it_went_back() {
         assert_eq!(site.place(system).await.0, step);
         let row = site.row(system).await;
         assert_eq!(row.restore_unfinished, step == "check");
-        assert_eq!(row.seen_lock.unwrap()["name"], "backup", "{step}");
+        let lock = row.seen_lock.unwrap();
+        assert_eq!(lock["name"], "backup", "{step}");
+        assert_eq!(lock, first, "since when it is there, for {step}");
+        worker.stop().await;
         site.proxmox.power_off(FIRST);
         site.proxmox.unlock(FIRST);
+        // The hours of the backup are not taken for time in which it could not be started.
+        site.proxmox.on_first(
+            |call| call.contains(START),
+            |proxmox, call| proxmox.fail(call, How::Refuse(500)),
+        );
+        let worker = site.worker();
         assert_went_back(&site, system, id, true, step).await;
         assert_eq!(site.row(system).await.seen_lock, None, "{step}");
         worker.stop().await;

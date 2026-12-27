@@ -834,6 +834,21 @@ async fn a_failed_task_says_so_and_does_nothing() {
     assert_eq!(setup.fake.volume(VM, "scsi0"), Some(disk(0)));
 }
 
+/// One that is run for its backup is off. Somebody else's may only wait to be started.
+#[tokio::test]
+async fn a_vm_that_waits_is_off_only_during_a_backup() {
+    let setup = Setup::with_vm().await;
+    let power = async || setup.proxmox.power(&node(), vmid(VM)).await;
+    let end = setup.fake.back_up(VM);
+    assert_eq!(power().await, Ok(Power::Stopped));
+    setup.fake.set(VM, "lock", "migrate");
+    assert_eq!(power().await, Ok(Power::Running));
+    setup.fake.unlock(VM);
+    assert_eq!(power().await, Ok(Power::Running));
+    end();
+    assert_eq!(power().await, Ok(Power::Stopped));
+}
+
 #[tokio::test]
 async fn a_vm_is_started_written_to_and_shut_down() {
     let setup = Setup::with_vm().await;
