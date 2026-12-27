@@ -42,7 +42,7 @@ const ELSEWHERE = "Reads aloud on another device now.";
 const PRESS_FIRST = "Click or press a key, so that this page may speak.";
 const NOT_WHILE_RECORDING = "Nothing is read aloud while you dictate.";
 const WHY_NOTHING = new Map([
-  ["none", "There is no answer to read yet. A terminal that was opened before the last update has none."],
+  ["none", "There is no answer to read yet. A terminal that was opened before the last update has none, and what was answered before reading aloud was allowed is not kept."],
   ["off", "Claude's answers are not passed on: the setting “Messages in the overview” is off."],
   ["code", "The answer has only code."],
 ]);
@@ -53,6 +53,7 @@ const WHY_NO_SOUND = new Map([
   ["not_told", (name) => `“${name}” is another one now.`],
   ["gone", (name) => `“${name}” is not there for you any more.`],
   ["key_refused", (name) => `“${name}” refuses the key of this installation. An admin can enter another.`],
+  ["not_allowed", (name) => `“${name}” does not let this installation use this voice, or its model. Choose another voice, or ask an admin.`],
   ["busy", (name) => `“${name}” is busy.`],
   ["slow", (name) => `“${name}” does not answer.`],
   ["not_reached", (name) => `“${name}” cannot be reached.`],
@@ -115,7 +116,8 @@ function tellAloud(text, isShown = true) {
 
 // Voices
 
-// Only those that the device has itself: others send the text to the browser's maker.
+// Only those that the browser says are of the device: others send the text to its maker. That
+// is all it says. What speaks on a phone may still use a server: the page tells of that.
 const ownVoices = () => (CAN_SPEAK ? speechSynthesis.getVoices().filter(({ localService }) => localService) : []);
 
 async function voicesOfDevice() {
@@ -221,8 +223,9 @@ function sayOne(text, voice) {
     const within = (time) => {
       clearTimeout(timer);
       timer = setTimeout(() => {
-        speechSynthesis.cancel();
+        // First, since a browser may say at once that it was cancelled.
         end("broken");
+        speechSynthesis.cancel();
       }, time);
     };
     utterance.onstart = () => within(LONGEST_SAYING);
@@ -259,7 +262,7 @@ async function sayAll(texts, voice, mine, begins = () => {}) {
 async function askForSound(id, at, signal) {
   const options = { method: "POST", cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(LONGEST_SOUND)]) };
   const send = () => fetch(`/api/voice/readings/${id}/${at}`, options);
-  // Once more if it did not arrive: that costs nothing.
+  // Once more if it did not arrive. The service lets nobody ask for one more often.
   const response = await send().catch((error) => (error.name === "TypeError" ? send() : Promise.reject(error)));
   if (response.ok) return response.arrayBuffer();
   if (response.status === 401) signedOut();
@@ -413,7 +416,7 @@ const whereItGoes = (telling) =>
 // Tells where the text goes, and lets the service know that somebody has agreed. Returns
 // "service" or "device", or `null` if nothing is to be read.
 async function agree(telling) {
-  const about = `${whereItGoes(telling)} That is the text of Claude's answers, and in announcements the names of your terminals and systems.`;
+  const about = `${whereItGoes(telling)} That is the text of Claude's answers, and in announcements the names of your terminals and systems. What may be a secret is left out, but that does not find everything.`;
   const pressed = await askAloud("A voice service is to read this", about, [
     ["service", "I know, use it", ""],
     ["device", "Use a voice of this device", ""],
@@ -733,13 +736,13 @@ const ABOUT_ANNOUNCING = [
 ];
 const ABOUT_ANSWERS = [
   "At a terminal of Claude, “Read the last answer” reads what Claude said last. Ctrl+Shift+, does the same, and stops it.",
-  "Code and tables are left out, and so is what may be a secret. A password that is an ordinary word cannot always be found.",
+  "Code and tables are left out, and so is what may be a secret. That does not find everything: a password that is an ordinary word can be read.",
 ];
-const ABOUT_VOICES = "They are the voices of this device. Nothing that is read leaves your installation. The choice is remembered for you, on all your devices.";
-const ABOUT_ALL_VOICES = [
-  "What the voices of this device read does not leave your installation. The others are of a voice service, to which the text is sent, and count.",
-  "The choice is remembered for you, on all your devices.",
-];
+const ABOUT_OWN_VOICES =
+  "The voices of this device cost nothing, and this page sends nothing to anybody for them. But what speaks on a device may use a server of its maker, as on some Android phones, and browsers do not always say so. The settings of the device for speech may say more.";
+const REMEMBERED = "The choice is remembered for you, on all your devices.";
+const ABOUT_VOICES = [ABOUT_OWN_VOICES, REMEMBERED];
+const ABOUT_ALL_VOICES = [ABOUT_OWN_VOICES, "The others are of a voice service, to which the text is sent, and count.", REMEMBERED];
 
 async function showAloud() {
   const mine = begin("Reading aloud");
@@ -777,7 +780,11 @@ async function trySaying(text) {
     if (error.status === 403) switchedOff();
     else tellAloud(`This voice cannot be tried: ${error.message}.`);
   } finally {
-    if (mine === turn) become(null);
+    if (mine === turn) {
+      become(null);
+      // What came meanwhile.
+      sayNews();
+    }
   }
 }
 

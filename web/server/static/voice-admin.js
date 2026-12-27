@@ -11,6 +11,7 @@ const FLASH = "eleven_flash_v2_5";
 // What goes wrong when a voice service is tried.
 const WHY_NO_VOICES = new Map([
   ["key_refused", "It refuses the key, or the key has not the rights for this."],
+  ["not_allowed", "Its account may not use this voice or model. Another model may do."],
   ["busy", "It is busy, or its account has nothing left."],
   ["slow", "It does not answer."],
   ["not_reached", "It cannot be reached."],
@@ -37,6 +38,7 @@ function changeVoice(button, doing, problem, failed, method, path, body) {
 function addServices(place) {
   const part = addPart(place, "Voice services", [
     "What is read aloud by one is sent to it: answers of Claude without code and what may be a secret, and the names of terminals and systems.",
+    "A filter leaves out what may be a secret, and does not find everything: a password that is an ordinary word can be sent.",
     "Whoever may use one may use all voices of its account, also cloned ones.",
   ]);
   const showRows = addArea(part, (area, services) => {
@@ -217,7 +219,7 @@ function showVoice() {
     state.id = "voice-state";
     addPart(place, "Reading aloud", [
       "People can have the last answer of a terminal of Claude read to them, and hear which terminal is done or needs them.",
-      "At first that is done by the voices of their own device. Nothing that is read leaves your installation, and it costs nothing.",
+      "At first that is done by the voices of their own device. The service sends nothing to anybody for that, and it costs nothing. Some devices speak with the help of a server of their maker.",
       "Voices of a voice service sound better. What is read is sent there, and costs. Nobody has them until you allow it, and each person is told first where the text goes.",
     ]);
 

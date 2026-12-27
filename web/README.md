@@ -1499,17 +1499,22 @@ top, **Reading aloud**, where the voice is chosen too, and which of the three yo
 - A device that sleeps says nothing: for that there are [notifications](#an-app-and-notifications). In a tab that nobody sees, browsers can make it a minute late.
 - After the page was loaded again it may speak only once somebody has clicked or pressed a key on it. It says so.
 
-**At first everything is spoken by the voices of the device itself**: no text leaves your installation, and there is no key and no bill. Better voices are
-[those of ElevenLabs](#voices-of-elevenlabs). Voices of a browser that
-send the text to its maker are not offered. Some Linux desktops have no voices; `speech-dispatcher` with a voice brings them.
+**At first everything is spoken by the voices of the device**: the service sends the text to your browser and to nobody else, and there is no key and no bill. Better voices are
+[those of ElevenLabs](#voices-of-elevenlabs). Voices of which the browser says that they are not of the device, since they
+send the text to its maker, are not offered. Some Linux desktops have no voices; `speech-dispatcher` with a voice brings them.
+
+**A voice of the device may still use a server.** Browsers do not always say so: Chrome on Android lists languages, and the speech engine of the phone chooses the voice, which can be one that a
+server of its maker speaks. The service cannot find that out. You can: look which engine speaks in the settings of the device (on Android under *Text-to-speech output*) and what its own settings say about the network, or
+take away its network and press **Try it**. A voice that is silent then needs a server. One that speaks may still use one when there is a network.
 
 **What is left out of an answer:** blocks of code and tables, which are only named; of an address all but the host; and **what may be a secret**. That is a word
 that looks like a key, and a whole sentence that speaks of a password, a token or the like and may have it in it, in English, German and some other languages. In doubt
-it is not read, so some harmless sentences are missing: they are on the screen. **A password that is an ordinary word, in a sentence that does not say what it is, is read.**
+it is not read, so some harmless sentences are missing: they are on the screen. **No filter finds everything**: a password that is an ordinary word, in a sentence that does not say what it is, is read. The page
+says so before somebody uses a voice service.
 
 The answer comes from the system when somebody asks for it: a hook writes up to 15,000 characters of it into the system's memory, beside
 [what the overview shows](#how-the-claude-terminals-are-doing), readable only by your account there. It is gone with the next answer or the terminal. The service logs nothing of it, and keeps none: only while a voice service reads it, for up to 10 minutes and in its memory. If
-**Messages in the overview** is off, there is no answer to read. Terminals that were opened before this version have none either.
+**Messages in the overview** is off, there is no answer to read. Terminals that were opened before this version have none either. Where reading aloud is forbidden to its owner, no system keeps a whole answer: what was there goes within half a minute, or as soon as the system is connected again.
 
 **Admins** can forbid it under **Voice** on `/admin`, for everybody or for a group: it is allowed at first. If somebody is in several groups that have a rule, off wins.
 
@@ -1529,13 +1534,13 @@ Then it is lost who may not have answers read and what each has chosen for it. T
 
 Then people choose a voice under **Reading aloud**.
 
-- **Before the first word goes there, each person is told where it goes, and says yes.** Again if the region changes, or if it may keep what it did not before. Until then the device speaks.
+- **Before the first word goes there, each person is told where it goes, and says yes.** Again if the region or the key changes, since another key can be of another account, or if it may keep what it did not before. Until then the device speaks.
 - **What is sent** is what is spoken: an answer without code, tables and what may be a secret, and announcements with the names of terminals and systems. With it goes the ID of a voice, and nothing of who it is for.
   ElevenLabs may keep it. **It keeps nothing** is an agreement that it has with some customers only (*zero retention*): with others it refuses then.
 - **The regions** EU, India and Singapore are for its Enterprise customers. A key of one is not good in another.
-- **Whoever may use a voice service may use all voices of its account**, also cloned ones. The list has the first 100, and is asked for once an hour.
+- **Whoever may use a voice service may use all voices of its account**, also cloned ones, but no others: only what is in its list, which has the first 100 and is asked for once an hour.
 - **The limit** is 100,000 characters a month for each person at first, about 1,000 characters for a minute of speech. With the price of Flash of December 2026, $0.04 for 1,000 characters,
-  that is $4; look at [the prices](https://elevenlabs.io/pricing/api) of your plan. A month is one of UTC. Each piece of up to 900 characters is counted before it is asked for, and given back if it was refused, not if somebody stops it.
+  that is $4; look at [the prices](https://elevenlabs.io/pricing/api) of your plan. A month is one of UTC. Each piece of up to 900 characters is counted before it is asked for. It is given back only if ElevenLabs says clearly that it refuses. If somebody stops it, it breaks off, or no answer comes, it counts: it may have been made, and be paid for.
   When they are used up, the device goes on. Admins see how much each person has used this month, and never what. Earlier months are not kept.
 - **Whoever is root in a system can have words of their own spoken**, by writing them where the answer is. The limit is for that too: with `0` there is none.
 - If somebody is in several groups that have a rule, the strictest counts, of each part for itself: voices off wins, the services that all of them have, and the smallest number.

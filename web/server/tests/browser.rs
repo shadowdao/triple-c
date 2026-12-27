@@ -7,9 +7,9 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::routes::router;
-use triple_c_web::AppState;
 use triple_c_web::systems::SystemId;
 use triple_c_web::voice::speak::SpeakTiming;
+use triple_c_web::AppState;
 use uuid::Uuid;
 
 mod common;
@@ -164,7 +164,11 @@ in_a_browser! {
     without_dictation_there_is_no_button
     it_is_off_until_somebody_switches_it_on
     done_needs_you_and_failed_are_said_once
+    a_voice_that_never_begins_is_given_up
+    news_wait_until_another_tab_has_read
     one_tab_speaks
+    signing_out_or_leaving_the_page_is_a_stop
+    what_comes_while_a_voice_is_tried_is_said_after_it
     without_locks_the_tab_in_front_speaks
     one_device_speaks
     stop_is_at_once
@@ -801,4 +805,8 @@ with_voices! {
     a_voice_service_is_added_tried_and_removed: &["This"];
     voice_services_are_allowed_and_limited: &[];
     a_voice_that_is_gone_says_so: &[];
+    a_question_is_not_answered_by_a_press_for_something_else: &[];
+    sound_that_did_not_arrive_is_asked_for_once_more: &["First", "Second", "Third"];
+    // The second is asked for while the first begins.
+    where_sound_may_not_run_the_page_asks_for_a_press: &["First", "Second"];
 }
