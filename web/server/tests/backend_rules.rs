@@ -398,11 +398,35 @@ async fn keys_of_ones_own_are_kept_out() {
         "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
         "AWS_REGION",
         "AWS_ACCESS_KEY_ID",
+        "HTTPS_PROXY",
+        "CLAUDE_CONFIG_DIR",
         "NOTE",
     ];
     let mut names: Vec<&str> = RESERVED_BY_BACKEND.to_vec();
     names.extend(RESERVED_BY_BEDROCK);
-    names.extend(["AWS_ACCESS_KEY_ID", "NOTE"]);
+    names.extend([
+        "AWS_ACCESS_KEY_ID",
+        "HTTPS_PROXY",
+        "CLAUDE_CONFIG_DIR",
+        "NOTE",
+    ]);
+    // Written out here, so that none leaves the list without a word.
+    names.extend([
+        "ANTHROPIC_AWS_API_KEY",
+        "ANTHROPIC_AWS_BASE_URL",
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+        "ANTHROPIC_FOUNDRY_RESOURCE",
+        "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+        "ANTHROPIC_IDENTITY_TOKEN",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_PROFILE",
+        "ANTHROPIC_VERTEX_BASE_URL",
+        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    ]);
     // In small letters, which are the same.
     let variables = names.iter().map(|name| name.to_lowercase());
     let variables = variables.map(|name| json!({ "variable": name, "value": "x" }));

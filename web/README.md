@@ -504,7 +504,7 @@ are made later. Whom no rule applies to is not limited. Rules are for admins too
 **What a team's manager can still do.** It counts who saved the value of a shared key: if a manager saved one for
 the team before there was a rule, an admin has to enter it again. As long as a rule names a team's backend, whomever
 the rule is for, only an admin can change its address, key and models. The manager can change its name and remove it,
-which gives nobody more.
+which gives nobody more, but can leave people with none. A key that an admin saved still counts when that person no longer is one.
 
 The service looks at the rules when a backend is chosen, at each start of a terminal, and each time a
 terminal gets new access to AWS. What people have saved stays, and the pages say that it is not allowed. A system
@@ -515,8 +515,8 @@ they are ended; access to Amazon Bedrock ends within the hour.
 **What this does not prevent.** It decides what Triple-C gives to terminals. Everybody is root in their own
 system: they can start `claude` in a shell with a login or key of their own, use `/login` inside Claude Code,
 or use another program. Variables that have other uses too still reach their terminals, whoever saved them: `HTTPS_PROXY` and
-`NODE_EXTRA_CA_CERTS` can send Claude Code through another server, and `CLAUDE_CONFIG_DIR` and
-`CLAUDE_CODE_CUSTOM_OAUTH_URL` can give it another login. To stop that too, limit the network:
+`NODE_EXTRA_CA_CERTS` can send Claude Code through another server, and `CLAUDE_CONFIG_DIR` and `ANTHROPIC_CONFIG_DIR` can
+give it another login that is on the system. To stop that too, limit the network:
 
 - Let systems reach only this service, the addresses of the allowed backends (for Amazon Bedrock those under
   "Ways out" [above](#backends-ollama-litellm-and-amazon-bedrock)) and what the work needs. Leave out
@@ -893,8 +893,8 @@ themselves. What is not in a token's areas is refused with status 403 and
   and backends.
 - With `secrets`, variables can be set that make programs on other people's systems run something. With
   `backends`, a server can be named that everybody's prompts go to, also in a backend that a rule allows.
-- With `backend_rules`, everybody can be left without any backend, admins too. A token that has only `backends` cannot do
-  that. The rules say which users and groups they are for by ID, without email addresses.
+- With `backend_rules`, everybody can be left without any backend, admins too. A token that has only `backends`
+  can neither read nor make rules, but it can remove a backend that a rule names, and then nobody may have any left either. The rules say which users and groups they are for by ID, without email addresses.
 - `platforms` reaches people's own things. Its `image` is what runs in new **and in rebuilt** systems, with
   the owner's files, their own secrets and the shared ones. Its `connect_url` says where systems connect
   to, and they send the token there that lets them in. It also decides what systems can reach.

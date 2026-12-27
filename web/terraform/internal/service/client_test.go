@@ -344,6 +344,19 @@ func TestRefusalsAreExplained(t *testing.T) {
 	}
 }
 
+func TestTheAreaOfRulesIsNamed(t *testing.T) {
+	c, _ := fake(t, func(w http.ResponseWriter, _ *http.Request) { refuse(w, 403, `{"error":"no","code":"not_in_area"}`) })
+	_, _, reads := c.BackendRule(t.Context(), BackendRule{})
+	_, sets := c.SetBackendRule(t.Context(), BackendRule{})
+	for what, err := range map[string]error{
+		"read": reads, "set": sets, "remove": c.RemoveBackendRule(t.Context(), BackendRule{}),
+	} {
+		if err == nil || !strings.Contains(err.Error(), `area "backend_rules"`) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+}
+
 func TestALookAlikeIsNotTaken(t *testing.T) {
 	theirs := Team{ID: "7", Name: "a", OIDCGroup: "g", Version: "1"}
 	sent := Team{Name: "a", OIDCGroup: "g"}

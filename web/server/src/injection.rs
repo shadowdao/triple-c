@@ -231,12 +231,36 @@ const SIGN_IN: [&str; 6] = [
     "CLAUDE_CODE_USE_VERTEX",
 ];
 
+/// What else signs Claude Code in as somebody, or says where such a sign-in or a key goes, and
+/// is for nothing else. Only a rule keeps these out: without one, whoever saves them knows why.
+const ONLY_FOR_CLAUDE: [&str; 14] = [
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+];
+
 /// Whether a secret that sets these variables, in capitals, signs Claude Code in or sends
 /// what it is told elsewhere. A model or a region does neither.
 fn leads_elsewhere(names: &[String]) -> bool {
     let is_only_which = |name: &String| name.contains("MODEL") || name == "AWS_REGION";
     let is_reserved = |name: &String| {
-        RESERVED_BY_BACKEND.contains(&&**name) || RESERVED_BY_BEDROCK.contains(&&**name)
+        let lists = [
+            &RESERVED_BY_BACKEND[..],
+            &RESERVED_BY_BEDROCK,
+            &ONLY_FOR_CLAUDE,
+        ];
+        lists.iter().any(|list| list.contains(&&**name))
     };
     names
         .iter()

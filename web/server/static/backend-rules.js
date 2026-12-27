@@ -7,7 +7,7 @@
 const NOT_PREVENTED = [
   "It is a rule for what Triple-C gives to terminals. It counts when a backend is chosen, when a terminal is opened, and each time a terminal gets new access to AWS.",
   "It does not stop somebody who wants to get around it. Everybody is in charge of their own system: they can start claude in a shell with a login or key of their own, sign in to another account inside Claude Code, or use another program.",
-  "Variables that have other uses too, such as HTTPS_PROXY, NODE_EXTRA_CA_CERTS, CLAUDE_CONFIG_DIR or CLAUDE_CODE_CUSTOM_OAUTH_URL, reach terminals as before, whoever saved them. They can send Claude Code through another server, or give it another login.",
+  "Variables that have other uses too, such as HTTPS_PROXY, NODE_EXTRA_CA_CERTS or CLAUDE_CONFIG_DIR, reach terminals as before, whoever saved them. They can send Claude Code through another server, or give it another login.",
   "To stop that too, limit the network of the systems: let them reach this service, the addresses of the allowed backends and what the work needs, and not api.anthropic.com, claude.ai, platform.claude.com or other providers.",
   "Terminals that are open keep what they have until they are ended. Access to Amazon Bedrock ends within the hour.",
 ];

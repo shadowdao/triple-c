@@ -3751,7 +3751,7 @@ const TESTS = {
     await sees(page, "It does not stop somebody who wants to get around it.");
     await sees(page, "they can start claude in a shell with a login or key of their own");
     await sees(page, "limit the network of the systems");
-    await sees(page, "such as HTTPS_PROXY, NODE_EXTRA_CA_CERTS, CLAUDE_CONFIG_DIR or CLAUDE_CODE_CUSTOM_OAUTH_URL, reach terminals as before");
+    await sees(page, "such as HTTPS_PROXY, NODE_EXTRA_CA_CERTS or CLAUDE_CONFIG_DIR, reach terminals as before");
     await sees(page, "one of them is enough to allow a backend, and all of them have to allow the rest.");
     await sees(page, "A user's own rule takes the place of all others.");
     await isWithin(page, "the list of rules");
@@ -3857,6 +3857,19 @@ const TESTS = {
     await button(page, "Remove House").click();
     await sees(page, `The rules for everybody and group Odd ones (${odd}) name it. Whoever they are for may have nothing left then to open Claude Code with.`);
     await button(dialog(page), "Cancel").click();
+    // Five are named at most.
+    const more = ["A", "B", "C", "D"].map((name) => [`/api/backend-rules?group=${name}`, { ...body, name: null }]);
+    const isSaid = async (names) => {
+      await page.reload();
+      await button(page, "Remove House").click();
+      await sees(page, `The rules for ${names} name it.`);
+      await button(dialog(page), "Cancel").click();
+    };
+    for (const [path, rule] of more.slice(0, 3)) await api("PUT", path, rule);
+    await isSaid(`everybody, group A, group B, group C and group Odd ones (${odd})`);
+    await api("PUT", ...more[3]);
+    await isSaid("everybody, group A, group B, group C and 2 more");
+    for (const [path] of more) await api("DELETE", path);
     await button(page, "Remove Other").click();
     await sees(page, "Systems that have it do not open Claude Code");
     check(!/names? it\./.test(await dialog(page).textContent()), "it says so of one that no rule names");
