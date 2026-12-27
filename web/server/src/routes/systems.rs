@@ -99,6 +99,8 @@ async fn describe(
             "name": system.name,
             "state": does.as_str(),
             "connected": connected,
+            // Why nobody gets in now, though it is connected.
+            "shut": state.hub.shut(system.id),
             "last_seen": system.last_seen.map(|at| at.to_rfc3339()),
             "is_shut_out": system.is_shut_out,
             "is_lost": machine.is_some_and(|machine| is_lost(state, machine)),

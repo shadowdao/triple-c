@@ -133,6 +133,7 @@ async fn bedrock_can_be_taken_back() {
     // That of updates came later, and the older version would not know it.
     let error = run(&pool, sql).await.unwrap_err().to_string();
     assert!(error.contains("before-updates.sql"), "{error}");
+    run(&pool, &common::before_emergencies()).await.unwrap();
     run(&pool, &common::before_updates()).await.unwrap();
     run(&pool, sql).await.unwrap();
 
@@ -264,9 +265,19 @@ async fn the_way_back_from_snapshots() {
         let rows = sqlx::query_scalar::<_, String>(rows);
         rows.fetch_one(&pool).await.unwrap()
     };
-    let before = rows().await;
 
     // Those came later, and the older version would not know them.
+    let done = "UPDATE jobs SET state = 'done', finished_at = now() WHERE state = 'waiting'";
+    let error = run(&common::before_emergencies()).await.unwrap_err();
+    assert!(error.to_string().contains("made or rebuilt"), "{error}");
+    run(done).await.unwrap();
+    let before = rows().await;
+    let error = run(&common::before_updates()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("first before-emergencies.sql"),
+        "{error}"
+    );
+    run(&common::before_emergencies()).await.unwrap();
     for later in [common::before_updates(), common::before_bedrock()] {
         let error = run(sql).await.unwrap_err().to_string();
         assert!(error.contains("first before-updates.sql"), "{error}");
@@ -350,6 +361,7 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_eq!(there().await, (true, true));
         for newer in [
+            common::before_emergencies(),
             common::before_updates(),
             common::before_bedrock(),
             common::before_snapshots(),
@@ -371,7 +383,7 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
     empty(&pool).await;
     let mut older = sqlx::migrate!();
     let others = older.migrations.iter();
-    let others = others.filter(|one| one.description != "updates");
+    let others = others.filter(|one| !["updates", "emergencies"].contains(&&*one.description));
     older.migrations = others.cloned().collect::<Vec<_>>().into();
     older.run(&pool).await.unwrap();
     let run = async |sql: &str| {
@@ -421,6 +433,7 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_ne!(there().await.unwrap(), 0);
         assert_eq!(rows().await, before);
+        run(&common::before_emergencies()).await.unwrap();
         // Nothing is installed by itself before an admin wants it.
         assert_eq!(windows().await.unwrap(), 0);
         run(
@@ -525,29 +538,31 @@ async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
 }
 
 /// They come from branches that were merged one after the other. A service that runs already
-/// had preferences first; a new one begins with all five. Updates always came after
-/// snapshots, and dictation after preferences.
+/// had preferences first; a new one begins with all of them. Updates always came after
+/// snapshots, dictation after preferences, and emergencies after all of them.
 #[tokio::test]
 async fn the_newest_migrations_give_the_same_in_each_order() {
-    const NEWEST: [i64; 5] = [21, 22, 23, 24, 25];
+    const NEWEST: [i64; 6] = [21, 22, 23, 24, 25, 30];
     const ORDERS: &[&[&[i64]]] = &[
         // A service that runs with preferences, and takes the others one by one, or together.
-        &[&[24], &[21], &[22], &[25], &[23]],
-        &[&[24], &[21], &[22], &[23, 25]],
-        &[&[24], &[21, 22], &[25], &[23]],
-        &[&[24], &[21, 22, 23, 25]],
-        &[&[24, 25], &[21, 22, 23]],
+        &[&[24], &[21], &[22], &[25], &[23], &[30]],
+        &[&[24], &[21], &[22], &[23, 25], &[30]],
+        &[&[24], &[21, 22], &[25], &[23], &[30]],
+        &[&[24], &[21, 22, 23, 25], &[30]],
+        &[&[24, 25], &[21, 22, 23], &[30]],
         // A new one, also of a version without the last ones.
-        &[&[21, 22, 23, 24, 25]],
-        &[&[21, 22, 24], &[23, 25]],
-        &[&[21, 22, 24, 25], &[23]],
+        &[&[21, 22, 23, 24, 25], &[30]],
+        &[&[21, 22, 24], &[23, 25], &[30]],
+        &[&[21, 22, 24, 25], &[23], &[30]],
+        &[&[21, 22, 23, 24, 25, 30]],
+        &[&[24], &[21, 22, 23, 25, 30]],
         // And others.
-        &[&[21], &[22], &[23], &[24], &[25]],
-        &[&[21], &[23], &[24], &[25], &[22]],
-        &[&[21], &[24], &[23], &[22], &[25]],
-        &[&[22], &[21], &[24], &[23], &[25]],
-        &[&[22], &[24], &[25], &[21], &[23]],
-        &[&[24], &[22], &[21], &[23], &[25]],
+        &[&[21], &[22], &[23], &[24], &[25], &[30]],
+        &[&[21], &[23], &[24], &[25], &[22], &[30]],
+        &[&[21], &[24], &[23], &[22], &[25], &[30]],
+        &[&[22], &[21], &[24], &[23], &[25], &[30]],
+        &[&[22], &[24], &[25], &[21], &[23], &[30]],
+        &[&[24], &[22], &[21], &[23], &[25], &[30]],
     ];
     let mut shapes = Vec::new();
     for steps in ORDERS {
@@ -676,14 +691,21 @@ async fn dictation_comes_after_snapshots_and_the_newest_goes_first() {
         some.migrations = others.cloned().collect::<Vec<_>>().into();
         some.run(&pool).await.unwrap();
     };
-    without(&["snapshots", "bedrock", "dictation", "updates"]).await;
+    without(&[
+        "snapshots",
+        "bedrock",
+        "dictation",
+        "updates",
+        "emergencies",
+    ])
+    .await;
     let user = common::add_user(&pool, "ann", false, &[]).await;
     sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
         .bind(user)
         .execute(&pool)
         .await
         .unwrap();
-    without(&["bedrock", "dictation", "updates"]).await;
+    without(&["bedrock", "dictation", "updates", "emergencies"]).await;
     sqlx::query(
         "INSERT INTO limits (user_id, max_systems, max_cores, max_memory_mib, max_data_gib,
              max_snapshots)
@@ -700,17 +722,24 @@ async fn dictation_comes_after_snapshots_and_the_newest_goes_first() {
     };
     let is_open = "SELECT count(*) FROM preferences WHERE writing_box";
     let allowed = "SELECT max_snapshots::bigint FROM limits WHERE user_id IS NOT NULL";
-    without(&["dictation", "updates"]).await;
-    without(&["updates"]).await;
+    without(&["dictation", "updates", "emergencies"]).await;
+    without(&["updates", "emergencies"]).await;
+    without(&["emergencies"]).await;
     sqlx::migrate!().run(&pool).await.unwrap();
     assert_eq!((kept(is_open).await, kept(allowed).await), (1, 7));
     assert_eq!(kept("SELECT count(*) FROM voice_rules").await, 1);
 
+    sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut gone = vec!["emergencies"];
+    without(&gone).await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_updates()))
         .execute(&pool)
         .await
         .unwrap();
-    let mut gone = vec!["updates"];
+    gone.push("updates");
     without(&gone).await;
     assert_eq!((kept(is_open).await, kept(allowed).await), (1, 7));
     gone.push("dictation");
@@ -735,5 +764,45 @@ async fn dictation_comes_after_snapshots_and_the_newest_goes_first() {
 
     sqlx::migrate!().run(&pool).await.unwrap();
     assert_eq!(kept(is_open).await, 0);
+    common::drop_test_db(pool).await;
+}
+
+/// Whoever has set a time was not told that a start would wait too, so nothing of it begins
+/// because of the new version.
+#[tokio::test]
+async fn emergencies_change_nothing_that_was_set_and_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter();
+    let others = others.filter(|one| one.description != "emergencies");
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    run(
+        "INSERT INTO update_windows (id, days, starts, minutes, zone)
+             VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC');
+         UPDATE update_windows SET at_start = true",
+    )
+    .await;
+    let of_all = "SELECT string_agg(concat_ws('|', days, starts, minutes, at_start), ';')
+                  FROM update_windows";
+    let of_all = || sqlx::query_scalar::<_, String>(of_all).fetch_one(&pool);
+    let older_shape = shape(&pool).await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_eq!(of_all().await.unwrap(), "127|03:00:00|120|f");
+        run(
+            "INSERT INTO emergencies (id, reason, for_all, created_label, starts_at)
+                 VALUES (gen_random_uuid(), 'why', true, 'a', now())",
+        )
+        .await;
+        let back = sqlx::AssertSqlSafe(common::before_emergencies());
+        sqlx::raw_sql(back).execute(&pool).await.unwrap();
+        assert_eq!(shape(&pool).await, older_shape);
+        // The version before starts.
+        older.run(&pool).await.unwrap();
+        assert_eq!(of_all().await.unwrap(), "127|03:00:00|120|f");
+    }
     common::drop_test_db(pool).await;
 }

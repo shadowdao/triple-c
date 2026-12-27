@@ -608,6 +608,15 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
     .execute(site.pool())
     .await
     .unwrap();
+    // One that has its ID, as the paths have only one.
+    sqlx::raw_sql(
+        "INSERT INTO emergencies (id, reason, for_all, created_label, starts_at)
+         SELECT id, 'why', false, 'boss', now() + interval '1 hour' FROM systems;
+         INSERT INTO emergency_systems (emergency_id, system_id) SELECT id, id FROM systems",
+    )
+    .execute(site.pool())
+    .await
+    .unwrap();
     for (method, path, is_admin) in [
         (Method::POST, "systems/{id}/start", false),
         (Method::POST, "systems/{id}/stop", false),
@@ -626,6 +635,13 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         (Method::PUT, "admin/update-windows/everybody", true),
         (Method::DELETE, "admin/update-windows/everybody", true),
         (Method::POST, "admin/platforms/{id}/updates-go-on", true),
+        (Method::POST, "admin/emergencies", true),
+        (Method::POST, "admin/emergencies/{id}/end", true),
+        (
+            Method::POST,
+            "admin/emergencies/{id}/systems/{id}/let-in",
+            true,
+        ),
     ] {
         let mut losses = vec![
             ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
@@ -669,6 +685,9 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
                 false if path == "admin/systems/{id}/update" => {
                     json!({ "even_if_in_use": true }).to_string()
                 }
+                false if path == "admin/emergencies" => {
+                    json!({ "reason": "New", "systems": null, "notice_minutes": 15 }).to_string()
+                }
                 false if method == Method::PUT => match is_admin {
                     true => json!({ "window": window, "enforced": true }).to_string(),
                     false => window.to_string(),
@@ -689,6 +708,14 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
             .await
             .unwrap();
     assert_eq!(windows, [("03:00:00".to_owned(), false)]);
+    let emergencies: Vec<(bool, bool)> = sqlx::query_as(
+        "SELECT ended_at IS NULL, let_in_at IS NULL
+         FROM emergencies e JOIN emergency_systems ON emergency_id = e.id",
+    )
+    .fetch_all(site.pool())
+    .await
+    .unwrap();
+    assert_eq!(emergencies, [(true, true)]);
     site.finish().await;
 }
 

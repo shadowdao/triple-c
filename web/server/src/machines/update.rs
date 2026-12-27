@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use super::set_up::SET_UP;
 use super::snapshot::BUSY;
 use super::work::{
     forget, internal, is_enough, note, noted, waited, MachineWork, Off, Tried, Unused,
@@ -38,12 +39,13 @@ use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, JobTiming, Next, Phase, Running, StepError, To};
 use crate::proxmox::{Marks, NotOurs, Power};
 use crate::snapshots::CUT_OFF;
-use crate::systems::SystemId;
+use crate::systems::{CredentialId, SystemId};
 use crate::terminals;
+use crate::updates::door::{self, Leaf, Shut};
 use crate::updates::facts::{Outcome, Run, Said, Step};
 use crate::updates::in_use::{self, Work};
 use crate::updates::send::{self, NotAsked, Verb};
-use crate::updates::{self, due, rules, Failure, StoppedFor, Why, PUT_OFF};
+use crate::updates::{self, due, emergency, rules, Failure, StoppedFor, Why, PUT_OFF};
 
 const LOOK: &str = "look";
 const PREPARE: &str = "prepare";
@@ -84,6 +86,11 @@ const SWITCHED: &str = "switched";
 const FAILURE: &str = "failure";
 /// How long [`RUN`] and [`WAIT`] took, those that are over.
 const SPENT: &str = "spent";
+/// Whether this is a part of the job that makes the system or gives it a new disk, before
+/// its set-up.
+const FIRST: &str = "updates_first";
+/// How long a run at a start may wait before it begins, once it was sent.
+const LEFT: &str = "left";
 /// How many packages stayed old.
 const STAYED: &str = "stayed";
 /// The kit did not know the run when it was asked last.
@@ -114,7 +121,8 @@ const WHOLE: Duration = minutes(4 * 60);
 const AFTER: Duration = minutes(40 + 90 + 30);
 /// How long after it was asked for a run may begin to install. By the VM's clock.
 const BEGINS_SECONDS: u32 = 5 * 60;
-/// When it is called off, if it says that it still waits.
+/// How long after that it is called off, if it says that it still waits.
+const LATE: Duration = Duration::from_secs(30);
 const BEGINS: Duration = Duration::from_secs(5 * 60 + 30);
 /// How often a run is sent that never arrives.
 const MOST_SENT: u32 = 5;
@@ -151,6 +159,16 @@ pub(super) fn first(phase: Phase) -> &'static str {
 /// Whether the system cannot be used while the job is there.
 pub(crate) fn is_in_the_way(job: &Job) -> bool {
     job.phase == Phase::Forward && ![LOOK, PREPARE, COUNT, ""].contains(&job.step.as_str())
+}
+
+/// Whether it may still find that somebody works, and end without a change.
+pub(crate) fn may_leave_alone(job: &Job) -> bool {
+    job.step == CLOSE && !is_forced(why(job))
+}
+
+/// Whether a system that is made, or made anew, is just being updated.
+pub(crate) fn comes_before_set_up(job: &Job) -> bool {
+    matches!(job.kind, JobKind::Create | JobKind::Rebuild) && noted(job, FIRST) == Some(true)
 }
 
 /// For the page: how far it is, in one word, and how many packages are installed.
@@ -207,6 +225,8 @@ fn is_forced(why: Why) -> bool {
         Why::Asked => true,
         Why::Admin { even_if_in_use } => even_if_in_use,
         Why::Window { last, .. } => last,
+        // Nobody is let in.
+        Why::Start | Why::Emergency => true,
     }
 }
 
@@ -271,7 +291,112 @@ pub(crate) async fn may_break(
 }
 
 impl MachineWork {
+    /// For the end of the step after which the new disk is the system's: goes on with its
+    /// updates if nobody may get in without them, and otherwise with its set-up.
+    pub(super) async fn goes_on_ready(
+        &self,
+        job: &mut Running,
+        mut tx: Transaction<'static, Postgres>,
+        credential: CredentialId,
+    ) -> Tried {
+        let first = door::before_its_set_up(&mut tx, job.system).await;
+        let first = first.map_err(internal)?;
+        if let Some(why) = first {
+            note(job, WHY, &why);
+            note(job, FIRST, &true);
+        }
+        let (hub, system) = (self.state().hub.clone(), job.system);
+        Ok(Next {
+            to: To::StepForGood(first.map_or(SET_UP, |_| LOOK)),
+            tx: Some(tx),
+            after: Some(Box::new(move || {
+                // Before anybody could ask for the new machine.
+                if let Some(why) = first {
+                    hub.move_door(system, Leaf::Closed(shut_for(why)));
+                }
+                hub.activate(system, credential);
+            })),
+        })
+    }
+
+    /// Whatever comes of the updates, the system is ready, and its set-up is next.
+    pub(super) async fn update_first(&self, job: &mut Running) -> Tried {
+        let next = match self.update(job).await {
+            Ok(next) if next.to == To::Done => next,
+            Err(StepError::Fail(reason)) => {
+                tracing::info!(
+                    "system {}: it was not updated at first: {reason}",
+                    job.system.0
+                );
+                self.lets_in(job, To::Done.into()).await?
+            }
+            tried => return tried,
+        };
+        forget(job, FIRST);
+        Ok(Next {
+            to: To::Step(SET_UP),
+            ..next
+        })
+    }
+
     pub(super) async fn update(&self, job: &mut Running) -> Tried {
+        let next = self.update_step(job).await?;
+        match next.to {
+            To::Done => self.lets_in(job, next).await,
+            _ => Ok(next),
+        }
+    }
+
+    /// The end of the job: people do not have to wait for it any more. Together with it, so
+    /// that nothing can come in between.
+    async fn lets_in(&self, job: &Running, mut next: Next) -> Tried {
+        let mut tx = match next.tx.take() {
+            Some(tx) => tx,
+            None => self.begin().await?,
+        };
+        let looked = door::looked(&mut *tx, job.system).await;
+        looked.map_err(internal)?;
+        let (wake, before) = (self.state().wake_doors.clone(), next.after.take());
+        Ok(Next {
+            to: next.to,
+            tx: Some(tx),
+            after: Some(Box::new(move || {
+                if let Some(before) = before {
+                    before();
+                }
+                wake.notify_one();
+            })),
+        })
+    }
+
+    /// People wait at a start, so nothing may take long before it has begun.
+    async fn update_step(&self, job: &mut Running) -> Tried {
+        let is_early = [LOOK, PREPARE, COUNT, CLOSE].contains(&job.step.as_str());
+        if !(is_early && why(job) == Why::Start) {
+            return self.any_step(job).await;
+        }
+        let failure = match job.step.as_str() {
+            LOOK => Failure::NoAnswer,
+            PREPARE => Failure::NoNetwork,
+            _ => Failure::NotBegun,
+        };
+        let left = self.left_at_start(job.system).await?;
+        if !left.is_zero() {
+            if let Ok(tried) = tokio::time::timeout(left, self.any_step(job)).await {
+                return tried;
+            }
+        }
+        self.not_begun(job, failure).await
+    }
+
+    /// How long people still wait at a start for the installation to begin.
+    async fn left_at_start(&self, system: SystemId) -> Result<Duration, StepError> {
+        let waited = door::has_waited(&self.state().pool, system).await;
+        let most = self.state().update_timing.start;
+        Ok(most.saturating_sub(waited.map_err(internal)?.unwrap_or(most)))
+    }
+
+    async fn any_step(&self, job: &mut Running) -> Tried {
         if [RUN, WAIT].contains(&job.step.as_str()) && whole(job) >= WHOLE {
             tracing::error!(
                 "system {}: its update did not end in {} hours, so it is switched off",
@@ -310,7 +435,7 @@ impl MachineWork {
     }
 
     async fn ask_kit(&self, job: &Running, verb: Verb) -> Result<Said, NotAsked> {
-        let agent = self.state().hub.agent(job.system);
+        let agent = self.state().hub.agent_behind(job.system);
         let agent = agent.map_err(|_| NotAsked::NotConnected)?;
         send::ask(&agent, verb).await
     }
@@ -359,6 +484,20 @@ impl MachineWork {
         if self.power(job, &proven).await? != Power::Running {
             return fail(IS_OFF);
         }
+        if why(job) == Why::Start {
+            let agent = self.state().hub.agent_behind(job.system);
+            let there = match agent {
+                Ok(agent) => terminals::list(&agent).await.ok(),
+                Err(_) => None,
+            };
+            match there {
+                // They end with the VM, so it has not started: its connection was lost.
+                Some(there) if !there.is_empty() => return Ok(self.end()),
+                Some(_) => {}
+                // Its workspace is still starting.
+                None => return self.asks_again(),
+            }
+        }
         match self.ask_kit(job, Verb::Check).await {
             Ok(said) => {
                 self.save_said(job, &said, true).await?;
@@ -402,11 +541,22 @@ impl MachineWork {
         if noted(job, DOWNLOADS) != Some(true) {
             let known = updates::known(&self.state().pool, job.system).await;
             let facts = known.map_err(internal)?.and_then(|known| known.facts);
-            if facts.is_some_and(|facts| facts.is_prepared(Utc::now())) {
+            let declared = emergency::declared(&self.state().pool, &[job.system]).await;
+            let declared = declared.map_err(internal)?.remove(&job.system);
+            // What an emergency is about may not have been there before it.
+            let is_enough = |facts: &updates::facts::Facts| {
+                facts.is_prepared(Utc::now())
+                    && declared.is_none_or(|at| facts.prepared_at > Some(at))
+            };
+            if facts.is_some_and(|facts| is_enough(&facts)) {
                 return go(job, COUNT);
             }
+            let verb = match declared {
+                Some(_) => Verb::PrepareAnew,
+                None => Verb::Prepare,
+            };
             // If there is one already, it joins that.
-            return match self.tell_kit(job, Verb::Prepare).await? {
+            return match self.tell_kit(job, verb).await? {
                 Some(_) => {
                     note(job, DOWNLOADS, &true);
                     self.asks_again()
@@ -492,6 +642,14 @@ impl MachineWork {
                 return Ok(Some(self.end()));
             }
         }
+        let is_still_on = match why {
+            Why::Start => door::is_on(&state.pool).await,
+            Why::Emergency => emergency::is_locked(&state.pool, job.system).await,
+            _ => Ok(true),
+        };
+        if !is_still_on.map_err(internal)? {
+            return Ok(Some(self.end()));
+        }
         if is_forced(why) {
             state.at_work.note(job.system, Vec::new());
             return Ok(None);
@@ -521,8 +679,11 @@ impl MachineWork {
     }
 
     async fn end_terminals(&self, job: &mut Running) -> Tried {
-        // Once more, right before: it may be long after the first time.
+        // Once more, right before: it may be long after the first time. Nobody gets in from
+        // here on, so nobody begins something meanwhile.
+        let (hub, system) = (&self.state().hub, job.system);
         if !is_forced(why(job)) {
+            hub.move_door(system, Leaf::Barred(Shut::Update));
             let Ok(said) = self.ask_kit(job, Verb::Check).await else {
                 return self.unless_not_ended(job);
             };
@@ -530,7 +691,9 @@ impl MachineWork {
                 return Ok(left);
             }
         }
-        let Ok(agent) = self.state().hub.agent(job.system) else {
+        // First, so that whoever is attached is told why.
+        hub.move_door(system, Leaf::Closed(shut_for(why(job))));
+        let Ok(agent) = hub.agent_behind(system) else {
             return self.unless_not_ended(job);
         };
         let Ok(there) = terminals::list(&agent).await else {
@@ -598,12 +761,25 @@ impl MachineWork {
             note(job, CANCEL, &true);
             return go(job, WAIT);
         }
+        let begins = Duration::from_secs(BEGINS_SECONDS.into());
+        let begins = match why(job) {
+            // Once more, after it was cut off: then people wait for that.
+            Why::Start if noted(job, SECOND) != Some(true) => {
+                begins.min(self.left_at_start(job.system).await?)
+            }
+            _ => begins,
+        };
+        if begins.is_zero() {
+            note(job, FAILURE, &has_not_begun(job));
+            return go(job, OPEN);
+        }
+        note(job, LEFT, &begins);
         sent.times += 1;
         note(job, SENT, &sent);
         let run = Verb::Run {
             id: sent.id,
             boot: said.boot,
-            until: said.clock.saturating_add(BEGINS_SECONDS),
+            until: said.clock.saturating_add(begins.as_secs() as u32),
         };
         // Saves that it is asked for, before it is.
         self.tell_kit(job, run).await?;
@@ -655,7 +831,8 @@ impl MachineWork {
         note(job, STAGE, &stage);
         match run.step {
             Step::Waiting => {
-                if waited(job, "the beginning") >= BEGINS {
+                let begins = noted(job, LEFT).map_or(BEGINS, |left: Duration| left + LATE);
+                if waited(job, "the beginning") >= begins {
                     note(job, CANCEL, &true);
                 }
                 // It says that it waits, though it was called off. The kit never does.
@@ -811,7 +988,7 @@ impl MachineWork {
         let begin = begin.context("cannot count a system that did not come back");
         let mut tx = begin.map_err(internal)?;
         // Whoever asks for updates themselves decides for nobody else.
-        if matches!(why(job), Why::Window { .. }) {
+        if why(job).is_by_itself() {
             let stopped = updates::is_lost(&mut tx, job.system).await;
             if let Some(whom) = stopped.map_err(internal)? {
                 tracing::error!(
@@ -879,7 +1056,7 @@ impl MachineWork {
             let context = "cannot save that a system came back";
             let tx = self.state().pool.begin().await.context(context);
             let mut tx = tx.map_err(internal)?;
-            let of_window = matches!(why(job), Why::Window { .. });
+            let of_window = why(job).is_by_itself();
             let saved = updates::came_back(&mut tx, job.system, of_window).await;
             saved.map_err(internal)?;
             tx.commit().await.context(context).map_err(internal)?;
@@ -888,6 +1065,15 @@ impl MachineWork {
             Some(failure) => Err(StepError::Fail(failure.with_number(noted(job, STAYED)))),
             None => Ok(self.end()),
         }
+    }
+}
+
+/// What people are told who are not let in.
+fn shut_for(why: Why) -> Shut {
+    match why {
+        Why::Start => Shut::Start,
+        Why::Emergency => Shut::Emergency,
+        _ => Shut::Update,
     }
 }
 

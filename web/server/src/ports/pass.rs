@@ -213,6 +213,7 @@ impl From<AgentError> for Problem {
             AgentError::Starting => Problem::later(
                 "the workspace of the system is still starting; try again in a moment",
             ),
+            AgentError::Shut(why) => Problem::later(why.sentence()),
             AgentError::Busy | AgentError::Full => {
                 Problem::later("too much is going on on the system; try again later")
             }
@@ -621,7 +622,10 @@ type Work = Pin<Box<dyn Future<Output = ChannelEnd> + Send>>;
 /// Finds the program and asks it, once.
 async fn reach(state: &AppState, to: &Admitted, request: ToProgram) -> Result<Reached, Problem> {
     let agent = state.hub.agent(to.system);
-    let agent = agent.map_err(|_| Problem::from(AgentError::NotConnected))?;
+    let agent = agent.map_err(|error| match error {
+        ApiError::Shut(why) => Problem::later(why),
+        _ => AgentError::NotConnected.into(),
+    })?;
     let used = state.ports_used.by(to.system);
     let mut failed: Option<Way> = None;
     let mut room: Option<PortRoom> = None;

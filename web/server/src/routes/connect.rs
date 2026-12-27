@@ -30,6 +30,7 @@ use crate::error::ApiError;
 use crate::hub::Registration;
 use crate::serve::Place;
 use crate::systems::{self, Caller, CredentialKey, Presented};
+use crate::updates::door;
 use crate::AppState;
 
 /// An attempt to connect that was let in. It has a place until it is dropped.
@@ -346,7 +347,25 @@ async fn welcome(
     mut link: Link,
 ) -> Result<(), Close> {
     match systems::standing(&state.pool, caller.credential).await {
-        Ok(Some(now)) => registration.confirm(now),
+        Ok(Some(now)) => {
+            registration.confirm(now);
+            let caller = Caller {
+                state: now,
+                ..caller
+            };
+            let Some(seen) = registration.door() else {
+                return Err(ENDED);
+            };
+            match door::at_connection(state, caller).await {
+                Ok(leaf) => state.hub.settle(seen, leaf),
+                Err(error) => {
+                    // It stays closed, and the machine calls again.
+                    tracing::error!("cannot let anybody into a system: {error:#}");
+                    return Err(OWN_FAULT);
+                }
+            }
+            state.wake_doors.notify_one();
+        }
         Ok(None) => return Err(ENDED),
         Err(error) => {
             tracing::error!("cannot let a system connect: {error:#}");

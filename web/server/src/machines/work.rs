@@ -78,6 +78,7 @@ impl Work for MachineWork {
 
     fn limit(&self, job: &Job) -> Option<Duration> {
         match job.kind {
+            _ if update::comes_before_set_up(job) => None,
             JobKind::Create => create::limit(job),
             JobKind::Rebuild => rebuild::limit(job),
             JobKind::Start | JobKind::Stop => power::limit(job),
@@ -100,6 +101,7 @@ impl Work for MachineWork {
                 JobKind::Snapshot | JobKind::DropSnapshot => return self.snapshot(job).await,
                 JobKind::Restore => return self.restore_snapshot(job).await,
                 JobKind::Update => return self.update(job).await,
+                _ if update::comes_before_set_up(job) => return self.update_first(job).await,
                 JobKind::Create => self.create(job).await,
                 JobKind::Rebuild => self.rebuild(job).await,
                 JobKind::Start => self.start_system(job).await,

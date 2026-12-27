@@ -23,6 +23,7 @@ fn system(hub: &Hub) -> (AgentClient, Registration) {
     };
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let live = hub.register(caller, wire(stand_in("one")), token).unwrap();
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
     (hub.agent(caller.system).unwrap(), live)
 }
 

@@ -34,6 +34,9 @@ pub enum ApiError {
     Starting(&'static str),
     /// The same, for longer than a start takes. With a code, so that a page waits no more.
     Absent(&'static str),
+    /// Nobody gets into a system now, because of its updates. With a code, so that a page
+    /// can say it and wait.
+    Shut(&'static str),
     /// A system was given its part, and nobody knows what came of it, for this
     /// reason. A page must not say that nothing was done.
     Unknown(&'static str),
@@ -58,6 +61,7 @@ impl ApiError {
             ApiError::NotInArea => Some("not_in_area"),
             ApiError::Starting(_) => Some("starting"),
             ApiError::Absent(_) => Some("absent"),
+            ApiError::Shut(_) => Some("shut"),
             _ => None,
         }
     }
@@ -126,6 +130,7 @@ impl IntoResponse for ApiError {
             ApiError::Unavailable(message)
             | ApiError::Starting(message)
             | ApiError::Absent(message)
+            | ApiError::Shut(message)
             | ApiError::Busy(message) => (StatusCode::SERVICE_UNAVAILABLE, message.into()),
             ApiError::Unknown(message) => (StatusCode::BAD_GATEWAY, message.into()),
             ApiError::TooSlow(message) => (StatusCode::GATEWAY_TIMEOUT, message.into()),

@@ -1577,6 +1577,7 @@ async fn the_way_back_keeps_the_rest() {
     };
     // The later migrations first.
     for newer in [
+        common::before_emergencies(),
         common::before_updates(),
         common::before_bedrock(),
         common::before_snapshots(),

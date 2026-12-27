@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::types::Json;
-use sqlx::{PgExecutor, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::activity::Actor;
@@ -21,7 +21,9 @@ use crate::snapshots;
 use crate::systems::{self, System, SystemId};
 use facts::{Facts, Outcome, Said};
 
+pub mod door;
 pub mod due;
+pub mod emergency;
 pub mod facts;
 pub mod in_use;
 pub mod look;
@@ -170,6 +172,17 @@ pub enum Why {
         starts_at: DateTime<Utc>,
         ends_at: DateTime<Utc>,
     },
+    /// It was off, or has a new disk. Nobody is in it yet.
+    Start,
+    /// An admin has declared all updates urgent, so it is used whatever runs.
+    Emergency,
+}
+
+impl Why {
+    /// Whether nobody has asked for this one: it is only switched on for all.
+    pub(crate) fn is_by_itself(self) -> bool {
+        matches!(self, Why::Window { .. } | Why::Start)
+    }
 }
 
 /// In the data of a job that has changed nothing because somebody works.
@@ -194,6 +207,11 @@ pub struct UpdateTiming {
     pub prepare: Duration,
     /// How long after something happened in a terminal or at a port somebody still works.
     pub lately: Duration,
+    /// How often the doors are compared with the database.
+    pub doors: Duration,
+    /// How long a system that has started may take before it begins to install. Then people
+    /// get in as it is.
+    pub start: Duration,
 }
 
 impl Default for UpdateTiming {
@@ -204,6 +222,8 @@ impl Default for UpdateTiming {
             answer: Duration::from_secs(2 * 60),
             prepare: Duration::from_secs(15 * 60),
             lately: Duration::from_secs(30 * 60),
+            doors: Duration::from_secs(5),
+            start: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -247,12 +267,9 @@ pub async fn known(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<K
 
 /// Saves what a system has said about itself. If it has nothing to install and that
 /// `counts`, it has no failure any more, whoever installed it.
-pub(crate) async fn save(
-    db: impl PgExecutor<'_>,
-    system: SystemId,
-    said: &Said,
-    counts: bool,
-) -> Result<()> {
+///
+/// Whether it is done with an emergency follows from what it says, whatever `counts`.
+pub(crate) async fn save(db: &PgPool, system: SystemId, said: &Said, counts: bool) -> Result<()> {
     let now = Utc::now();
     let facts = Facts::of(said, now);
     sqlx::query(
@@ -275,7 +292,7 @@ pub(crate) async fn save(
     .execute(db)
     .await
     .context("cannot save what a system said about its updates")?;
-    Ok(())
+    emergency::note_done(db, system, &facts).await
 }
 
 /// What is known of the system stays.
@@ -557,16 +574,16 @@ pub async fn ask_update(
 
 /// The system has another disk than before, so nothing that was known holds. Only since
 /// when it is put off stays: nobody moves that by going back to a snapshot.
-pub(crate) async fn forget(db: impl PgExecutor<'_>, system: SystemId) -> Result<()> {
+pub(crate) async fn forget(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
     sqlx::query(
         "UPDATE system_updates SET facts = NULL, checked_at = NULL, updated_at = NULL,
              failure = NULL, failed_at = NULL, terminals_ended = NULL WHERE system_id = $1",
     )
     .bind(system)
-    .execute(db)
+    .execute(&mut **tx)
     .await
     .context("cannot forget what was known of a system's updates")?;
-    Ok(())
+    emergency::forget_done(tx, system).await
 }
 
 /// The kit as it is sent, without its comments: it goes in a variable of the environment, and

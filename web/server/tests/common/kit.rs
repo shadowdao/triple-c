@@ -201,7 +201,13 @@ impl Kit {
                     }
                 }
             }
-            ["prepare"] => {
+            ["prepare"] | ["prepare", "--need", "apt"] => {
+                if words.len() > 1 {
+                    let now = Utc::now().timestamp();
+                    for place in ["vm", "workspace"] {
+                        self.facts[place]["lists_at"] = now.into();
+                    }
+                }
                 if self.preparing == 0 {
                     self.preparing = self.prepare_takes;
                 }

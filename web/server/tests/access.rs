@@ -121,6 +121,9 @@ async fn fixture_for(
             };
             let token = AgentToken::new(AGENT_TOKEN).unwrap();
             let live = state.hub.register(caller, wire(fake.agent()), token);
+            state
+                .hub
+                .move_door(system, triple_c_web::updates::door::Leaf::Open);
             let url = path
                 .replace("{id}", &system.0.to_string())
                 .replace("{terminal}", &terminal.to_string())
@@ -570,6 +573,9 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("PUT", "/api/admin/update-windows/everybody") => {
             json!({ "window": window(), "enforced": false })
         }
+        ("POST", "/api/admin/emergencies") => {
+            json!({ "reason": "New", "systems": null, "notice_minutes": 15 })
+        }
         ("POST", "/api/admin/systems/{id}/update") => json!({ "even_if_in_use": true }),
         _ => json!({}),
     }
@@ -810,6 +816,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}",
         "GET /api/systems/{id}/snapshots",
         "GET /api/systems/{id}/updates",
+        "GET /api/emergencies",
         "GET /api/systems/{id}/setup",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",

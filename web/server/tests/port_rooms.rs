@@ -234,6 +234,7 @@ fn stuck(hub: &Hub, owner: Uuid) -> (AgentClient, Registration, tokio::io::Duple
     let caller = machine_of(owner);
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let live = hub.register(caller, opener, token).unwrap();
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
     (hub.agent(caller.system).unwrap(), live, connector)
 }
 
@@ -276,6 +277,7 @@ async fn a_stream_gives_its_place_back_once_either_side_has_gone() {
         drive_connector(connector, Timing::default(), move |stream| agent(stream)).await
     });
     let _live = hub.register(caller, opener, token).unwrap();
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
     let client = hub.agent(caller.system).unwrap();
     let dials = async || {
         let mut open = Vec::new();

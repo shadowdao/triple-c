@@ -377,7 +377,7 @@ impl MachineWork {
     ) -> Result<Started, NotYet> {
         let state = self.state();
         let _turn = state.terminals.turn(system.id).await;
-        let agent = state.hub.agent(system.id).map_err(NotYet::unsent)?;
+        let agent = state.hub.agent_behind(system.id).map_err(NotYet::unsent)?;
         let there = terminals::list(&agent).await.map_err(NotYet::unsent)?;
         let earlier: Option<Uuid> = noted(job, TERMINAL);
         if let Some(earlier) = earlier.map(TerminalId) {

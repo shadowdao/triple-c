@@ -218,7 +218,9 @@ async fn newer_connection_replaces_the_older() {
 /// Registers a connection that is not a WebSocket.
 fn register(hub: &Hub, caller: Caller, name: &str) -> Option<Registration> {
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
-    hub.register(caller, wire(stand_in(name)), token).ok()
+    let live = hub.register(caller, wire(stand_in(name)), token).ok()?;
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
+    Some(live)
 }
 
 /// A machine of a new system of `owner`.

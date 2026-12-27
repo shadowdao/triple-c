@@ -117,6 +117,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             ),
             ("platform", json!(row.platform)),
             ("is_connected", json!(state.hub.is_connected(id))),
+            ("shut", json!(state.hub.shut(id))),
             ("is_image_old", json!(row.is_image_old)),
             ("is_template_old", json!(row.is_template_old)),
             ("put_off_since", json!(time(row.known.put_off_since))),
@@ -144,7 +145,8 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let platforms: Vec<Value> = platforms.collect();
     Ok(Json(json!({
         "window": everybody.as_ref().map(|all| update_window::shown(&all.window)),
-        "enforced": everybody.is_some_and(|all| all.enforced),
+        "enforced": everybody.as_ref().is_some_and(|all| all.enforced),
+        "at_start": everybody.is_some_and(|all| all.at_start),
         "platforms": platforms,
         "sums": sums(&shown),
         "systems": shown,

@@ -76,7 +76,7 @@ async fn owners_see_their_systems_by_name() {
     // Without a machine of the service's there is nothing to say about one.
     let system = |id: SystemId, name: &str, last_seen: Value| {
         json!({
-            "id": id.0, "name": name, "state": "unreachable", "connected": false,
+            "id": id.0, "name": name, "state": "unreachable", "connected": false, "shut": null,
             "last_seen": last_seen, "is_shut_out": false, "is_lost": false, "size": null, "backend": null,
             "platform": null, "created_at": null, "step": null, "error": null,
             "error_of": null, "doing": null, "is_between": false,

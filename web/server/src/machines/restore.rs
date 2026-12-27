@@ -434,7 +434,7 @@ impl MachineWork {
         note(job, WENT_BACK, &true);
         let mut tx = self.begin().await?;
         mark(&mut tx, job.system, false).await?;
-        let forgotten = updates::forget(&mut *tx, job.system).await;
+        let forgotten = updates::forget(&mut tx, job.system).await;
         forgotten.map_err(internal)?;
         Ok(Next {
             to: To::Step(START),

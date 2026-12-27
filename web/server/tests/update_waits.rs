@@ -149,6 +149,9 @@ async fn one_that_was_switched_off_is_not_switched_off_again() {
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let opener = wire(site.setup.fake.agent());
     let _open = site.state().hub.register(caller, opener, token).unwrap();
+    site.state()
+        .hub
+        .move_door(system, triple_c_web::updates::door::Leaf::Open);
     until_waits_no_more_for(&site, system, "a connection").await;
 
     site.proxmox.set_pending(FIRST, "scsi1", "local:other");

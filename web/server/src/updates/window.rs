@@ -87,7 +87,8 @@ pub struct Row {
     pub window: Window,
     /// People cannot choose their own.
     pub enforced: bool,
-    /// Whether a system is updated before somebody gets in after a start.
+    /// Whether a system is updated before somebody gets in after a start. Only that of
+    /// everybody counts.
     pub at_start: bool,
 }
 
@@ -116,7 +117,8 @@ pub fn which(everybody: &Row, own: Option<&Row>) -> Rule {
     };
     Rule {
         windows: vec![row.window.clone()],
-        at_start: row.at_start,
+        // People choose the time, and not whether.
+        at_start: everybody.at_start,
         from,
     }
 }

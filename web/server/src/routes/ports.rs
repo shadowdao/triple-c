@@ -57,6 +57,7 @@ pub async fn list(
             ApiError::Unavailable(why)
             | ApiError::Starting(why)
             | ApiError::Absent(why)
+            | ApiError::Shut(why)
             | ApiError::Busy(why),
         ) => (None, Some(why)),
         Err(ApiError::Full) => (None, Some("the service is full; try again later")),

@@ -64,6 +64,7 @@ use crate::serve::Place;
 use crate::settings::Mode;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
+use crate::updates::door::Shut;
 use crate::AppState;
 use crate::{git_access, injection};
 
@@ -88,6 +89,8 @@ const GONE: Close = (4404, "the terminal is gone");
 const LOST: Close = (4503, "the system is not connected");
 /// The same: its agent does not listen yet.
 const NOT_YET: Close = (4425, "the workspace is still starting");
+/// The same: nobody gets in before its updates are installed.
+const SHUT: Close = (4423, "the system is being updated");
 /// Somebody detached it, as with `tmux detach`. The terminal is still there,
 /// but attaching again by itself would undo what was asked for.
 const DETACHED: Close = (4410, "detached from the terminal");
@@ -496,7 +499,9 @@ impl Wanted<'_> {
             let room = agent.and_then(|agent| Ok((agent.terminal_room()?, agent)));
             let (room, agent) = match room {
                 Ok(room) => room,
-                Err(ApiError::Unavailable(_)) => return Some(self.lost().await),
+                Err(ApiError::Unavailable(_) | ApiError::Shut(_)) => {
+                    return Some(self.lost().await)
+                }
                 Err(error) => return Some(close_for(error)),
             };
             count(room.clone());
@@ -507,6 +512,7 @@ impl Wanted<'_> {
                     LOST => NOT_YET,
                     close => close,
                 }),
+                Err(ApiError::Shut(_)) => Some(self.lost().await),
                 Err(error) => Some(close_for(error)),
             }
         };
@@ -565,8 +571,15 @@ impl Wanted<'_> {
         match timeout(self.state.connect_timing.goodbye, self.check_lost()).await {
             Ok(Err(ApiError::Unauthenticated)) => OVER,
             Ok(Err(ApiError::NotFound)) => GONE,
+            _ if self.is_shut() => SHUT,
             _ => LOST,
         }
+    }
+
+    /// If it has only just connected, it is asked in a moment.
+    fn is_shut(&self) -> bool {
+        let shut = self.state.hub.shut(self.system);
+        shut.is_some_and(|why| why != Shut::Unknown)
     }
 
     /// As [`Self::check`], and a system that is being deleted counts as gone.
@@ -642,6 +655,7 @@ impl Wanted<'_> {
                     Ok(code)
                 }
                 Ok(Some(_)) => Err(DETACHED),
+                Err(AgentError::Shut(_)) => return self.lost().await,
                 Err(error) => match self.lost().await {
                     // Or there was no room to ask.
                     LOST => Err(close_for(error.into())),
@@ -671,6 +685,7 @@ fn close_for(error: ApiError) -> Close {
         ApiError::NotFound => GONE,
         ApiError::Unavailable(_) | ApiError::Absent(_) => LOST,
         ApiError::Starting(_) => NOT_YET,
+        ApiError::Shut(_) => SHUT,
         ApiError::TooMany(_) => BUSY,
         ApiError::Busy(_) => TOO_MUCH,
         ApiError::Full => FULL,

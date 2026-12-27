@@ -81,6 +81,7 @@ async fn run() -> Result<(), String> {
     tokio::spawn(push::run(state.clone(), state.stopping.clone()));
     tokio::spawn(updates::look::run(state.clone(), state.stopping.clone()));
     tokio::spawn(updates::due::run(state.clone(), state.stopping.clone()));
+    tokio::spawn(updates::door::run(state.clone(), state.stopping.clone()));
     let app = triple_c_web::app(state.clone());
     let jobs = tokio::spawn(jobs::work(
         state.pool.clone(),

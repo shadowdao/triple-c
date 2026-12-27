@@ -29,6 +29,7 @@ mod aws;
 mod backends;
 pub(crate) mod connect;
 mod devices;
+mod emergencies;
 mod extract;
 mod finish;
 mod limit;
@@ -1041,6 +1042,42 @@ pub fn table() -> Vec<Route> {
             "/api/admin/platforms/{id}/updates-go-on",
             Access::Admin,
             post(admin_updates::go_on),
+        ),
+        Route {
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/emergencies",
+                Access::SignedIn,
+                get(emergencies::show),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/admin/emergencies",
+            Access::Admin,
+            get(emergencies::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/emergencies",
+                Access::Admin,
+                post(emergencies::declare),
+            )
+        },
+        route(
+            Method::POST,
+            "/api/admin/emergencies/{id}/end",
+            Access::Admin,
+            post(emergencies::end),
+        ),
+        route(
+            Method::POST,
+            "/api/admin/emergencies/{id}/systems/{system}/let-in",
+            Access::Admin,
+            post(emergencies::let_in),
         ),
         route(
             Method::DELETE,

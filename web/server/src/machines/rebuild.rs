@@ -460,14 +460,9 @@ impl MachineWork {
         saved.map_err(internal)?;
         let left = leftover::add(&mut tx, system, old_disk).await;
         left.map_err(internal)?;
-        let forgotten = updates::forget(&mut *tx, system).await;
+        let forgotten = updates::forget(&mut tx, system).await;
         forgotten.map_err(internal)?;
-        let hub = self.state().hub.clone();
-        Ok(Next {
-            to: To::StepForGood(SET_UP),
-            tx: Some(tx),
-            after: Some(Box::new(move || hub.activate(system, credential))),
-        })
+        self.goes_on_ready(job, tx, credential).await
     }
 
     /// For the end of the job: what it has left can be seen to, and what the VM

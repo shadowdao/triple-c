@@ -127,7 +127,7 @@ pub async fn once(state: &AppState) -> Result<()> {
     }
     // The rest stays in the order that chance gave it.
     found.sort_by_key(|due| (!due.is_last, due.row.no_turn_at.is_none()));
-    let mut places = taken(&state.pool).await?;
+    let mut places = taken(&state.pool, "window").await?;
     for due in found {
         let Due { row, turn, is_last } = due;
         if row.now > turn.ends_at - END {
@@ -147,7 +147,7 @@ pub async fn once(state: &AppState) -> Result<()> {
             starts_at: turn.starts_at,
             ends_at: turn.ends_at,
         };
-        if begin(state, &row, why).await? {
+        if begin(state, row.system, row.owner, why).await? {
             *taken += 1;
         }
     }
@@ -265,13 +265,14 @@ async fn turn(
         .map(|turn| Due { row, turn, is_last }))
 }
 
-/// How many are updated on each platform now because it is their turn.
-async fn taken(db: &PgPool) -> Result<HashMap<Uuid, i64>> {
+/// How many are updated on each platform now for this reason, by the word of [`Why`].
+pub(super) async fn taken(db: &PgPool, of: &str) -> Result<HashMap<Uuid, i64>> {
     let taken: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT m.platform_id, count(*) FROM jobs j JOIN machines m ON m.system_id = j.system_id
-         WHERE j.kind = 'update' AND j.state = 'waiting' AND j.data -> 'why' ->> 'of' = 'window'
+         WHERE j.kind = 'update' AND j.state = 'waiting' AND j.data -> 'why' ->> 'of' = $1
          GROUP BY m.platform_id",
     )
+    .bind(of)
     .fetch_all(db)
     .await
     .context("cannot count the updates of each platform")?;
@@ -279,16 +280,21 @@ async fn taken(db: &PgPool) -> Result<HashMap<Uuid, i64>> {
 }
 
 /// Says whether it has begun. If somebody was faster, the next look sees what is left.
-async fn begin(state: &AppState, row: &Row, why: Why) -> Result<bool> {
+pub(super) async fn begin(
+    state: &AppState,
+    system: SystemId,
+    owner: Uuid,
+    why: Why,
+) -> Result<bool> {
     let context = "cannot begin an update";
     let mut tx = state.pool.begin().await.context(context)?;
-    let system: Option<System> =
+    let found: Option<System> =
         sqlx::query_as("SELECT id, owner_id, name FROM systems WHERE id = $1")
-            .bind(row.system)
+            .bind(system)
             .fetch_optional(&mut *tx)
             .await
             .context(context)?;
-    let Some(system) = system.filter(|system| system.owner_id == row.owner) else {
+    let Some(system) = found.filter(|system| system.owner_id == owner) else {
         return Ok(false);
     };
     match ask_update(&mut tx, &system, why, reconcile::service()).await {
@@ -297,7 +303,7 @@ async fn begin(state: &AppState, row: &Row, why: Why) -> Result<bool> {
         Err(_) => return Ok(false),
     }
     sqlx::query("UPDATE system_updates SET no_turn_at = NULL WHERE system_id = $1")
-        .bind(row.system)
+        .bind(system.id)
         .execute(&mut *tx)
         .await
         .context(context)?;
