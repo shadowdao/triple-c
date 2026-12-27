@@ -464,25 +464,24 @@ async fn credentials_are_replaced_before_they_end() {
 }
 
 #[tokio::test]
-async fn several_at_once_ask_for_credentials_once() {
+async fn two_at_once_ask_for_credentials_once() {
     let world = World::new(SpeakTiming::default()).await;
     let path = world.has(json!({ "key": key() })).await;
-    world.voices(&path).await;
+    world.chooses(&path, "Vicki").await;
+    let read = world.reads().await;
     world.aws.calls();
     world.aws.unlearn("ASIAFAKE1");
     world.aws.hold_in("sts.");
-    let tests = futures_util::future::join_all((0..3).map(|_| world.tested(&path)));
     let release = async {
         until(|| world.aws.at_once().0 > 0).await;
-        // Time for the others to ask as well, if they would.
+        // Time for the other to ask as well, if it would.
         tokio::time::sleep(Duration::from_millis(200)).await;
         world.aws.hold(false);
     };
-    let (tests, ()) = tokio::join!(tests, release);
-    assert!(
-        tests.iter().all(|one| one["trouble"].is_null()),
-        "{tests:?}"
-    );
+    // Each person has only one place.
+    let (tested, sound, ()) = tokio::join!(world.tested(&path), world.piece(&read), release);
+    assert_eq!(tested["trouble"], json!(null));
+    assert_eq!(sound.status, StatusCode::OK);
     assert_eq!(world.aws.calls().len(), 1);
     world.finish().await;
 }
