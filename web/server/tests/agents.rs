@@ -230,6 +230,19 @@ async fn messages_can_be_turned_off_at_once_and_an_admin_can_enforce_it() {
         told(&ann, |told| told.to_string().contains(MARKER)).await;
         assert!(!setup.fake.tmux().is_quiet, "{path}");
     }
+    // Whole answers are only for whoever may have them read aloud.
+    assert!(setup.fake.tmux().keeps_answers);
+    for reading in [false, true] {
+        let rule = json!({ "dictation": false, "reading": reading });
+        let path = "/api/admin/voice/everybody";
+        let reply = root.send(Method::PUT, path, Some(rule)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+        for _ in 0..2 {
+            looked(&setup.fake).await;
+        }
+        let tmux = setup.fake.tmux();
+        assert_eq!((tmux.keeps_answers, tmux.is_quiet), (reading, false));
+    }
     finish(setup, looks).await;
 }
 

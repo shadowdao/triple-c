@@ -292,11 +292,12 @@ async function checkSession(mine) {
   let text = "The connection is lost.";
   // First, since the answer may take long.
   say(text, "wait");
+  const before = arrivals;
   try {
     const signal = AbortSignal.timeout(LONGEST_CHECK);
     const response = await fetch("/api/me", { cache: "no-store", signal });
     if (shown !== mine) return;
-    if (response.status === 401) return signedOut();
+    if (response.status === 401) return signedOut(before);
     if (response.ok) mine.failures += 1;
     // Nobody has said yet that there is such a terminal, and a page is not told why it
     // cannot attach.
@@ -350,9 +351,16 @@ function leave() {
   box.hidden = true;
 }
 
-function signedOut() {
+// How often somebody came to this window.
+let arrivals = 0;
+window.addEventListener("focus", () => (arrivals += 1));
+
+// `before` is what `arrivals` was when this was asked. Whoever came since may have signed in
+// in another window meanwhile, and does not come again: what looks then has to look now.
+function signedOut(before = arrivals) {
   say("You are not signed in.", "stop");
   element("sign-in").hidden = false;
+  if (arrivals !== before) window.dispatchEvent(new Event("cameback"));
 }
 
 // Says it where somebody has just done something, which may be in a dialog or
@@ -556,12 +564,13 @@ function checkVersion(response) {
 
 async function ask(path, options = {}) {
   const signal = AbortSignal.timeout(options.method ? LONGEST_CHANGE : LONGEST_LOOK);
+  const before = arrivals;
   const response = await fetch(path, { cache: "no-store", signal, ...options }).catch(() => {
     throw failure("the service cannot be reached", 0, true);
   });
   checkVersion(response);
   if (response.status === 401) {
-    signedOut();
+    signedOut(before);
     return null;
   }
   // Signed in again, in another tab.

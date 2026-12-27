@@ -23,6 +23,9 @@ pub enum ApiError {
     /// A terminal's backend cannot be used, for this reason. With a code, so that
     /// a page can offer another.
     BackendUnavailable(&'static str),
+    /// Nothing is to be heard from a voice service, for this reason. With a code, so that a
+    /// page can go on with a voice of the device and say why.
+    Voice(StatusCode, &'static str),
     TooLarge,
     Timeout,
     /// Over a limit that has room again after this long.
@@ -56,6 +59,7 @@ impl ApiError {
         match self {
             ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
             ApiError::NotInArea => Some("not_in_area"),
+            ApiError::Voice(_, code) => Some(code),
             ApiError::Starting(_) => Some("starting"),
             ApiError::Absent(_) => Some("absent"),
             _ => None,
@@ -111,6 +115,7 @@ impl IntoResponse for ApiError {
             ApiError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::BackendUnavailable(message) => (StatusCode::CONFLICT, message.into()),
+            ApiError::Voice(status, _) => (status, "the voice service cannot read this now".into()),
             ApiError::TooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "the request is too large".into(),

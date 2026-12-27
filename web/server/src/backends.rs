@@ -212,7 +212,7 @@ pub(crate) fn is_unseen(c: char) -> bool {
         | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
-fn check_model(field: &str, model: &str) -> Result<(), ApiError> {
+pub(crate) fn check_model(field: &str, model: &str) -> Result<(), ApiError> {
     let is_odd = |c: char| c.is_control() || c.is_whitespace() || is_unseen(c);
     if !(1..=MAX_MODEL).contains(&model.chars().count()) || model.contains(is_odd) {
         return invalid(format!(

@@ -41,17 +41,20 @@ mod page;
 mod platforms;
 mod ports;
 mod preferences;
+mod reading;
 mod receive;
 mod secrets;
 mod settings;
 mod sign_in;
 mod snapshots;
+mod speaking;
 mod systems;
 mod teams;
 mod terminals;
 mod tokens;
 mod users;
 mod voice;
+mod voice_services;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
 pub(crate) use limit::AWS_LIMIT;
@@ -176,6 +179,12 @@ pub fn table() -> Vec<Route> {
             "/dictate.js",
             Access::Public,
             get(page::dictate_script),
+        ),
+        route(
+            Method::GET,
+            "/aloud.js",
+            Access::Public,
+            get(page::aloud_script),
         ),
         route(
             Method::GET,
@@ -756,6 +765,36 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/voice/speaker",
+                Access::SignedIn,
+                put(reading::set_speaker),
+            )
+        },
+        // The page that speaks asks this by itself.
+        Route {
+            is_use: false,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/voice/announcements",
+                Access::SignedIn,
+                post(reading::announce),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals/{terminal}/reading",
+                Access::SignedIn,
+                post(reading::answer),
+            )
+        },
+        Route {
             body_limit: MOST_BYTES as usize,
             is_streamed: true,
             ..route(
@@ -765,6 +804,93 @@ pub fn table() -> Vec<Route> {
                 post(voice::transcribe),
             )
         },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/me/voice/told",
+                Access::SignedIn,
+                put(speaking::confirm),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/voice/services/{id}/voices",
+            Access::SignedIn,
+            get(speaking::voices),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/voice/try",
+                Access::SignedIn,
+                post(speaking::try_out),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/voice/readings/{reading}/{piece}",
+                Access::SignedIn,
+                post(speaking::sound),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/voice/readings/{reading}/{piece}/texts",
+                Access::SignedIn,
+                post(speaking::texts),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/admin/voice/services",
+            Access::Admin,
+            get(voice_services::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/voice/services",
+                Access::Admin,
+                post(voice_services::create),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/voice/services/{id}",
+                Access::Admin,
+                put(voice_services::update),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/admin/voice/services/{id}",
+                Access::Admin,
+                delete(voice_services::delete),
+            )
+        },
+        route(
+            Method::POST,
+            "/api/admin/voice/services/{id}/test",
+            Access::Admin,
+            post(voice_services::test),
+        ),
+        route(
+            Method::GET,
+            "/api/admin/voice/use",
+            Access::Admin,
+            get(voice_services::used),
+        ),
         route(
             Method::GET,
             "/api/admin/voice",

@@ -2199,6 +2199,77 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
   }
 }
 
+/* Reading aloud: the button at a terminal of Claude, and what is said of it over the page. */
+
+main:has(#terminal:not([hidden])) #aloud {
+  flex: none;
+  order: 3;
+  min-height: 2rem;
+  margin-left: auto;
+}
+
+main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
+  margin-left: 0;
+}
+
+#aloud .count:not(:empty) {
+  margin-left: var(--space-2);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.aloud-says:not(.unheard) {
+  position: fixed;
+  z-index: 30;
+  right: var(--space-4);
+  bottom: var(--space-4);
+  left: var(--space-4);
+  width: fit-content;
+  max-width: 30rem;
+  margin: 0 auto;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-panel);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-overlay);
+  color: var(--text-primary);
+  pointer-events: none;
+}
+
+@media (max-width: 40rem) {
+  /* There is only room for a sign: a triangle, and a square while it speaks. */
+  #aloud .whole {
+    display: none;
+  }
+
+  #aloud::before {
+    width: 0.75rem;
+    height: 0.75rem;
+    background: currentcolor;
+    clip-path: polygon(10% 0, 100% 50%, 10% 100%);
+    content: "";
+  }
+
+  #aloud[data-speaks="true"]::before {
+    clip-path: none;
+  }
+}
+
+@media (max-width: 26rem) {
+  /* Five things in one line. */
+  main:has(#aloud:not([hidden])) .bar {
+    gap: var(--space-2);
+  }
+
+  main:has(#aloud:not([hidden])) .bar button {
+    padding: 0 var(--space-2);
+  }
+
+  main:has(#aloud:not([hidden])) #aloud .count {
+    display: none;
+  }
+}
+
 /* A phone on its side. */
 @media (max-height: 30rem) {
   #writing:not([hidden]) {

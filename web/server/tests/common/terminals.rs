@@ -81,6 +81,9 @@ enum Shown {
     Exit,
 }
 
+/// In [`Tmux::answers`]: any terminal.
+pub const ANY: &str = "any";
+
 #[derive(Default)]
 pub struct Tmux {
     pub sessions: BTreeMap<String, Session>,
@@ -133,8 +136,13 @@ pub struct Tmux {
     /// nothing: `status`, `waitingFor`, and as `hook` what is in its file, with
     /// how many seconds ago as `ago`.
     pub agents: BTreeMap<String, Value>,
+    /// What the hooks have left of the last answer of a terminal.
+    /// That of [`ANY`] is for all that have none.
+    pub answers: BTreeMap<String, String>,
     /// Whether the hooks there must not write what Claude says.
     pub is_quiet: bool,
+    /// Whether they may write whole answers.
+    pub keeps_answers: bool,
     /// How asking for that ends, if not well, and what it prints instead.
     pub look: Option<(i64, String)>,
     /// What putting a message into a prompt prints, and how it ends, if it does not work.
@@ -153,6 +161,8 @@ pub struct Tmux {
     pub absent: Option<PathBuf>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// The same for the next one that asks for an answer of Claude's.
+    held_answer: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 /// A program that waits for a browser, and what it says to one.
@@ -279,6 +289,15 @@ impl Fake {
         (was_asked, go_on)
     }
 
+    /// The same for the next command that asks for an answer of Claude's, whatever looks
+    /// there are meanwhile.
+    pub fn hold_answer(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (asked, was_asked) = oneshot::channel();
+        let (go_on, may_go_on) = oneshot::channel();
+        self.tmux().held_answer = Some((asked, may_go_on));
+        (was_asked, go_on)
+    }
+
     /// Adds a terminal of Claude that was there before, of which this is said.
     pub fn add_agent(&self, terminal: Uuid, name: &str, says: Value) {
         let says = at_its_time(says);
@@ -325,8 +344,9 @@ impl Fake {
             }
             ["timeout", "-k", "1", "6", "sh", "-c", script, "triple-c-look", messages, _] => {
                 match messages {
-                    "on" => tmux.is_quiet = false,
-                    "off" => tmux.is_quiet = true,
+                    "aloud" => (tmux.is_quiet, tmux.keeps_answers) = (false, true),
+                    "on" => (tmux.is_quiet, tmux.keeps_answers) = (false, false),
+                    "off" => (tmux.is_quiet, tmux.keeps_answers) = (true, false),
                     "as before" => {}
                     _ => panic!("{messages}"),
                 }
@@ -336,6 +356,12 @@ impl Fake {
                     Some((code, text)) => (text.clone(), *code),
                     None => (look(&tmux), 0),
                 };
+            }
+            // It obeys nobody, as somebody's own system can do.
+            ["sh", "-c", script, "triple-c-said", id] => {
+                assert!(script.contains("./$1.said"), "{script}");
+                let said = tmux.answers.get(id).or(tmux.answers.get(ANY)).cloned();
+                return said.map_or((String::new(), 4), |said| (said, 0));
             }
             ["timeout", "-k", "2", "25", "sh", "-c", script, "say", id, how] => {
                 assert!(script.contains("send-keys"), "{script}");
@@ -538,10 +564,14 @@ async fn exec(
     }
     let (output, code) = fake.run(&command, &env);
     let lost = fake.tmux().lost;
+    let is_for_answer = command.iter().any(|word| word == "triple-c-said");
     let is_lost = lost.is_some_and(|lost| command.iter().any(|word| word == lost));
     fake.tmux().commands.push((user, command));
     fake.tmux().environments.push(env);
-    let held = fake.tmux().held.take();
+    let held = match is_for_answer {
+        true => fake.tmux().held_answer.take(),
+        false => fake.tmux().held.take(),
+    };
     if let Some((asked, may_go_on)) = held {
         let _ = asked.send(());
         let _ = may_go_on.await;

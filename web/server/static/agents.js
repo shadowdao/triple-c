@@ -67,8 +67,9 @@ for (const kind of ["pointerdown", "pointermove", "wheel", "keydown", "focus"]) 
 const isSomebodyThere = () => !document.hidden && document.hasFocus() && performance.now() - lastInput < STILL_THERE;
 
 // A tab with a terminal shows nothing of the others. It asks only while somebody
-// has it before them, so that they get no notification of it: many can be open.
-const needsAgents = () => !isAtTerminal() || isSomebodyThere();
+// has it before them, so that they get no notification of it: many can be open. And the one
+// tab that says aloud what is new.
+const needsAgents = () => !isAtTerminal() || isSomebodyThere() || speaksHere();
 
 // Tells the service what somebody has before them, who needs no notification of it.
 function whatIsInFront() {
@@ -98,7 +99,7 @@ async function lookAtAgents() {
 
 function planAgents() {
   clearTimeout(agentTimer);
-  const usual = document.hidden ? AGENTS_LATER : AGENTS_SOON;
+  const usual = document.hidden && !speaksHere() ? AGENTS_LATER : AGENTS_SOON;
   const wait = Math.min(AGENTS_LONGEST, usual * 2 ** agentFailures);
   const look = () => (isSignedOut() || !needsAgents() ? planAgents() : askForAgents());
   agentTimer = setTimeout(look, wait * (0.75 + Math.random() / 2));
@@ -111,6 +112,7 @@ function askForAgents() {
     try {
       const found = await lookAtAgents();
       [agents, agentFailure, agentFailures] = [found, null, 0];
+      hearOfAgents(found);
     } catch (error) {
       agentFailure = error.message;
       agentFailures = Math.min(agentFailures + 1, 10);

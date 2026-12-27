@@ -656,6 +656,7 @@ function showPart() {
   if (part === "settings") return showMySettings();
   if (isPartWithVariables(part)) return showMyVariables(part);
   if (isPartWithNotes(part)) return showMyNotes(part);
+  if (part === "aloud") return showAloud();
   if (part.startsWith("terminal=")) return showTerminal(part);
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
@@ -720,9 +721,11 @@ for (const kind of ["pagehide", "signedout"]) {
 }
 
 // Signed in again in another window, and this one was seen all the time.
-window.addEventListener("focus", () => {
-  if (isSignedOut()) isAtTerminal() ? comeBack() : lookAgain();
-});
+for (const kind of ["focus", "cameback"]) {
+  window.addEventListener(kind, () => {
+    if (isSignedOut()) isAtTerminal() ? comeBack() : lookAgain();
+  });
+}
 
 // Whether each of the other scripts is there: terminal.js is, or nothing of this
 // one would have run up to here. If one is missing, the sentence in the page
@@ -742,6 +745,7 @@ const canRun =
   typeof addDevice === "function" &&
   typeof startWriting === "function" &&
   typeof startDictating === "function" &&
+  typeof showAloud === "function" &&
   typeof setTitle === "function";
 // Whatever a tab leads to later must not get at the page that opened it.
 window.opener = null;
@@ -750,5 +754,6 @@ if (canRun) {
   showPart();
   // For the title, on the other parts too.
   if (!agentLook) needsAgents() ? askForAgents() : planAgents();
+  listen();
 }
 if (canRun && element("account").dataset.isReady) element("broken").remove();

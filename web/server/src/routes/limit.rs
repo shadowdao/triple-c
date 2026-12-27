@@ -473,6 +473,9 @@ pub struct ActivityLimit {
     exports: Mutex<Counts<Uuid>>,
     /// Recordings that are written down: 20 a minute.
     dictating: Mutex<Counts<Uuid>>,
+    /// Answers and announcements that are read aloud: 60 a minute. A page asks for the
+    /// latter by itself.
+    speaking: Mutex<Counts<Uuid>>,
     /// Codes for ports: 60 a minute. A page asks for them by itself.
     entering: Mutex<Counts<Uuid>>,
     /// Who was recorded to enter which port: once in 10 minutes.
@@ -503,6 +506,7 @@ impl ActivityLimit {
             finishing: Mutex::new(Counts::new(10, MINUTE)),
             exports: Mutex::new(Counts::new(most, MINUTE)),
             dictating: Mutex::new(Counts::new(20, MINUTE)),
+            speaking: Mutex::new(Counts::new(60, MINUTE)),
             entering: Mutex::new(Counts::new(60, MINUTE)),
             entered: Mutex::new(Counts::new(1, TEN_MINUTES)),
         }
@@ -526,6 +530,12 @@ impl ActivityLimit {
     /// Counts a recording that is to be written down, if `user` may have one more.
     pub(super) fn dictate(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
         let spent = locked(&self.dictating).spend(user, now);
+        spent.map_err(ApiError::TooMany)
+    }
+
+    /// Counts something that is to be read aloud, if `user` may have one more.
+    pub(super) fn speak(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.speaking).spend(user, now);
         spent.map_err(ApiError::TooMany)
     }
 

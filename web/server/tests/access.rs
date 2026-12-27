@@ -17,9 +17,11 @@ use triple_c_web::auth::{session, Access, CurrentUser};
 use triple_c_web::error::ApiError;
 use triple_c_web::hosts::PortName;
 use triple_c_web::hub::Registration;
+use triple_c_web::readings::What;
 use triple_c_web::routes::{router, router_from, table, Route, NO_BODY};
 use triple_c_web::settings::Values;
 use triple_c_web::systems::{Caller, CredentialId, State as Standing, SystemId};
+use triple_c_web::voice::ServiceVoice;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -100,6 +102,7 @@ async fn fixture_for(
         | "/api/systems/{id}/sign-in"
         | "/api/systems/{id}/terminals/{terminal}/message"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
+        | "/api/systems/{id}/terminals/{terminal}/reading"
         | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
@@ -139,9 +142,21 @@ async fn fixture_for(
                 "/api/systems/{id}/terminals/{terminal}/message" => {
                     json!({ "text": "hello", "send": true })
                 }
+                "/api/systems/{id}/terminals/{terminal}/reading" => json!({ "on_device": true }),
                 _ => json!({ "kind": "bash", "name": "work" }),
             };
             return (url, body, live.ok());
+        }
+        "/api/voice/readings/{reading}/{piece}" | "/api/voice/readings/{reading}/{piece}/texts" => {
+            // Of a voice service that is not there, so nothing is asked for.
+            let voice = ServiceVoice {
+                service: Uuid::new_v4(),
+                voice: "any".into(),
+            };
+            let kept = &state.kept_readings;
+            let id = kept.add(owner, What::News, voice, &["One.".into()]);
+            let url = path.replace("{reading}", &id.unwrap().to_string());
+            (url.replace("{piece}", "0"), json!({}))
         }
         "/api/systems/{id}/ports/{port}" | "/api/ports/{name}/enter" => {
             let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
@@ -448,7 +463,11 @@ async fn every_route_enforces_its_access() {
             false => assert!(!served(reply.status), "{name}: {}", reply.status),
         }
         assert!(
-            route.object || route.access == Access::Admin || !route.path.contains('{'),
+            route.object
+                || route.access == Access::Admin
+                || !route.path.contains('{')
+                // It is an admin's, for whoever has it by a rule: see `tests/speaking.rs`.
+                || route.path == "/api/voice/services/{id}/voices",
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
@@ -485,6 +504,7 @@ async fn every_object_route_hides_other_peoples_objects() {
             ATTACH => reply.status == ADMITTED,
             // Nothing is sent from a test.
             "/api/me/devices/{id}/test" => reply.text().contains("could not be reached"),
+            "/api/voice/readings/{reading}/{piece}" => reply.text().contains("gone"),
             // It takes no JSON.
             "/api/systems/{id}/terminals/{terminal}/pictures" => {
                 reply.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
@@ -542,6 +562,16 @@ fn body_for(method: &Method, path: &str) -> Value {
             "model": "m",
         }),
         ("PUT", "/api/me/voice") => json!({ "language": "de" }),
+        ("PUT", "/api/me/voice/speaker") => json!({ "device": Uuid::new_v4(), "speaks": true }),
+        ("POST", "/api/voice/announcements") => json!({ "device": Uuid::new_v4(), "of": [] }),
+        ("PUT", "/api/me/voice/told") => {
+            json!({ "service": Uuid::new_v4(), "told": Uuid::new_v4() })
+        }
+        ("POST", "/api/voice/try") => json!({ "service": Uuid::new_v4(), "voice": "any" }),
+        ("POST" | "PUT", "/api/admin/voice/services" | "/api/admin/voice/services/{id}") => json!({
+            "kind": "elevenlabs", "name": "New", "region": "global", "model": "any",
+            "no_logging": false, "key": "not-a-real-key",
+        }),
         ("PUT", "/api/admin/voice/everybody" | "/api/admin/voice/groups") => {
             json!({ "dictation": true })
         }
@@ -568,9 +598,17 @@ fn body_for(method: &Method, path: &str) -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 5] = [
+const NOT_LIMITED: [&str; 11] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
+    // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
+    "POST /api/voice/announcements",
+    "POST /api/systems/{id}/terminals/{terminal}/reading",
+    // And these: see `tests/speaking.rs`. What costs something has a limit for each month.
+    "POST /api/voice/try",
+    "POST /api/voice/readings/{reading}/{piece}",
+    "POST /api/voice/readings/{reading}/{piece}/texts",
+    "POST /api/admin/voice/services/{id}/test",
     // A page asks for it by itself, for each tab: 60 a minute, see `tests/ports.rs`. It is
     // in the log only once in 10 minutes.
     "POST /api/ports/{name}/enter",
@@ -804,6 +842,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/me",
         "GET /api/agents",
         "POST /api/me/devices/visit",
+        "POST /api/voice/announcements",
         "GET /api/systems",
         "GET /api/systems/{id}",
         "GET /api/systems/{id}/snapshots",

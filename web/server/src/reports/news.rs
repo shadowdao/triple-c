@@ -1,12 +1,15 @@
 //! What a person is to be told of on their devices: an agent needs them, or is
 //! done. This only decides what and when; `crate::push` sends it.
 
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
-use super::{delta, Connected, Kept, Known, OfSystem, ReportTiming, Reports, State};
+use super::{
+    delta, Connected, Kept, Known, OfSystem, Overview, Report, ReportTiming, Reports, State,
+};
 use crate::systems::SystemId;
 use crate::terminals::TerminalId;
 
@@ -207,6 +210,18 @@ impl Front {
     }
 }
 
+/// A state of a terminal that a page has seen begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Seen {
+    pub system: SystemId,
+    pub terminal: TerminalId,
+    pub change: i64,
+}
+
+/// How long something is worth saying. A page that nobody sees asks for it with a delay: a
+/// browser may let it do that only once in a minute.
+const NEWS: TimeDelta = TimeDelta::seconds(150);
+
 /// What was told together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Batch {
@@ -246,6 +261,35 @@ impl Kept {
 }
 
 impl Reports {
+    /// Those of `all` that a page may say, which has seen `seen` begin: what is still so,
+    /// what began a moment ago, and what the owner has not before them, on any device.
+    pub fn to_say(
+        &self,
+        owner: Uuid,
+        all: Overview,
+        seen: &[Seen],
+        now: DateTime<Utc>,
+        timing: &ReportTiming,
+    ) -> Vec<Report> {
+        let seen: HashSet<&Seen> = seen.iter().collect();
+        let kept = self.lock();
+        let mut all = all.agents;
+        all.retain(|one| {
+            let (system, terminal) = (SystemId(one.system), one.terminal);
+            let is_seen = seen.contains(&Seen {
+                system,
+                terminal,
+                change: one.change,
+            });
+            let is_new = now - one.since < NEWS;
+            is_seen
+                && is_new
+                && one.counts
+                && !kept.may_be_seen(owner, (system, terminal), now, timing)
+        });
+        all
+    }
+
     /// This user has that before them, so nobody has to tell them of it.
     pub fn in_front(&self, owner: Uuid, front: Front, now: DateTime<Utc>, timing: &ReportTiming) {
         let kept = &mut *self.lock();
