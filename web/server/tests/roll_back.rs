@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 use triple_c_web::machines::{MachineTiming, Power, Wanted};
 use triple_c_web::reconcile;
@@ -181,10 +181,10 @@ async fn a_refusal_changes_nothing() {
                 |proxmox, n| proxmox.fail(n, How::Refuse(403)),
             )
         }),
-        ("500", |proxmox| {
+        ("501", |proxmox| {
             proxmox.on_first(
                 |call| call.contains(ROLLBACK),
-                |proxmox, n| proxmox.fail(n, How::Refuse(500)),
+                |proxmox, n| proxmox.fail(n, How::Refuse(501)),
             )
         }),
         ("unknown", |proxmox| {
@@ -239,7 +239,79 @@ async fn a_refused_call_is_a_proof_also_with_a_lock() {
     site.finish().await;
 }
 
-const AGAIN: &str = "The system starts again as soon as Proxmox is done with that.";
+const AGAIN: &str = "for example with a backup. The system starts again as soon as that is done.";
+
+fn begins_with_the_next_look(proxmox: &FakeProxmox) {
+    proxmox.on_first(
+        |call| call.contains("source=active"),
+        |proxmox, _| drop(proxmox.back_up(FIRST)),
+    );
+}
+
+/// It went back, and only then a backup begins that takes hours.
+#[tokio::test]
+async fn a_backup_that_begins_once_it_went_back() {
+    for step in ["check", "start"] {
+        let short = |timing: &mut MachineTiming| {
+            timing.lock = Duration::from_millis(50);
+            timing.busy = 12 * HOUR;
+        };
+        let (site, system, id) = site_of(Site::with(|_| {}, short).await).await;
+        // The last call of the step before, and the first one of this step.
+        let last = match step {
+            "check" => "/tasks/UPID",
+            _ => "/config cores=",
+        };
+        site.proxmox.on_first(
+            |call| call.contains(ROLLBACK),
+            move |proxmox, _| {
+                proxmox.on_first(
+                    move |call| call.contains(last),
+                    |proxmox, _| begins_with_the_next_look(proxmox),
+                )
+            },
+        );
+        asks_to_go_back(&site, system, id).await;
+        let worker = site.worker();
+        until_it_waits(&site, system, step).await;
+        for _ in 0..3 {
+            age(site.pool(), system, HOUR).await;
+            more_tries(&site, 3).await;
+        }
+        assert!(is_waiting(&site, system).await, "{step}");
+        assert_eq!(site.place(system).await.0, step);
+        let row = site.row(system).await;
+        assert_eq!(row.restore_unfinished, step == "check");
+        assert_eq!(row.seen_lock.unwrap()["name"], "backup", "{step}");
+        site.proxmox.power_off(FIRST);
+        site.proxmox.unlock(FIRST);
+        assert_went_back(&site, system, id, true, step).await;
+        assert_eq!(site.row(system).await.seen_lock, None, "{step}");
+        worker.stop().await;
+        site.finish().await;
+    }
+}
+
+/// While a system that is off is backed up, Proxmox runs its VM, without the system in it.
+#[tokio::test]
+async fn it_stays_off_if_it_is_asked_for_during_a_backup() {
+    let (site, system, id) = a_site().await;
+    assert_eq!(does(&site, Does::Stop, system).await, done());
+    let before = starts(&site);
+    let end = site.proxmox.back_up(FIRST);
+    assert!(site.proxmox.is_running(FIRST));
+    reconcile::once(site.state()).await;
+    reconcile::once(site.state()).await;
+    assert_eq!(site.shown(system).await["state"], "stopped");
+    asks_to_go_back(&site, system, id).await;
+    let worker = site.worker();
+    until_it_waits(&site, system, "prepare").await;
+    end();
+    assert_went_back(&site, system, id, false, "").await;
+    worker.stop().await;
+    assert_eq!(starts(&site), before);
+    site.finish().await;
+}
 
 /// A backup begins once the machine is off, and takes hours.
 #[tokio::test]
@@ -269,21 +341,34 @@ async fn a_backup_that_begins_once_it_is_off() {
         }
         until_it_waits(&site, system, "restart").await;
         let before = starts(&site);
-        // Proxmox runs it for the backup, without the system in it.
-        site.proxmox.power_on(FIRST);
+        let end = site.proxmox.back_up(FIRST);
         for _ in 0..3 {
             age(site.pool(), system, HOUR).await;
             more_tries(&site, 3).await;
         }
         assert!(is_waiting(&site, system).await, "{at}");
-        assert!(!site.row(system).await.restore_unfinished, "{at}");
-        site.proxmox.power_off(FIRST);
+        let row = site.row(system).await;
+        assert!(!row.restore_unfinished, "{at}");
+        // An administrator sees what it waits for.
+        assert_eq!(row.seen_lock.unwrap()["name"], "backup", "{at}");
+        // And its owner what is being done, and since when.
+        let path = format!("/api/systems/{}/start", system.0);
+        let ann = site.setup.ann().await;
+        let reply = ann.send(Method::POST, &path, None).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{at}");
+        let said = reply.text();
+        assert!(
+            said.contains("is being taken back to a snapshot (since 20"),
+            "{at}: {said}"
+        );
         // One answer that goes wrong is not the end of it.
         site.proxmox.refuse(START, 1);
-        site.proxmox.unlock(FIRST);
+        end();
         let error = assert_as_before(&site, system, id, at).await;
-        assert!(error.contains("busy"), "{at}: {error}");
+        let busy = "Nothing was changed: Proxmox has been busy with the machine since 20";
+        assert!(error.starts_with(busy), "{at}: {error}");
         assert!(error.ends_with(AGAIN), "{at}: {error}");
+        assert_eq!(site.row(system).await.seen_lock, None, "{at}");
         assert_eq!(times(&site, 0, ROLLBACK), 0, "{at}");
         assert_eq!(starts(&site) - before, 2, "{at}");
         worker.stop().await;
@@ -415,10 +500,14 @@ async fn a_backup_of_a_stopped_system() {
     asks_to_go_back(&site, system, id).await;
     let worker = site.worker();
     until_it_waits(&site, system, "roll_back").await;
-    site.proxmox.set(FIRST, "lock", "backup");
+    let end = site.proxmox.back_up(FIRST);
     let_go(&site).await;
     let error = failed(ended(site.pool(), system).await);
     worker.stop().await;
+    let row = site.row(system).await;
+    let is_off = (Wanted::Stopped, Some(Power::Stopped));
+    assert_eq!((row.wanted, row.power), is_off);
+    end();
     assert!(error.starts_with(UNCHANGED), "{error}");
     assert!(!error.contains(AGAIN), "{error}");
     assert_eq!(starts(&site), before);
@@ -446,11 +535,10 @@ async fn what_the_machine_was_before_is_not_known() {
     site.finish().await;
 }
 
-/// Something between this service and Proxmox gives up waiting, and nobody knows what became
-/// of the call.
+/// Nobody knows what became of the call, whoever says so.
 #[tokio::test]
-async fn a_proxys_answer_is_no_refusal() {
-    for status in [502, 503, 504] {
+async fn a_5xx_is_no_refusal() {
+    for status in [500, 502, 503, 504] {
         let (site, system, id) = a_site().await;
         site.proxmox.on_first(
             |call| call.contains(ROLLBACK),
@@ -787,7 +875,8 @@ async fn a_task_that_proxmox_has_forgotten() {
     site.proxmox.forget_tasks();
     goes_on(&site, system).await;
     assert_went_back(&site, system, id, true, "good").await;
-    assert_eq!(times(&site, 0, ROLLBACK), 2);
+    // The new generation says so.
+    assert_eq!(times(&site, 0, ROLLBACK), 1);
     site.finish().await;
 
     // It was cut off, and the lock says so.
@@ -846,7 +935,7 @@ async fn an_answer_that_is_lost() {
             assert_eq!(times(&site, 0, ROLLBACK), 1);
         } else {
             assert_went_back(&site, system, id, true, "").await;
-            assert_eq!(times(&site, 0, ROLLBACK), 2);
+            assert_eq!(times(&site, 0, ROLLBACK), 1);
         }
         worker.stop().await;
         site.finish().await;

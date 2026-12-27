@@ -449,6 +449,9 @@ pub struct VmConfig {
     pub tags: BTreeSet<String>,
     /// What Proxmox is doing with the VM, such as `clone`.
     pub lock: Option<String>,
+    /// What Proxmox makes anew with each clone, and at the very end of each rollback
+    /// (`__snapshot_rollback_hook` in `QemuConfig.pm`). `None` if it does not.
+    pub generation: Option<String>,
     pub is_protected: bool,
     pub is_template: bool,
     /// Whether Proxmox may talk to the guest agent.
@@ -516,6 +519,7 @@ impl VmConfig {
             description: get("description").unwrap_or_default().trim_end().into(),
             tags: now.get("tags").map(tags).unwrap_or_default(),
             lock: get("lock"),
+            generation: get("vmgenid").filter(|id| !["", "0"].contains(&&**id)),
             is_protected: now.get("protection").is_some_and(flag),
             is_template: now.get("template").is_some_and(flag),
             has_agent: matches!(agent, "1" | "enabled=1"),

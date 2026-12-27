@@ -73,7 +73,7 @@ async fn one_answer_that_goes_wrong_takes_exactly_one() {
         let ended = to_the_end(&site, system).await;
         let case = format!("{call:?} {how:?}");
         let hit = hit(&site, before, call);
-        let was_refused = matches!(how, How::Refuse(status) if status != 595);
+        let was_refused = matches!(how, How::Refuse(403));
         if hit.as_deref() == Some(TAKE) && was_refused {
             failed(ended);
             assert_eq!(asked(&site, before).len(), 1, "{case}");
@@ -150,7 +150,7 @@ async fn one_answer_that_goes_wrong_deletes_only_that_one() {
         let case = format!("{call:?} {how:?}");
         let hit = hit(&site, before, call);
         assert_no_force(&site, before, &case);
-        let was_refused = matches!(how, How::Refuse(status) if status != 595);
+        let was_refused = matches!(how, How::Refuse(403));
         if is_drop(hit.as_deref()) && was_refused {
             failed(ended);
             assert_eq!(asked(&site, before).len(), 1, "{case}");

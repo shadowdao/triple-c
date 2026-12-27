@@ -1402,7 +1402,7 @@ async fn a_drop_that_was_refused_leaves_no_doubt_if_nothing_answers_after_it() {
     let (site, before) = rebuilt().await;
     site.proxmox.on_first(
         |call| call.contains("delete="),
-        |proxmox, number| proxmox.fail_from(number, How::Refuse(500)),
+        |proxmox, number| proxmox.fail_from(number, How::Refuse(403)),
     );
     leftover::once(site.state()).await;
     assert!(site.proxmox.volumes().contains(&before.os));

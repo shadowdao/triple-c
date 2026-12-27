@@ -9,7 +9,9 @@
 //!
 //! **One task for each request.** Another call is made only if nobody knows how the last one
 //! ended, and only after a look at the VM that found no task and no lock: so it has ended.
-//! Going back twice does no harm, as the system was not started in between.
+//! Going back twice does no harm, as the system was not started in between, and there is no
+//! newer snapshot. If the VM is of another generation than before the call, it went back,
+//! whatever was said of that: see [`Since`].
 //!
 //! No step waits for an administrator. Going back always ends by itself: with the system
 //! as it was before, or off and marked.
@@ -28,7 +30,7 @@ use super::work::{
 use super::{power, rebuild, snapshot, Machine, MachineTiming, Power};
 use crate::jobs::{Job, Next, Phase, Running, StepError, To};
 use crate::platforms::FOR_SNAPSHOTS;
-use crate::proxmox::{self, Change, Marks, SnapshotName, Snapshots};
+use crate::proxmox::{self, Change, Marks, SnapshotName, Snapshots, Why};
 use crate::snapshots;
 use crate::systems::{self, SystemId};
 
@@ -70,7 +72,6 @@ const NO_ANSWER: &str = "Proxmox has not answered for a long time";
 const NOT_AS_IT_WAS: &str = "the machine went back, but is not as it was when the snapshot was \
                              taken";
 const NOT_STARTED: &str = "The system went back, but could not be started.";
-const STARTS_AGAIN: &str = "The system starts again as soon as Proxmox is done with that.";
 const OTHER_PARENT: &str = "an administrator has gone back to another snapshot in Proxmox";
 
 pub(super) fn first(phase: Phase) -> &'static str {
@@ -100,6 +101,31 @@ struct Found {
     end: Option<End>,
     /// The VM's lock, if it was looked at after that end, and when the answer was here.
     lock: Option<(Option<String>, DateTime<Utc>)>,
+    since: Since,
+}
+
+/// What the VM's generation says of the time since the last call. Proxmox makes a new one
+/// with the last write of a rollback, which also takes the lock away (`snapshot_rollback` in
+/// `AbstractConfig.pm`). An error may follow even that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Since {
+    /// It was not looked at, or the VM has none.
+    #[default]
+    Unknown,
+    /// No rollback came to its end.
+    Same,
+    /// One did.
+    Other,
+}
+
+impl Since {
+    fn of(before: &Option<String>, now: &Option<String>) -> Since {
+        match (before, now) {
+            (None, None) => Since::Unknown,
+            _ if before == now => Since::Same,
+            _ => Since::Other,
+        }
+    }
 }
 
 /// Only for a machine whose disks were all of one moment before.
@@ -270,10 +296,25 @@ impl MachineWork {
             None => self.forget_lock(&machine).await?,
         }
         let fail = |reason: &str| Err(StepError::Fail(reason.into()));
+        let before = asked(job);
+        if before.calls > 0 {
+            found.since = Since::of(&before.generation, &proven.config().generation);
+        }
+        if found.since == Since::Other && lock.as_deref() != Some(ROLLBACK_LOCK) {
+            let all = match proven.proxmox.snapshots(&proven.owned).await {
+                Ok(all) => all,
+                Err(error) => return Err(refused(job, error.into()).await),
+            };
+            // Or somebody else went back to another one.
+            return match all.parent.as_deref() == Some(name.as_str()) {
+                true => Ok(To::Step(CHECK).into()),
+                false => fail(OTHER_PARENT),
+            };
+        }
         if let End::Failed(why) = end {
             return fail(why.sentence());
         }
-        // Only a rollback that was cut off leaves it.
+        // Only a rollback that was cut off leaves it, or one that Proxmox does not list.
         if lock.as_deref() == Some(ROLLBACK_LOCK) {
             return fail(snapshot::LEFT);
         }
@@ -286,8 +327,8 @@ impl MachineWork {
             Ok(all) => can_go_back_to(&all, &name)?,
             Err(error) => return Err(refused(job, error.into()).await),
         }
-        self.ask(job, proxmox.roll_back(&proven.owned, &name))
-            .await?;
+        let call = proxmox.roll_back(&proven.owned, &name);
+        self.ask(job, &proven, call).await?;
         Ok(To::Again(Duration::ZERO).into())
     }
 
@@ -298,12 +339,17 @@ impl MachineWork {
             found,
             self.state().machine_timing.untouched,
         );
-        let is_locked = matches!(&found.lock, Some((Some(_), _)));
-        let starts_again = is_locked && !self.stays_off(job).await?;
-        let reason = match is_whole {
-            true if starts_again => format!("{} {STARTS_AGAIN}", unchanged(&reason)),
-            true => unchanged(&reason),
-            false => {
+        let busy_since = match &found.lock {
+            Some((Some(lock), _)) if is_whole && !self.stays_off(job).await? => {
+                let machine = self.machine(job.system).await?;
+                Some(self.save_any_lock(&machine, lock).await?)
+            }
+            _ => None,
+        };
+        let reason = match (is_whole, busy_since) {
+            (true, Some(since)) => unchanged(&while_busy(&reason, since)),
+            (true, None) => unchanged(&reason),
+            (false, _) => {
                 tracing::error!(
                     "system {}: going back to a snapshot was cut off: {reason}. Its disks may be \
                      of two moments, and it is not started until it went back",
@@ -328,7 +374,13 @@ impl MachineWork {
     async fn is_whole(&self, job: &mut Running) -> Tried {
         let name = snapshot::id(job)?.name();
         let machine = self.machine(job.system).await?;
-        let proven = self.look_for_long(job, &machine).await?;
+        let proven = self.look_past_lock(job, &machine, Marks::Tags).await?;
+        // A backup may have begun meanwhile. The system is off then already.
+        let most = match self.waits_for(&machine, &proven).await? {
+            true => self.state().machine_timing.busy,
+            false => self.state().machine_timing.lock,
+        };
+        self.not_locked_for(job, &machine, &proven, most).await?;
         let config = proven.config();
         let is_own =
             |slot: &str, own: &Option<_>| own.is_some() && config.volume(slot) == own.as_ref();
@@ -375,6 +427,12 @@ impl MachineWork {
         // An error would forget since when.
         job.save().await?;
         match self.runs_again(job, &machine).await {
+            Err(StepError::Retry(reason)) if self.is_busy(job, &machine).await => {
+                // Once it is not, there is time for a few tries.
+                forget(job, &format!("waits for {START}"));
+                job.save().await?;
+                Err(StepError::Retry(reason))
+            }
             Err(StepError::Retry(reason)) if !is_long => Err(StepError::Retry(reason)),
             Err(StepError::Retry(reason) | StepError::Fail(reason)) => {
                 tracing::error!(
@@ -458,17 +516,33 @@ impl MachineWork {
         Ok(To::Again(Duration::ZERO).into())
     }
 
-    /// Whether Proxmox has the VM locked, and has not for too long. What it says of the VM's
-    /// power counts for nothing then: a backup starts one that is off, without the system in
-    /// it, and stops it again (`enforce_vm_running_for_backup` in `VZDump/QemuServer.pm`).
+    /// Whether the VM has a lock that goes away by itself, and saves it for an administrator.
+    /// The lock of a snapshot may have been left there.
+    async fn waits_for(&self, machine: &Machine, proven: &Proven) -> Result<bool, StepError> {
+        match proven.config().lock.as_deref() {
+            Some(lock) if !self.save_lock(machine, lock).await? => {
+                self.save_any_lock(machine, lock).await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether Proxmox has the VM locked, and has not for too long.
     async fn is_busy(&self, job: &mut Running, machine: &Machine) -> bool {
         // Before that the VM was not switched off.
-        if noted::<String>(job, GAVE_UP).is_none() {
+        if noted::<String>(job, GAVE_UP).is_none() && noted(job, WENT_BACK) != Some(true) {
             return false;
         }
-        let proven = self.prove(job, machine, Marks::Tags).await;
-        let is_locked = proven.is_ok_and(|proven| proven.config().lock.is_some());
-        is_locked && waited(job, snapshot::LOCK) < self.state().machine_timing.busy
+        let Ok(proven) = self.prove(job, machine, Marks::Tags).await else {
+            return false;
+        };
+        let Some(lock) = &proven.config().lock else {
+            return false;
+        };
+        // Only a hint.
+        let _ = self.save_any_lock(machine, lock).await;
+        waited(job, snapshot::LOCK) < self.state().machine_timing.busy
     }
 
     async fn is_off(&self, job: &mut Running, machine: &Machine) -> bool {
@@ -487,7 +561,8 @@ impl MachineWork {
 
 /// Whether there is a proof that this job has touched no disk of a machine that was of one
 /// moment before. Without a call that is so. After one call there are three proofs, and none
-/// after two, since nobody knows how the first one ended:
+/// after two, since nobody knows how the first one ended. None counts if a rollback came to
+/// its end since:
 ///
 /// - Proxmox refused the call itself.
 /// - The task ended with the words that are said only before the first change. No other words
@@ -495,10 +570,11 @@ impl MachineWork {
 /// - The task ended badly, and the VM has no lock, soon after the call. Proxmox locks it
 ///   before it touches the first disk, and leaves the lock after every error from then on
 ///   (`snapshot_rollback` in `AbstractConfig.pm`). Later somebody may have taken it away.
+///   The last write takes it away too, so the VM must also be of the same generation.
 fn is_untouched(was_unfinished: bool, asked: &Asked, found: &Found, untouched: Duration) -> bool {
     let lock = found.lock.as_ref();
     let is_cut_off = lock.is_some_and(|(lock, _)| lock.as_deref() == Some(ROLLBACK_LOCK));
-    if was_unfinished || is_cut_off {
+    if was_unfinished || is_cut_off || found.since == Since::Other {
         return false;
     }
     if asked.calls == 0 {
@@ -512,7 +588,22 @@ fn is_untouched(was_unfinished: bool, asked: &Asked, found: &Found, untouched: D
     }
     // A clock that went backwards proves nothing.
     let passed = asked.at.and_then(|at| (*seen - at).to_std().ok());
-    lock.is_none() && passed.is_some_and(|passed| passed <= untouched)
+    lock.is_none() && found.since == Since::Same && passed.is_some_and(|passed| passed <= untouched)
+}
+
+/// What the owner reads while the system waits to be started again. A lock that the reason
+/// speaks of is named once.
+fn while_busy(reason: &str, since: DateTime<Utc>) -> String {
+    let is_about_that = [snapshot::BUSY, Why::Locked.sentence(), Why::Busy.sentence()];
+    let reason = match is_about_that.contains(&reason) {
+        true => String::new(),
+        false => format!("{} ", reason.trim_end_matches(" Try again later.")),
+    };
+    let since = since.format("%Y-%m-%d %H:%M UTC");
+    format!(
+        "{reason}Proxmox has been busy with the machine since {since}, for example with a backup. \
+         The system starts again as soon as that is done."
+    )
 }
 
 /// Whether it is there, complete, and what the VM comes from last.

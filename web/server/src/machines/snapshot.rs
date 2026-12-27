@@ -2,8 +2,9 @@
 //!
 //! **One task for each request.** A task at Proxmox may take hours, and nobody asks for
 //! another one meanwhile, or after one that ended badly. Only a call of which no task is
-//! known is made again: its answer was lost, or Proxmox has forgotten the task. It is
-//! made once the VM has no lock and no task of ours.
+//! known is made again, and only a few times: its answer was lost or was an error of
+//! Proxmox itself ([`PveError::is_refusal`]), or Proxmox has forgotten the task. It is made
+//! once the VM has no lock and no task of ours.
 //!
 //! **First a look at the VM, and only then the list of its snapshots.** Proxmox lists one
 //! as `prepare` while it is being taken, and also for ever if that was cut off. It
@@ -25,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 
 use super::work::{
-    forget, internal, is_answer, is_enough, note, noted, refused, waited, MachineWork, Place,
-    Proven, Tried, STILL_BUSY,
+    forget, internal, is_enough, note, noted, refused, waited, MachineWork, Place, Proven, Tried,
+    STILL_BUSY,
 };
 use super::{rebuild, Machine, MachineTiming};
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To};
@@ -48,6 +49,8 @@ const ASKED: &str = "asked";
 pub(super) const LOCK: &str = "lock";
 /// How often a VM was not proven to be ours, at the end.
 const UNPROVEN: &str = "unproven";
+/// How often Proxmox is asked for the same, if nobody knows what became of it.
+const MOST_CALLS: u32 = 3;
 /// Since when Proxmox has not answered.
 const SILENT: &str = "an answer";
 
@@ -60,7 +63,8 @@ pub(super) const NOT_GRANTED: &str =
 const CANNOT: &str = "The storage of this system cannot take snapshots.";
 const FULL: &str = "There is too little room left on the platform's storage to take a snapshot. \
                     Ask an administrator.";
-const BUSY: &str = "Proxmox is busy with the machine, for example with a backup. Try again later.";
+pub(super) const BUSY: &str =
+    "Proxmox is busy with the machine, for example with a backup. Try again later.";
 /// For a lock among [`LOCKS`]. Which one, and what to do, is for administrators.
 pub(super) const LEFT: &str =
     "Proxmox is still busy with another snapshot of the machine, or was cut off at it. An \
@@ -72,6 +76,9 @@ const NOT_COMPLETE: &str = "The snapshot was cut off, so it is not complete. An 
 const NO_ANSWER: &str =
     "Proxmox has not answered for a long time, so it is not known whether that \
                          was done. Look at the snapshots again when the platform is back.";
+/// The same after [`MOST_CALLS`].
+const NO_END: &str = "Proxmox was asked several times, and it is not known whether that was done. \
+                      The reason is in the service's log.";
 const NOT_DELETED: &str = "It could not be deleted. An administrator has to look at the machine; \
                            then delete it again.";
 
@@ -104,6 +111,8 @@ pub(super) struct Asked {
     pub(super) upid: Option<Upid>,
     /// Proxmox refused the call itself, so that there is no task.
     pub(super) was_refused: bool,
+    /// [`VmConfig::generation`](crate::proxmox::VmConfig::generation) before it.
+    pub(super) generation: Option<String>,
 }
 
 pub(super) fn asked(job: &Job) -> Asked {
@@ -293,8 +302,8 @@ impl MachineWork {
             (None, End::Unknown) => {
                 let proxmox = &proven.proxmox;
                 let name = id.name();
-                self.ask(job, proxmox.take_snapshot(&proven.owned, &name))
-                    .await?;
+                let call = proxmox.take_snapshot(&proven.owned, &name);
+                self.ask(job, &proven, call).await?;
                 Ok(To::Again(Duration::ZERO).into())
             }
             (None, end) => Err(refusal(job.kind, end)),
@@ -323,8 +332,8 @@ impl MachineWork {
         let force = self.force_for(&row, &listed).await?;
         let proxmox = &proven.proxmox;
         let name = id.name();
-        self.ask(job, proxmox.drop_snapshot(&proven.owned, &name, force))
-            .await?;
+        let call = proxmox.drop_snapshot(&proven.owned, &name, force);
+        self.ask(job, &proven, call).await?;
         Ok(To::Again(Duration::ZERO).into())
     }
 
@@ -394,12 +403,24 @@ impl MachineWork {
         machine: &Machine,
         proven: &Proven,
     ) -> Result<(), StepError> {
+        let most = self.state().machine_timing.lock;
+        self.not_locked_for(job, machine, proven, most).await
+    }
+
+    /// The same, if `most` is too long.
+    pub(super) async fn not_locked_for(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+        proven: &Proven,
+        most: Duration,
+    ) -> Result<(), StepError> {
         let Some(lock) = proven.config().lock.as_deref() else {
             forget(job, &format!("waits for {LOCK}"));
             self.forget_lock(machine).await?;
             return Ok(());
         };
-        if waited(job, LOCK) < self.state().machine_timing.lock {
+        if waited(job, LOCK) < most {
             // The error would forget since when.
             job.save().await?;
             return Err(StepError::Retry(BUSY.into()));
@@ -411,34 +432,49 @@ impl MachineWork {
     /// For an administrator, if it is one that a snapshot leaves, and says whether it is.
     /// Nothing is said of others: a backup takes its lock away itself.
     pub(super) async fn save_lock(&self, machine: &Machine, lock: &str) -> Result<bool, StepError> {
-        if !LOCKS.contains(&lock) {
-            return Ok(false);
+        let was_left = LOCKS.contains(&lock);
+        if was_left {
+            self.save_any_lock(machine, lock).await?;
         }
-        // When it was seen first counts.
-        sqlx::query(
-            "UPDATE machines SET seen_lock = jsonb_build_object('name', $2::text, 'at', now())
-             WHERE system_id = $1 AND seen_lock ->> 'name' IS DISTINCT FROM $2",
+        Ok(was_left)
+    }
+
+    /// Any lock that is waited for until it is gone. Says when it was seen first.
+    pub(super) async fn save_any_lock(
+        &self,
+        machine: &Machine,
+        lock: &str,
+    ) -> Result<DateTime<Utc>, StepError> {
+        let since = sqlx::query_scalar(
+            "UPDATE machines SET seen_lock = CASE WHEN seen_lock ->> 'name' = $2 THEN seen_lock
+                 ELSE jsonb_build_object('name', $2::text, 'at', now()) END
+             WHERE system_id = $1 RETURNING (seen_lock ->> 'at')::timestamptz",
         )
         .bind(machine.system)
         .bind(lock)
-        .execute(&self.state().pool)
-        .await
-        .context("cannot save that a machine is locked")
-        .map_err(internal)?;
-        Ok(true)
+        .fetch_one(&self.state().pool)
+        .await;
+        since
+            .context("cannot save that a machine is locked")
+            .map_err(internal)
     }
 
     /// Makes the call that begins the one task, and does not wait for that. `call` is not
-    /// awaited yet, as for [`Self::act`].
+    /// awaited yet, as for [`Self::act`]. Fails after [`MOST_CALLS`] of which no end is known.
     pub(super) async fn ask(
         &self,
         job: &mut Running,
+        proven: &Proven,
         call: impl Future<Output = Result<Upid, NotOurs>>,
     ) -> Result<(), StepError> {
         let before = asked(job);
+        if before.calls >= MOST_CALLS {
+            return Err(StepError::Fail(NO_END.into()));
+        }
         let mut asked = Asked {
             calls: before.calls + 1,
             at: Some(Utc::now()),
+            generation: proven.config().generation.clone(),
             ..Asked::default()
         };
         note(job, ASKED, &asked);
@@ -446,11 +482,9 @@ impl MachineWork {
         job.act_now().await?;
         match call.await {
             Ok(task) => asked.upid = Some(task),
-            Err(NotOurs::Pve(error)) if is_answer(error.into()) && !error.may_be_a_proxys() => {
-                asked.was_refused = true
-            }
+            Err(NotOurs::Pve(error)) if error.is_refusal() => asked.was_refused = true,
             // Nobody knows, and then the next try looks.
-            Err(error @ NotOurs::Pve(_)) => return Err(refused(job, error).await),
+            Err(error @ NotOurs::Pve(_)) => return Err(StepError::Retry(error.to_string())),
             // The VM was not proven to be ours right before it, so it was not made.
             Err(error) => {
                 job.answered();

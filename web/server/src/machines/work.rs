@@ -648,7 +648,7 @@ impl MachineWork {
         job.act_now().await?;
         let written = proven.proxmox.agent_write(&proven.owned, ENROL_FILE, file);
         if let Err(error) = written.await {
-            if is_answer(error) {
+            if !matches!(error, NotOurs::Pve(error) if !error.ends_a_call()) {
                 job.answered();
             }
             // Not counted: early after the start there is no place for it yet.
@@ -845,10 +845,10 @@ pub(super) fn is_unlocked(config: &VmConfig) -> Result<(), StepError> {
     }
 }
 
-/// Whether the call has certainly no effect later than now.
+/// Whether a call that begins a task has certainly no effect later than now.
 pub(super) fn is_answer(error: NotOurs) -> bool {
     match error {
-        NotOurs::Pve(error) => !error.is_transient() && error != PveError::Broken,
+        NotOurs::Pve(error) => error.is_refusal(),
         // It was not made.
         _ => true,
     }

@@ -83,6 +83,10 @@ pub enum How {
     LoseAnswer,
     /// It is done, and the answer is not Proxmox's.
     Garble,
+    /// Its task runs, and the call is refused with this status all the same. The list of
+    /// tasks does not show it: `fork_worker` in `RESTEnvironment.pm` lets the task go, and
+    /// fails if `active_workers` cannot write that list after it.
+    LoseTask(u16),
     /// Its task fails, and nothing is done. A call without a task is refused.
     FailTask,
     /// Its task is killed halfway. A change of the configuration leaves half of
@@ -138,6 +142,9 @@ enum Break {
     /// The same, and while Proxmox tidies up after it, nothing does any more once it has
     /// removed the snapshots of so many disks. Only of a snapshot that is taken.
     CutAtTheEnd(&'static str, usize),
+    /// Everything is done, and then there is an error with this text: a write of the
+    /// cluster's files may report one and be done all the same. Only of a rollback.
+    ErrorAfterAll(&'static str),
 }
 
 /// A VM that was started, as [`FakeProxmox::on_start`] sees it.
@@ -200,6 +207,7 @@ struct State {
     started: Vec<BTreeMap<String, Option<String>>>,
     snaps: Snaps,
     makes_volumes_anew: bool,
+    waits_to_be_stopped: bool,
     /// After how many disks the next task for a snapshot ends, and how.
     next_break: Option<(usize, Break)>,
     /// See [`FakeProxmox::hide_snapshot_in_next_rollback`].
@@ -247,6 +255,7 @@ struct State {
     lose_answer_to: Option<(&'static str, Duration)>,
     /// So many calls with this in them are refused.
     refuse: Vec<(&'static str, usize)>,
+    fail_each: Option<(&'static str, How)>,
     task_time: Duration,
     /// Of the next task alone.
     next_task_time: Option<Duration>,
@@ -281,6 +290,8 @@ struct Guest {
     pending: BTreeMap<String, String>,
     /// While it runs.
     off: Option<CancellationToken>,
+    /// Whether it runs only for a backup, without the system in it.
+    is_paused: bool,
     agent_answers: bool,
     firewall: BTreeMap<String, String>,
     rules: Vec<BTreeMap<String, String>>,
@@ -310,6 +321,8 @@ struct Task {
     end: Option<String>,
     /// Whether Proxmox has removed its log since.
     is_forgotten: bool,
+    /// Whether somebody has stopped it: it does nothing more.
+    is_stopped: bool,
 }
 
 /// No call to Proxmox, but it counts like one.
@@ -358,6 +371,7 @@ impl FakeProxmox {
                 started: Vec::new(),
                 snaps: Snaps::NewestOnly,
                 makes_volumes_anew: false,
+                waits_to_be_stopped: false,
                 next_break: None,
                 hides_later: None,
                 snapped_at: 1_766_000_000,
@@ -398,6 +412,7 @@ impl FakeProxmox {
                 node_is_dead: false,
                 lose_answer_to: None,
                 refuse: Vec::new(),
+                fail_each: None,
                 task_time: Duration::from_millis(10),
                 next_task_time: None,
                 next_task_waits_for: None,
@@ -508,6 +523,11 @@ impl FakeProxmox {
     /// The next `times` calls with `text` in them are refused.
     pub fn refuse(&self, text: &'static str, times: usize) {
         self.lock().refuse.push((text, times));
+    }
+
+    /// Every call with `text` in it goes wrong like this.
+    pub fn fail_each(&self, text: &'static str, how: How) {
+        self.lock().fail_each = Some((text, how));
     }
 
     /// Every call from the `call`-th on goes wrong, until [`Self::recover`]. If
@@ -707,6 +727,7 @@ impl FakeProxmox {
             locks: vmid,
             end: None,
             is_forgotten: false,
+            is_stopped: false,
         });
         let fake = self.clone();
         move || fake.lock().tasks[number].end = Some("OK".into())
@@ -851,6 +872,14 @@ impl FakeProxmox {
         }
     }
 
+    /// Whoever made it removes it.
+    pub fn remove_hidden_snapshot(&self, vmid: u32, name: &str) {
+        let mut state = self.lock();
+        for (_, volume) in disks(&state.guests[&vmid].config) {
+            state.drop_disk_snapshot(&volume, name).unwrap();
+        }
+    }
+
     /// The same, right after the next rollback has taken the first disk back.
     pub fn hide_snapshot_in_next_rollback(&self, name: &str) {
         self.lock().hides_later = Some(name.into());
@@ -885,10 +914,21 @@ impl FakeProxmox {
         self.lock().next_break = Some((disks, Break::Cut));
     }
 
+    /// The next task that comes to its third part waits there until somebody stops it. A
+    /// rollback has the lock by then, and has taken the first disk back.
+    pub fn next_task_waits_to_be_stopped(&self) {
+        self.lock().waits_to_be_stopped = true;
+    }
+
     /// The next such task has an error in these words: with 0 before it locks the VM,
     /// and otherwise after so many disks.
     pub fn fail_next_task(&self, disks: usize, text: &'static str) {
         self.lock().next_break = Some((disks, Break::Error(text)));
+    }
+
+    /// The next rollback takes everything back, and then has an error in these words.
+    pub fn fail_next_rollback_after_all(&self, text: &'static str) {
+        self.lock().next_break = Some((usize::MAX, Break::ErrorAfterAll(text)));
     }
 
     /// The next snapshot fails in these words after so many disks, and the node dies when
@@ -936,10 +976,33 @@ impl FakeProxmox {
         }
     }
 
+    /// A backup begins, which runs a VM that is off without the system in it, and turns it
+    /// off at the end (`enforce_vm_running_for_backup` in `VZDump/QemuServer.pm`). It ends
+    /// once what this returns is called.
+    pub fn back_up(&self, vmid: u32) -> impl FnOnce() + use<> {
+        let mut state = self.lock();
+        let guest = state.guests.get_mut(&vmid).unwrap();
+        if guest.off.is_none() {
+            guest.off = Some(CancellationToken::new());
+            guest.is_paused = true;
+        }
+        drop(state);
+        let end = self.others_task(vmid, "backup");
+        let fake = self.clone();
+        move || {
+            let mut state = fake.lock();
+            if state.guests.get(&vmid).is_some_and(|guest| guest.is_paused) {
+                state.stop(vmid);
+            }
+            drop(state);
+            end();
+        }
+    }
+
     /// Proxmox removes the logs of all tasks that have ended, and knows them no more.
     pub fn forget_tasks(&self) {
         for task in &mut self.lock().tasks {
-            task.is_forgotten = task.end.is_some();
+            task.is_forgotten |= task.end.is_some();
         }
     }
 
@@ -1152,6 +1215,9 @@ impl FakeProxmox {
                 *times -= 1;
                 how = Some(How::Refuse(500));
             }
+            if let Some((_, each)) = state.fail_each.filter(|(text, _)| call.contains(text)) {
+                how = Some(each);
+            }
             if state.node_is_dead && path.starts_with(&format!("/nodes/{NODE}/")) {
                 how = Some(How::Refuse(595));
             }
@@ -1199,6 +1265,9 @@ impl FakeProxmox {
         if matches!(how, Some(How::LoseAnswer)) {
             return gone();
         }
+        if let Some(How::LoseTask(status)) = how {
+            return Ok(refusal(Refusal(status, "unable to open file".into())));
+        }
         if matches!(how, Some(How::Garble)) {
             return Ok(Response::new(Body::from("<html>a proxy</html>")));
         }
@@ -1239,7 +1308,8 @@ impl FakeProxmox {
             vmid,
             locks,
             end: None,
-            is_forgotten: false,
+            is_forgotten: matches!(how, Some(How::LoseTask(_))),
+            is_stopped: false,
         });
         let time = state.next_task_time.take().unwrap_or(state.task_time);
         let waits_for = state.next_task_waits_for.take();
@@ -1260,6 +1330,13 @@ impl FakeProxmox {
             let mut end = Ok(());
             for (part, effect) in effects.into_iter().enumerate() {
                 tokio::time::sleep(time).await;
+                if part == 2 && std::mem::take(&mut fake.lock().waits_to_be_stopped) {
+                    let start = Instant::now();
+                    while !fake.lock().tasks[number - 1].is_stopped {
+                        assert!(start.elapsed() < super::machine::HANGS, "nobody stops it");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
                 end = fake.go_on(number - 1, part == 0, effect, how);
                 if end.is_err() {
                     break;
@@ -1290,6 +1367,11 @@ impl FakeProxmox {
                 state.guests.remove(&vmid);
             }
         };
+        // The worker is sent a signal, and dies of that (`fork_worker`).
+        if state.tasks[task].is_stopped {
+            clean_up(&mut state);
+            return Err("received interrupt".into());
+        }
         if matches!(how, Some(How::FailTask)) {
             clean_up(&mut state);
             return Err("failed by the test".into());
@@ -1642,6 +1724,20 @@ impl State {
                     }
                 }
             }
+            // `stop_task` in `API2/Tasks.pm`: whoever began it may do that, and a token is
+            // whoever began its own.
+            ("DELETE", ["nodes", NODE, "tasks", upid]) => {
+                only(p, &[])?;
+                let upid = percent_decoded(upid);
+                let mut tasks = self.tasks.iter_mut();
+                match tasks.find(|task| task.upid == upid && !task.is_forgotten) {
+                    None => refused(400, "Parameter verification failed. upid: no such task"),
+                    Some(task) => {
+                        task.is_stopped = true;
+                        data(Value::Null)
+                    }
+                }
+            }
             // `read_status` in `API2/Storage/Status.pm`.
             ("GET", ["nodes", NODE, "storage", storage, "status"]) => {
                 let path = format!("/storage/{storage}");
@@ -1724,13 +1820,21 @@ impl State {
                 data(shown.into())
             }
             ("GET", ["status", "current"]) => {
-                let is_running = self.guest(vmid)?.off.is_some();
+                let guest = self.guest(vmid)?;
+                let (is_running, is_paused) = (guest.off.is_some(), guest.is_paused);
+                let lock = guest.config.get("lock").cloned();
                 let status = match is_running {
                     _ if self.hides_power => "unknown",
                     true => "running",
                     false => "stopped",
                 };
-                data(json!({ "vmid": vmid, "status": status }))
+                // `vmstatus` in `QemuServer.pm`.
+                let qmpstatus = if is_paused { "prelaunch" } else { status };
+                let mut answer = json!({ "vmid": vmid, "status": status, "qmpstatus": qmpstatus });
+                if let Some(lock) = lock {
+                    answer["lock"] = lock.into();
+                }
+                data(answer)
             }
             // Also without any the VM as it is now is listed (`snapshot_list` in
             // `Qemu.pm`).
@@ -2059,7 +2163,8 @@ impl State {
         }
         effects.push(Box::new(move |state| {
             broken.after(count)?;
-            state.finish_rollback(vmid, &name)
+            state.finish_rollback(vmid, &name)?;
+            broken.after_all()
         }));
         Ok(Done::Task {
             kind: "qmrollback",
@@ -2254,7 +2359,7 @@ impl State {
         }
         config.insert("parent".into(), name.into());
         // `__snapshot_rollback_hook` in `QemuConfig.pm`.
-        if let Some(id) = config.get_mut("vmgenid") {
+        if let Some(id) = config.get_mut("vmgenid").filter(|id| *id != "0") {
             *id = uuid::Uuid::new_v4().to_string();
         }
         guest.config = config;
@@ -2500,6 +2605,7 @@ impl State {
     fn stop(&mut self, vmid: u32) {
         if let Some(guest) = self.guests.get_mut(&vmid) {
             guest.agent_answers = false;
+            guest.is_paused = false;
             if let Some(off) = guest.off.take() {
                 off.cancel();
             }
@@ -2904,6 +3010,13 @@ impl Breaking {
             Some((after, Break::Error(text) | Break::CutAtTheEnd(text, _))) if after == disks => {
                 Err(text.into())
             }
+            _ => Ok(()),
+        }
+    }
+
+    fn after_all(self) -> Result<(), String> {
+        match self.0 {
+            Some((_, Break::ErrorAfterAll(text))) => Err(text.into()),
             _ => Ok(()),
         }
     }

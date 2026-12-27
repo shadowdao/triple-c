@@ -79,7 +79,7 @@ async fn owners_see_their_systems_by_name() {
             "id": id.0, "name": name, "state": "unreachable", "connected": false,
             "last_seen": last_seen, "is_shut_out": false, "is_lost": false, "size": null, "backend": null,
             "platform": null, "created_at": null, "step": null, "error": null,
-            "error_of": null,
+            "error_of": null, "doing": null, "is_between": false,
         })
     };
     let expected = json!([
@@ -89,6 +89,8 @@ async fn owners_see_their_systems_by_name() {
     let mut shown: Value = client.get("/api/systems").await.json();
     let mut one = client.get(&format!("/api/systems/{}", new.0)).await.json();
     assert!(one.as_object_mut().unwrap().remove("setup").is_some());
+    let snapshots = one.as_object_mut().unwrap().remove("snapshots").unwrap();
+    assert_eq!(snapshots, json!({ "max": 2, "snapshots": [] }));
     assert_eq!(one, shown[1]);
     shown[0]["last_seen"] = json!(first.to_rfc3339());
     for system in shown.as_array_mut().unwrap() {

@@ -340,14 +340,17 @@ async fn next_call_after(how: Option<How>, call: Duration) -> Duration {
 #[tokio::test]
 async fn only_a_clear_answer_settles_a_call() {
     const CALL: Duration = Duration::from_secs(3);
-    let (lost, garbled, refused, fine) = tokio::join!(
+    let (failed, lost, garbled, refused, fine) = tokio::join!(
+        // `fork_worker` can fail after it has let the task go.
+        next_call_after(Some(How::Refuse(500)), CALL),
         next_call_after(Some(How::LoseAnswer), CALL),
         next_call_after(Some(How::Garble), CALL),
-        next_call_after(Some(How::Refuse(500)), CALL),
+        next_call_after(Some(How::Refuse(403)), CALL),
         next_call_after(None, CALL),
     );
     // A little of it was over when the test noticed the call.
     let nearly = CALL - Duration::from_millis(300);
+    assert!(failed > nearly, "{failed:?}");
     assert!(lost > nearly && garbled > nearly, "{lost:?} {garbled:?}");
     assert!(refused < nearly && fine < nearly, "{refused:?} {fine:?}");
 }

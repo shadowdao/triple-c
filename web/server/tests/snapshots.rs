@@ -452,7 +452,8 @@ async fn a_refusal_is_not_repeated() {
     }
     // The call itself is refused.
     let before = site.proxmox.calls().len();
-    site.proxmox.refuse("/snapshot description=", 1);
+    site.proxmox
+        .fail_each("/snapshot description=", How::Refuse(403));
     failed(takes(&site, system).await.1);
     assert_eq!(asked(&site, before).len(), 1);
     assert_eq!(rows(&site, system).await, []);

@@ -265,12 +265,18 @@ impl Proxmox {
         Ok(Settings::read(kept, kept))
     }
 
-    /// Whether the VM runs at this moment.
+    /// Whether the VM runs at this moment. One that is off is run for a backup without the
+    /// system in it, and is off all the same (`enforce_vm_running_for_backup` in
+    /// `VZDump/QemuServer.pm`).
     pub async fn power(&self, node: &NodeName, vmid: Vmid) -> Result<Power, PveError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node.as_str(), "qemu", &vmid, "status", "current"];
         let answer = self.get(&path, &[]).await?;
-        Ok(Power::read(&answer["status"]))
+        let is_for_backup = answer["qmpstatus"] == "prelaunch" && answer["lock"] == "backup";
+        Ok(match Power::read(&answer["status"]) {
+            Power::Running if is_for_backup => Power::Stopped,
+            power => power,
+        })
     }
 
     pub async fn task(&self, node: &NodeName, task: &Upid) -> Result<TaskState, PveError> {

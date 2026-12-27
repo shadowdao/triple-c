@@ -54,10 +54,23 @@ impl PveError {
         }
     }
 
-    /// Whether a proxy between this service and Proxmox may have said it. The call may have
-    /// come through all the same.
-    pub fn may_be_a_proxys(self) -> bool {
-        matches!(self, PveError::Refused(502..=504))
+    /// Whether Proxmox has refused a call that begins a task before there was one. A 5xx
+    /// does not say that: `fork_worker` in `RESTEnvironment.pm` lets the task go, and fails
+    /// if the list of tasks cannot be written after that. Then the task runs, and the list
+    /// does not show it. Only 501 is said of a call that is not even looked at.
+    pub fn is_refusal(self) -> bool {
+        match self {
+            PveError::Unauthorized | PveError::Denied => true,
+            PveError::Refused(status) => (400..500).contains(&status) || status == 501,
+            _ => false,
+        }
+    }
+
+    /// Whether a call that begins no task has no effect later than now. A proxy between
+    /// this service and Proxmox may have said 502 to 504, and the call have come through.
+    pub fn ends_a_call(self) -> bool {
+        let is_a_proxys = matches!(self, PveError::Refused(502..=504));
+        !self.is_transient() && self != PveError::Broken && !is_a_proxys
     }
 }
 

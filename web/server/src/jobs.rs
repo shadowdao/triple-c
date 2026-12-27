@@ -266,10 +266,31 @@ pub async fn enqueue(
     .fetch_optional(&mut **tx)
     .await
     .context("cannot add a job")?;
-    id.ok_or_else(|| {
-        ApiError::Conflict(
-            "something else is being done with this system; wait until it is finished".into(),
-        )
+    match id {
+        Some(id) => Ok(id),
+        None => Err(ApiError::Conflict(in_the_way(tx, system).await?)),
+    }
+}
+
+/// Why nothing else can be done with this system now. What is done with a snapshot may wait
+/// for hours for a backup, so that is named, and since when.
+async fn in_the_way(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<String, ApiError> {
+    let job = unfinished(&mut **tx, system).await?;
+    let what = job.as_ref().and_then(|job| match job.kind {
+        JobKind::Snapshot => Some("a snapshot of this system is being taken"),
+        JobKind::Restore => Some("this system is being taken back to a snapshot"),
+        JobKind::DropSnapshot => Some("a snapshot of this system is being deleted"),
+        _ => None,
+    });
+    Ok(match (what, job) {
+        (Some(what), Some(job)) => {
+            let since = job.created_at.format("%Y-%m-%d %H:%M UTC");
+            format!("{what} (since {since}); wait until that is finished")
+        }
+        _ => "something else is being done with this system; wait until it is finished".into(),
     })
 }
 
