@@ -734,8 +734,8 @@ async fn a_program_asks_each_attached_page_once() {
     let (mut one, mut other) = (page(&client, id).await, page(&client, id).await);
     pages(&mut one, 1, QUIET).await;
     pages(&mut other, 1, QUIET).await;
-    let script = asks(&format!("'$(printf a%.0s {{1..6000}})'"));
-    types(&client, id, &script.replace('\'', "")).await;
+    let script = asks("$(printf a%.0s {1..6000})");
+    types(&client, id, &script).await;
     let wanted = [format!("https://example.com/{long}")];
     // Once each, however long somebody waits.
     let both = tokio::join!(pages(&mut one, 2, QUIET), pages(&mut other, 2, QUIET));
