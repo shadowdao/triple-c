@@ -28,6 +28,7 @@ pub mod gate;
 pub mod https;
 pub mod jobs;
 pub mod journal;
+pub mod kit;
 pub mod log;
 pub mod machine;
 pub mod managed;
@@ -110,11 +111,20 @@ pub async fn drop_test_db(pool: PgPool) {
 
 /// The SQL of the README that takes back migration 21.
 pub fn before_snapshots() -> String {
+    sql_of_the_readme("before-snapshots.sql")
+}
+
+/// The same for migration 23.
+pub fn before_updates() -> String {
+    sql_of_the_readme("before-updates.sql")
+}
+
+fn sql_of_the_readme(name: &str) -> String {
     let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/../README.md");
     let readme = std::fs::read_to_string(readme).unwrap();
-    let begin = "save this as `before-snapshots.sql`:\n\n```sql\n";
+    let begin = format!("save this as `{name}`:\n\n```sql\n");
     let (_, sql) = readme
-        .split_once(begin)
+        .split_once(&begin)
         .expect("the README has no such SQL");
     sql.split_once("```").unwrap().0.into()
 }

@@ -68,9 +68,24 @@ pub enum JobKind {
     Restore,
     #[sqlx(rename = "drop_snapshot")]
     DropSnapshot,
+    /// Installs updates in the VM and in the workspace.
+    Update,
 }
 
 impl JobKind {
+    pub const ALL: [JobKind; 10] = [
+        JobKind::Create,
+        JobKind::Start,
+        JobKind::Stop,
+        JobKind::Rebuild,
+        JobKind::Delete,
+        JobKind::SetUp,
+        JobKind::Snapshot,
+        JobKind::Restore,
+        JobKind::DropSnapshot,
+        JobKind::Update,
+    ];
+
     /// What the activity entry at the end is called.
     fn finished(self) -> &'static str {
         match self {
@@ -83,6 +98,7 @@ impl JobKind {
             JobKind::Snapshot => "snapshot_finished",
             JobKind::Restore => "restore_finished",
             JobKind::DropSnapshot => "drop_snapshot_finished",
+            JobKind::Update => "update_finished",
         }
     }
 
@@ -273,7 +289,8 @@ pub async fn enqueue(
 }
 
 /// Why nothing else can be done with this system now. What is done with a snapshot may wait
-/// for hours for a backup, so that is named, and since when.
+/// for hours for a backup, and an update is not interrupted, so these are named, and since
+/// when.
 pub(crate) async fn in_the_way(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
@@ -283,6 +300,7 @@ pub(crate) async fn in_the_way(
         JobKind::Snapshot => Some("a snapshot of this system is being taken"),
         JobKind::Restore => Some("this system is being taken back to a snapshot"),
         JobKind::DropSnapshot => Some("a snapshot of this system is being deleted"),
+        JobKind::Update => Some("this system is being updated"),
         _ => None,
     });
     Ok(match (what, job) {

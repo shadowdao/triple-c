@@ -33,6 +33,7 @@ use crate::platforms::FOR_SNAPSHOTS;
 use crate::proxmox::{self, Change, Marks, SnapshotName, Snapshots, VmConfig, Why};
 use crate::snapshots;
 use crate::systems::{self, SystemId};
+use crate::updates;
 
 const PREPARE: &str = "prepare";
 const OFF: &str = "off";
@@ -433,6 +434,8 @@ impl MachineWork {
         note(job, WENT_BACK, &true);
         let mut tx = self.begin().await?;
         mark(&mut tx, job.system, false).await?;
+        let forgotten = updates::forget(&mut *tx, job.system).await;
+        forgotten.map_err(internal)?;
         Ok(Next {
             to: To::Step(START),
             tx: Some(tx),

@@ -1,4 +1,5 @@
 use triple_c_web::db;
+use triple_c_web::jobs::JobKind;
 
 mod common;
 
@@ -217,6 +218,145 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
         // The version before starts.
         older.run(&pool).await.unwrap();
     }
+    common::drop_test_db(pool).await;
+}
+
+/// Updates have the lower number, and come later where the service runs already.
+#[tokio::test]
+async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter();
+    let others = others.filter(|one| one.description != "updates");
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let run = async |sql: &str| {
+        // On one connection, which may be left in a transaction that has failed.
+        let mut connection = pool.acquire().await.unwrap().detach();
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()));
+        done.execute(&mut connection).await.map(drop)
+    };
+    common::add_user(&pool, "ann", false, &[]).await;
+    run(
+        "INSERT INTO preferences (user_id, writing_box) SELECT id, true FROM users;
+         INSERT INTO systems (id, owner_id, name) SELECT gen_random_uuid(), id, 'box' FROM users;
+         INSERT INTO platforms (id, name, url, sealed, node, pool, storage, bridge, template_vmid,
+                 vmid_first, vmid_last, network, image, max_running_cores,
+                 max_running_memory_mib, enabled)
+             VALUES (gen_random_uuid(), 'p', 'u', 'x', 'n', 'p', 's', 'b', 1, 2, 3, '{}', 'i', 1, 1,
+                 true);
+         INSERT INTO jobs (id, system_id, system_label, kind, data, actor_label, state, finished_at)
+             SELECT gen_random_uuid(), id, name, kind, '{}', 'a', 'done', now() FROM systems,
+                 unnest(ARRAY['create', 'snapshot', 'restore', 'drop_snapshot']) kind",
+    )
+    .await
+    .unwrap();
+    let rows = async || {
+        let rows =
+            "SELECT concat_ws('|', (SELECT string_agg(j::text, ';' ORDER BY j::text) FROM jobs j),
+            (SELECT string_agg(p::text, ';') FROM preferences p),
+            (SELECT string_agg(concat(id, name, enabled), ';') FROM platforms),
+            (SELECT string_agg(s::text, ';') FROM systems s))";
+        let rows = sqlx::query_scalar::<_, String>(rows);
+        rows.fetch_one(&pool).await.unwrap()
+    };
+    let there = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM information_schema.columns
+             WHERE table_schema = current_schema()
+                 AND (table_name IN ('update_windows', 'system_updates')
+                      OR column_name = 'updates_stopped_at')",
+        )
+        .fetch_one(&pool)
+    };
+    let before = rows().await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_ne!(there().await.unwrap(), 0);
+        assert_eq!(rows().await, before);
+        let everybody: (i32, String, i32, String, bool, bool) = sqlx::query_as(
+            "SELECT days, starts::text, minutes, zone, enforced, at_start FROM update_windows",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let usual = (127, "03:00:00".into(), 120, "UTC".into(), false, true);
+        assert_eq!(everybody, usual);
+        run(
+            "INSERT INTO system_updates (system_id, checked_at) SELECT id, now() FROM systems;
+             INSERT INTO update_windows (id, user_id, days, starts, minutes, zone)
+                 SELECT id, id, 1, '01:00', 60, 'Europe/Berlin' FROM users;
+             INSERT INTO jobs (id, system_id, system_label, kind, data, actor_label)
+                 SELECT id, id, name, 'update', '{}', 'a' FROM systems",
+        )
+        .await
+        .unwrap();
+
+        // Not while the older version would find a job that it does not know.
+        let error = run(&common::before_updates()).await.unwrap_err();
+        assert!(error.to_string().contains("being updated"), "{error}");
+        run("UPDATE jobs SET state = 'done', finished_at = now() WHERE kind = 'update'")
+            .await
+            .unwrap();
+        run(&common::before_updates()).await.unwrap();
+
+        assert_eq!(there().await.unwrap(), 0);
+        assert_eq!(rows().await, before);
+        let new = "UPDATE jobs SET kind = 'update'";
+        assert!(run(new).await.is_err(), "the older version has no such job");
+        // The version before starts.
+        older.run(&pool).await.unwrap();
+    }
+    // Also in one go, on top of everything that is there.
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let windows = "SELECT count(*) FROM update_windows";
+    let windows = || sqlx::query_scalar::<_, i64>(windows).fetch_one(&pool);
+    assert_eq!(windows().await.unwrap(), 1);
+    for wrong in [
+        // There is one for everybody, and one for each person.
+        "INSERT INTO update_windows (id, days, starts, minutes, zone)
+             VALUES (gen_random_uuid(), 1, '01:00', 60, 'UTC')",
+        // Only an admin's can be enforced.
+        "INSERT INTO update_windows (id, user_id, enforced, days, starts, minutes, zone)
+             SELECT id, id, true, 1, '01:00', 60, 'UTC' FROM users",
+        "UPDATE update_windows SET days = 0",
+        "UPDATE update_windows SET minutes = 59",
+    ] {
+        assert!(run(wrong).await.is_err(), "{wrong}");
+    }
+    let of_ann = "INSERT INTO update_windows (id, user_id, days, starts, minutes, zone)
+         SELECT id, id, 1, '01:00', 60, 'UTC' FROM users";
+    run(of_ann).await.unwrap();
+    assert!(run(of_ann).await.is_err());
+    run("DELETE FROM jobs; DELETE FROM systems; DELETE FROM users")
+        .await
+        .unwrap();
+    assert_eq!(windows().await.unwrap(), 1);
+    common::drop_test_db(pool).await;
+}
+
+/// Else a job of a new kind could not be saved, or one that nobody knows would be.
+#[tokio::test]
+async fn the_database_knows_exactly_the_kinds_of_jobs_that_there_are() {
+    let pool = common::test_db().await;
+    let rule: String = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+         WHERE conname = 'jobs_kind_check' AND conrelid = 'jobs'::regclass",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let words = rule.split('\'').skip(1).step_by(2);
+    let mut there: Vec<String> = words.map(String::from).collect();
+    there.sort();
+    let mut known = Vec::new();
+    for kind in JobKind::ALL {
+        let word = sqlx::query_scalar::<_, String>("SELECT $1::text").bind(kind);
+        known.push(word.fetch_one(&pool).await.unwrap());
+    }
+    known.sort();
+    assert_eq!(there, known);
     common::drop_test_db(pool).await;
 }
 

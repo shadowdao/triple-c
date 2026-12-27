@@ -113,6 +113,10 @@ pub struct AppState {
     pub machine_timing: machines::MachineTiming,
     /// The defaults, except in tests.
     pub report_timing: reports::ReportTiming,
+    /// The defaults, except in tests.
+    pub update_timing: updates::UpdateTiming,
+    /// When systems were asked about their updates in vain.
+    pub looks: Arc<updates::look::Looks>,
     /// Told with `notify_one` once a transaction that added a job is committed.
     pub wake_jobs: Arc<Notify>,
     /// Told with `notify_one` when the platforms should be looked at now and not
@@ -170,6 +174,8 @@ impl AppState {
             message_timing: message::MessageTiming::default(),
             machine_timing: machines::MachineTiming::default(),
             report_timing: reports::ReportTiming::default(),
+            update_timing: updates::UpdateTiming::default(),
+            looks: Arc::default(),
             wake_jobs: Arc::default(),
             wake_reconcile: Arc::default(),
             wake_stops: Arc::default(),

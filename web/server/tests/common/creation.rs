@@ -311,7 +311,11 @@ impl Site {
 pub fn run_vms(proxmox: &FakeProxmox, setup: &Setup) -> Arc<Mutex<Inside>> {
     let inside = Arc::<Mutex<Inside>>::default();
     let (address, agent, of_vms) = (setup.address, setup.fake.agent(), inside.clone());
-    proxmox.on_start(move |started| run_vm(started, address, agent.clone(), of_vms.clone()));
+    let fake = setup.fake.clone();
+    proxmox.on_start(move |started| {
+        fake.tmux().kit.starts_anew();
+        run_vm(started, address, agent.clone(), of_vms.clone())
+    });
     inside
 }
 

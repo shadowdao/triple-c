@@ -42,6 +42,11 @@ impl Zone {
         .context("cannot look for a time zone")?;
         Ok(is_known.then(|| Zone(name.to_owned())))
     }
+
+    /// One that was [`Self::known`] when it was saved.
+    pub(super) fn saved(name: String) -> Zone {
+        Zone(name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2577,6 +2577,35 @@ If a snapshot, a system that did not come back whole, or unfinished work is ther
 nothing. After it, get the older source and run `docker compose up -d --build`. The right `VM.Snapshot` may
 stay. How many snapshots were allowed is forgotten.
 
+**To go back to the version from before updates of systems**, no backup is needed either, as long as no later
+version has changed the database. If you want to go back further, do this first. Wait until no system is being
+updated, stop the service, and save this as `before-updates.sql`:
+
+```sql
+BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM jobs WHERE state = 'waiting' AND kind = 'update')
+    THEN RAISE EXCEPTION 'a system is being updated: wait until that is finished';
+    END IF;
+END $$;
+DELETE FROM jobs WHERE kind = 'update';
+ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
+    CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup',
+                    'snapshot', 'restore', 'drop_snapshot'));
+ALTER TABLE platforms DROP COLUMN updates_stopped_at;
+DROP TABLE system_updates, update_windows;
+DELETE FROM _sqlx_migrations WHERE version = 23;
+COMMIT;
+```
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-updates.sql
+```
+
+After it, get the older source and run `docker compose up -d --build`. The windows that people have chosen are
+forgotten. What was installed in the systems stays.
+
 ### If an update has left the service off
 
 This concerns only servers where [`triple-c-web-updater`](updater/) installs the updates. It tries each

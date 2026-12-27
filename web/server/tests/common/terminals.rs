@@ -34,6 +34,7 @@ use triple_c_web::AppState;
 use uuid::Uuid;
 
 use super::enrol::{add_system, enrol, with_credential};
+use super::kit::Kit;
 use super::machine::{serving, soon, Agent, Machine, Socket};
 use super::{add_user, Client, COOKIE, ORIGIN};
 
@@ -146,6 +147,8 @@ pub struct Tmux {
     /// How often that was asked, and how often as something that is no use of the
     /// system.
     pub looks: (usize, usize),
+    /// What the kit for updates does there.
+    pub kit: Kit,
     /// Nothing listens in the agent's place as long as there is this file: the workspace is
     /// still starting.
     pub absent: Option<PathBuf>,
@@ -519,6 +522,17 @@ async fn exec(
     let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     let user = spec["user"].as_str().unwrap().to_owned();
     let env: Vec<String> = serde_json::from_value(spec["env"].clone()).unwrap();
+    if command.iter().any(|word| word == "triple-c-update") {
+        assert!(headers.get("x-triple-c-background").is_some());
+        assert_eq!(user, "root");
+        let answer = fake.tmux().kit.exec(&command, &env);
+        let Some((output, code)) = answer else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        let output = STANDARD.encode(output);
+        let answer = json!({ "chunks": [{ "s": "out", "d": output }], "exit_code": code });
+        return Ok(Json(answer));
+    }
     // Only what the user of the system is not to change is done as root.
     let is_of_root = command
         .last()

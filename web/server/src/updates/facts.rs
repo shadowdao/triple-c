@@ -4,9 +4,9 @@
 //! that are known and versions in a small alphabet get through, and nothing of what cannot
 //! be read is ever shown or logged.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 /// The kit's own tests keep it below 2 KiB.
@@ -30,7 +30,7 @@ impl std::fmt::Display for Unreadable {
 impl std::error::Error for Unreadable {}
 
 /// A version, or the name of a package or a kernel.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub struct Text(String);
 
@@ -68,7 +68,7 @@ pub enum Step {
     Ended,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Ok,
@@ -93,7 +93,7 @@ pub enum Outcome {
 
 /// Whether a package is there in the version that is needed, in the VM and in the
 /// workspace. It is the worse one of the two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Is {
     Met,
@@ -119,18 +119,22 @@ pub struct Run {
 }
 
 /// What VM and workspace have in common. `None` is "not known", here and below.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Packages {
     pub release: Option<Text>,
     pub waiting: Option<u32>,
     pub security: Option<u32>,
     pub kept_back: Option<u32>,
     pub held: Option<u32>,
-    #[serde(default, deserialize_with = "maybe_time")]
+    #[serde(
+        default,
+        deserialize_with = "maybe_time",
+        serialize_with = "maybe_seconds"
+    )]
     pub lists_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Vm {
     #[serde(flatten)]
     pub state: Packages,
@@ -144,7 +148,7 @@ pub struct Vm {
     pub docker_ce: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Workspace {
     #[serde(flatten)]
     pub state: Packages,
@@ -189,6 +193,102 @@ pub struct Said {
     pub needs: Vec<Need>,
 }
 
+/// What is kept of it, as the column `facts`, and shown on the page. Its dates are by our
+/// clock.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Facts {
+    pub vm: Option<Vm>,
+    pub workspace: Option<Workspace>,
+    pub old_runs: Option<bool>,
+    pub still_old: Option<bool>,
+    pub free_mib: Option<u32>,
+    pub boot_free_mib: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "maybe_time",
+        serialize_with = "maybe_seconds"
+    )]
+    pub prepared_at: Option<DateTime<Utc>>,
+    pub prepare_failed: Option<Outcome>,
+}
+
+/// How long a list of packages says what there is. There is a look each day.
+const LISTS_GOOD: TimeDelta = TimeDelta::hours(48);
+/// How old lists are fetched anew: the kit does it after 20 hours.
+const LISTS_FRESH: TimeDelta = TimeDelta::hours(20);
+/// How long nothing is downloaded again that was downloaded.
+const PREPARED: TimeDelta = TimeDelta::hours(2);
+
+impl Facts {
+    /// `now` is when `said` came.
+    pub fn of(said: &Said, now: DateTime<Utc>) -> Facts {
+        // By how long ago it was, since a system's clock may be wrong. What is still to
+        // come there was never.
+        let ours = |at: Option<DateTime<Utc>>| {
+            let age = said.at - at?;
+            (age >= TimeDelta::zero()).then(|| now - age)
+        };
+        let mut facts = Facts {
+            vm: said.vm.clone(),
+            workspace: said.workspace.clone(),
+            old_runs: said.old_runs,
+            still_old: said.still_old,
+            free_mib: said.free_mib,
+            boot_free_mib: said.boot_free_mib,
+            prepared_at: ours(said.prepared_at),
+            prepare_failed: said.prepare_failed,
+        };
+        if let Some(vm) = &mut facts.vm {
+            vm.state.lists_at = ours(vm.state.lists_at);
+        }
+        if let Some(workspace) = &mut facts.workspace {
+            workspace.state.lists_at = ours(workspace.state.lists_at);
+        }
+        facts
+    }
+
+    /// A number of both together, or `None` if one of them did not say.
+    pub fn sum(&self, of: impl Fn(&Packages) -> Option<u32>) -> Option<u64> {
+        let vm = of(&self.vm.as_ref()?.state)?;
+        let workspace = of(&self.workspace.as_ref()?.state)?;
+        Some(u64::from(vm) + u64::from(workspace))
+    }
+
+    /// When the older one of the two lists of packages is from.
+    pub fn lists_at(&self) -> Option<DateTime<Utc>> {
+        let vm = self.vm.as_ref()?.state.lists_at?;
+        Some(vm.min(self.workspace.as_ref()?.state.lists_at?))
+    }
+
+    fn are_lists_from(&self, now: DateTime<Utc>, most: TimeDelta) -> bool {
+        self.lists_at().is_some_and(|at| now - at <= most)
+    }
+
+    /// Whether the package sources need not be asked again.
+    pub fn are_lists_fresh(&self, now: DateTime<Utc>) -> bool {
+        self.are_lists_from(now, LISTS_FRESH)
+    }
+
+    /// Whether all that would be installed was downloaded a short time ago.
+    pub fn is_prepared(&self, now: DateTime<Utc>) -> bool {
+        self.prepare_failed.is_none() && self.prepared_at.is_some_and(|at| now - at <= PREPARED)
+    }
+
+    /// `None` is "not known", which is never the same as yes.
+    pub fn is_up_to_date(&self, now: DateTime<Utc>) -> Option<bool> {
+        let waiting = |place: Option<&Packages>| place.and_then(|place| place.waiting);
+        let vm = waiting(self.vm.as_ref().map(|vm| &vm.state));
+        let workspace = waiting(self.workspace.as_ref().map(|place| &place.state));
+        let waits = [vm, workspace].iter().flatten().any(|count| *count > 0);
+        // One of them is enough to say no.
+        if waits || self.old_runs == Some(true) {
+            return Some(false);
+        }
+        let is_known = vm.is_some() && workspace.is_some() && self.old_runs.is_some();
+        (is_known && self.are_lists_from(now, LISTS_GOOD)).then_some(true)
+    }
+}
+
 /// Reads the one line that the kit has printed.
 pub fn read(said: &[u8]) -> Result<Said, Unreadable> {
     if said.len() > MAX_BYTES {
@@ -220,4 +320,9 @@ fn maybe_time<'de, D: Deserializer<'de>>(from: D) -> Result<Option<DateTime<Utc>
     #[derive(Deserialize)]
     struct Time(#[serde(deserialize_with = "time")] DateTime<Utc>);
     Ok(Option::<Time>::deserialize(from)?.map(|Time(time)| time))
+}
+
+fn maybe_seconds<S: Serializer>(at: &Option<DateTime<Utc>>, to: S) -> Result<S::Ok, S::Error> {
+    // As the kit writes it.
+    at.map(|at| at.timestamp()).serialize(to)
 }

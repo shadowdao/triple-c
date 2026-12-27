@@ -36,6 +36,7 @@ use crate::platforms;
 use crate::proxmox::{self, Change, Marks, NotOurs, VmConfig, Vmid, VolumeId};
 use crate::snapshots;
 use crate::systems::{self, CredentialId, System};
+use crate::updates;
 
 const PREPARE: &str = "prepare";
 const OFF: &str = "off";
@@ -454,6 +455,8 @@ impl MachineWork {
         saved.map_err(internal)?;
         let left = leftover::add(&mut tx, system, old_disk).await;
         left.map_err(internal)?;
+        let forgotten = updates::forget(&mut *tx, system).await;
+        forgotten.map_err(internal)?;
         let hub = self.state().hub.clone();
         Ok(Next {
             to: To::StepForGood(SET_UP),
