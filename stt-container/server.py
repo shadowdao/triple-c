@@ -1,9 +1,10 @@
 import asyncio
 import hashlib
+import io
 import os
 import pathlib
-import tempfile
 import threading
+import time
 
 from faster_whisper import WhisperModel, download_model
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -12,6 +13,12 @@ from fastapi.responses import JSONResponse, Response
 
 # How often it is looked at whether somebody still waits for the text, in seconds.
 LOOK = 0.5
+# How long one recording may be worked on, in seconds, for whoever asks with `vad`: the web
+# service, which gives up a little before that. For the desktop it is as it was.
+LONGEST = 120
+# From here on Whisper itself says of a piece that it failed: it repeats a few words, as it does
+# with many voices at once or with noise. That is not what somebody said.
+REPEATS = 2.4
 
 VOCABULARY = "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"
 TOKENIZER = "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab"
@@ -61,6 +68,16 @@ model: WhisperModel | None = None
 model_name = ""
 # One recording at a time: each takes all processors.
 work = asyncio.Lock()
+# Ends the work that is being done if it is to end, by raising something.
+look = None
+
+
+class Left(Exception):
+    """Nobody waits for the text any more."""
+
+
+class TooLong(Exception):
+    """It was worked on for longer than it may be."""
 
 
 def fetched(name: str) -> str:
@@ -82,6 +99,15 @@ def load_model():
     model_name = os.environ.get("WHISPER_MODEL", "tiny")
     is_pinned = os.environ.get("WHISPER_PINNED") == "1"
     model = WhisperModel(fetched(model_name) if is_pinned else model_name, device="cpu", compute_type="int8")
+    listen = model.encode
+
+    # Called for each half minute of sound, also where nothing is said: then no segment
+    # comes, and it is the only thing that is heard of the work.
+    def encode(features):
+        look()
+        return listen(features)
+
+    model.encode = encode
 
 
 async def notice(request: Request, is_gone: threading.Event):
@@ -90,17 +116,25 @@ async def notice(request: Request, is_gone: threading.Event):
     is_gone.set()
 
 
-def write_down(sound: bytes, how: dict, is_gone: threading.Event):
-    """The text, or nothing if nobody waits for it any more."""
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
-        tmp.write(sound)
-        tmp.flush()
-        segments, info = model.transcribe(tmp.name, **how)
-        texts = []
-        # The work is done here, segment by segment.
-        for segment in segments:
-            if is_gone.is_set():
-                return None
+def write_down(sound: bytes, how: dict, is_gone: threading.Event, longest: float, repeats: float):
+    """The text. Only one at a time."""
+    global look
+    end = time.monotonic() + longest
+
+    def is_wanted():
+        if is_gone.is_set():
+            raise Left
+        if time.monotonic() > end:
+            raise TooLong
+
+    look = is_wanted
+
+    # Not by way of a file: whoever kills the container would leave it there.
+    segments, info = model.transcribe(io.BytesIO(sound), **how)
+    texts = []
+    # The work is done here, segment by segment.
+    for segment in segments:
+        if segment.compression_ratio <= repeats:
             texts.append(segment.text)
     return {"text": " ".join(texts).strip(), "language": info.language}
 
@@ -118,19 +152,27 @@ async def transcribe(
     how = {}
     if language:
         how["language"] = language
+    longest = repeats = float("inf")
     if vad:
-        how["vad_filter"] = True
+        # At first each piece of which nothing can be made is tried six times. With noise
+        # that is most of the work, and gives nothing.
+        how |= {"vad_filter": True, "temperature": 0}
+        longest, repeats = LONGEST, REPEATS
     is_gone = threading.Event()
     noticing = asyncio.create_task(notice(request, is_gone))
     try:
         async with work:
-            answer = None
-            if not is_gone.is_set() and not await request.is_disconnected():
-                answer = await run_in_threadpool(write_down, await file.read(), how, is_gone)
+            if is_gone.is_set() or await request.is_disconnected():
+                raise Left
+            sound = await file.read()
+            return await run_in_threadpool(write_down, sound, how, is_gone, longest, repeats)
+    except Left:
+        # To nobody.
+        return Response(status_code=499)
+    except TooLong:
+        return JSONResponse(status_code=504, content={"error": "It took too long"})
     finally:
         noticing.cancel()
-    # To nobody.
-    return answer or Response(status_code=499)
 
 
 @app.get("/health")
