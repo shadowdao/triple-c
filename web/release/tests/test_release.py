@@ -149,7 +149,7 @@ class Test(unittest.TestCase):
         self.addCleanup(self.forge.shutdown)
         self.env = {**os.environ, "TCW_FORGE": self.forge.address, "TCW_FORGE_TOKEN": "fake-token", "TCW_FORGE_PAUSE": "0.01"}
         self.version = re.search(r'^version = "(.*)"', (ROOT / "web/server/Cargo.toml").read_text(), re.M).group(1)
-        self.green("test", "terraform", "proxmox", "image")
+        self.green("test", "terraform", "proxmox", "updater", "image")
 
     def green(self, *jobs, status="success"):
         self.forge.statuses = [{"id": n, "context": f"Web Service / {job} (workflow_dispatch)", "status": status} for n, job in enumerate(jobs)]

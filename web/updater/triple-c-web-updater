@@ -1,0 +1,942 @@
+#!/usr/bin/python3 -I
+"""Updates the web service of Triple-C to signed releases, on the server that it runs on.
+
+  triple-c-web-updater          what the timer does: looks, updates if it is time for that,
+                                and restarts the server if that is wanted
+  triple-c-web-updater first    installs the newest release in place of an image that was
+                                built here. From then on the timer does it
+
+What it installs is only in its own configuration and in the signed file of a release. The
+service's database says whether and when, and nothing else of what it says is used.
+
+What must hold, whatever is killed or cut off:
+- The old or the new version runs in the end, open, with everything that was saved.
+- Nothing but the migration changes between the backup and the opening, since the new
+  version waits for the file `go`. So going back until then loses nothing.
+- Once it was opened, it never goes back.
+- No answer is never taken for "not well" or for "nothing is going on".
+"""
+
+import contextlib
+import datetime
+import fcntl
+import http.client
+import json
+import os
+import re
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zoneinfo
+
+# A release that needs a later one is only announced.
+UPDATER = 1
+
+CONFIG = "/etc/triple-c-web-updater.conf"
+STATE = "/var/lib/triple-c-web-updater"
+FILE = STATE + "/state.json"
+LOCK = STATE + "/lock"
+TRIAL_COMPOSE = STATE + "/trial.yml"
+# A directory, since the file is exchanged as a whole. The service sees it read-only.
+GO = STATE + "/go"
+GO_VOLUME = f"{{type: bind, source: {GO}, target: /run/triple-c-web-go, read_only: true}}"
+RELEASE_COMPOSE = "compose.release.yml"
+REBOOT = "/run/reboot-required"
+RELEASE = "/etc/os-release"
+PROC = "/proc"
+BOOT_ID = PROC + "/sys/kernel/random/boot_id"
+
+NAMESPACE = "triple-c-web-release"
+TRIAL = "tcw_trial"
+TRIAL_NAME = "triple-c-web-updater-trial"
+PROGRAM = "/usr/local/bin/triple-c-web"
+
+PAUSE = 5.0
+# How long it asks again if there is no answer.
+ANSWER_SECONDS = 120
+WELL_SECONDS = 180
+WELL_TIMES = 3
+TRIAL_SECONDS = 1800
+DUMP_SECONDS = 3600
+START_SECONDS = 600
+LOOK_SECONDS = 3600
+ASKED_SECONDS = 3600
+GET_SECONDS = 300
+RESTART_SECONDS = 23 * 3600
+MOST_TRIES = 3
+BACKUPS = 5
+SPARE = 2 << 30
+MOST = 1 << 20
+
+ENVIRONMENT = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/root",
+    "LC_ALL": "C",
+}
+HTTPS = r"https://|http://127\.0\.0\.1:"
+VERSION = r"(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}"
+NAME = r"[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?(/[a-z0-9][a-z0-9._-]*)*"
+DIGEST = r"@sha256:[0-9a-f]{64}"
+KEY = r"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/]+=*( [ -~]*)?"
+LOCK_FILES = re.compile(r"/var/(lib/dpkg/lock(-frontend)?|lib/apt/lists/lock|cache/apt/archives/lock)")
+
+# Fixed: nothing is ever put into them.
+ROW = """SELECT json_build_object('enabled', enabled, 'critical_at_once', critical_at_once,
+    'restart_host', restart_host, 'days', days, 'starts', starts::text, 'minutes', minutes,
+    'zone', left(zone::text, 65), 'asked', floor(extract(epoch FROM asked_at))::bigint)
+    FROM service_update WHERE id = 1"""
+SAY = "UPDATE service_update SET status = :'status'::jsonb WHERE id = 1"
+SIZE = "SELECT pg_database_size(current_database())"
+# Systems that are being updated.
+AT_WORK = "SELECT count(*) FROM jobs WHERE kind = 'update' AND state = 'waiting' AND step <> ''"
+
+
+class NoAnswer(Exception):
+    """Nothing is known. It is asked again."""
+
+
+class Stopped(Exception):
+    """It cannot go on, and this is why."""
+
+
+# Files
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def save(path, text, mode=0o600):
+    """After a cut at any point it is there as before or as a whole."""
+    new = path + ".new"
+    remove(new)
+    with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as file:
+        # Whatever the umask is: the service has to read `go`.
+        os.fchmod(file.fileno(), mode)
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.rename(new, path)
+    sync_directory(os.path.dirname(path))
+
+
+def remove(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+
+
+def load():
+    """Damaged is not "none": then nobody knows what is going on, and a person has to look."""
+    try:
+        with open(FILE, encoding="utf-8") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        raise Stopped(f"{FILE} cannot be read") from None
+
+
+def change(**new):
+    state = {**load(), **new}
+    save(FILE, json.dumps(state))
+    return state
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def read_config():
+    """Lines `name = value`. `key` may be there twice."""
+    found = {"key": []}
+    names = ("releases", "image", "directory", "compose_files", "backups", "updates", "restart_host")
+    with open(CONFIG, encoding="utf-8") as file:
+        for line in file:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, _, value = (part.strip() for part in line.partition("="))
+            if name == "key" and re.fullmatch(KEY, value) and len(found["key"]) < 2:
+                found["key"].append(value)
+            elif name in names and name not in found and value:
+                found[name] = value
+            else:
+                raise Stopped(f"{CONFIG}: this line is not good: {name}")
+    if missing := [name for name in names if name not in found]:
+        raise Stopped(f"{CONFIG}: missing: {', '.join(missing)}")
+    if not re.match(HTTPS, found["releases"]):
+        raise Stopped(f"{CONFIG}: releases is no https address")
+    if not re.fullmatch(NAME, found["image"]):
+        raise Stopped(f"{CONFIG}: image is no name of an image without a tag")
+    for name in ("directory", "backups"):
+        if not found[name].startswith("/"):
+            raise Stopped(f"{CONFIG}: {name} does not begin with /")
+    for name in ("updates", "restart_host"):
+        if found[name] not in ("yes", "no"):
+            raise Stopped(f"{CONFIG}: {name} is neither yes nor no")
+    return found
+
+
+# Commands
+
+
+def short():
+    """What comes out of the database's container must not fill the server's disk."""
+    resource.setrlimit(resource.RLIMIT_FSIZE, (2 * MOST, 2 * MOST))
+
+
+def tell(command, seconds=60, source=None, target=None):
+    """Runs a command without a shell. Its code, or None if it took too long, and what it
+    said. `source` and `target` are open files for its input and output."""
+    with tempfile.TemporaryFile() as said, tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(
+            command, stdin=source or subprocess.DEVNULL, stdout=target or said, stderr=errors,
+            env=ENVIRONMENT, cwd="/", preexec_fn=None if target else short,
+        )  # fmt: skip
+        try:
+            code = process.wait(seconds)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            code = None
+        said.seek(0)
+        errors.seek(0)
+        text = said.read(MOST + 1)
+        if len(text) > MOST:
+            raise NoAnswer("an answer that is too long")
+        return code, text.decode(errors="replace"), errors.read(2000).decode(errors="replace").strip()
+
+
+def ask(what):
+    """Again and again, for two minutes from the first time without an answer on."""
+    end = None
+    while True:
+        try:
+            return what()
+        except NoAnswer as error:
+            if end is None:
+                say(f"No answer, asking again: {error}")
+                end = time.monotonic() + ANSWER_SECONDS
+            if time.monotonic() >= end:
+                raise
+            time.sleep(PAUSE)
+
+
+def once(command, **more):
+    """For what always works if it is answered at all."""
+    code, text, error = tell(command, **more)
+    if code != 0:
+        raise NoAnswer(f"{' '.join(command)[-120:]!r} said {code}: {error[-300:]!r}")
+    return text
+
+
+class Service:
+    """The service and its database, as Compose runs them."""
+
+    def __init__(self, config):
+        self.directory = config["directory"]
+        self.files = [f"{self.directory}/{name}" for name in config["compose_files"].split()]
+        self.release_compose = f"{self.directory}/{RELEASE_COMPOSE}"
+
+    def compose(self, *command, last=None):
+        last = last or self.release_compose
+        files = self.files + [last] * os.path.exists(last)
+        return ["docker", "compose", *(part for path in files for part in ("-f", path)), *command]
+
+    def in_database(self, script, *arguments):
+        """`script` is one of ours, and gets the arguments as `$1` and so on."""
+        return self.compose("exec", "-T", "db", "sh", "-c", script, "sh", *arguments)
+
+    def query(self, statement, **values):
+        with tempfile.TemporaryFile() as file:
+            file.write(statement.encode())
+            file.seek(0)
+            given = [part for name, value in values.items() for part in ("-v", f"{name}={value}")]
+            script = 'exec psql -X -q -A -t -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@" -f -'
+            return tell(self.in_database(script, *given), source=file)
+
+    def container(self):
+        """What the container of the service is: its id, state and image. None if there is none."""
+        found = []
+        for name in once(self.compose("ps", "-q", "--all", "web")).split():
+            if not re.fullmatch(r"[0-9a-f]{12,64}", name):
+                raise NoAnswer("what Compose says about the container cannot be read")
+            of_run = '{{index .Config.Labels "com.docker.compose.oneoff"}}'
+            text = once(["docker", "container", "inspect", "-f", "{{.State.Status}} {{.Config.Image}} " + of_run, name])
+            said = re.fullmatch(r"([a-z]+) (\S+) (True|False)\n", text)
+            if not said:
+                raise NoAnswer("what Docker says about the container cannot be read")
+            # What somebody has started with `docker compose run` is not the service.
+            if said.group(3) == "False":
+                found.append((name, said.group(1), said.group(2)))
+        if len(found) > 1:
+            raise NoAnswer("there is more than one container")
+        return found[0] if found else None
+
+    def program(self, container, argument):
+        """What the service's program answers in its container, or None if it is not well."""
+        code, text, _ = tell(["docker", "exec", container, PROGRAM, argument], 30)
+        if code == 0:
+            return text.strip()
+        # Was that the program, or Docker?
+        once(["docker", "version", "-f", "{{.Server.Version}}"])
+        return None
+
+    def is_well(self, version):
+        container = self.container()
+        if container is None or container[1] != "running":
+            return False
+        if self.program(container[0], "--health") is None:
+            return False
+        return version is None or self.program(container[0], "--version") == version
+
+    def gets_well(self, version, seconds=None):
+        """Whether it is well some times in a row. Time without an answer does not count."""
+        left, times = seconds or WELL_SECONDS, 0
+        while left > 0:
+            began = time.monotonic()
+            times = times + 1 if ask(lambda: self.is_well(version)) else 0
+            if times == WELL_TIMES:
+                return True
+            time.sleep(PAUSE)
+            # Not more than one look can take: the rest was waiting for an answer.
+            left -= min(time.monotonic() - began, 60 + PAUSE)
+        return False
+
+    def runs_with(self, version, image):
+        """Exchanges the image, and starts it. Without a version it is the operator's own, which
+        is in their file."""
+        text = (
+            "# Written by triple-c-web-updater. It is written anew with each update.\n"
+            "services:\n  web:\n"
+            f"    image: {image}\n"
+            "    environment:\n      TCW_GO_FILE: /run/triple-c-web-go/go\n"
+            f"    volumes:\n      - {GO_VOLUME}\n"
+        )
+        if version is None:
+            remove(self.release_compose)
+        else:
+            save(self.release_compose, text, 0o644)
+        ask(lambda: once(self.compose("up", "-d", "--no-deps", "--no-build", "--pull", "never", "web"), seconds=300))
+
+    def stop(self):
+        ask(lambda: once(self.compose("stop", "web"), seconds=120))
+
+    # The database
+
+    def size(self):
+        code, text, error = self.query(SIZE)
+        if code != 0 or not re.fullmatch(r"[0-9]{1,15}\n", text):
+            raise NoAnswer(f"the database does not say how large it is: {error[-200:]}")
+        return int(text)
+
+    def room(self):
+        text = once(self.in_database('exec df -Pk "${PGDATA:-/var/lib/postgresql}"'))
+        found = re.search(r"\n\S+ +\d+ +\d+ +(\d{1,15}) +\d+% ", text)
+        if not found:
+            raise NoAnswer("the database's disk does not say how full it is")
+        return int(found.group(1)) << 10
+
+    def dump(self, path):
+        """The whole database in a file, which was read once. Before that it has another name."""
+        new = path + ".part"
+
+        def write():
+            remove(new)
+            with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+                script = 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+                once(self.in_database(script), seconds=DUMP_SECONDS, target=file)
+                file.flush()
+                os.fsync(file.fileno())
+            with open(new, "rb") as file:
+                once(self.in_database("exec pg_restore --list >/dev/null"), seconds=DUMP_SECONDS, source=file)
+
+        ask(write)
+        os.rename(new, path)
+        sync_directory(os.path.dirname(path))
+
+    def drop(self, trial):
+        name = TRIAL if trial else '"$POSTGRES_DB"'
+        script = f'exec dropdb --if-exists --force -U "$POSTGRES_USER" --maintenance-db template1 {name}'
+        ask(lambda: once(self.in_database(script), seconds=120))
+
+    def restore(self, path, trial):
+        """From nothing each time, so it can be done again if it was cut off."""
+        name = TRIAL if trial else '"$POSTGRES_DB"'
+        script = (
+            f'createdb -U "$POSTGRES_USER" --maintenance-db template1 {name} && '
+            f'exec pg_restore --exit-on-error -U "$POSTGRES_USER" -d {name}'
+        )
+
+        def write():
+            self.drop(trial)
+            with open(path, "rb") as file:
+                once(self.in_database(script), seconds=DUMP_SECONDS, source=file)
+
+        ask(write)
+
+
+# Releases
+
+
+def get(address, most=MOST):
+    if not re.match(HTTPS, address):
+        raise NoAnswer(f"{address[:200]!r} is no https address")
+    try:
+        with urllib.request.urlopen(address, timeout=60) as answer:
+            found, end = b"", time.monotonic() + GET_SECONDS
+            while part := answer.read1(most + 1 - len(found)):
+                found += part
+                if time.monotonic() > end:
+                    raise NoAnswer(f"{address[:200]!r}: too slow")
+            headers = answer.headers
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise NoAnswer(f"{address[:200]!r}: {type(error).__name__}") from None
+    # Python does not say that the rest is missing.
+    if len(found) > most or headers.get("Content-Length", str(len(found))) != str(len(found)):
+        raise NoAnswer(f"{address[:200]!r}: too long, or not whole")
+    return found, headers
+
+
+def number(version):
+    return tuple(map(int, version.split(".")))
+
+
+def is_signed(content, signature, keys):
+    with tempfile.TemporaryDirectory() as directory:
+        for name, text in (
+            ("allowed", "".join(f"release {key}\n" for key in keys).encode()),
+            ("signature", signature), ("content", content),
+        ):  # fmt: skip
+            with open(f"{directory}/{name}", "wb") as file:
+                file.write(text)
+        with open(f"{directory}/content", "rb") as file:
+            code, _, _ = tell(
+                ["ssh-keygen", "-Y", "verify", "-f", f"{directory}/allowed", "-I", "release",
+                 "-n", NAMESPACE, "-s", f"{directory}/signature"], source=file,
+            )  # fmt: skip
+        return code == 0
+
+
+def manifest(content, version):
+    """What was signed, or None if it is not for this version or makes no sense."""
+    try:
+        said = json.loads(content)
+        is_good = (
+            said["version"] == version
+            and re.fullmatch(NAME + DIGEST, said["image"])
+            and re.fullmatch(VERSION, said["from"])
+            and type(said["format"]) is type(said["updater"]) is int
+            and type(said["critical"]) is type(said["by_hand"]) is bool
+        )
+    except (ValueError, KeyError, TypeError):
+        return None
+    return said if is_good else None
+
+
+def releases_after(config, current):
+    """The signed releases that are newer, the newest first. What is not signed is as if it
+    were not there, and is told."""
+    listed, page = [], 1
+    while True:
+        text, headers = get(f"{config['releases']}/releases?limit=50&page={page}")
+        try:
+            some, count = json.loads(text), int(headers.get("X-Total-Count", ""))
+            listed += [(one["tag_name"], {a["name"]: str(a["browser_download_url"]) for a in one["assets"]}) for one in some]
+        except (ValueError, KeyError, TypeError):
+            raise NoAnswer("the list of releases cannot be read") from None
+        if not some or len(listed) >= count:
+            break
+        page += 1
+    if len(listed) != count:
+        raise NoAnswer("the list of releases is not whole")
+    found = []
+    for tag, files in listed:
+        version = str(tag).removeprefix("web-v")
+        if f"web-v{version}" != tag or not re.fullmatch(VERSION, version):
+            continue
+        if current is not None and number(version) <= number(current):
+            continue
+        if "release.json" not in files or "release.json.sig" not in files:
+            say(f"{tag} is not signed.")
+            continue
+        content, signature = get(files["release.json"], 16 << 10)[0], get(files["release.json.sig"], 16 << 10)[0]
+        if not is_signed(content, signature, config["key"]):
+            say(f"The signature of {tag} is not good.")
+            continue
+        said = manifest(content, version)
+        if said is None:
+            say(f"{tag} is signed, and cannot be understood.")
+            continue
+        found.append({key: said[key] for key in ("version", "image", "from", "updater", "critical", "by_hand", "format")})
+    return sorted(found, key=lambda one: number(one["version"]), reverse=True)
+
+
+def why_not(release, config, current, state):
+    """Why this one is only announced, or None."""
+    if release["updater"] > UPDATER or release["format"] != 1:
+        return "needs_newer_updater"
+    if not re.fullmatch(re.escape(config["image"]) + DIGEST, release["image"]):
+        return "other_image"
+    if release["by_hand"]:
+        return "by_hand"
+    if release["version"] in state.get("failed", []):
+        return "failed"
+    if state.get("tries", {}).get(release["version"], 0) >= MOST_TRIES:
+        return "tried_too_often"
+    if current and current["version"] and number(current["version"]) < number(release["from"]):
+        return "too_far"
+    return None
+
+
+# What the database says
+
+
+def read_row(service):
+    """The switches, or None if there are none or they are not good. NoAnswer if nobody knows."""
+    code, text, error = service.query(ROW)
+    if code != 0:
+        if re.search(r'relation "service_update" does not exist', error):
+            return None
+        raise NoAnswer(f"the database: {error[-200:]}")
+    if not text.strip():
+        return None
+    try:
+        said = json.loads(text)
+    except ValueError:
+        raise NoAnswer("the switches cannot be read") from None
+    try:
+        is_good = (
+            all(type(said[name]) is bool for name in ("enabled", "critical_at_once", "restart_host"))
+            and type(said["days"]) is int and 1 <= said["days"] <= 127
+            and type(said["minutes"]) is int and 60 <= said["minutes"] <= 720
+            and re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]", said["starts"])
+            and re.fullmatch(r"UTC|(?!Etc/)[A-Z][A-Za-z]+(/[A-Za-z0-9_+-]+)+", said["zone"])
+            and (said["asked"] is None or type(said["asked"]) is int)
+        )  # fmt: skip
+        if is_good:
+            zoneinfo.ZoneInfo(said["zone"])
+            return said
+    except (ValueError, KeyError, TypeError, OSError, zoneinfo.ZoneInfoNotFoundError):
+        pass
+    say("The switches in the database are not good. They are left alone.")
+    return None
+
+
+def is_open(row, now):
+    """Whether the window is open. It belongs to the day on which it begins, and there is one
+    for each day, as in the service: see web/server/src/updates/window.rs."""
+    zone = zoneinfo.ZoneInfo(row["zone"])
+    today = datetime.datetime.fromtimestamp(now, zone).date()
+    for back in (0, 1):
+        day = today - datetime.timedelta(days=back)
+        if not row["days"] >> day.weekday() & 1:
+            continue
+        local = datetime.datetime.combine(day, datetime.time.fromisoformat(row["starts"]), zone)
+        # The later one of two, and the one after a jump.
+        starts = max(local.replace(fold=fold).timestamp() for fold in (0, 1))
+        if starts <= now < starts + row["minutes"] * 60:
+            return True
+    return False
+
+
+# One update
+
+
+def write_go(version):
+    os.makedirs(GO, exist_ok=True)
+    # Whatever the umask is: the service is not root, and has to read it.
+    os.chmod(GO, 0o755)
+    save(GO + "/go", version, 0o644)
+
+
+def end(result, current=None, **more):
+    # If the operator's own image runs again, it is theirs again.
+    current = current or load().get("current")
+    change(
+        step=None, new=None, result=result, result_at=int(time.time()),
+        current=current if current and current["version"] else None, **more,
+    )  # fmt: skip
+    say(f"Result: {result}")
+
+
+def fail(result):
+    """This version is not tried again."""
+    state = load()
+    end(result, failed=[*state.get("failed", []), state["new"]["version"]][-20:])
+
+
+def tidy(service, config):
+    """What a trial or half a backup has left. Each run does this: if the last one was killed,
+    Docker may have finished something only afterwards."""
+    os.makedirs(config["backups"], mode=0o700, exist_ok=True)
+    os.chmod(config["backups"], 0o700)
+    ask(remove_trial)
+    service.drop(trial=True)
+    for name in os.listdir(config["backups"]):
+        if name == "trial.dump" or name.endswith(".dump.part"):
+            remove(f"{config['backups']}/{name}")
+
+
+def remove_trial():
+    code, _, error = tell(["docker", "rm", "-f", TRIAL_NAME])
+    if code != 0 and "No such container" not in error:
+        raise NoAnswer(f"the trial's container is not removed: {error[-200:]!r}")
+
+
+def passes_trial(service, config, release):
+    """The new version brings a copy of the database up to date, beside the one that runs."""
+    path = f"{config['backups']}/trial.dump"
+    service.dump(path)
+    service.restore(path, trial=True)
+    save(TRIAL_COMPOSE, f"services:\n  web:\n    image: {release['image']}\n", 0o644)
+
+    def run():
+        remove_trial()
+        once(service.compose(
+            "run", "-d", "--no-deps", "--pull", "never", "--name", TRIAL_NAME, "web", "--check", TRIAL,
+            last=TRIAL_COMPOSE,
+        ))  # fmt: skip
+
+    def look():
+        text = once(["docker", "container", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", TRIAL_NAME])
+        found = re.fullmatch(r"([a-z]+) (\d+)\n", text)
+        if not found:
+            raise NoAnswer("what Docker says about the trial cannot be read")
+        return found.groups()
+
+    ask(run)
+    finish = time.monotonic() + TRIAL_SECONDS
+    while time.monotonic() < finish:
+        status, code = ask(look)
+        if status in ("exited", "dead"):
+            return code == "0"
+        time.sleep(min(PAUSE, 1))
+    return False
+
+
+def has_room(service, config):
+    size = ask(service.size)
+    found = os.statvfs(config["backups"])
+    return min(ask(service.room), found.f_bavail * found.f_frsize) >= 2 * size + SPARE
+
+
+def update(service, config, release):
+    version = release["version"]
+    say(f"Updating to {version}")
+    state = change(step="trying", new=release)
+    try:
+        ask(lambda: once(["docker", "pull", "-q", release["image"]], seconds=1800))
+    except NoAnswer as error:
+        say(str(error))
+        return end("no_image")
+    if not has_room(service, config):
+        return end("no_room")
+    # From here on it could be this version that ends the server, so it is counted.
+    change(tries={version: state.get("tries", {}).get(version, 0) + 1})
+    is_good = passes_trial(service, config, release)
+    tidy(service, config)
+    if not is_good:
+        return fail("trial_failed")
+
+    # From here on nobody can get in, and what was saved until now is in the backup.
+    change(step="stopping")
+    service.stop()
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = f"{config['backups']}/{stamp}-{state['current']['version'] or 'own'}.dump"
+    service.dump(backup)
+    change(step="starting", backup=backup)
+    start_new(service, config)
+
+
+def start_new(service, config):
+    state = load()
+    version, image = state["new"]["version"], state["new"]["image"]
+    try:
+        # A file from before could open it.
+        write_go(state["current"]["version"] or "")
+        service.runs_with(version, image)
+        is_well = service.gets_well(version)
+    except (NoAnswer, OSError) as error:
+        # Nobody can use the service, so this does not wait for the next run. It may be the
+        # version, and it may be Docker, so it can be tried again.
+        say(f"No answer: {error}")
+        is_well = None
+    if is_well:
+        # On the disk before anybody can get in: from here on there is no way back.
+        change(step="opened")
+        open_it(service, config)
+    else:
+        change(step="going_back", is_bad=is_well is False)
+        go_back(service, config)
+
+
+def open_it(service, config):
+    state = load()
+    write_go(state["new"]["version"])
+    service.runs_with(state["new"]["version"], state["new"]["image"])
+    is_well = service.gets_well(state["new"]["version"])
+    old = state["current"]
+    end(
+        "updated" if is_well else "not_well", tries={},
+        current={key: state["new"][key] for key in ("version", "image")},
+        previous=old["image"] if old["version"] else None,
+    )  # fmt: skip
+    names = sorted(name for name in os.listdir(config["backups"]) if re.fullmatch(r"\d{8}T\d{6}Z-.*\.dump", name))
+    for name in names[:-BACKUPS]:
+        remove(f"{config['backups']}/{name}")
+    # The one before the last one. If it cannot be removed, it only takes room.
+    if state.get("previous") and state["previous"] not in (old["image"], state["new"]["image"]):
+        tell(["docker", "rmi", state["previous"]])
+
+
+def go_back(service, config):
+    """The database of before. Can be done again from the start, since nobody can get in."""
+    state = load()
+    service.stop()
+    service.restore(state["backup"], trial=False)
+    # On the disk before the old one runs: from here on people work with it again.
+    change(step="back")
+    start_old(service, config)
+
+
+def start_old(service, _config):
+    state = load()
+    version = state["current"]["version"]
+    write_go(version or "")
+    service.runs_with(version, state["current"]["image"])
+    is_well = service.gets_well(version)
+    if state["step"] == "stopping":
+        end("cut_off" if is_well else "cut_off_not_well")
+    elif state.get("is_bad"):
+        fail("went_back" if is_well else "went_back_not_well")
+    else:
+        end("went_back" if is_well else "went_back_not_well")
+
+
+def was_trying(_service, _config):
+    end("cut_off")
+
+
+# What a run does first that finds this step on the disk.
+GO_ON = {
+    "trying": was_trying,
+    # Nothing was changed yet.
+    "stopping": start_old,
+    "starting": start_new,
+    "opened": open_it,
+    "going_back": go_back,
+    "back": start_old,
+}
+
+
+def go_on(service, config):
+    """Finishes what was cut off, or what ended without an answer."""
+    step = load().get("step")
+    if step is not None:
+        say(f"Going on from: {step}")
+        GO_ON[step](service, config)
+
+
+# The server
+
+
+def restart_wanted_since():
+    """Since when the server asks for a restart: a time, None if it does not, or `unknown`."""
+    with contextlib.suppress(FileNotFoundError):
+        return int(os.stat(REBOOT).st_mtime)
+    with contextlib.suppress(OSError), open(RELEASE, encoding="utf-8") as file:
+        if re.search(r'^ID(_LIKE)?="?[a-z ]*(debian|ubuntu)', file.read(), re.M):
+            return None
+    return "unknown"
+
+
+def somebody_installs():
+    """Whether a process has one of the locks of dpkg or apt open, also in a container."""
+    for entry in os.listdir(PROC):
+        if entry.isdigit():
+            with contextlib.suppress(OSError):
+                for name in os.listdir(f"{PROC}/{entry}/fd"):
+                    with contextlib.suppress(OSError):
+                        if LOCK_FILES.fullmatch(os.readlink(f"{PROC}/{entry}/fd/{name}")):
+                            return True
+    return False
+
+
+def boot_id():
+    with open(BOOT_ID, encoding="ascii") as file:
+        return file.read().strip()
+
+
+def system_installs(service):
+    code, text, error = service.query(AT_WORK)
+    if code == 0 and re.fullmatch(r"\d{1,9}\n", text):
+        return text != "0\n"
+    raise NoAnswer(f"the jobs: {error[-200:]}")
+
+
+def maybe_restart(service, config, row, now):
+    """Only called when no update is going on: one that cannot be finished ends the run before."""
+    state = load()
+    if config["restart_host"] != "yes" or row is None or not row["restart_host"] or not is_open(row, now):
+        return
+    if not isinstance(restart_wanted_since(), int):
+        return
+    # Also if the clock was set back.
+    if abs(now - state.get("restarted_at", 0)) < RESTART_SECONDS:
+        return
+    if somebody_installs() or ask(lambda: system_installs(service)):
+        say("The server needs a restart. Something is being installed, so it is later.")
+        return
+    say("The server needs a restart, and gets it now.")
+    change(restarted_at=int(now), restarted_from=boot_id())
+    # Politely: what somebody holds up is not cut off, and tomorrow is another day.
+    code, _, error = tell(["systemctl", "reboot"])
+    if code != 0:
+        say(f"It does not restart: {error}")
+
+
+def after_restart(service):
+    state = load()
+    if state.get("restarted_from") in (None, boot_id()):
+        return
+    current = running(service)[0]
+    is_well = service.gets_well(current and current["version"], START_SECONDS)
+    change(restarted_from=None, after_restart="well" if is_well else "not_well")
+
+
+# All of it
+
+
+def running(service):
+    """The version that runs, if it is one of ours, and its container. Somebody may have
+    exchanged it."""
+    current, container = load().get("current"), ask(service.container)
+    return current if current and container and container[2] == current["image"] else None, container
+
+
+def look(config, state, current, is_asked):
+    """What is newer than what runs. Asks once an hour."""
+    now, version = time.time(), current and current["version"]
+    if is_asked or abs(now - state.get("looked_at", 0)) >= LOOK_SECONDS or state.get("looked_from") != version:
+        try:
+            state = change(newer=releases_after(config, version), looked_at=int(now), looked_from=version)
+        except NoAnswer as error:
+            # The time of before stays, so the page can say that nobody knows.
+            say(f"No answer about releases: {error}")
+    return after(state.get("newer", []), version)
+
+
+def after(releases, version):
+    return [one for one in releases if version is None or number(one["version"]) > number(version)]
+
+
+def tell_all(service, newer, reason):
+    state = load()
+    status = {
+        "updater": UPDATER,
+        "looked_at": state.get("looked_at"),
+        "current": (state.get("current") or {}).get("version"),
+        "newest": newer[0]["version"] if newer else None,
+        "critical": any(one["critical"] for one in newer),
+        "why_not": reason,
+        "result": state.get("result"),
+        "result_at": state.get("result_at"),
+        "restart_since": restart_wanted_since(),
+        "restarted_at": state.get("restarted_at"),
+        "after_restart": state.get("after_restart"),
+    }
+    # If it is not taken, the page sees that by the time.
+    with contextlib.suppress(NoAnswer):
+        service.query(SAY, status=json.dumps(status))
+
+
+def is_time(row, newer, chosen):
+    if row is None or not row["enabled"]:
+        return False
+    is_critical = any(one["critical"] for one in newer if number(one["version"]) <= number(chosen["version"]))
+    return is_open(row, time.time()) or (row["critical_at_once"] and is_critical)
+
+
+def work(is_first):
+    config = read_config()
+    service = Service(config)
+    go_on(service, config)
+    tidy(service, config)
+    after_restart(service)
+
+    state = load()
+    current, container = running(service)
+    row = ask(lambda: read_row(service))
+    asked = row and row["asked"]
+    # Each one counts once, and not for long.
+    is_asked = bool(asked) and asked != state.get("asked") and abs(time.time() - asked) < ASKED_SECONDS
+    if is_asked:
+        state = change(asked=asked, tries={})
+
+    newer, reason, chosen = [], "no_key", None
+    if config["key"]:
+        newer = look(config, state, current, is_asked or is_first)
+        refused = {one["version"]: why_not(one, config, current, load()) for one in newer}
+        # Why the newest one is not installed.
+        reason = refused[newer[0]["version"]] if newer else None
+        chosen = next((one for one in newer if refused[one["version"]] is None), None)
+        if current is None and not is_first:
+            reason, chosen = "own_image", None
+    else:
+        say(f"There is no key in {CONFIG}, so nothing is installed.")
+    if is_first and container is None:
+        raise Stopped("There is no service to replace.")
+
+    if chosen and (is_first or (config["updates"] == "yes" and (is_asked or is_time(row, newer, chosen)))):
+        change(current=current or {"version": None, "image": container[2]})
+        try:
+            update(service, config, chosen)
+        except (NoAnswer, OSError) as error:
+            say(f"No answer: {error}")
+            go_on(service, config)
+        # The table may be new, and so is what runs.
+        row = ask(lambda: read_row(service))
+        current = load().get("current")
+        newer = after(newer, current and current["version"])
+        reason = why_not(newer[0], config, current, load()) if newer else None
+        reason = reason if current else "own_image"
+    elif is_first:
+        say(f"Nothing is installed: {reason or 'there is no newer release'}")
+    tell_all(service, newer, reason)
+    maybe_restart(service, config, row, time.time())
+
+
+def main():
+    if sys.argv[1:] not in ([], ["first"]):
+        sys.exit(__doc__)
+    os.umask(0o077)
+    os.makedirs(STATE, mode=0o755, exist_ok=True)
+    os.chmod(STATE, 0o755)
+    with open(LOCK, "a") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say("Another one is at work.")
+            return 0
+        try:
+            work(sys.argv[1:] == ["first"])
+        except Stopped as why:
+            say(str(why))
+            return 1
+        except NoAnswer as error:
+            # The next one goes on from what is on the disk.
+            say(f"No answer: {error}")
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

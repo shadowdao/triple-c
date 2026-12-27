@@ -1,0 +1,27 @@
+# What triple-c-web-updater may do on this server. It is read only from here, and the
+# switches on the service's page cannot change it.
+
+# The address of the repository's API, where the releases are.
+releases = https://forge.example/api/v1/repos/owner/triple-c
+
+# The service's image, without a tag. A release with another one is not installed.
+image = registry.example/owner/triple-c/triple-c-web
+
+# The maintainer's public key, one line as in the .pub file. Without one nothing is
+# installed. While a key is exchanged there may be two of these lines.
+#key = ssh-ed25519 AAAA... triple-c-web-release
+
+# Where compose.yml is, and its files, as in COMPOSE_FILE in .env. After the first update
+# there is one more, compose.release.yml, which the updater writes. Set
+# COMPOSE_FILE=compose.yml:compose.release.yml then, or your own `docker compose up`
+# starts the image of before.
+directory = /opt/triple-c-web
+compose_files = compose.yml
+
+# The last five backups, one from before each update. They are on the same disk as the
+# service, so they are no backup against losing the server.
+backups = /var/backups/triple-c-web
+
+# "no" here counts more than the switches on the page.
+updates = yes
+restart_host = yes

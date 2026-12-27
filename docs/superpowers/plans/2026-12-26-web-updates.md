@@ -432,7 +432,7 @@ The workflow is started by hand with a version. It checks: on `main`, `web.yml` 
 
 **Not in this task:** the first real release and the key. That release comes after task 16 and the user's answer.
 
-### 5. [ ] The updater — *now, after the format in 4*
+### 5. [x] The updater — *now, after the format in 4*
 
 **Files:** `web/updater/{triple-c-web-updater,updater.conf.example,triple-c-web-updater.service,triple-c-web-updater.timer,install.sh}`, `web/updater/tests/…` (new).
 
@@ -440,7 +440,18 @@ It reads and writes the database only through `docker compose exec -T db psql` w
 
 `updater.conf`: address of the releases, name of the image, **one or two public keys**, `updates = yes|no`, `restart_host = yes|no`, directories. No key: it only says so, and does nothing.
 
-Its state is on disk before each step (`trying`, `stopped`, `backed_up`, `started`, `opened`, `going_back`), so it can go on after a cut at any point. Tests use real Compose with `postgres:18-alpine` and three small images made in the test: good, "migration fails", "starts and is not well". They know `TCW_GO_FILE`, and write a line into a file whenever they do something for people or jobs.
+Its state is on disk before each step (`trying`, `stopping`, `starting`, `opened`, `going_back`, `back`), so it can go on after a cut at any point. `back` is on the disk before the old version starts again: from then on people work with it, and the backup must not be put back a second time. Tests use real Compose with `postgres:18-alpine` and three small images made in the test: good, "migration fails", "starts and is not well". They know `TCW_GO_FILE`, and write a row whenever they do something for people or jobs.
+
+**Decided while building it:**
+
+- `triple-c-web-updater first`, once by hand, puts the newest release in the place of an image that was built there. The timer never does that. If it goes back, the operator's image is theirs again.
+- `compose_files` in the configuration: with `-f`, Compose does not read `COMPOSE_FILE` from `.env`, which the README uses. After the first update the operator adds `compose.release.yml` to `COMPOSE_FILE`, or their own `docker compose up` starts the image of before.
+- If the new version does not even start, or Docker gives no answer about it for 2 minutes, it goes back at once instead of waiting for the next run, since nobody can use the service. Then the version may be tried again, 3 times in all. So may one that was cut off.
+- A release that is one version behind the newest one is taken if the newest one cannot be. A critical one counts for each release after it.
+- The image from two updates ago is removed.
+- Each run removes what a trial has left, also if no step tells of one: Docker may finish a container only after the updater was killed. What somebody has started with `docker compose run` does not count as the service.
+
+**Not tried:** the mount of `go`, since the tests' Docker cannot mount a directory of the machine that they run on (they use a volume, and look at the file's rights), pulling by digest from a registry, and the units of systemd. Task 17 does.
 
 - `only_a_signed_release_is_taken`: no signature, another key, another namespace, a changed file, an image that is not the signed digest. `either_of_two_keys_is_good`, `without_a_key_it_only_says_so`.
 - `an_older_or_equal_version_is_never_installed`, `a_release_that_is_too_far_is_only_announced`, and the same for `by_hand`, for one that needs a later `updater`, and for an image of the operator's.
@@ -604,7 +615,7 @@ A system is registered with its door **closed**, and it is opened by what the da
 
 **Files:** `migrations/0025_service_update.sql`, `src/{main,serve,held}.rs` (`--check`, `--version`, held), `src/routes/{mod,service_update}.rs`, `static/updates.js`, `web/{README.md,compose.release.example.yml}`, `tests/{service_update,held}.rs` (new).
 
-`triple-c-web --check` brings the database up to date, opens one sealed value with the master key, and ends with 0 or a sentence. `--version` prints the version. `/healthz` stays as it is.
+`triple-c-web --check NAME` takes the database of that name in the place of the one in its address (the updater says `tcw_trial`), brings it up to date, opens one sealed value with the master key, and ends with 0 or a sentence. `--version` prints the version. `/healthz` stays as it is.
 
 **Held:** if `TCW_GO_FILE` is set, the service brings the database up to date, checks the key, listens, and answers `/healthz` and, to everything else, 503 with a small page. Only when the file holds exactly its own version does it make the rest: routes, workers, jobs, pruning. In `main.rs` that is one line, before the first `tokio::spawn`. Without the variable all is as today.
 
@@ -615,7 +626,7 @@ A system is registered with its door **closed**, and it is opened by what the da
 - `the_status_is_shown_as_text`: whatever is in it, with known words only.
 - `not_known_is_not_up_to_date`: no updater, or no successful look for a day.
 - The page: self-update, critical ones at once, **"Restart the server when it needs it"** with what else that stops, the window, "needs a restart, since …".
-- The updater's tests use this migration and a real image from here on.
+- The updater's tests use this migration and a real image from here on. Until then their own table is what the row must look like (`web/updater/tests/test_compose.py`), and `tell_all` in the updater is what it writes into `status`.
 - The README: installing the updater, changing a key, updating the updater, the way from a self-built image to releases, restoring, what is lost, and that a backup on the same host does not help if the host is lost.
 
 ### 17. [ ] The whole of it — *the controller*

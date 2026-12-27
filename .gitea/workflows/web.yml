@@ -23,6 +23,10 @@ on:
       - "container/entrypoint-lib.sh"
       - "container/triple-c-tmux.conf"
       - ".gitea/workflows/web.yml"
+      # web/release tests what these three do with our releases.
+      - ".gitea/workflows/web-release.yml"
+      - ".gitea/workflows/cleanup-releases.yml"
+      - ".gitea/workflows/backfill-releases.yml"
   workflow_dispatch:
 
 env:
@@ -308,6 +312,23 @@ jobs:
 
       - name: Test how a release is made
         run: web/release/tests/run.sh
+
+  # What updates the service on its server, with real Compose, a real database and
+  # images that stand in for the service. All that it makes in Docker goes at its end.
+  updater:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install what the tests need
+        run: |
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            --no-upgrade python3 shellcheck systemd openssh-client tzdata
+
+      - name: Test
+        run: web/updater/tests/run.sh
 
   image:
     runs-on: ubuntu-latest
