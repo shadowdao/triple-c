@@ -8,6 +8,12 @@ const SERVICES = `${VOICE}/services`;
 // What 1,000 characters cost with Flash of ElevenLabs, in US dollars, and when that was read.
 const [PRICE, PRICE_OF] = [0.04, "December 2026"];
 const FLASH = "eleven_flash_v2_5";
+// The same with the engines of Polly, from https://aws.amazon.com/polly/pricing/, and in GovCloud.
+const ENGINES = new Map([
+  ["neural", ["Neural", 0.016, 0.0192]],
+  ["generative", ["Generative", 0.03, 0.036]],
+]);
+const REGION_FIRST = "us-west-2";
 // What goes wrong when a voice service is tried.
 const WHY_NO_VOICES = new Map([
   ["key_refused", "It refuses the key, or the key has not the rights for this."],
@@ -17,8 +23,31 @@ const WHY_NO_VOICES = new Map([
   ["not_reached", "It cannot be reached."],
   ["refused", "It refuses that. Its model may not be there."],
 ]);
-const inDollars = (characters) => `$${((characters * PRICE) / 1000).toFixed(2)}`;
-const ESTIMATE = `An estimate with the price of ElevenLabs' Flash of ${PRICE_OF}; other models can cost twice that.`;
+const WHY_NOT_AT_AWS = new Map([
+  ["key", "AWS does not accept the key: it was removed or turned off, or is mistyped, or the account has not turned on this region."],
+  ["role", "AWS does not let it take on the role: the role has to trust the user of the key, or else the role of this service, which has to be allowed sts:AssumeRole for it."],
+  ["temporary", "The user of the key may not make temporary access: it needs sts:GetFederationToken."],
+  ["region", "The AWS account has not turned on this region."],
+  ["clock", "The clock of this service is wrong, so AWS does not accept what it asks."],
+  ["identity", "This service has no AWS role of its own, so a key is needed."],
+  ["rights", "It gets access, but may not use Polly: the role, or the user without one, needs polly:SynthesizeSpeech and polly:DescribeVoices."],
+]);
+const whyNoVoices = ({ trouble, why }) =>
+  trouble === "no_access"
+    ? (WHY_NOT_AT_AWS.get(why) ?? "AWS refuses access. The log of this service says why.")
+    : (WHY_NO_VOICES.get(trouble) ?? "Its answer cannot be used.");
+
+const inDollars = (dollars) => `$${dollars.toFixed(2)}`;
+// What 1,000 characters cost. One that is gone is taken for the dearest.
+const priceOf = (service) => {
+  if (service?.kind !== "polly") return PRICE;
+  const [, price, ofGovCloud] = ENGINES.get(service.model) ?? ["", PRICE, PRICE];
+  return isGovCloud(service.region) ? ofGovCloud : price;
+};
+const estimateWith = (services) =>
+  services.length > 0 && services.every(({ kind }) => kind === "polly")
+    ? `An estimate with the prices of Amazon Polly of ${PRICE_OF}.`
+    : `An estimate with the price of ElevenLabs' Flash of ${PRICE_OF}; other models can cost twice that.`;
 
 const voiceOf = (group) => `${VOICE}/groups?group=${encodeURIComponent(group)}`;
 
@@ -46,11 +75,13 @@ function addServices(place) {
     if (services.length === 0) added(area, "p", "There is none.", "none");
     const rows = added(area, "ul", "", "rows");
     for (const service of services) {
-      const { id, name, model, no_logging, version } = service;
+      const { id, name, kind, model, no_logging, has_key, version } = service;
       const row = added(rows, "li", "", "row");
       const words = added(row, "div", "");
       added(words, "span", name, "title");
-      added(words, "span", `${whereIs(service)}, model ${model}. It ${no_logging ? "is not to keep" : "may keep"} what it is sent.`, "seen");
+      const keeps = `It ${no_logging ? "is not to keep" : "may keep"} what it is sent.`;
+      const about = kind === "polly" ? `${model} voices, with ${has_key ? "an access key" : "the AWS role of this service"}` : `model ${model}`;
+      added(words, "span", `${whereIs(service)}, ${about}. ${keeps}`, "seen");
       const actions = added(row, "div", "", "actions");
       const test = addKeyed(actions, "Test", "", `test:${id}`, async () => {
         said.textContent = "";
@@ -58,7 +89,7 @@ function addServices(place) {
         const run = async () => (found = await changeAsAdmin("POST", `${SERVICES}/${id}/test`));
         if (!(await once(test, "Testing", problem, "It was not tested", run))) return;
         const { voices, has_more, trouble } = found;
-        if (trouble) problem.textContent = `“${name}” does not work. ${WHY_NO_VOICES.get(trouble) ?? "Its answer cannot be used."}`;
+        if (trouble) problem.textContent = `“${name}” does not work. ${whyNoVoices(found)}`;
         else said.textContent = voices > 0 ? `“${name}” works. It has ${voices}${has_more ? " or more" : ""} voices.` : `“${name}” answers, but its account has no voices.`;
       });
       test.ariaLabel = `Test ${name}`;
@@ -70,7 +101,7 @@ function addServices(place) {
       const remove = addKeyed(actions, "Remove", "", `drop:${id}`, () =>
         confirmFirst({
           title: `Remove ${name}?`,
-          texts: ["Its key is deleted here. Whoever has a voice of it hears a voice of their device from then on."],
+          texts: [`${has_key ? "Its key is deleted here. " : ""}Whoever has a voice of it hears a voice of their device from then on.`],
           action: "Remove",
           doing: "Removing",
           isDanger: true,
@@ -94,10 +125,14 @@ function addServices(place) {
   const heading = added(form, "h3", "");
   const about = "Make one with only the right to Text to Speech and to read Voices, and with a quota. It is kept encrypted and never shown again.";
   const fields = {};
+  fields.kind = addField(form, "Type", "select");
+  for (const [kind, words] of KINDS_OF_VOICES) added(fields.kind, "option", words).value = kind;
   fields.name = addInput(form, "Name", "", "People see it, such as “Office”.");
-  fields.key = addInput(form, "Key of ElevenLabs", "", about);
+  const ofElevenLabs = added(form, "div", "", "fields");
+  const polly = addPollyFields(added(form, "div", "", "fields polly"));
+  fields.key = addInput(ofElevenLabs, "Key of ElevenLabs", "", about);
   hideWhatIsIn(fields.key);
-  const more = addMore(form, "Region, model and what it keeps");
+  const more = addMore(ofElevenLabs, "Region, model and what it keeps");
   fields.region = addField(more, "Region", "select", "All but the first are for its Enterprise customers. A key is good in its own region only.");
   for (const [region, words] of REGIONS_OF_VOICES) added(fields.region, "option", words || "Anywhere").value = region;
   fields.model = addInput(more, "Model", "", `${FLASH} is quick, and costs half of others.`);
@@ -109,21 +144,32 @@ function addServices(place) {
     fill(null);
     fields.name.focus();
   });
-  const valuesOf = () => ({
-    kind: "elevenlabs",
-    name: fields.name.value.trim(),
-    region: fields.region.value,
-    model: fields.model.value.trim(),
-    no_logging: fields.keeps.checked,
-  });
+  const isPolly = () => fields.kind.value === "polly";
+  const valuesOf = () => {
+    const [kind, name] = [fields.kind.value, fields.name.value.trim()];
+    if (isPolly()) return { kind, name, no_logging: false, ...polly.value() };
+    const key = fields.key.value.trim();
+    const all = { kind, name, region: fields.region.value, model: fields.model.value.trim(), no_logging: fields.keeps.checked };
+    return key ? { ...all, key } : all;
+  };
+  const showKind = () => {
+    ofElevenLabs.hidden = isPolly();
+    polly.show(isPolly());
+    for (const one of [fields.key, fields.model]) one.disabled = isPolly();
+    fields.key.required = changed?.kind !== "elevenlabs";
+    fields.key.placeholder = fields.key.required ? "" : "Stays as it is";
+  };
+  fields.kind.addEventListener("change", showKind);
   let first = null;
   const fill = (service) => {
     changed = service;
-    const { name, region, model, no_logging } = service ?? { name: "", region: "global", model: FLASH, no_logging: false };
-    Object.assign(fields.name, { value: name });
-    Object.assign(fields.key, { value: "", required: !service, placeholder: service ? "Stays as it is" : "" });
+    const isOfPolly = service?.kind === "polly";
+    const { region, model, no_logging } = isOfPolly || !service ? { region: "global", model: FLASH, no_logging: false } : service;
+    [fields.kind.value, fields.name.value, fields.key.value] = [service?.kind ?? "elevenlabs", service?.name ?? "", ""];
     [fields.region.value, fields.model.value, fields.keeps.checked] = [region, model, no_logging];
-    heading.textContent = service ? `Change ${name}` : "Add a voice service";
+    polly.fill(isOfPolly ? service : null);
+    showKind();
+    heading.textContent = service ? `Change ${service.name}` : "Add a voice service";
     save.textContent = service ? "Save" : "Add this voice service";
     cancel.hidden = !service;
     [wrong.textContent, said.textContent, problem.textContent] = ["", "", ""];
@@ -133,16 +179,123 @@ function addServices(place) {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (isTooSoon(save)) return;
-    const key = fields.key.value.trim() || null;
-    const body = { ...valuesOf(), key, version: changed?.version };
+    const body = { ...valuesOf(), version: changed?.version };
     const [method, path] = changed ? ["PUT", `${SERVICES}/${changed.id}`] : ["POST", SERVICES];
     if (!(await changeVoice(save, "Saving", wrong, "This was not saved", method, path, body))) return;
     fill(null);
     said.textContent = `“${body.name}” is saved. Test it, and say below who may use it.`;
     lookAgain();
   });
-  drafts.push(() => form.isConnected && (fields.key.value !== "" || JSON.stringify(valuesOf()) !== first));
+  drafts.push(() => form.isConnected && JSON.stringify(valuesOf()) !== first);
   return showRows;
+}
+
+// What a voice service on Amazon Polly needs: see `addBedrockFields` in backends.js.
+function addPollyFields(place) {
+  added(place, "p", "AWS charges the account of the key, or of the role if there is one. A budget in AWS can warn you, and does not stop anything.", "about");
+  added(place, "p", "AWS may keep what is read and improve its services with it. Only an opt-out policy for AI services of your organization in AWS prevents that.", "why");
+  const engine = addField(place, "Voices", "select", `With what AWS takes for a million characters, by its prices of ${PRICE_OF}. Generative ones sound more like a person, and are in fewer regions.`);
+  for (const [value, [words, price]] of ENGINES) added(engine, "option", `${words}, $${price * 1000}`).value = value;
+  const region = addInput(place, "Region of AWS", REGION_FIRST, "Such as us-west-2 or eu-central-1.");
+  let hasOwnRole = false;
+  const choices = added(place, "fieldset", "", "choices");
+  added(choices, "legend", "How this service signs in to AWS", "title");
+  const ways = [
+    [true, "With the AWS role of this service", "Better, if this service itself runs in AWS, on EC2 or ECS, and has a role there: then no key is stored."],
+    [false, "With an access key", "Of a user in AWS that is there only for this. It is used only to ask for access that lasts an hour."],
+  ].map(([value, title, about]) => {
+    const input = addChoice(choices, "radio", title, about);
+    input.name = "voices-sign-in";
+    input.addEventListener("change", () => {
+      hasOwnRole = value;
+      show(true);
+    });
+    return [value, input];
+  });
+  const ofKey = added(place, "div", "", "fields");
+  const parts = ["Access key ID", "Secret access key"].map((title) => {
+    const input = addInput(ofKey, title, "", "");
+    hideWhatIsIn(input);
+    return input;
+  });
+  const hint = added(ofKey, "p", "", "hint");
+  hint.role = "status";
+  const role = addInput(place, "Role", "", " ");
+  const more = addMore(place, "What to do in AWS first");
+  const steps = added(more, "ol", "", "steps");
+  const notRoot = added(more, "p", "Never use a key of the account's root user.", "why");
+  const rights = added(more, "div", "", "fields");
+
+  let saved = null;
+  let isShown = false;
+  let written = "";
+  const showRights = () => {
+    const [at, by] = [region.value.trim(), role.value.trim()];
+    const now = JSON.stringify([at, by, hasOwnRole]);
+    if (now === written) return;
+    written = now;
+    steps.replaceChildren();
+    for (const step of stepsInAws(by !== "", hasOwnRole, [])) added(steps, "li", step);
+    notRoot.hidden = hasOwnRole;
+    rights.replaceChildren();
+    const all = rightsForPolly(at, by, hasOwnRole);
+    if (!all) added(rights, "p", `Enter ${hasOwnRole || by ? "the region and the role" : "the region"} above first: the rights to copy are then written here.`, "hint");
+    for (const [title, policy] of all ?? []) addRights(rights, title, policy);
+  };
+  const show = (shown) => {
+    isShown = shown;
+    place.hidden = !isShown;
+    for (const [value, input] of ways) input.checked = value === hasOwnRole;
+    ofKey.hidden = hasOwnRole;
+    const isElsewhere = saved && isGovCloud(region.value.trim()) !== isGovCloud(saved.region);
+    const canKeep = Boolean(saved?.has_key) && !isElsewhere;
+    for (const input of parts) {
+      input.disabled = !isShown || hasOwnRole;
+      if (input.disabled) input.value = "";
+    }
+    const isTyped = parts.some((input) => input.value !== "");
+    for (const input of parts) input.required = isTyped || !canKeep;
+    putText(
+      hint,
+      canKeep
+        ? "One is saved, which nobody can read here. Leave both empty to keep it."
+        : `${saved?.has_key ? "Enter the key again, because GovCloud and the other regions have separate accounts. " : ""}After it is saved, nobody can read it here.`,
+    );
+    region.disabled = engine.disabled = role.disabled = !isShown;
+    region.required = true;
+    role.required = hasOwnRole;
+    putHint(
+      role,
+      hasOwnRole
+        ? "The role in AWS that may use Polly, by its ARN, such as arn:aws:iam::123456789012:role/voices. The role of this service has to be allowed to take it on."
+        : "Only if the user may not use Polly itself, but may take on a role that does: its ARN, such as arn:aws:iam::123456789012:role/voices.",
+    );
+    showRights();
+  };
+  place.addEventListener("input", () => show(isShown));
+  const fill = (service) => {
+    saved = service;
+    hasOwnRole = Boolean(service && !service.has_key);
+    [engine.value, region.value, role.value] = [service?.model ?? "neural", service?.region ?? REGION_FIRST, service?.role_arn ?? ""];
+    for (const input of parts) input.value = "";
+  };
+  const value = () => {
+    const all = { region: region.value.trim(), model: engine.value, role_arn: role.value.trim() || null };
+    if (hasOwnRole) return saved?.has_key ? { ...all, key: null } : all;
+    if (parts.every((input) => input.value === "")) return all;
+    return { ...all, key: parts.map((input) => input.value.trim()).join(":") };
+  };
+  return { show, fill, value };
+}
+
+// The rights that have to be there in AWS: those of `speech_policy` in aws/polly.rs, and what
+// the service needs to ask for them. Null as long as something is missing.
+function rightsForPolly(region, role, hasOwnRole) {
+  const partition = isGovCloud(region) ? "aws-us-gov" : "aws";
+  const [, ofRole, account = "ACCOUNT"] = ROLE_IN_AWS.exec(role) ?? [];
+  if (!REGION_OF_AWS.test(region) || (role && ofRole !== partition) || (hasOwnRole && !role)) return null;
+  const speaks = allows(["polly:SynthesizeSpeech", "polly:DescribeVoices"], "*");
+  return rightsInAws(partition, account, role, hasOwnRole, [speaks]);
 }
 
 // What a rule says of the voices of voice services, and a form to change it.
@@ -172,8 +325,12 @@ function addServiceRule(place, rule, services, path, called, problem, open) {
   const show = () => {
     for (const [, one] of ones) one.closest("label").hidden = all.checked;
     const characters = Number(number.value);
+    const isMeant = ones.filter(([, one]) => all.checked || one.checked).map(([id]) => id);
+    const used = services.filter(({ id }) => isMeant.includes(id));
+    // With the dearest of them.
+    const price = Math.max(...(used.length > 0 ? used : services).map(priceOf));
     costs.textContent = characters > 0
-      ? `That is ${inDollars(characters)} a month for each person at most. ${ESTIMATE}`
+      ? `That is ${inDollars((characters * price) / 1000)} a month for each person at most. ${estimateWith(used)}`
       : "Without a limit there is no bound to what it costs: whoever is root in a system can have any words spoken.";
   };
   show();
@@ -195,11 +352,13 @@ function addUse(place) {
   const part = addPart(place, "Read this month", [
     "What voice services have read to each person since the first of the month (UTC), and never what it was. Earlier months are not kept.",
   ]);
-  return addArea(part, (area, use) => {
+  return addArea(part, (area, use, services) => {
     area.className = "fields";
     const all = use.reduce((sum, { characters }) => sum + characters, 0);
+    const of = (id) => services.find((service) => service.id === id);
+    const dollars = use.reduce((sum, { characters, service_id }) => sum + (characters * priceOf(of(service_id))) / 1000, 0);
     if (all === 0) return void added(area, "p", "Nothing.", "none");
-    added(area, "p", `${inNumbers(all)} characters in all, about ${inDollars(all)}. ${ESTIMATE}`);
+    added(area, "p", `${inNumbers(all)} characters in all, about ${inDollars(dollars)}. ${estimateWith(use.map(({ service_id }) => of(service_id) ?? {}))}`);
     const rows = added(area, "ul", "", "rows");
     for (const { user, service, characters } of [...use].sort((one, other) => other.characters - one.characters)) {
       const words = added(added(rows, "li", "", "row"), "div", "");
@@ -316,7 +475,7 @@ function showVoice() {
       showServices(found.services);
       showForAll(found.everybody, found.services);
       showGroups(found.groups, found.services);
-      showUse(found.use);
+      showUse(found.use, found.services);
       const has = new Set(found.groups.map((one) => one.group));
       suggestions.replaceChildren();
       for (const known of found.known_groups) if (!has.has(known)) added(suggestions, "option", "").value = known;

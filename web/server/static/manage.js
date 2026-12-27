@@ -296,7 +296,10 @@ function addChoice(place, type, title, about, why = "") {
 
 // Voice services
 
-const KINDS_OF_VOICES = new Map([["elevenlabs", "ElevenLabs"]]);
+const KINDS_OF_VOICES = new Map([
+  ["elevenlabs", "ElevenLabs"],
+  ["polly", "Amazon Polly"],
+]);
 const REGIONS_OF_VOICES = new Map([
   ["global", ""],
   ["eu", "in the EU"],
@@ -304,7 +307,8 @@ const REGIONS_OF_VOICES = new Map([
   ["sg", "in Singapore"],
 ]);
 const inNumbers = (number) => number.toLocaleString("en");
-const whereIs = ({ kind, region }) => [KINDS_OF_VOICES.get(kind) ?? kind, REGIONS_OF_VOICES.get(region)].filter(Boolean).join(" ");
+const whereIs = ({ kind, region }) =>
+  [KINDS_OF_VOICES.get(kind) ?? kind, kind === "polly" ? `in ${region}` : REGIONS_OF_VOICES.get(region)].filter(Boolean).join(" ");
 
 // Secrets
 

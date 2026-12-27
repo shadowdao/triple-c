@@ -53,6 +53,7 @@ const WHY_NO_SOUND = new Map([
   ["not_told", (name) => `“${name}” is another one now.`],
   ["gone", (name) => `“${name}” is not there for you any more.`],
   ["key_refused", (name) => `“${name}” refuses the key of this installation. An admin can enter another.`],
+  ["no_access", (name) => `“${name}” gets no access at AWS. An admin can find out why.`],
   ["not_allowed", (name) => `“${name}” does not let this installation use this voice, or its model. Choose another voice, or ask an admin.`],
   ["busy", (name) => `“${name}” is busy.`],
   ["slow", (name) => `“${name}” does not answer.`],

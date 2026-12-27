@@ -24,6 +24,7 @@ use crate::push::{MOST_SENT, SENT, WAITING};
 use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
 use crate::routes::AWS_LIMIT;
 use crate::systems::SystemId;
+use crate::voice::services::MOST as MOST_VOICE_SERVICES;
 
 /// What a `HashMap` with so many entries takes: a power of two, of which it fills seven
 /// eighths, and a byte for each.
@@ -167,7 +168,9 @@ const REST: usize = 64 * MIB + MOST_PLAIN * ANSWER;
 const PORTS: usize =
     MOST_PORT_REQUESTS * PORT_REQUEST + MOST_PORT_STREAMS * PORT_STREAM + ADMISSIONS;
 /// Credentials of AWS, what AWS refused, and who asked for them how often.
-const OF_AWS: usize = MOST_OF_SESSIONS + REFUSALS + AWS_LIMIT;
+const OF_AWS: usize = MOST_OF_SESSIONS + REFUSALS + AWS_LIMIT + VOICES_ON_AWS;
+/// The credentials of voice services there, as large as those of a terminal.
+const VOICES_ON_AWS: usize = MOST_VOICE_SERVICES * 4 * KIB;
 /// What is allocated for users and their systems beside that.
 const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + MOST_CONNECTIONS * (CONNECTION + WEBSOCKET)

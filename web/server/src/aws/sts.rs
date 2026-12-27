@@ -98,10 +98,25 @@ pub struct For {
     pub backend: Uuid,
 }
 
+/// Instead of a person's ID, which none has: what voice services do is for nobody that AWS
+/// is told of.
+const VOICES: Uuid = Uuid::nil();
+
 impl For {
-    /// 32 letters and digits, which is the most that AWS takes.
+    /// For a voice service. All of them together have the places of one person.
+    pub fn voices(service: Uuid) -> For {
+        For {
+            person: VOICES,
+            backend: service,
+        }
+    }
+
+    /// 32 letters and digits at most: AWS takes no more.
     fn name(self) -> String {
-        self.person.simple().to_string()
+        match self.person {
+            VOICES => "TripleCVoice".into(),
+            person => person.simple().to_string(),
+        }
     }
 }
 
@@ -120,6 +135,20 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// By which a page chooses its words.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::KeyUnknown => "key",
+            Refusal::RoleRefused => "role",
+            Refusal::NotAllowed => "temporary",
+            Refusal::RegionOff => "region",
+            Refusal::Clock => "clock",
+            Refusal::NoIdentity => "identity",
+            Refusal::Unreachable => "unreachable",
+            Refusal::PolicyTooLarge | Refusal::Other => "other",
+        }
+    }
+
     pub fn sentence(self) -> &'static str {
         match self {
             Refusal::KeyUnknown => {

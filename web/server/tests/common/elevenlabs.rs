@@ -237,11 +237,15 @@ impl ElevenLabs {
     }
 
     pub fn clients(&self, timing: SpeakTiming) -> Arc<Clients> {
-        let elsewhere = Elsewhere {
-            address: self.address,
-            ca: self.ca.clone(),
-        };
-        Arc::new(Clients::new(timing, Some(elsewhere)).unwrap())
+        let sts = super::aws::to_nobody().into();
+        Arc::new(Clients::new(timing, sts, Some(self.elsewhere())).unwrap())
+    }
+
+    pub fn elsewhere(&self) -> Elsewhere {
+        Elsewhere {
+            hosts: HOSTS.map(|host| (host.into(), self.address)).into(),
+            authorities: vec![self.ca.clone()],
+        }
     }
 
     pub fn does(&self, act: Act) {

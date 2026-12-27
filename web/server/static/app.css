@@ -1216,7 +1216,8 @@ progress::-moz-progress-bar {
   font-size: var(--text-body);
 }
 
-.backend .hint {
+.backend .hint,
+.polly {
   overflow-wrap: anywhere;
 }
 

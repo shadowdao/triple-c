@@ -1329,7 +1329,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Answers to commands while they are read | one for each processor, for up to 16 | 2 MiB | 32 MiB |
 | What is known of [how the Claude terminals are doing](#how-the-claude-terminals-are-doing) | 5000 terminals, and the names of 500 that were just opened | 1.6 KiB, and half a KiB | 8 MiB |
 | Looks at them, until they are judged | 8 | 256 KiB | 2 MiB |
-| Credentials of AWS that terminals got last, what AWS refused, and who asked how often | 100 terminals, or fewer if AWS makes large ones; 400 backends; and 800 terminals, addresses and people | 4 KiB for credentials, of which the usual ones have 2 | 1 MiB |
+| Credentials of AWS that terminals got last, and those of voice services on Polly, what AWS refused, and who asked how often | 100 terminals, or fewer if AWS makes large ones; 20 voice services; 400 backends; and 800 terminals, addresses and people | 4 KiB for credentials, of which the usual ones have 2 | 1 MiB |
 | [Notifications](#an-app-and-notifications) while they are sent | 12 | 512 KiB: TLS, and the headers of the answer. Nothing else is read of it | 6 MiB |
 | Notifications that wait, and the devices of 16 people while they are looked up | 500 for each of 8 push services | about 100 bytes: neither text nor address. 7 KiB for each device | 1 MiB |
 | Answers that are made into what is [read aloud](#reading-aloud) | 2 | 512 KiB: the answer, of up to 60, a few times. It takes milliseconds, and nothing is kept | 1 MiB |
@@ -1347,7 +1347,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | **All** | | | **2311 MiB** |
 
 That is below the 2560 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
-[ports](#web-ports), and 27 MiB for [dictation](#dictation) and [voice services](#voices-of-elevenlabs)**: without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL`
+[ports](#web-ports), and 27 MiB for [dictation](#dictation) and [voice services](#voice-services)**: without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL`
 and a voice service nothing takes
 them, and `mem_limit: 2g`, which the example had before, is still enough. Raise it to `2560m` before you set one of them or add a voice service: the
 service does not look whether you have. It does not compile with
@@ -1547,7 +1547,7 @@ top, **Reading aloud**, where the voice is chosen too, and which of the three yo
 - After the page was loaded again it may speak only once somebody has clicked or pressed a key on it. It says so.
 
 **At first everything is spoken by the voices of the device**: the service sends the text to your browser and to nobody else, and there is no key and no bill. Better voices are
-[those of ElevenLabs](#voices-of-elevenlabs). Voices of which the browser says that they are not of the device, since they
+[those of ElevenLabs and Amazon Polly](#voice-services). Voices of which the browser says that they are not of the device, since they
 send the text to its maker, are not offered. Some Linux desktops have no voices; `speech-dispatcher` with a voice brings them.
 
 **A voice of the device may still use a server.** Browsers do not always say so: Chrome on Android lists languages, and the speech engine of the phone chooses the voice, which can be one that a
@@ -1570,31 +1570,69 @@ the service, and in the database run
 `ALTER TABLE voice_rules DROP COLUMN reading; ALTER TABLE preferences DROP COLUMN speak, DROP COLUMN speaks_on; DELETE FROM _sqlx_migrations WHERE description = 'reading';`.
 Then it is lost who may not have answers read and what each has chosen for it. That works only while no later version has changed the database.
 
-#### Voices of ElevenLabs
+#### Voice services
 
-[ElevenLabs](https://elevenlabs.io/) turns text into sound for money, and **gets the text for that**. Nobody uses it until an admin has done both of these on `/admin`, under **Voice**:
+[ElevenLabs](https://elevenlabs.io/) and [Amazon Polly](https://aws.amazon.com/polly/) turn text into sound for money, and **get the text for that**. Nobody uses them until an admin has done both of these on `/admin`, under **Voice**:
 
-1. **Add a voice service**: a name that people see, and a [key](https://elevenlabs.io/docs/api-reference/authentication). Make one that has only the right to
-   *Text to Speech* and to read *Voices*, and give it a quota there: that is a second wall. It is kept encrypted with `TCW_MASTER_KEY` and never shown again. **Test** has it say a short sentence.
+1. **Add a voice service**: a name that people see, and for ElevenLabs a [key](https://elevenlabs.io/docs/api-reference/authentication). Make one that has only the right to
+   *Text to Speech* and to read *Voices*, and give it a quota there: that is a second wall. It is kept encrypted with `TCW_MASTER_KEY` and never shown again. What Polly needs is [below](#amazon-polly). **Test** has it say a short sentence.
    In your `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals).
 2. **Allow voices of voice services**, for everybody or first for one group, and say how many characters each person may have spoken in a month.
 
 Then people choose a voice under **Reading aloud**.
 
-- **Before the first word goes there, each person is told where it goes, and says yes.** Again if the region or the key changes, since another key can be of another account, or if it may keep what it did not before. Until then the device speaks.
+- **Before the first word goes there, each person is told where it goes, and says yes.** Again if the region, the key or the role changes, since another key can be of another account, or if it may keep what it did not before. Until then the device speaks.
 - **What is sent** is what is spoken: an answer without code, tables and what may be a secret, and announcements with the names of terminals and systems. With it goes the ID of a voice, and nothing of who it is for.
   ElevenLabs may keep it. **It keeps nothing** is an agreement that it has with some customers only (*zero retention*): with others it refuses then.
-- **The regions** EU, India and Singapore are for its Enterprise customers. A key of one is not good in another.
+- **The regions of ElevenLabs** EU, India and Singapore are for its Enterprise customers. A key of one is not good in another.
 - **Whoever may use a voice service may use all voices of its account**, also cloned ones, but no others: only what is in its list, which has the first 100 and is asked for once an hour.
   If there is no list within two seconds, a voice of the device reads, and the service is asked again after a minute. So it is if the service cannot be reached for a piece, or is silent for 15 seconds: for a minute the device reads at once.
 - **The limit** is 100,000 characters a month for each person at first, about 1,000 characters for a minute of speech. With the price of Flash of December 2026, $0.04 for 1,000 characters,
-  that is $4; look at [the prices](https://elevenlabs.io/pricing/api) of your plan. A month is one of UTC. Each piece of up to 900 characters is counted before it is asked for. It is given back only if ElevenLabs cannot be reached, or says clearly that it refuses. If somebody stops it, it breaks off, or no answer comes, it counts: it may have been made, and be paid for. ElevenLabs' documentation does not say whether it is (December 2026): what a piece cost is in a header of the answer, which did not come then.
+  that is $4; look at [the prices](https://elevenlabs.io/pricing/api) of your plan. With Polly it is $1.60 or $3. A month is one of UTC. Each piece of up to 900 characters is counted before it is asked for. It is given back only if the voice service cannot be reached, or says clearly that it refuses. If somebody stops it, it breaks off, or no answer comes, it counts: it may have been made, and be paid for. ElevenLabs' documentation does not say whether it is (December 2026): what a piece cost is in a header of the answer, which did not come then.
   When they are used up, the device goes on. Admins see how much each person has used this month, and never what. Earlier months are not kept.
 - **Whoever is root in a system can have words of their own spoken**, by writing them where the answer is. The limit is for that too: with `0` there is none.
 - If somebody is in several groups that have a rule, the strictest counts, of each part for itself: voices off wins, the services that all of them have, and the smallest number.
 - Changes of rules and voice services are in the activity log; being read to is not.
 
 If a voice service fails in the middle of an answer, the page says why and offers to go on from there with a voice of the device.
+
+##### Amazon Polly
+
+- **Two engines**, one for each voice service that you add: *neural* and *generative*, which sounds more like a person. The voices are those that AWS lists for the engine in the region, also ones that the account has made (Polly's voice cloning).
+- **What it costs** by [AWS's page of prices](https://aws.amazon.com/polly/pricing/), read on 27 December 2026: $16 for a million characters with neural voices, $30 with generative ones; in GovCloud $19.20 and $36.
+  So 100,000 characters are $1.60 or $3. AWS charges the account of the key, or of the role if there is one.
+- **The region** can be any that has Polly; `us-west-2` is proposed and has both engines. [Generative voices](https://docs.aws.amazon.com/polly/latest/dg/generative-voices.html) are in fewer regions than [neural ones](https://docs.aws.amazon.com/polly/latest/dg/neural-voices.html).
+- **AWS may keep the texts and use them to improve its services** ([its FAQ](https://aws.amazon.com/polly/faqs/)), and may store them in other regions for that. Only an [opt-out policy](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_ai-opt-out.html)
+  of the organization in AWS prevents it; no request can. This service cannot see whether there is one, so people are told that Polly may keep the text. By AWS's page that is not so in GovCloud.
+
+**With a role, if the service runs in AWS.** On EC2 or ECS it has a role of its own, with which it takes on the one that you enter: then no key is stored. Anywhere else it needs an access key of a user in AWS that is there only for this. In both cases the key or role is used only to ask
+AWS (`sts.REGION.amazonaws.com`) for credentials that last an hour, can do no more than the policy below, and stay in the memory of the service. In the logs of AWS (CloudTrail) they are called `TripleCVoice`: AWS is not told who listens. It logs which voice was asked for, and the text as asterisks.
+
+The form writes all rights that are needed, for copying. Whoever speaks, which is the role or a user without one, needs these and nothing else:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["polly:SynthesizeSpeech", "polly:DescribeVoices"],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+Beside that a user without a role needs `sts:GetFederationToken`, and a user with a role, or the role of the service, `sts:AssumeRole` for that role, which has to trust it.
+The service has to reach `sts.REGION.amazonaws.com` and `polly.REGION.amazonaws.com` on port 443. To end access within minutes, take the rights away in AWS: removing the voice service here ends it at once for people, and what is left of the hour is in no other place than the memory of the service.
+
+If Polly does not work, **Test** says what is wrong at AWS, and the log has what AWS said.
+
+**Going back to a version without Polly**, as long as no later version has changed the database: stop the service, and in the database run
+`DELETE FROM voice_services WHERE kind = 'polly'; ALTER TABLE voice_services DROP CONSTRAINT voice_services_way, DROP CONSTRAINT voice_services_kind_check, DROP COLUMN role_arn; ALTER TABLE voice_services ALTER COLUMN sealed SET NOT NULL; ALTER TABLE voice_services ADD CONSTRAINT voice_services_kind_check CHECK (kind IN ('elevenlabs')); DELETE FROM _sqlx_migrations WHERE description = 'polly';`.
+Voice services of ElevenLabs stay as they are; those of Polly are lost with their keys.
+
+##### Going back
 
 **Going back to a version without voice services** needs the [backup](#backups) from before the update. To keep the rest, stop
 the service, and in the database run
@@ -2665,7 +2703,7 @@ allow them.
    name any more, and would answer with its own pages there. Nobody is signed in at them.
 2. Empty `TCW_PORTS_DOMAIN` in `.env`, and run `docker compose up -d`. "Ports" is gone from the pages. What was open
    ends with the restart, and links to it lead nowhere.
-3. `mem_limit` can go back to `2g`, unless you have [dictation](#dictation) or a [voice service](#voices-of-elevenlabs).
+3. `mem_limit` can go back to `2g`, unless you have [dictation](#dictation) or a [voice service](#voice-services).
 
 The service still remembers the addresses. If you set the same name again, they are the same as before; with
 another name they are the same below that one, and the old links stay dead. People remove those they do not want
@@ -2746,12 +2784,12 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**If you go back by more than one of the ways in this file**, take the newest first: voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: Amazon Polly, voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory, settings. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back.
 
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back, as for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+database, or what it changed is taken back, as for [Amazon Polly](#amazon-polly), [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
@@ -2775,7 +2813,7 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back. If [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock is there, do the steps for them
+changed the database, or what it changed is taken back. If [Amazon Polly](#amazon-polly), [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock is there, do the steps for them
 first, in this order, up to the start of the version from before Bedrock. Then delete all
 snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:

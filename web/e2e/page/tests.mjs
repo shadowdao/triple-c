@@ -10515,6 +10515,129 @@ const TESTS = {
     await reads(part, "Work");
   },
 
+  async a_voice_service_on_polly_is_added_and_changed(world) {
+    const { way, api, open } = world;
+    const page = await openAsAdmin(world, "#voice");
+    const part = partOf(page, "Voice services");
+    await listOf(page, "Type").selectOption("Amazon Polly");
+    check(await part.getByLabel("Key of ElevenLabs").isHidden(), "what is for ElevenLabs is still there");
+    check((await field(page, "Region of AWS").inputValue()) === "us-west-2", "no region is proposed");
+    const steps = part.getByText("What to do in AWS first");
+    await steps.click();
+    await isRead(page);
+    const add = button(page, "Add this voice service");
+    await field(page, "Name").fill("Cloud");
+    await add.click();
+    await mustFill(field(page, "Access key ID"));
+
+    // The rights are those of `speech_policy`, and nothing of Bedrock is asked for.
+    const allow = (Action, Resource) => ({ Effect: "Allow", Action, Resource });
+    const speaks = allow(["polly:SynthesizeSpeech", "polly:DescribeVoices"], "*");
+    const isWritten = async (wanted) => {
+      const whole = Object.fromEntries(Object.entries(wanted).map(([name, Statement]) => [name, { Version: "2012-10-17", Statement }]));
+      await until("the rights are written", async () => JSON.stringify(await rightsIn(page)) === JSON.stringify(whole)).catch(async () => {
+        throw new Error(`the rights are ${JSON.stringify(await rightsIn(page), null, 1)}`);
+      });
+    };
+    await isWritten({ "Rights of the user": [allow("sts:GetFederationToken", "arn:aws:sts::ACCOUNT:federated-user/*"), speaks] });
+    check(!(await part.locator(".steps").innerText()).includes("model"), "it speaks of models");
+    const role = "arn:aws:iam::123456789012:role/fake-voices";
+    await page.getByRole("radio", { name: /With the AWS role of this service/ }).check();
+    await add.click();
+    await mustFill(field(page, "Role"));
+    await sees(page, "Enter the region and the role above first");
+    await field(page, "Role").fill(role);
+    await isWritten({
+      "Rights of the role of this service": [allow("sts:AssumeRole", role)],
+      "Rights of the role": [speaks],
+      "Who may take on the role": [{ Effect: "Allow", Principal: { AWS: "arn:aws:iam::123456789012:role/ROLE_OF_THIS_SERVICE" }, Action: "sts:AssumeRole" }],
+    });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, `the form (${colorScheme})`);
+      await isRead(page);
+      if (!process.env.SHOTS) continue;
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 720 });
+        await page.screenshot({ path: `${process.env.SHOTS}/polly-${width}-${colorScheme}.png`, fullPage: true });
+      }
+    }
+
+    // With a key, which is nowhere afterwards.
+    await page.getByRole("radio", { name: /With an access key/ }).check();
+    await field(page, "Role").fill("");
+    await fill(page, AWS_KEY);
+    await add.click();
+    await reads(part, "Amazon Polly in us-west-2, neural voices, with an access key. It may keep what it is sent.");
+    await isNoAwsKey(page);
+    const path = "/api/admin/voice/services";
+    const [sent] = bodies(way, "POST", path);
+    check(sent.key === Object.values(AWS_KEY).join(":") && sent.kind === "polly" && sent.role_arn === null, JSON.stringify({ ...sent, key: "" }));
+    await button(page, "Test Cloud").click();
+    await reads(part, "“Cloud” works. It has 2 voices.");
+
+    // The key stays without being entered again.
+    const { id } = (await api("GET", path)).find(({ name }) => name === "Cloud");
+    const last = () => bodies(way, "PUT", `${path}/${id}`).at(-1);
+    await button(page, "Change Cloud").click();
+    check((await listOf(page, "Type").inputValue()) === "polly", "another type is shown");
+    await listOf(page, "Voices").selectOption("generative");
+    await field(page, "Region of AWS").fill("eu-central-1");
+    await button(page, "Save").click();
+    await reads(part, "Amazon Polly in eu-central-1, generative voices, with an access key.");
+    check(!("key" in last()), "a key was sent");
+    await button(page, "Test Cloud").click();
+    await reads(part, "“Cloud” works. It has 3 voices.");
+
+    // With the role of the service it goes.
+    await button(page, "Change Cloud").click();
+    await page.getByRole("radio", { name: /With the AWS role of this service/ }).check();
+    await field(page, "Role").fill("arn:aws:iam::123456789012:role/another");
+    await button(page, "Save").click();
+    await reads(part, "generative voices, with the AWS role of this service.");
+    check(last().key === null, "the key is kept");
+
+    // What it costs is by the dearest that may be used.
+    const everybody = partOf(page, "For everybody");
+    await everybody.getByText("Voices of voice services:").click();
+    await reads(everybody, "That is $4.00 a month for each person at most. An estimate with the price of ElevenLabs");
+    await everybody.getByLabel("All voice services").uncheck();
+    await everybody.getByLabel("Office").uncheck();
+    await everybody.getByLabel("Cloud").check();
+    await reads(everybody, "That is $3.00 a month for each person at most. An estimate with the prices of Amazon Polly");
+
+    way.session = process.env.SESSION;
+    const mine = await open("#aloud");
+    await reads(partOf(mine, "Voice"), "“Cloud”: What is read aloud is sent to Amazon Polly in eu-central-1 (“Cloud”), which may keep it.");
+    way.session = process.env.ADMIN_SESSION;
+    await page.bringToFront();
+    await button(page, "Remove Cloud").click();
+    await isRead(page);
+    const words = await question(page).innerText();
+    check(!words.includes("Its key is deleted"), `there is no key: ${words}`);
+    await question(page).getByRole("button", { name: "Remove", exact: true }).click();
+    await until("it is gone", async () => (await api("GET", path)).length === 1);
+  },
+
+  // What AWS says no to is said in words that an admin can do something with.
+  async a_test_of_polly_says_what_is_wrong(world) {
+    const { way } = world;
+    const page = await openAsAdmin(world, "#voice");
+    const part = partOf(page, "Voice services");
+    for (const [why, words] of [
+      ["temporary", "it needs sts:GetFederationToken"],
+      ["role", "AWS does not let it take on the role"],
+      ["rights", "polly:SynthesizeSpeech and polly:DescribeVoices"],
+      ["other", "The log of this service says why."],
+    ]) {
+      const body = { voices: null, trouble: "no_access", why };
+      way.meddle = ({ path }) => (path.endsWith("/test") ? { status: 200, body } : undefined);
+      await button(page, "Test Office").click();
+      await reads(part, words);
+    }
+    await isRead(page);
+  },
+
   async voice_services_are_allowed_and_limited(world) {
     const { way, api } = world;
     const page = await openAsAdmin(world, "#voice");

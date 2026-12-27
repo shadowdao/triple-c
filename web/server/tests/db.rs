@@ -374,7 +374,7 @@ async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
 /// Dictation and reading aloud are later than all of them, and need preferences.
 #[tokio::test]
 async fn the_newest_migrations_give_the_same_in_each_order() {
-    const NEWEST: [i64; 6] = [21, 22, 24, 25, 26, 27];
+    const NEWEST: [i64; 7] = [21, 22, 24, 25, 26, 27, 29];
     const ORDERS: &[&[&[i64]]] = &[
         // A service that runs with preferences, and takes the others one by one, or both at once.
         &[&[24], &[21], &[22]],
@@ -382,9 +382,10 @@ async fn the_newest_migrations_give_the_same_in_each_order() {
         &[&[24], &[21], &[22], &[25], &[26, 27]],
         &[&[24, 25], &[21, 22]],
         &[&[24, 25, 26, 27], &[21, 22]],
+        &[&[24, 25, 26, 27], &[29], &[21, 22]],
         // A new one.
         &[&[21, 22, 24]],
-        &[&[21, 22, 24, 25, 26, 27]],
+        &[&[21, 22, 24, 25, 26, 27, 29]],
         // And all others.
         &[&[21], &[22], &[24]],
         &[&[21], &[24], &[22]],
@@ -441,6 +442,8 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
+const POLLY_BACK: &str = "DELETE FROM voice_services WHERE kind = 'polly';";
+
 /// Each later one goes first, and then what was before that is as it was.
 #[tokio::test]
 async fn the_way_back_from_voice_services_to_preferences() {
@@ -479,8 +482,31 @@ async fn the_way_back_from_voice_services_to_preferences() {
     assert!(all.0 > 10, "{all:?}");
     assert_eq!(all, (all.0, 3, true, true, true));
 
+    // Of two services only the one that the version before knows stays.
+    let add = "INSERT INTO voice_services
+             (id, kind, name, region, model, no_logging, sealed, role_arn, told)
+         VALUES (gen_random_uuid(), 'polly', 'one', 'us-west-2', 'neural', false, NULL, 'x',
+                 gen_random_uuid()),
+             (gen_random_uuid(), 'elevenlabs', 'two', 'global', 'm', false, '\\x01', NULL,
+                 gen_random_uuid())";
+    sqlx::query(add).execute(&pool).await.unwrap();
+    go_back(&pool, POLLY_BACK, &["polly"]).await;
+    let left: Vec<String> = sqlx::query_scalar("SELECT name FROM voice_services")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["two"]);
+    let refused = sqlx::query("UPDATE voice_services SET kind = 'polly'");
+    assert!(refused.execute(&pool).await.is_err());
+    let refused = sqlx::query("UPDATE voice_services SET sealed = NULL");
+    assert!(refused.execute(&pool).await.is_err());
+    sqlx::migrate!().run(&pool).await.unwrap();
+    assert_eq!(there().await, all);
+
+    go_back(&pool, POLLY_BACK, &["polly"]).await;
     let services = "voice services";
-    go_back(&pool, "DROP TABLE voice_use, voice_services;", &[services]).await;
+    let gone = ["polly", services];
+    go_back(&pool, "DROP TABLE voice_use, voice_services;", &gone).await;
     assert_eq!(there().await, (0, 3, true, true, true));
     // The version before knows of no services, and refuses what it does not know.
     let speak: Value = sqlx::query_scalar("SELECT speak FROM preferences")
@@ -489,9 +515,9 @@ async fn the_way_back_from_voice_services_to_preferences() {
         .unwrap();
     assert_eq!(speak, json!({ "voice": null, "states": ["done"] }));
     let back = "ALTER TABLE voice_rules DROP COLUMN reading;";
-    go_back(&pool, back, &[services, "reading"]).await;
+    go_back(&pool, back, &["polly", services, "reading"]).await;
     assert_eq!(there().await, (0, 0, true, true, true));
-    let gone = [services, "reading", "dictation"];
+    let gone = ["polly", services, "reading", "dictation"];
     go_back(&pool, "DROP TABLE voice_rules;", &gone).await;
     assert_eq!(there().await, (0, 0, false, false, true));
     let is_open: bool = sqlx::query_scalar("SELECT writing_box FROM preferences")
@@ -499,13 +525,44 @@ async fn the_way_back_from_voice_services_to_preferences() {
         .await
         .unwrap();
     assert!(is_open);
-    let gone = [services, "reading", "dictation", "preferences"];
+    let gone = ["polly", services, "reading", "dictation", "preferences"];
     go_back(&pool, "DROP TABLE preferences;", &gone).await;
     assert_eq!(there().await, (0, 0, false, false, false));
 
     // The next one has it all again.
     sqlx::migrate!().run(&pool).await.unwrap();
     assert_eq!(there().await, all);
+    common::drop_test_db(pool).await;
+}
+
+/// A voice service that has nothing to ask with, or a role that is for nothing.
+#[tokio::test]
+async fn a_voice_service_has_a_key_or_a_role() {
+    let pool = common::test_db().await;
+    let add = async |kind: &str, sealed: Option<&[u8]>, role: Option<&str>| {
+        let add = sqlx::query(
+            "INSERT INTO voice_services
+                 (id, kind, name, region, model, no_logging, sealed, role_arn, told)
+             VALUES (gen_random_uuid(), $1, gen_random_uuid()::text, 'any', 'm', false, $2, $3,
+                     gen_random_uuid())",
+        );
+        let add = add.bind(kind).bind(sealed).bind(role);
+        add.execute(&pool).await.is_ok()
+    };
+    let key: Option<&[u8]> = Some(b"x");
+    for (kind, sealed, role, is_good) in [
+        ("elevenlabs", key, None, true),
+        ("elevenlabs", None, None, false),
+        ("elevenlabs", key, Some("role"), false),
+        ("elevenlabs", None, Some("role"), false),
+        ("polly", key, None, true),
+        ("polly", key, Some("role"), true),
+        ("polly", None, Some("role"), true),
+        ("polly", None, None, false),
+        ("other", key, None, false),
+    ] {
+        assert_eq!(add(kind, sealed, role).await, is_good, "{kind} {role:?}");
+    }
     common::drop_test_db(pool).await;
 }
 
@@ -535,7 +592,7 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
         some.migrations = others.cloned().collect::<Vec<_>>().into();
         some.run(&pool).await.unwrap();
     };
-    let voice = ["dictation", "reading", "voice services"];
+    let voice = ["dictation", "reading", "voice services", "polly"];
     without(&[&voice[..], &["snapshots", "bedrock"]].concat()).await;
     let user = common::add_user(&pool, "ann", false, &[]).await;
     sqlx::query("INSERT INTO preferences (user_id, writing_box) VALUES ($1, true)")
@@ -567,6 +624,7 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
 
     let mut gone = Vec::new();
     for (name, back) in [
+        ("polly", POLLY_BACK),
         ("voice services", "DROP TABLE voice_use, voice_services;"),
         ("reading", "ALTER TABLE voice_rules DROP COLUMN reading;"),
         ("dictation", "DROP TABLE voice_rules;"),
