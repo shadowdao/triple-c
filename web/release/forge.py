@@ -126,19 +126,33 @@ def not_after(version, is_there=False):
             sys.exit(f"There is a release {tag.group()} already, and {version} is not higher.")
 
 
+def jobs():
+    """What the forge calls the jobs of web.yml. One that several runners share is there once for each part."""
+    names = []
+    text = (ROOT / ".gitea/workflows/web.yml").read_text()
+    for name, body in re.findall(r"^  ([\w-]+):\n(    runs-on.*\n(?:    .*\n|\s*\n)*)", text, re.M):
+        parts = re.search(r"^      matrix:\n        part: \[([0-9, ]+)\]\n(?!        \w)", body, re.M)
+        if parts:
+            names += [f"{name} ({part.strip()})" for part in parts.group(1).split(",")]
+        elif "matrix:" in body:
+            sys.exit(f"The parts of the job {name} in web.yml cannot be read.")
+        else:
+            names.append(name)
+    return names
+
+
 def check(version, commit):
     said = re.search(r'^version = "(.*)"$', (ROOT / "web/server/Cargo.toml").read_text(), re.M).group(1)
     if said != version:
         sys.exit(f"web/server/Cargo.toml says {said}, not {version}.")
     not_after(version)
     # It runs for pull requests, so on `main` somebody starts it by hand before a release.
-    jobs = re.findall(r"^  (\w+):\n    runs-on", (ROOT / ".gitea/workflows/web.yml").read_text(), re.M)
     last = {}
     for one in sorted(all_of(f"/commits/{commit}/statuses"), key=lambda one: one["id"]):
-        found = re.fullmatch(r"Web Service / (\w+) \(\w+\)", one["context"])
+        found = re.fullmatch(r"Web Service / (.+) \(\w+\)", one["context"])
         if found:
             last[found.group(1)] = one["status"]
-    if missing := [job for job in jobs if last.get(job) != "success"]:
+    if missing := [job for job in jobs() if last.get(job) != "success"]:
         sys.exit(f"web.yml was not green for this commit: {', '.join(missing)}. Start it by hand on main first.")
     print(f"web-v{version} can be released from {commit}.")
 

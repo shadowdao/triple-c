@@ -52,6 +52,10 @@ def manifest(**changes):
     return run(sys.executable, "-I", str(HERE / "make-manifest.py"), *given)
 
 
+# As the forge calls the jobs of web.yml.
+JOBS = ("server (1)", "server (2)", "server (3)", "page", "crates", "terraform", "proxmox", "updater", "image")
+
+
 class Forge(http.server.ThreadingHTTPServer):
     """As much of Gitea as is asked for. `trouble` says how the next answers go wrong."""
 
@@ -166,7 +170,7 @@ class Test(unittest.TestCase):
         self.addCleanup(self.forge.shutdown)
         self.env = {**os.environ, "TCW_FORGE": self.forge.address, "TCW_FORGE_TOKEN": "fake-token", "TCW_FORGE_PAUSE": "0.01"}
         self.version = re.search(r'^version = "(.*)"', (ROOT / "web/server/Cargo.toml").read_text(), re.M).group(1)
-        self.green("test", "terraform", "proxmox", "updater", "image")
+        self.green(*JOBS)
 
     def green(self, *jobs, status="success"):
         self.forge.statuses = [{"id": n, "context": f"Web Service / {job} (workflow_dispatch)", "status": status} for n, job in enumerate(jobs)]
@@ -250,10 +254,18 @@ class Test(unittest.TestCase):
         self.assertIn("Cargo.toml", done.stderr)
 
     def test_the_tests_were_green_for_this_commit(self):
-        jobs = re.findall(r"^  (\w+):\n    runs-on", (WORKFLOWS / "web.yml").read_text(), re.M)
-        self.assertGreater(len(jobs), 3)
+        jobs = JOBS
+        said = re.findall(r"^  ([\w-]+):\n    runs-on", (WORKFLOWS / "web.yml").read_text(), re.M)
+        self.assertEqual(list(dict.fromkeys(job.split(" ")[0] for job in jobs)), said)
         self.green(*jobs)
         self.assertEqual(self.check().returncode, 0)
+        # Each one counts, and each part of one that several runners share.
+        for job in jobs:
+            with self.subTest(f"without {job}"):
+                self.green(*(one for one in jobs if one != job))
+                done = self.check()
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"for this commit: {job}.", done.stderr)
         for case, change in {
             "one is missing": lambda: self.green(*jobs[1:]),
             "one failed": lambda: self.forge.statuses.append({"id": 99, "context": f"Web Service / {jobs[0]} (pull_request)", "status": "failure"}),
