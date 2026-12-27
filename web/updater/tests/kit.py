@@ -1,6 +1,7 @@
 """What both test files need: the updater as a module, a forge, and releases with real
 signatures. The keys are made anew each time."""
 
+import datetime
 import http.server
 import importlib.machinery
 import importlib.util
@@ -25,6 +26,7 @@ def load(directory):
     module.STATE = str(state)
     module.CONFIG = str(directory / "updater.conf")
     module.FILE, module.LOCK, module.GO = (str(state / name) for name in ("state.json", "lock", "go"))
+    module.RESERVE = str(state / "reserve")
     module.TRIAL_COMPOSE = str(state / "trial.yml")
     module.REBOOT, module.RELEASE = str(directory / "reboot-required"), str(directory / "os-release")
     module.PROC, module.BOOT_ID = str(directory / "proc"), str(directory / "boot_id")
@@ -63,10 +65,20 @@ def sign(key, content, namespace="triple-c-web-release"):
 
 def manifest(version, **changes):
     said = {
-        "format": 1, "version": version, "image": NAME + DIGEST, "postgres": "postgres" + DIGEST, "migration": 25,
+        "format": 1, "version": version, "commit": "c" * 40, "image": NAME + DIGEST,
         "from": "1.0.0", "updater": 1, "critical": False, "by_hand": False, "notes": "https://forge.example/x",
     }  # fmt: skip
     return json.dumps(said | changes, separators=(",", ":")).encode() + b"\n"
+
+
+def day(number=0):
+    return str(datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(days=number))
+
+
+def statement(key, version, signed=0, until=90, namespace="triple-c-web-newest", **changes):
+    said = {"format": 1, "newest": version, "signed": day(signed), "until": day(until), **changes}
+    line = json.dumps(said, separators=(",", ":")).encode() + b"\n"
+    return line + sign(key, line, namespace)
 
 
 class Forge(http.server.ThreadingHTTPServer):
@@ -77,11 +89,11 @@ class Forge(http.server.ThreadingHTTPServer):
         self.base = f"http://127.0.0.1:{self.server_address[1]}"
         self.address = f"{self.base}/api/v1/repos/x/y"
         self.releases, self.files, self.asked = [], {}, []
-        self.trouble = None
+        self.trouble, self.gone = None, ()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
-    def add(self, tag, content=None, signature=None):
-        files = {"release.json": content, "release.json.sig": signature}
+    def add(self, tag, content=None, signature=None, newest=None):
+        files = {"release.json": content, "release.json.sig": signature, f"newest-{day()}.txt": newest}
         assets = []
         for name, text in files.items():
             if text is not None:
@@ -91,7 +103,7 @@ class Forge(http.server.ThreadingHTTPServer):
 
     def release(self, key, version, **changes):
         content = manifest(version, **changes)
-        self.add(f"web-v{version}", content, sign(key, content))
+        self.add(f"web-v{version}", content, sign(key, content), statement(key, version))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -109,7 +121,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             count = len(forge.releases) + (forge.trouble == "more")
         else:
             body = forge.files.get(path, b"")
-        self.send_response(502 if forge.trouble == "bad" else 200)
+        self.send_response(502 if forge.trouble == "bad" or path in forge.gone else 200)
         self.send_header("Content-Length", str(len(body)))
         if count is not None and forge.trouble != "uncounted":
             self.send_header("X-Total-Count", str(count))

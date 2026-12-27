@@ -22,7 +22,7 @@ PREFIX = os.environ["UPDATER_TEST_NAME"]
 PART, PARTS = 0, 1
 kit.NAME = f"{PREFIX}-web"
 # Which version goes wrong, and how.
-KINDS = {"1.0.0": "good", "1.1.0": "good", "1.1.1": "bad-migration", "1.1.2": "sick", "1.1.3": "late"}
+KINDS = {"1.0.0": "good", "1.1.0": "good", "1.1.1": "bad-migration", "1.1.2": "sick", "1.1.3": "late", "1.1.4": "slow", "1.1.5": "other"}
 
 COMPOSE = """name: {name}
 services:
@@ -113,6 +113,7 @@ class Test(unittest.TestCase):
         (self.directory / "state/state.json").write_text(json.dumps({"current": {"version": version, "image": self.old}}))
         self.settings = {"TRIAL_NAME": f"{self.name}-trial", "SPARE": 0, **more}
         self.forge.releases.clear()
+        self.fill = self.short = False
         self.wait_for_work("1.0.0")
 
     def stop(self):
@@ -133,7 +134,7 @@ class Test(unittest.TestCase):
         (self.directory / "new").write_text(self.new)
 
     def command(self, *arguments, cut=None):
-        said = {"set": self.settings, "cut": cut, "db": self.db}
+        said = {"set": self.settings, "cut": cut, "db": self.db, "fill": self.fill, "short": self.short}
         (self.directory / "run.json").write_text(json.dumps(said))
         return [sys.executable, "-I", "-B", HERE / "one_run.py", self.directory, *arguments]
 
@@ -150,7 +151,12 @@ class Test(unittest.TestCase):
         return (self.directory / "events").read_text().split("\n")
 
     def container(self):
-        return docker("inspect", "-f", "{{.Config.Image}} {{.State.Status}} {{.State.StartedAt}} {{.RestartCount}}", f"{self.name}-web-1").split()
+        # Not by its name: if Compose was killed, it keeps the one that it had meanwhile.
+        [name] = docker(
+            "ps", "-q", "--all", "--filter", f"label=com.docker.compose.project={self.name}",
+            "--filter", "label=com.docker.compose.service=web", "--filter", "label=com.docker.compose.oneoff=False",
+        ).split()  # fmt: skip
+        return docker("inspect", "-f", "{{.Config.Image}} {{.State.Status}} {{.State.StartedAt}} {{.RestartCount}}", name).split()
 
     def count(self, version):
         return int(self.sql(f"SELECT count(*) FROM work WHERE version = '{version}' AND what LIKE 'job%'"))
@@ -163,15 +169,10 @@ class Test(unittest.TestCase):
             time.sleep(0.1)
 
     def is_open(self):
-        """Whether any version does something for people. The database may not be there."""
-        found = []
-        for _ in range(2):
-            try:
-                found.append(self.sql("SELECT count(*) FROM work WHERE what LIKE 'job%'"))
-            except subprocess.CalledProcessError:
-                return False
-            time.sleep(2)
-        return found[0] != found[1]
+        """Whether any version does something for people."""
+        found = self.sql("SELECT count(*) FROM work WHERE what LIKE 'job%'")
+        time.sleep(2)
+        return found != self.sql("SELECT count(*) FROM work WHERE what LIKE 'job%'")
 
     def is_whole(self, version):
         """This version runs, open, with everything, and nothing is left of the update."""
@@ -183,10 +184,14 @@ class Test(unittest.TestCase):
         self.nothing_is_left()
 
     def nothing_is_left(self):
-        self.assertEqual(self.sql("SELECT count(*) FROM pg_database WHERE datname = 'tcw_trial'"), "0")
+        self.assertEqual(self.sql("SELECT string_agg(datname, ' ' ORDER BY datname) FROM pg_database"), "postgres tcw template0 template1")
+        self.assertEqual(docker("exec", self.db, "sh", "-c", 'find "$PGDATA" -name "triple-c*"'), "")
+        self.assertFalse((self.directory / "state/reserve").exists())
         self.assertEqual(docker("ps", "-q", "--all", "--filter", f"name={self.name}-trial"), "")
         backups = self.directory / "backups"
-        self.assertEqual([one for one in (os.listdir(backups) if backups.exists() else []) if not re.fullmatch(r"\d{8}T\d{6}Z-[a-z0-9.]+\.dump", one)], [])
+        there = sorted(os.listdir(backups)) if backups.exists() else []
+        self.assertEqual([one for one in there if not re.fullmatch(r"\d{8}T\d{6}Z-[a-z0-9.]+\.dump(\.check)?", one)], [])
+        self.assertEqual(len([one for one in there if one.endswith(".check")]) * 2, len(there))
         self.assertIsNone(self.state().get("step"))
 
     def text_of(self, path):
@@ -194,8 +199,8 @@ class Test(unittest.TestCase):
             return subprocess.run(["docker", "exec", "-i", self.db, "pg_restore", "-f", "-", "--restrict-key=x"], stdin=file, check=True, capture_output=True, text=True).stdout
 
     def backup(self):
-        [name] = os.listdir(self.directory / "backups")
-        return self.directory / "backups" / name
+        [path] = (self.directory / "backups").glob("*.dump")
+        return path
 
     # What comes of it
 
@@ -205,6 +210,7 @@ class Test(unittest.TestCase):
         backups.mkdir()
         for day in range(1, 8):
             (backups / f"2020010{day}T020000Z-0.9.0.dump").touch()
+            (backups / f"2020010{day}T020000Z-0.9.0.dump.check").touch()
         (backups / "20200109T020000Z-0.9.0.dump.part").touch()
         (backups / "mine.txt").touch()
         state = self.run_it()
@@ -215,11 +221,11 @@ class Test(unittest.TestCase):
         self.assertEqual([what for what in self.events() if what.startswith("open")], ["open '1.0.0' at starting", "open '1.1.0' at opened"])
         # Until it was opened it did nothing, and the last thing that the old one wrote is there.
         self.assertEqual(self.sql("SELECT count(*) FROM work WHERE what = 'the last words' AND version = '1.0.0'"), "1")
-        kept = sorted(os.listdir(backups))
-        self.assertEqual(len(kept), 5)
-        self.assertEqual(kept[:4], [f"2020010{day}T020000Z-0.9.0.dump" for day in range(4, 8)])
-        self.assertIn("the last words", self.text_of(backups / kept[4]))
-        self.assertEqual((backups / kept[4]).stat().st_mode & 0o777, 0o600)
+        # The old ones go with the next run.
+        kept = sorted(path.name for path in backups.glob("*.dump"))
+        self.assertEqual(state["kept"], str(backups / kept[-1]))
+        self.assertIn("the last words", self.text_of(backups / kept[-1]))
+        self.assertEqual({path.stat().st_mode & 0o777 for path in backups.glob("2*-1*")}, {0o600})
         self.assertEqual(backups.stat().st_mode & 0o777, 0o700)
         said = json.loads(self.sql("SELECT status FROM service_update"))
         self.assertEqual((said["current"], said["newest"], said["result"]), ("1.1.0", None, "updated"))
@@ -228,6 +234,7 @@ class Test(unittest.TestCase):
         self.run_it()
         self.assertEqual(self.container(), before)
         self.assertEqual(self.sql("SELECT count(*) FROM work WHERE what = 'the last words'"), "1")
+        self.assertEqual(sorted(path.name for path in backups.glob("*.dump")), kept[-3:])
 
     def test_nothing_happens_before_go(self):
         # `go` was left with this version, as after a restore by hand.
@@ -255,10 +262,14 @@ class Test(unittest.TestCase):
         self.offer("1.1.1")
         before = self.container()
         state = self.run_it()
-        self.assertEqual((state["result"], state["failed"]), ("trial_failed", ["1.1.1"]))
+        self.assertEqual((state["result"], state["failed"], state["again"]), ("trial_failed", [], ["1.1.1"]))
         self.assertEqual(self.container(), before)
         self.is_whole("1.0.0")
         self.assertEqual(os.listdir(self.directory / "backups"), [])
+        # One more try, in a window, and then no more.
+        self.sql("UPDATE service_update SET enabled = true, starts = date_trunc('minute', now() AT TIME ZONE 'Europe/Berlin')::time")
+        self.assertEqual(self.run_it()["failed"], ["1.1.1"])
+        self.assertEqual(self.container(), before)
         self.assertEqual(json.loads(self.sql("SELECT status FROM service_update"))["why_not"], "failed")
 
     def test_the_trial_does_not_fill_the_disk(self):
@@ -268,10 +279,10 @@ class Test(unittest.TestCase):
         while True:
             size = int(self.sql("SELECT pg_database_size('tcw')"))
             room = 1024 * int(docker("exec", self.db, "df", "-Pk", "/var/lib/postgresql").split("\n")[1].split()[3])
-            if room < 2 * size:
+            if room < 4 * size:
                 break
             self.sql("INSERT INTO much SELECT repeat(md5(n::text), 32768) FROM generate_series(1, 10) AS n; CHECKPOINT")
-        self.assertGreater(room, size)
+        self.assertGreater(room, 2 * size)
         self.offer("1.1.0")
         state = self.run_it()
         self.assertEqual((state["result"], state.get("failed", []), state.get("tries", {})), ("no_room", [], {}))
@@ -300,8 +311,10 @@ class Test(unittest.TestCase):
     def test_one_that_is_not_well_goes_back(self):
         self.settings["WELL_SECONDS"] = 20
         self.offer("1.1.2")
+        # Somebody looks into the database all the time.
+        docker("exec", "-d", self.db, "psql", "-U", "tcw", "-c", "SELECT pg_sleep(3600)")
         state = self.run_it()
-        self.assertEqual((state["result"], state["failed"]), ("went_back", ["1.1.2"]))
+        self.assertEqual((state["result"], state["failed"], state["again"]), ("went_back", [], ["1.1.2"]))
         self.assertEqual(state["current"], {"version": "1.0.0", "image": self.old})
         self.is_whole("1.0.0")
         self.assertEqual([what for what in self.events() if what.startswith("open")], ["open '1.0.0' at starting", "open '1.0.0' at back"])
@@ -320,11 +333,40 @@ class Test(unittest.TestCase):
         self.assertEqual(now, was)
         self.assertTrue(more.startswith(work))
         self.assertIn("the last words", work)
-        # And it is not tried again.
         self.compose("start", "web")
-        self.sql("UPDATE service_update SET asked_at = now() + interval '1 second'")
-        self.run_it()
-        self.assertEqual(self.events()[-1], "save state.json None")
+
+    def test_one_that_says_another_version_goes_back(self):
+        self.settings["WELL_SECONDS"] = 15
+        self.offer("1.1.5")
+        self.assertEqual(self.run_it()["result"], "went_back")
+        self.is_whole("1.0.0")
+
+    def test_a_slow_migration_is_waited_for(self):
+        """The trial has shown how long it takes, which is longer than a start usually may."""
+        self.settings["WELL_SECONDS"] = 5
+        self.offer("1.1.4")
+        state = self.run_it()
+        self.assertEqual(state["result"], "updated", self.out)
+        self.is_whole("1.1.4")
+
+    def test_a_backup_that_ends_too_early_does_not_count(self):
+        self.settings["ANSWER_SECONDS"] = 3
+        self.offer("1.1.0")
+        self.short = True
+        state = self.run_it()
+        self.assertEqual((state["result"], state["current"]["version"]), ("cut_off", "1.0.0"), self.out)
+        self.assertEqual(os.listdir(self.directory / "backups"), [])
+        self.is_whole("1.0.0")
+
+    def test_it_goes_back_on_a_full_disk(self):
+        """In the middle of the start something else fills the database's disk."""
+        self.stop()
+        self.start(size=400, WELL_SECONDS=20)
+        self.offer("1.1.2")
+        self.fill = True
+        state = self.run_it()
+        self.assertRegex(self.out, r" 0 +100% ")
+        self.assertEqual((state["result"], state["step"]), ("went_back", None), self.out)
         self.is_whole("1.0.0")
 
     def test_once_open_it_never_goes_back(self):
@@ -345,6 +387,7 @@ class Test(unittest.TestCase):
         self.assertEqual(json.loads(self.sql("SELECT status FROM service_update"))["why_not"], "own_image")
         state = self.run_it("first")
         self.assertEqual((state["result"], state["current"]), ("went_back", None))
+        self.forge.releases.clear()
         self.assertFalse((self.directory / "compose.release.yml").exists())
         self.is_whole("1.0.0")
         self.offer("1.1.0")
@@ -375,13 +418,13 @@ class Test(unittest.TestCase):
         self.offer("1.1.0")
         (self.directory / "trouble").write_text("no-new")
         state = self.run_it()
-        self.assertEqual((state["result"], state.get("failed", []), state["tries"]), ("went_back", [], {"1.1.0": 1}))
+        self.assertEqual((state["result"], state["failed"], state["again"], state["stops"]), ("went_back", [], [], {"1.1.0": 1}))
         self.is_whole("1.0.0")
 
     # Cut off
 
     def cut_off(self, version, is_last, results):
-        """Ends before each change, then runs again."""
+        """Ends before each change, then runs again. There is always a database `tcw`."""
         self.settings["WELL_SECONDS"] = 180 if version == "1.1.0" else 20
         self.offer(version)
         self.run_it()

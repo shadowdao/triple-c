@@ -9,8 +9,8 @@ shellcheck run.sh ../install.sh
 shellcheck -s sh triple-c-web
 
 export UPDATER_TEST_NAME=${UPDATER_TEST_NAME:-triple-c-updater-test-$$}
-KINDS="1.0.0:good 1.1.0:good 1.1.1:bad-migration 1.1.2:sick 1.1.3:late"
-PARTS=5
+KINDS="1.0.0:good 1.1.0:good 1.1.1:bad-migration 1.1.2:sick 1.1.3:late 1.1.4:slow 1.1.5:other"
+PARTS=7
 LOGS=$(mktemp -d)
 # Called by the trap.
 # shellcheck disable=SC2317,SC2329

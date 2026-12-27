@@ -39,7 +39,7 @@ class Test(unittest.TestCase):
             """`row` is what the database answers: a dictionary, text, or an error."""
 
             def container(self):
-                return "0123456789ab", "running", test.image
+                return "0123456789ab", "running", 0, test.image
 
             def query(self, statement, **values):
                 if statement == test.updater.SAY:
@@ -53,14 +53,20 @@ class Test(unittest.TestCase):
 
             def gets_well(self, version, seconds=None):
                 test.looked_for.append((version, seconds))
-                return True
+                return "well"
 
-        def update(_service, _config, release):
-            self.installed.append(release["version"])
+        def update(_service, _config, release, may_stop):
+            # Whether it may stop the service is asked only when all else is done.
+            self.between()
+            if may_stop(self.needs):
+                self.installed.append(release["version"])
+            else:
+                self.updater.end("waits")
 
         self.updater.Service, self.updater.update = Service, update
         self.updater.tidy = lambda *_: None
         self.updater.ANSWER_SECONDS = 0
+        self.between, self.needs = lambda: None, 60
         self.image, self.said, self.jobs = OLD, None, (0, "0\n", "")
         self.installed, self.looked_for, self.commands = [], [], []
         self.row = self.switches()
@@ -153,7 +159,7 @@ class Test(unittest.TestCase):
         self.forge.release(self.key, "1.1.0")
         self.assertEqual(self.run_it(), [])
         self.assertEqual((self.code, self.said["why_not"], self.forge.asked), (0, "no_key", []))
-        self.assertEqual(self.run_it("first"), [])
+        self.assertEqual(self.run_it("first", "--old"), [])
 
     def test_an_older_or_equal_version_is_never_installed(self):
         self.updater.change(current={"version": "1.10.0", "image": OLD})
@@ -178,6 +184,14 @@ class Test(unittest.TestCase):
                 self.assertEqual(self.run_it(), [])
                 self.assertEqual((self.said["newest"], self.said["why_not"]), ("1.2.0", reason))
 
+    def test_one_that_needs_a_hand_is_not_jumped_over(self):
+        self.forge.release(self.key, "1.1.0", by_hand=True)
+        self.forge.release(self.key, "1.2.0")
+        self.assertEqual(self.run_it(), [])
+        self.assertEqual((self.said["newest"], self.said["why_not"]), ("1.2.0", "by_hand"))
+        self.updater.change(current={"version": "1.1.0", "image": OLD})
+        self.assertEqual(self.run_it(), ["1.2.0"])
+
     def test_it_goes_as_far_as_it_can(self):
         self.forge.release(self.key, "1.1.0")
         self.forge.release(self.key, "1.3.0", **{"from": "1.2.0"})
@@ -186,11 +200,11 @@ class Test(unittest.TestCase):
 
     def test_one_that_failed_or_was_cut_off_too_often_is_not_tried_again(self):
         self.forge.release(self.key, "1.1.0")
-        for state, reason in (({"failed": ["1.1.0"]}, "failed"), ({"failed": [], "tries": {"1.1.0": 3}}, "tried_too_often")):
+        for state, reason in (({"failed": ["1.1.0"]}, "failed"), ({"failed": [], "tries": {"1.1.0": 3}}, "tried_too_often"), ({"tries": {}, "stops": {"1.1.0": 3}}, "tried_too_often")):
             self.updater.change(**state)
             self.assertEqual(self.run_it(), [])
             self.assertEqual(self.said["why_not"], reason)
-        self.updater.change(tries={"1.1.0": 2})
+        self.updater.change(tries={"1.1.0": 2}, stops={"1.1.0": 2})
         self.assertEqual(self.run_it(), ["1.1.0"])
 
     def test_an_image_of_the_operators_is_left_alone_until_the_first_time(self):
@@ -212,7 +226,7 @@ class Test(unittest.TestCase):
         self.forge.release(self.key, "1.1.0")
         self.run_it()
         long_ago = int(time.time()) - 100_000
-        for trouble in ("bad", "half", "half a file", "uncounted", "more"):
+        for trouble in ("bad", "half", "uncounted", "more"):
             with self.subTest(trouble):
                 self.updater.change(looked_at=long_ago)
                 self.forge.trouble = trouble
@@ -221,6 +235,124 @@ class Test(unittest.TestCase):
         self.forge.trouble = None
         self.run_it()
         self.assertGreater(self.said["looked_at"], long_ago)
+
+    def test_one_that_cannot_be_read_is_left_out_and_named(self):
+        self.forge.release(self.key, "1.1.0", critical=True)
+        good = kit.manifest("9.0.0")
+        for reason, content, signature in (
+            ("no_answer", b"x" * 20_000, kit.sign(self.key, good)), ("not_signed", good, None),
+            ("bad_signature", good, b"signature"), ("not_understood", b"{}", kit.sign(self.key, b"{}")),
+        ):  # fmt: skip
+            with self.subTest(reason):
+                del self.forge.releases[1:]
+                self.forge.add("web-v9.0.0", content, signature)
+                self.forget()
+                self.assertEqual(self.run_it(), ["1.1.0"])
+                self.assertEqual((self.said["left_out"], self.said["newest"]), ({"9.0.0": reason}, "1.1.0"))
+        # One whose files are not there.
+        self.forge.add("web-v9.1.0", good, b"")
+        self.forge.gone = ("/web-v9.1.0/release.json",)
+        self.forget()
+        self.assertEqual(self.run_it(), ["1.1.0"])
+        self.assertEqual(self.said["left_out"], {"9.0.0": "not_understood", "9.1.0": "no_answer"})
+        # It is asked for again with the next run, and not after an hour.
+        self.forge.gone = ()
+        self.row = self.switches(**self.open(False))
+        self.run_it()
+        self.assertEqual(self.said["left_out"]["9.1.0"], "bad_signature")
+
+    # Whether that is all there is
+
+    def test_a_statement_that_is_not_good_is_shown(self):
+        self.updater.change(current={"version": "1.1.0", "image": OLD})
+        other = kit.make_key(self.directory, "other")
+        for case, newest, known in (
+            ("good", kit.statement(self.key, "1.1.0"), "ok"),
+            ("one that is hidden", kit.statement(self.key, "1.2.0"), "held_back"),
+            ("run out", kit.statement(self.key, "1.1.0", -91, -1), "run_out"),
+            ("the last day", kit.statement(self.key, "1.1.0", -90, 0), "ok"),
+            ("none", None, "missing"),
+            ("another key", kit.statement(other, "1.1.0"), "missing"),
+            ("another namespace", kit.statement(self.key, "1.1.0", namespace="triple-c-web-release"), "missing"),
+            ("from the day after tomorrow", kit.statement(self.key, "1.1.0", 2), "missing"),
+            ("no line", b"x", "missing"),
+        ):
+            with self.subTest(case):
+                self.updater.change(statement=None)
+                self.forge.releases.clear()
+                self.forge.add("web-v1.1.0", newest=newest)
+                # A higher one that anybody could have made does not hide it.
+                self.forge.add("web-v9.0.0", newest=b"x\ny")
+                self.forget()
+                self.run_it()
+                self.assertEqual(self.said["newest_known"], known)
+
+    def test_a_statement_never_goes_backwards(self):
+        self.updater.change(current={"version": "1.1.0", "image": OLD})
+        self.forge.add("web-v1.1.0", newest=kit.statement(self.key, "1.1.0"))
+        self.run_it()
+        self.assertEqual(self.said["newest_known"], "ok")
+        self.forge.releases.clear()
+        self.forge.add("web-v1.1.0", newest=kit.statement(self.key, "1.1.0", -1))
+        self.forget()
+        self.run_it()
+        self.assertEqual((self.said["newest_known"], self.said["newest_until"]), ("went_back", kit.day(90)))
+        # Two of one day.
+        self.forge.releases.clear()
+        self.forge.add("web-v1.1.0", newest=kit.statement(self.key, "1.0.0"))
+        self.forget()
+        self.run_it()
+        self.assertEqual(self.said["newest_known"], "went_back")
+
+    def test_what_is_known_does_not_stop_an_update_and_the_first_one_asks(self):
+        self.forge.release(self.key, "1.1.0")
+        self.forge.releases[0]["assets"].pop()
+        self.assertEqual(self.run_it(), ["1.1.0"])
+        self.assertEqual(self.said["newest_known"], "missing")
+        self.image = "triple-c-web:local"
+        self.assertEqual(self.run_it("first"), [])
+        self.assertEqual(self.code, 1)
+        self.assertIn("first --old", self.out)
+        self.assertEqual(self.run_it("first", "--old"), ["1.1.0"])
+
+    # A key that is gone
+
+    def test_a_removed_key_counts_no_longer(self):
+        self.row = self.switches(**self.open(False))
+        self.forge.release(self.key, "1.1.0")
+        self.run_it()
+        self.assertEqual(self.said["newest"], "1.1.0")
+        kit.config(self.directory, self.forge, kit.make_key(self.directory, "new"))
+        self.row = self.switches()
+        # Not after an hour, and also if nothing would be installed.
+        self.row = self.switches(**self.open(False))
+        self.forge.trouble = None
+        self.run_it()
+        self.assertIsNone(self.said["newest"])
+        kit.config(self.directory, self.forge, self.key)
+        self.run_it()
+        self.assertEqual(self.said["newest"], "1.1.0")
+        kit.config(self.directory, self.forge, kit.make_key(self.directory, "third"))
+        self.row = self.switches()
+        # Also if nobody answers now.
+        for trouble in ("bad", None):
+            self.forge.trouble = trouble
+            self.assertEqual(self.run_it(), [])
+            self.assertIsNone(self.said["newest"])
+
+    def test_what_is_installed_was_looked_at_just_now(self):
+        self.row = self.switches(**self.open(False))
+        self.forge.release(self.key, "1.1.0")
+        self.run_it()
+        self.row = self.switches()
+        # It was withdrawn, or nobody answers.
+        self.forge.trouble = "bad"
+        self.assertEqual(self.run_it(), [])
+        self.forge.trouble = None
+        self.forge.releases.clear()
+        self.forge.add("v0.1.0")
+        self.assertEqual(self.run_it(), [])
+        self.assertIsNone(self.said["newest"])
 
     def test_it_asks_once_an_hour(self):
         self.run_it()
@@ -246,6 +378,27 @@ class Test(unittest.TestCase):
         self.row = self.switches()
         self.assertEqual(self.run_it(), ["1.1.0"])
 
+    def test_the_window_is_kept_when_the_service_stops(self):
+        self.forge.release(self.key, "1.1.0")
+        self.run_it()
+        # The trial took until the window was over, or somebody has turned it off meanwhile.
+        for row in (self.switches(**self.open(False)), self.switches(enabled=False)):
+            self.row = self.switches()
+            self.between = lambda row=row: setattr(self, "row", row)
+            self.assertEqual(self.run_it(), [])
+            self.assertEqual(self.said["result"], "waits")
+        self.between = lambda: None
+        # The window is open for 6 more hours, and the stop needs longer.
+        self.row, self.needs = self.switches(), 7 * 3600
+        self.assertEqual(self.run_it(), [])
+        # If no window is long enough, then at its beginning.
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self.row = self.switches(starts=(now - datetime.timedelta(minutes=5)).strftime("%H:%M:00"), minutes=60)
+        self.assertEqual(self.run_it(), ["1.1.0"])
+        # Who has asked for it now gets it now.
+        self.row = self.switches(asked=int(time.time()), **self.open(False))
+        self.assertEqual(self.run_it(), ["1.1.0"])
+
     def test_the_window_is_the_one_of_the_service(self):
         """As the tests of web/server/src/updates/window.rs."""
         def at(text):
@@ -261,9 +414,9 @@ class Test(unittest.TestCase):
             ({**berlin, "starts": "23:30:00", "days": 1}, "2030-01-07T22:30:00+00:00"),
         ):
             start = at(opens)
-            found = [self.updater.is_open(row, start + minutes * 60) for minutes in (-1, 0, 59, 60)]
-            self.assertEqual(found, [False, True, True, False], (row, opens))
-        self.assertFalse(self.updater.is_open({**berlin, "starts": "23:30:00", "days": 1}, at("2030-01-08T22:45:00+00:00")))
+            found = [self.updater.turn(row, start + minutes * 60) for minutes in (-1, 0, 59, 60)]
+            self.assertEqual(found, [None, (start, start + 3600), (start, start + 3600), None], (row, opens))
+        self.assertIsNone(self.updater.turn({**berlin, "starts": "23:30:00", "days": 1}, at("2030-01-08T22:45:00+00:00")))
 
     def test_critical_goes_at_once_only_if_allowed(self):
         closed = self.open(False)
@@ -288,8 +441,10 @@ class Test(unittest.TestCase):
         self.row = self.switches(asked=now - 7200, **closed)
         self.assertEqual(self.run_it(), [])
         self.row = self.switches(asked=now - 60, **closed)
-        self.updater.change(tries={"1.1.0": 3})
+        # It tries again in any case.
+        self.updater.change(tries={"1.1.0": 3}, stops={"1.1.0": 3}, failed=["1.1.0"], again=["1.1.0"])
         self.assertEqual(self.run_it(), ["1.1.0"])
+        self.assertEqual(self.updater.load()["again"], [])
         self.assertEqual(self.run_it(), [])
         self.row = self.switches(asked=now - 30, **closed)
         self.assertEqual(self.run_it(), ["1.1.0"])
@@ -491,6 +646,264 @@ class Test(unittest.TestCase):
         self.assertEqual(self.updater.read_config()["key"], [])
         (self.directory / "updater.conf").write_text(text.replace("#key = ssh-ed25519 AAAA...", "key = ssh-ed25519 AAAA"))
         self.assertEqual(len(self.updater.read_config()["key"]), 1)
+
+
+class FullDisk(unittest.TestCase):
+    """The real steps, with commands that do nothing but write what they would write, on a disk
+    that is counted here: `room` is what is left of it."""
+
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.updater = updater = kit.load(self.directory)
+        updater.RESERVE_BYTES, updater.SPARE, updater.ANSWER_SECONDS, updater.WELL_SECONDS = 4000, 0, 0, 0.1
+        self.config = {"directory": str(self.directory), "compose_files": "compose.yml", "backups": str(self.directory / "backups"), "image": kit.NAME}
+        (self.directory / "backups").mkdir()
+        self.service = updater.Service(self.config)
+        self.service.size = lambda: 1000
+        self.service.room = lambda: 10**9
+        self.service.rows = lambda database="": "0" * 32
+        self.service.gets_well = lambda version, seconds=None: self.wells.pop(0) if self.wells else "well"
+        self.wells, self.commands, self.fills_at, self.away = [], [], None, False
+        self.states = []
+        self.full = 10**6
+        self.has_room, updater.has_room = updater.has_room, lambda *_: True
+        updater.passes_trial = lambda *_: ("well", 1)
+        save = updater.save
+
+        def counted(path, text, mode=0o600):
+            if not os.path.exists(path) or Path(path).read_text() != text:
+                self.needs(len(text) + 100)
+            save(path, text, mode)
+
+        updater.save, updater.tell = counted, self.tell
+        self.old = {"version": "1.0.0", "image": OLD}
+        updater.save(updater.FILE, json.dumps({"current": self.old}))
+        updater.write_go("1.0.0")
+        updater.Service.runs_with(self.service, "1.0.0", OLD)
+        self.commands.clear()
+
+    def room(self):
+        return self.full - sum(path.stat().st_size for path in self.directory.rglob("*") if path.is_file())
+
+    def needs(self, size):
+        if size > self.room():
+            raise OSError(28, "No space left on device")
+
+    def tell(self, command, seconds=60, source=None, target=None):
+        text = " ".join(command)
+        for word in ("pg_dump", " stop ", " up ", "ALTER"):
+            if word in text:
+                self.commands.append(word.strip())
+        if " stop " in text and self.fills_at == "stop":
+            self.full -= self.room() - 100
+        if "inspect" in text or " ps " in text:
+            found = "0123456789ab\n" if " ps " in text else f"{self.states.pop(0) if self.states else 'running'} 0 x False\n"
+            return 0, found, ""
+        if " up " in text and self.fills_at == "up":
+            self.full -= self.room()
+            self.fills_at = None
+        if "pg_dump" in text:
+            size = min(3000, max(self.room(), 0))
+            target.write(b"x" * size)
+            target.flush()
+            return (0 if size == 3000 else 1), "", "No space left on device"
+        if source is not None:
+            said = source.read().decode(errors="replace")
+            source.seek(0)
+            if said == self.updater.IS_AWAY:
+                return 0, "1\n" if self.away else "0\n", ""
+            if said == self.updater.SWAP:
+                self.commands.append("swap")
+                self.away = True
+        return 0, "", ""
+
+    def run_it(self):
+        release = {"version": "1.1.0", "image": kit.NAME + kit.DIGEST}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                self.updater.update(self.service, self.config, release, lambda needs: True)
+            except (self.updater.NoAnswer, OSError):
+                try:
+                    self.updater.go_on(self.service, self.config)
+                except (self.updater.NoAnswer, OSError) as error:
+                    self.out = f"{out.getvalue()} {error}"
+        return self.updater.load()
+
+    def runs(self, version):
+        return kit.NAME in (self.directory / "compose.release.yml").read_text() and (self.directory / "state/go/go").read_text() == version
+
+    def test_the_old_version_comes_up_if_the_backup_has_filled_the_disk(self):
+        self.fills_at = "stop"
+        state = self.run_it()
+        self.assertEqual((state["step"], state["result"], state["current"]), (None, "cut_off", self.old))
+        self.assertEqual(self.commands[-1], "up")
+        self.assertTrue(self.runs("1.0.0"))
+        self.assertEqual(os.listdir(self.directory / "backups"), [])
+
+    def test_it_comes_up_with_the_next_run_if_the_updater_was_killed(self):
+        self.updater.change(step="stopping", new={"version": "1.1.0", "image": kit.NAME + kit.DIGEST})
+        Path(self.updater.RESERVE).write_bytes(b"x" * 1000)
+        (self.directory / "backups/20300101T000000Z-1.0.0.dump.part").write_bytes(b"x" * 5000)
+        self.full -= self.room()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.updater.go_on(self.service, self.config)
+        self.assertEqual((self.updater.load()["step"], self.commands), (None, ["up"]))
+
+    def test_what_compose_only_made_is_started(self):
+        """If Compose was killed while it exchanged the container, the next `up` says that all is
+        well, and has not started it."""
+        self.states = ["created"]
+        self.updater.ANSWER_SECONDS = 60
+        self.updater.PAUSE = 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.service.runs_with("1.0.0", OLD)
+        self.assertEqual(self.commands, ["up", "up"])
+
+    def test_one_that_docker_starts_again_and_again_is_not_only_slow(self):
+        gets_well = self.updater.Service.gets_well
+        self.updater.PAUSE = 0.02
+        self.service.is_well = lambda version: False
+        for state, times, verdict in (("running", 0, "slow"), ("restarting", 5, "bad"), ("exited", 0, "bad")):
+            self.service.container = lambda state=state, times=times: ("0123456789ab", state, times, "x")
+            self.assertEqual(gets_well(self.service, "1.1.0", 0.3), verdict)
+
+    def test_the_old_one_starts_on_a_disk_without_any_room(self):
+        """Something else takes at once what is given up."""
+        self.updater.change(step="back", new={"version": "1.1.0", "image": kit.NAME + kit.DIGEST})
+        self.full -= self.room()
+        # The state itself can wait for the next run. The service cannot.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(OSError):
+            self.updater.go_on(self.service, self.config)
+        self.assertEqual(self.commands, ["up"])
+
+    def test_what_is_right_already_is_not_written_again(self):
+        path = self.directory / "state/go/go"
+        before = path.stat()
+        self.updater.write_go("1.0.0")
+        self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.updater.write_go("1.1.0")
+        self.assertEqual(path.read_text(), "1.1.0")
+
+    def test_there_is_room_right_before_the_stop_too(self):
+        rooms = [True, False]
+        self.updater.has_room = lambda *_: rooms.pop(0)
+        state = self.run_it()
+        self.assertEqual((state["result"], state["step"], self.commands), ("no_room", None, []))
+
+    def test_the_last_backup_says_how_large_the_next_one_is(self):
+        path = self.directory / "backups/20300101T000000Z-1.dump"
+        Path(f"{path}.check").touch()
+        self.service.room = lambda: 9999
+        for size, is_enough in ((3999, True), (4001, False)):
+            path.write_bytes(b"x" * size)
+            self.assertEqual(self.has_room(self.service, self.config), is_enough)
+
+    def test_the_way_back_has_room_on_a_full_disk(self):
+        self.fills_at, self.wells = "up", ["bad", "well"]
+        state = self.run_it()
+        self.assertEqual((state["step"], state["result"], state["failed"]), (None, "went_back", ["1.1.0"]))
+        self.assertEqual(self.commands, ["stop", "pg_dump", "up", "stop", "swap", "up"])
+        self.assertTrue(self.runs("1.0.0"))
+
+    def test_a_good_one_is_opened_on_a_full_disk(self):
+        self.fills_at = "up"
+        state = self.run_it()
+        self.assertEqual((state["step"], state["result"], state["current"]["version"]), (None, "updated", "1.1.0"))
+        self.assertTrue(self.runs("1.1.0"))
+
+    def test_a_damaged_backup_is_not_put_back(self):
+        """The database of the new version stays: it is all that there is."""
+        for change in (lambda data: data[:-1], lambda data: b"y" + data[1:]):
+            with self.subTest():
+                self.updater.change(step=None, failed=[], stops={}, tries={}, again=[])
+                self.commands.clear()
+                self.wells = ["bad"]
+
+                def stop(change=change):
+                    if self.updater.load()["step"] == "going_back":
+                        [path] = [path for path in (self.directory / "backups").glob("*.dump")][-1:]
+                        path.write_bytes(change(path.read_bytes()))
+
+                self.service.stop = stop
+                with self.assertRaises(self.updater.Stopped):
+                    self.run_it()
+                self.assertNotIn("swap", self.commands)
+                self.assertEqual(self.updater.load()["step"], "going_back")
+
+    def test_what_was_put_back_has_all_rows(self):
+        self.wells = ["bad"]
+        self.service.rows = lambda database="": "1" * 32 if database else "0" * 32
+        with self.assertRaises(self.updater.Stopped):
+            self.run_it()
+        self.assertNotIn("swap", self.commands)
+
+    def test_what_changes_while_it_is_backed_up_is_backed_up_again(self):
+        """Somebody writes with psql. Otherwise a good backup would not be put back."""
+        rows = iter("1222")
+        self.service.rows = lambda database="": next(rows, "3") * 32
+        self.updater.ANSWER_SECONDS = 60
+        self.updater.PAUSE = 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.service.back_up(str(self.directory / "backups/20300101T000000Z-1.dump"))
+        said = json.loads((self.directory / "backups/20300101T000000Z-1.dump.check").read_text())
+        self.assertEqual((said["rows"], self.commands), ("2" * 32, ["pg_dump"] * 2))
+
+    def test_half_a_backup_is_removed(self):
+        backups = self.directory / "backups"
+        whole = ["20300101T000000Z-1.dump", "20300101T000000Z-1.dump.check"]
+        for name in (*whole, "20300102T000000Z-1.dump.check", "20300102T000000Z-1.dump.new", "trial.dump.part"):
+            (backups / name).touch()
+        self.updater.tidy(self.service, self.config)
+        self.assertEqual(sorted(os.listdir(backups)), whole)
+
+    def test_failed_updates_do_not_fill_the_disk_with_backups(self):
+        backups = self.directory / "backups"
+        for day in range(1, 9):
+            for name in (f"2030010{day}T000000Z-1.dump", f"2030010{day}T000000Z-1.dump.check"):
+                (backups / name).touch()
+        # Not whole, so it does not count, and this one is not ours.
+        (backups / "20300109T000000Z-1.dump").touch()
+        (backups / "mine.txt").touch()
+        self.updater.change(kept=str(backups / "20300102T000000Z-1.dump"))
+        self.updater.tidy(self.service, self.config)
+        kept = [name[7] for name in sorted(os.listdir(backups)) if name.endswith(".check")]
+        self.assertEqual(kept, ["2", "6", "7", "8"])
+        self.assertTrue((backups / "mine.txt").exists())
+        # After an update it is the one from before it.
+        self.run_it()
+        self.assertTrue(self.updater.load()["kept"].endswith("-1.0.0.dump"))
+
+    def test_a_version_that_was_slow_gets_one_more_try_with_more_time(self):
+        seconds = []
+        self.updater.passes_trial = lambda *given: (seconds.append(given[-1]), ("slow", 1))[1]
+        for expected in (([], ["1.1.0"]), (["1.1.0"], ["1.1.0"])):
+            state = self.run_it()
+            self.assertEqual((state["result"], state.get("failed", []), state["again"]), ("trial_slow", *expected))
+        self.assertEqual(seconds, [self.updater.TRIAL_SECONDS, 4 * self.updater.TRIAL_SECONDS])
+
+    def test_a_start_gets_the_time_that_the_trial_has_needed(self):
+        seconds = []
+        self.updater.passes_trial = lambda *_: ("well", 1000)
+        self.service.gets_well = lambda version, given=None: (seconds.append(given), "slow" if version == "1.1.0" else "well")[1]
+        for expected in ([], ["1.1.0"]):
+            self.away = False
+            state = self.run_it()
+            self.assertEqual((state["result"], state["failed"]), ("went_back", expected))
+        self.assertEqual([one for one in seconds if one], [3000, 12000])
+
+    def test_a_good_trial_is_kept_until_a_window_is_long_enough(self):
+        tried = []
+        self.updater.passes_trial = lambda *_: (tried.append(1), ("well", 1))[1]
+        release = {"version": "1.1.0", "image": kit.NAME + kit.DIGEST}
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(3):
+                self.updater.update(self.service, self.config, release, lambda needs: False)
+                state = self.updater.load()
+                self.assertEqual((state["result"], state["step"], state.get("stops", {})), ("waits", None, {}))
+            self.assertEqual((len(tried), self.commands), (1, []))
+            self.updater.change(tried={**state["tried"], "at": 0})
+            self.updater.update(self.service, self.config, release, lambda needs: True)
+        self.assertEqual((len(tried), self.updater.load()["result"]), (2, "updated"))
 
 
 if __name__ == "__main__":

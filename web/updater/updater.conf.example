@@ -18,8 +18,9 @@ image = registry.example/owner/triple-c/triple-c-web
 directory = /opt/triple-c-web
 compose_files = compose.yml
 
-# The last five backups, one from before each update. They are on the same disk as the
-# service, so they are no backup against losing the server.
+# The last three backups, each from before an update, and the one from before the version
+# that runs. They are on the same disk as the service, so they are no backup against
+# losing the server.
 backups = /var/backups/triple-c-web
 
 # "no" here counts more than the switches on the page.

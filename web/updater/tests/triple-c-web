@@ -9,6 +9,9 @@ bring_up_to_date() {
   if [ "$(ask "$1" "SELECT count(*) FROM versions WHERE version = '$VERSION'")" = 0 ]; then
     ask "$1" "INSERT INTO versions VALUES ('$VERSION'); ALTER TABLE notes ADD COLUMN \"$VERSION\" text DEFAULT 'new'; DELETE FROM notes WHERE id = 2"
   fi
+  if [ "$KIND" = slow ]; then
+    sleep 15
+  fi
   if [ "$KIND" = bad-migration ]; then
     echo "the migration fails" >&2
     return 1
@@ -25,10 +28,12 @@ last_words() {
 }
 
 case "${1:-}" in
-  --version) echo "$VERSION" ;;
+  --version) if [ "$KIND" = other ]; then echo 9.9.9; else echo "$VERSION"; fi ;;
   --check) bring_up_to_date "$2" ;;
   --health)
-    [ -e /tmp/listens ] && [ "$KIND" != sick ]
+    # One by one: `a && b` does not end a script if it is a that fails.
+    [ -e /tmp/listens ]
+    [ "$KIND" != sick ]
     if [ "$KIND" = late ] && may_open; then exit 1; fi
     ;;
   *)
