@@ -101,7 +101,8 @@ const NOT_CONNECTED: &str = "The system is not connected, so it could not be upd
                              changed.";
 const IS_OFF: &str = "The system is off, so it could not be updated. Nothing was changed.";
 const BLOCKED: &str = "The system's owner is blocked, so it is not updated.";
-const IN_USE: &str = "Somebody works on the system, or nobody can say whether that is so. Nothing                       was changed.";
+const IN_USE: &str = "Somebody works on the system, or nobody can say whether that is so. Nothing \
+                      was changed.";
 const NO_PROXMOX: &str = "The platform did not answer, so the update was not begun. Nothing was \
                           changed. Try again later.";
 

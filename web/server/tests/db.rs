@@ -266,7 +266,8 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
             "SELECT count(*) FROM information_schema.columns
              WHERE table_schema = current_schema()
                  AND (table_name IN ('update_windows', 'system_updates')
-                      OR column_name IN ('updates_stopped_at', 'updates_lost'))",
+                      OR column_name IN ('updates_stopped_at', 'updates_lost')
+                      OR (table_name, column_name) = ('machines', 'template_vmid'))",
         )
         .fetch_one(&pool)
     };

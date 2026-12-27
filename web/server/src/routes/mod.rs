@@ -22,6 +22,7 @@ use crate::serve::Peer;
 use crate::AppState;
 
 mod activity;
+mod admin_updates;
 mod agents;
 mod backends;
 pub(crate) mod connect;
@@ -47,6 +48,7 @@ mod systems;
 mod teams;
 mod terminals;
 mod tokens;
+mod update_window;
 mod updates;
 mod users;
 
@@ -889,6 +891,57 @@ pub fn table() -> Vec<Route> {
                 post(updates::update),
             )
         },
+        route(
+            Method::GET,
+            "/api/update-window",
+            Access::SignedIn,
+            get(update_window::show),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/update-window",
+                Access::SignedIn,
+                put(update_window::choose),
+            )
+        },
+        route(
+            Method::DELETE,
+            "/api/update-window",
+            Access::SignedIn,
+            delete(update_window::remove),
+        ),
+        route(
+            Method::GET,
+            "/api/admin/updates",
+            Access::Admin,
+            get(admin_updates::list),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/admin/systems/{id}/update",
+                Access::Admin,
+                post(admin_updates::update_any),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/update-windows/everybody",
+                Access::Admin,
+                put(update_window::choose_for_everybody),
+            )
+        },
+        route(
+            Method::POST,
+            "/api/admin/platforms/{id}/updates-go-on",
+            Access::Admin,
+            post(admin_updates::go_on),
+        ),
         route(
             Method::DELETE,
             "/api/admin/systems/{id}/snapshots/{snapshot}",

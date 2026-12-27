@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use chrono::NaiveTime;
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::window::{self, Days, Row, Rule, Window, Zone};
@@ -57,4 +57,68 @@ pub async fn of(db: &PgPool, people: &[Uuid]) -> Result<HashMap<Uuid, Rule>> {
     let everybody = everybody.context("there is no window for everybody")?;
     let rule = |user: &Uuid| (*user, window::which(&everybody, own.get(user)));
     Ok(people.iter().map(rule).collect())
+}
+
+/// What is set for everybody.
+pub async fn everybody(db: impl PgExecutor<'_>) -> Result<Row> {
+    let saved: Option<Saved> = sqlx::query_as(
+        "SELECT user_id, enforced, at_start, days, starts, minutes, zone FROM update_windows
+         WHERE oidc_group IS NULL AND user_id IS NULL",
+    )
+    .fetch_optional(db)
+    .await
+    .context("cannot look up when updates are installed")?;
+    saved.context("there is no window for everybody")?.row()
+}
+
+/// Sets when this person's systems are updated. The caller has locked them.
+pub async fn save_own(db: impl PgExecutor<'_>, user: Uuid, window: &Window) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO update_windows (id, user_id, days, starts, minutes, zone)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (user_id) DO UPDATE SET days = excluded.days, starts = excluded.starts,
+             minutes = excluded.minutes, zone = excluded.zone",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user)
+    .bind(window.days.bits())
+    .bind(window.starts)
+    .bind(i32::from(window.minutes))
+    .bind(window.zone.as_str())
+    .execute(db)
+    .await
+    .context("cannot save when somebody's systems are updated")?;
+    Ok(())
+}
+
+/// From now on the one for everybody counts. Says whether there was one of their own.
+pub async fn drop_own(db: impl PgExecutor<'_>, user: Uuid) -> Result<bool> {
+    let done = sqlx::query("DELETE FROM update_windows WHERE user_id = $1")
+        .bind(user)
+        .execute(db)
+        .await
+        .context("cannot take somebody's window away")?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Those that people chose stay, and count again once this is not enforced any more.
+pub async fn save_everybody(
+    db: impl PgExecutor<'_>,
+    window: &Window,
+    enforced: bool,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE update_windows
+         SET days = $1, starts = $2, minutes = $3, zone = $4, enforced = $5
+         WHERE user_id IS NULL AND oidc_group IS NULL",
+    )
+    .bind(window.days.bits())
+    .bind(window.starts)
+    .bind(i32::from(window.minutes))
+    .bind(window.zone.as_str())
+    .bind(enforced)
+    .execute(db)
+    .await
+    .context("cannot save when updates are installed")?;
+    Ok(())
 }

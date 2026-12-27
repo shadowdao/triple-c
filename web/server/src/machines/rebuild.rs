@@ -60,6 +60,8 @@ const HAS_BEGUN: &str = "has_begun";
 const ASKED: &str = "os_asked";
 /// The volume that the copy got.
 const NEW_OS: &str = "new_os";
+/// The VMID of the template whose disk is copied.
+const TEMPLATE: &str = "template";
 /// The credential that was found to be that of a good machine.
 const NEW_CREDENTIAL: &str = "new_credential";
 
@@ -338,6 +340,7 @@ impl MachineWork {
             let done = tx.commit().await.context("cannot forget what is gone");
             done.map_err(internal)?;
             note(job, ASKED, &true);
+            note(job, TEMPLATE, &platform.template_vmid.as_i32());
             let copy = Change::OsFromTemplate {
                 storage: platform.storage,
                 template,
@@ -441,12 +444,14 @@ impl MachineWork {
             return Err(shut_out());
         }
         sqlx::query(
-            "UPDATE machines SET os_volume = $2, image = coalesce($3, image), failure = NULL
+            "UPDATE machines SET os_volume = $2, image = coalesce($3, image),
+                 template_vmid = $4, failure = NULL
              WHERE system_id = $1",
         )
         .bind(system)
         .bind(new_disk.as_str())
         .bind(noted::<String>(job, IMAGE))
+        .bind(noted::<i32>(job, TEMPLATE))
         .execute(&mut *tx)
         .await
         .context("cannot save that a machine was rebuilt")

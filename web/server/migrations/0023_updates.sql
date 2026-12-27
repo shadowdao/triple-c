@@ -45,6 +45,9 @@ ALTER TABLE platforms ADD COLUMN updates_stopped_at timestamptz,
     -- How many did not in a row.
     ADD COLUMN updates_lost integer NOT NULL DEFAULT 0;
 
+-- Which template its OS disk is a copy of. Null for those from before.
+ALTER TABLE machines ADD COLUMN template_vmid integer;
+
 ALTER TABLE jobs DROP CONSTRAINT jobs_kind_check;
 ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
     CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup',

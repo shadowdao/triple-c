@@ -587,6 +587,12 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         (Method::DELETE, "systems/{id}/snapshots/{id}", false),
         (Method::POST, "systems/{id}/snapshots/{id}/restore", false),
         (Method::DELETE, "admin/systems/{id}/snapshots/{id}", true),
+        (Method::POST, "systems/{id}/update", false),
+        (Method::POST, "admin/systems/{id}/update", true),
+        (Method::PUT, "update-window", false),
+        (Method::DELETE, "update-window", false),
+        (Method::PUT, "admin/update-windows/everybody", true),
+        (Method::POST, "admin/platforms/{id}/updates-go-on", true),
     ] {
         let mut losses = vec![
             ("UPDATE users SET blocked = true", StatusCode::UNAUTHORIZED),
@@ -620,10 +626,20 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
                 .execute(site.pool())
                 .await
                 .unwrap();
-            let has_name = method == Method::DELETE || path.ends_with("/forget");
+            let window =
+                json!({ "days": [1], "starts": "04:00", "minutes": 60, "zone": "Asia/Tokyo" });
+            let has_name =
+                method == Method::DELETE && path != "update-window" || path.ends_with("/forget");
             let body = match has_name && !path.contains("snapshots") || path.ends_with("/restore") {
                 true => json!({ "name": "box" }).to_string(),
                 false if path.ends_with("/snapshots") => "{}".into(),
+                false if path == "admin/systems/{id}/update" => {
+                    json!({ "even_if_in_use": true }).to_string()
+                }
+                false if method == Method::PUT => match is_admin {
+                    true => json!({ "window": window, "enforced": true }).to_string(),
+                    false => window.to_string(),
+                },
                 false => String::new(),
             };
             let reply = pending.finish(body).await;
@@ -634,6 +650,12 @@ async fn starting_stopping_and_deleting_need_authority_when_they_are_done() {
         }
     }
     assert_eq!(site.row(system).await.wanted, row.wanted);
+    let windows: Vec<(String, bool)> =
+        sqlx::query_as("SELECT starts::text, enforced FROM update_windows")
+            .fetch_all(site.pool())
+            .await
+            .unwrap();
+    assert_eq!(windows, [("03:00:00".to_owned(), false)]);
     site.finish().await;
 }
 

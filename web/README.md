@@ -2594,6 +2594,7 @@ ALTER TABLE jobs ADD CONSTRAINT jobs_kind_check
     CHECK (kind IN ('create', 'start', 'stop', 'rebuild', 'delete', 'setup',
                     'snapshot', 'restore', 'drop_snapshot'));
 ALTER TABLE platforms DROP COLUMN updates_stopped_at, DROP COLUMN updates_lost;
+ALTER TABLE machines DROP COLUMN template_vmid;
 DROP TABLE system_updates, update_windows;
 DELETE FROM _sqlx_migrations WHERE version = 23;
 COMMIT;

@@ -316,6 +316,18 @@ pub async fn windows_stopped_at(
         .context("cannot look up whether windows are used on a platform")
 }
 
+/// Windows are used on this platform again. Says what it is called, if there is one.
+pub(crate) async fn let_go_on(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Option<String>> {
+    sqlx::query_scalar(
+        "UPDATE platforms SET updates_stopped_at = NULL, updates_lost = 0 WHERE id = $1
+         RETURNING name",
+    )
+    .bind(platform)
+    .fetch_optional(db)
+    .await
+    .context("cannot let the updates of a platform go on")
+}
+
 /// Somebody works, so its turn is over. Since when that is so stays, whatever happens.
 pub(crate) async fn put_off(db: impl PgExecutor<'_>, system: SystemId) -> Result<()> {
     sqlx::query(

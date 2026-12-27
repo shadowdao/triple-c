@@ -369,8 +369,9 @@ pub async fn add(
     };
     sqlx::query(
         "INSERT INTO machines
-             (system_id, platform_id, cores, memory_mib, data_gib, image, address, wanted)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'running')",
+             (system_id, platform_id, cores, memory_mib, data_gib, image, address, wanted,
+              template_vmid)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8)",
     )
     .bind(system)
     .bind(platform.id)
@@ -379,6 +380,7 @@ pub async fn add(
     .bind(size.data_gib)
     .bind(&platform.image)
     .bind(address)
+    .bind(platform.template_vmid.as_i32())
     .execute(&mut **tx)
     .await
     .context("cannot add a machine")?;

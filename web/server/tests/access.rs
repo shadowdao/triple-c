@@ -169,6 +169,7 @@ async fn fixture_for(
         | "/api/systems/{id}/settings"
         | "/api/admin/systems/{id}"
         | "/api/admin/systems/{id}/stop"
+        | "/api/admin/systems/{id}/update"
         | "/api/admin/systems/{id}/forget" => {
             // A name can be used once.
             let name = Uuid::new_v4().simple().to_string();
@@ -180,6 +181,7 @@ async fn fixture_for(
                     json!({ "repos": [], "script": "make", "version": NO_SET_UP })
                 }
                 "/api/systems/{id}/settings" => json!({ "settings": settings() }),
+                "/api/admin/systems/{id}/update" => json!({ "even_if_in_use": true }),
                 // What deleting and forgetting it ask for, and nobody else looks at.
                 _ => json!({ "name": name }),
             };
@@ -549,8 +551,17 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("POST", "/api/platforms/{id}/sizes") => {
             json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
         }
+        ("PUT", "/api/update-window") => window(),
+        ("PUT", "/api/admin/update-windows/everybody") => {
+            json!({ "window": window(), "enforced": false })
+        }
+        ("POST", "/api/admin/systems/{id}/update") => json!({ "even_if_in_use": true }),
         _ => json!({}),
     }
+}
+
+fn window() -> Value {
+    json!({ "days": [6, 7], "starts": "03:00", "minutes": 120, "zone": "Europe/Berlin" })
 }
 
 /// The routes that are not GET and do not spend the limit on changes.

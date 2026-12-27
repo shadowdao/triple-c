@@ -19,6 +19,24 @@ impl Days {
     pub fn new(days: i32) -> Option<Days> {
         (1..=127).contains(&days).then_some(Days(days))
     }
+
+    /// Of numbers from 1, which is Monday, to 7.
+    pub fn of_week(days: &[u8]) -> Option<Days> {
+        let bits = days.iter().try_fold(0, |bits, day| match day {
+            1..=7 => Some(bits | 1 << (day - 1)),
+            _ => None,
+        });
+        Days::new(bits?)
+    }
+
+    /// The same numbers, in order.
+    pub fn week(self) -> Vec<u8> {
+        (1..=7).filter(|day| self.0 >> (day - 1) & 1 == 1).collect()
+    }
+
+    pub(super) fn bits(self) -> i32 {
+        self.0
+    }
 }
 
 /// A time zone that the database knows.
@@ -41,6 +59,10 @@ impl Zone {
         .await
         .context("cannot look for a time zone")?;
         Ok(is_known.then(|| Zone(name.to_owned())))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 
     /// One that was [`Self::known`] when it was saved.

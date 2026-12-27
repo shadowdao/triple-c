@@ -76,7 +76,7 @@ pub(super) async fn of(state: &AppState, of: &System) -> Result<Value, ApiError>
 }
 
 /// All that the page needs, without a word that a system could have made up.
-fn described(known: Option<&Known>, now: DateTime<Utc>) -> Value {
+pub(super) fn described(known: Option<&Known>, now: DateTime<Utc>) -> Value {
     let time = |at: Option<DateTime<Utc>>| at.map(|at| at.to_rfc3339());
     let facts = known.and_then(|known| known.facts.as_deref());
     let sum = |of: fn(&Packages) -> Option<u32>| facts.and_then(|facts| facts.sum(of));
