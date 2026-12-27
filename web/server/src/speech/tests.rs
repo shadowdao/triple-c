@@ -550,6 +550,42 @@ fn where_the_filter_begins_and_ends() {
     }
 }
 
+/// Such as "Log in as admin with letmein", which has no word for a secret.
+#[test]
+fn how_somebody_signs_in_is_left_out_and_with_what_is_read() {
+    for hidden in [
+        "Log in as admin with letmein.",
+        "You can log in as admin with letmein now.",
+        "I logged in as the admin user using letmein.",
+        "Sign in as `ann`, with letmein.",
+        "Log in as admin with \u{201c}letmein\u{201d}.",
+        "Log in as admin with:",
+        "Melde dich als admin mit letmein an.",
+        "The codeword is heron.",
+        "Das Codewort lautet Reiher.",
+    ] {
+        assert!(
+            spoken(hidden).starts_with(SECRET),
+            "{hidden}: {}",
+            spoken(hidden)
+        );
+    }
+    for read in [
+        "Log in as admin with the browser.",
+        "I logged in as ann with a second browser, and it works.",
+        "Sign in as admin with Google.",
+        "People log in with GitHub.",
+        "They log in as before, and then the page they had comes back with its terminals.",
+        "Log in as admin.",
+        "It writes a log in as few lines as it can.",
+        "I see it as a log, in line with what we have.",
+        "Es meldet sich als fertig, und mit dem Rest geht es weiter.",
+        "A Unicode-word has no end here.",
+    ] {
+        assert!(!spoken(read).contains("left out"), "{read}");
+    }
+}
+
 /// What Claude says most often of all has "pass" and "code" in it.
 #[test]
 fn tests_pass_and_code_is_changed() {

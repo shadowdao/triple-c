@@ -46,7 +46,7 @@ pub struct SpeakTiming {
     pub list: Duration,
     /// How long a reading waits for a list, if none is known.
     pub wait: Duration,
-    /// How long nobody waits again after a service gave none.
+    /// How long nobody waits again after a service gave none, or no sound.
     pub pause: Duration,
 }
 
@@ -89,6 +89,12 @@ pub enum Trouble {
 }
 
 impl Trouble {
+    /// Whether somebody waited for it in vain, as the next one would. All else is said at
+    /// once, and may be for one text or voice alone.
+    fn is_silence(self) -> bool {
+        matches!(self, Trouble::NotReached | Trouble::TooSlow)
+    }
+
     /// Whether it was asked nothing, or said clearly that it does not do it. Of all else
     /// nobody knows whether it was made, and is paid for.
     pub fn made_nothing(self) -> bool {
@@ -141,6 +147,8 @@ struct Known {
     list: Option<(Instant, Arc<List>)>,
     /// Why there was none, the last time.
     failed: Option<(Instant, Trouble)>,
+    /// When it last kept somebody waiting for a piece, and gave nothing since.
+    silent: Option<(Instant, Trouble)>,
     is_asked: bool,
 }
 
@@ -224,6 +232,28 @@ impl Clients {
     }
 
     async fn sound(
+        &self,
+        open: &Open,
+        key: &str,
+        voice: &str,
+        text: &str,
+    ) -> Result<Sound, Trouble> {
+        let sound = self.sound_of(open, key, voice, text).await;
+        let silent = match &sound {
+            Ok(_) => None,
+            Err(trouble) if trouble.is_silence() => Some((Instant::now(), *trouble)),
+            Err(_) => return sound,
+        };
+        let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        // Nothing is noted of one that was changed or deleted meanwhile.
+        if let Some(known) = lists.get_mut(&(open.service.id, open.service.version)) {
+            known.silent = silent;
+        }
+        drop(lists);
+        sound
+    }
+
+    async fn sound_of(
         &self,
         open: &Open,
         key: &str,
@@ -358,7 +388,7 @@ impl Clients {
     }
 
     /// The same for a reading, which must not wait long: an old list is good enough, and a
-    /// service that gave none is not asked again at once.
+    /// service that gave none, or was silent on a piece, is not asked again at once.
     async fn voices_soon(
         self: &Arc<Self>,
         open: &Open,
@@ -366,7 +396,11 @@ impl Clients {
     ) -> Result<Result<Arc<List>, Trouble>> {
         let timing = self.timing;
         let end = Instant::now() + timing.wait;
-        let recent = |known: &Known| known.failed.filter(|(at, _)| at.elapsed() < timing.pause);
+        let is_recent = |(at, _): &(Instant, Trouble)| at.elapsed() < timing.pause;
+        let recent = |known: &Known| known.failed.filter(is_recent);
+        if let Some((_, trouble)) = self.known(open, |known| known.silent.filter(is_recent)) {
+            return Ok(Err(trouble));
+        }
         let any = |known: &Known| match &known.list {
             Some((_, list)) => Some(Ok(list.clone())),
             None => recent(known).map(|(_, trouble)| Err(trouble)),
