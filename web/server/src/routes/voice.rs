@@ -305,10 +305,14 @@ async fn check_voice(state: &AppState, user: Uuid, chosen: &ServiceVoice) -> Res
     let rule = voice::rule_of(&state.pool, user).await?;
     let open = counts::usable(&state.pool, &rule, chosen.service).await?;
     let open = open.ok_or_else(wrong)?;
-    let list = state.voices.voices(&open, &state.sealer, user).await?;
-    let list = list.map_err(in_trouble)?;
-    let is_there = list.voices.iter().any(|one| one.id == chosen.voice);
-    is_there.then_some(()).ok_or_else(wrong)
+    let voices = &state.voices;
+    let is_there = voices
+        .has(&open, &state.sealer, user, &chosen.voice)
+        .await?;
+    is_there
+        .map_err(in_trouble)?
+        .then_some(())
+        .ok_or_else(wrong)
 }
 
 /// One of them at least. What is left out stays. As a language `null` is for finding out

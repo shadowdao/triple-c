@@ -83,8 +83,8 @@ pub struct Service {
     pub no_logging: bool,
     /// Another one after each change, also of the key.
     pub version: i32,
-    /// Another one after a change of what people were told: where their text goes, and
-    /// that it may be kept there.
+    /// Another one after a change of what people were told: where their text goes, also by
+    /// another key, and that it may be kept there.
     pub told: Uuid,
 }
 
@@ -259,8 +259,9 @@ pub async fn update(
         }
         None => {}
     }
-    // Nobody has to be told again that less is kept.
-    let is_news = is_elsewhere || (old.no_logging && !fields.no_logging);
+    // Another key can be of another account, whose owner gets the texts then. Nobody has to
+    // be told again that less is kept.
+    let is_news = is_elsewhere || key.is_some() || (old.no_logging && !fields.no_logging);
     let context = context(old.id, fields.kind, &fields.region);
     sqlx::query(
         "UPDATE voice_services SET kind = $2, name = $3, region = $4, model = $5,

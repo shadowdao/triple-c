@@ -70,9 +70,18 @@ async fn mouth(state: &AppState, user: Uuid, on_device: bool) -> Result<Mouth, A
         return Ok(Mouth::Device(true));
     };
     let told = counts::confirmed(&state.pool, user).await?;
-    Ok(match told.contains(&open.service.told) {
-        true => Mouth::Service(chosen, open.service.name),
-        false => Mouth::Untold(open.service.telling()),
+    if !told.contains(&open.service.told) {
+        return Ok(Mouth::Untold(open.service.telling()));
+    }
+    // It was in the list when it was chosen, and may have gone with an account. If the list
+    // cannot be had, the service will say itself what is wrong.
+    let voices = &state.voices;
+    let has = voices
+        .has(&open, &state.sealer, user, &chosen.voice)
+        .await?;
+    Ok(match has {
+        Ok(false) => Mouth::Device(true),
+        _ => Mouth::Service(chosen, open.service.name),
     })
 }
 

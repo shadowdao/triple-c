@@ -14,7 +14,6 @@ use axum::http::{header, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -89,26 +88,16 @@ pub async fn sound(
         Ok(sound) => sound,
         Err(trouble) => {
             state.voices.note(begun.open.service.kind, trouble);
-            begun.give_back().await?;
+            if trouble.is_refusal() {
+                begun.give_back().await?;
+            }
             return Err(in_trouble(trouble));
         }
     };
     // What breaks off was made, and is counted. It must not look like a good end.
     let kind = begun.open.service.kind;
     let voices = state.voices.clone();
-    let body = stream::unfold(Some((sound, place)), move |sound| {
-        let voices = voices.clone();
-        async move {
-            let (mut sound, place) = sound?;
-            match sound.next().await? {
-                Ok(piece) => Some((Ok(piece), Some((sound, place)))),
-                Err(trouble) => {
-                    voices.note(kind, trouble);
-                    Some((Err(std::io::Error::other("the sound broke off")), None))
-                }
-            }
-        }
-    });
+    let body = sound.passed_on(place, move |trouble| voices.note(kind, trouble));
     let headers = [
         (header::CONTENT_TYPE, SOUND),
         // nginx would keep what comes until there is more of it.
@@ -195,10 +184,15 @@ pub async fn try_out(
     may_read(&state, user.id).await?;
     let rule = voice::rule_of(&state.pool, user.id).await?;
     let open = counts::usable(&state.pool, &rule, wanted.service).await?;
-    let service = open.ok_or(ApiError::NotFound)?.service;
+    let open = open.ok_or(ApiError::NotFound)?;
     let told = counts::confirmed(&state.pool, user.id).await?;
-    if !told.contains(&service.told) {
-        return Ok(not_told(&service.telling()));
+    if !told.contains(&open.service.told) {
+        return Ok(not_told(&open.service.telling()));
+    }
+    let voices = &state.voices;
+    let has = voices.has(&open, &state.sealer, user.id, &wanted.voice);
+    if !has.await?.map_err(in_trouble)? {
+        return Err(ApiError::Invalid("there is no such voice".into()));
     }
     let what = What::Answer(None);
     Ok(of_service(
@@ -206,7 +200,7 @@ pub async fn try_out(
         user.id,
         what,
         wanted,
-        &service.name,
+        &open.service.name,
         &[TRIED.into()],
     ))
 }

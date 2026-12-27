@@ -43,6 +43,12 @@ fn office(name: &str, region: &str) -> Value {
             "model": "eleven_flash_v2_5", "no_logging": false, "key": KEY })
 }
 
+/// The key stays as it is.
+fn without_key(mut service: Value) -> Value {
+    service.as_object_mut().unwrap().remove("key");
+    service
+}
+
 impl World {
     /// With a voice service that everybody may use. Ann has chosen a voice of it, and has not
     /// confirmed anything yet.
@@ -242,23 +248,24 @@ async fn nothing_is_sent_before_the_person_has_confirmed() {
         (&json!(1), &json!("Office"))
     );
 
-    // Another name or key is no news, and another region is, also in the middle of an answer.
+    // Another name is no news. Another key is, which can be of another account, and so is
+    // another region, also in the middle of an answer.
     let id = world.reading(2).await;
     let path = format!("{SERVICES}/{}", world.service);
     let changes = async |body| {
         let reply = world.admin.send(Method::PUT, &path, Some(body)).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
     };
-    changes(office("Home", "global")).await;
+    changes(without_key(office("Home", "global"))).await;
     assert_eq!(world.piece(&id, 0).await.status, StatusCode::OK);
-    changes(office("Home", "eu")).await;
-    let before = world.eleven.spoken().len();
-    assert_eq!(
-        trouble(&world.piece(&id, 1).await),
-        (409, "not_told".into())
-    );
-    assert_eq!(world.eleven.spoken().len(), before);
-    world.confirms().await;
+    for (number, body) in [(0, office("Home", "global")), (1, office("Home", "eu"))] {
+        changes(body).await;
+        let before = world.eleven.spoken().len();
+        let reply = world.piece(&id, number).await;
+        assert_eq!(trouble(&reply), (409, "not_told".into()));
+        assert_eq!(world.eleven.spoken().len(), before);
+        world.confirms().await;
+    }
     assert_eq!(world.piece(&id, 1).await.status, StatusCode::OK);
     assert_eq!(world.eleven.spoken().last().unwrap().host, HOSTS[1]);
     world.finish().await;
@@ -318,7 +325,7 @@ async fn a_piece_is_spoken_as_it_was_made_here() {
     assert_eq!(world.eleven.spoken().len(), 4);
 
     // Where the service is to keep nothing.
-    let mut quiet = office("Office", "global");
+    let mut quiet = without_key(office("Office", "global"));
     quiet["no_logging"] = true.into();
     let path = format!("{SERVICES}/{}", world.service);
     world.admin.send(Method::PUT, &path, Some(quiet)).await;
@@ -393,6 +400,8 @@ async fn the_same_reading_goes_on_with_the_device() {
     let rest = world.texts(&id, 1).await.json();
     let rest: Vec<String> = serde_json::from_value(rest["texts"].clone()).unwrap();
     assert_eq!(rest.len(), 2);
+    // What failed there counts, since it may have been made. What the device reads does not.
+    let counted = counted + rest[0].chars().count() as i64;
     assert!(rest[0].starts_with(&format!("{MARKER} 1")), "{}", rest[0]);
     assert!(rest[1].starts_with(&format!("{MARKER} 2")), "{}", rest[1]);
     assert_eq!(world.used().await, counted);
@@ -515,11 +524,9 @@ async fn on_the_device_nothing_leaves() {
 async fn at_the_limit_nothing_is_asked_for() {
     let world = World::confirmed().await;
     let id = world.reading(2).await;
-    let first = world.texts(&id, 0).await.json()["texts"][0]
-        .as_str()
-        .unwrap()
-        .chars()
-        .count();
+    let texts = world.texts(&id, 0).await.json()["texts"].clone();
+    let length = |number: usize| texts[number].as_str().unwrap().chars().count();
+    let first = length(0);
     world.rule(json!({ "speak_characters": first })).await;
     assert_eq!(world.piece(&id, 0).await.status, StatusCode::OK);
     assert_eq!(world.used().await, first as i64);
@@ -527,8 +534,13 @@ async fn at_the_limit_nothing_is_asked_for() {
     assert_eq!(world.eleven.spoken().len(), 1);
     let mine = world.ann.get(MINE).await.json();
     assert_eq!(mine["characters"], json!({ "used": first, "limit": first }));
+    // One more than there is room for is too many.
+    let both = first + length(1);
+    world.rule(json!({ "speak_characters": both - 1 })).await;
+    assert_eq!(trouble(&world.piece(&id, 1).await), (402, "used_up".into()));
     // 0 is for no limit.
     world.rule(json!({ "speak_characters": 0 })).await;
+    let id = world.reading(2).await;
     assert_eq!(world.piece(&id, 1).await.status, StatusCode::OK);
     world.finish().await;
 }
@@ -538,13 +550,11 @@ async fn a_refusal_is_given_back_and_a_cut_is_not() {
     let world = World::confirmed().await;
     for (act, expected) in [
         (Act::Refuse(401), (502, "key_refused")),
-        (Act::Refuse(403), (502, "key_refused")),
+        (Act::Refuse(403), (502, "not_allowed")),
         (Act::Refuse(402), (503, "busy")),
         (Act::Refuse(429), (503, "busy")),
         (Act::Refuse(404), (502, "refused")),
-        (Act::Html, (502, "broken")),
-        // It is not followed: that would take the key elsewhere.
-        (Act::Redirect, (502, "refused")),
+        (Act::Refuse(422), (502, "refused")),
     ] {
         world.eleven.does(act);
         let id = world.reading(1).await;
@@ -555,7 +565,24 @@ async fn a_refusal_is_given_back_and_a_cut_is_not() {
         assert_eq!(world.eleven.spoken().len(), before + 1, "{act:?}");
         assert_eq!(world.used().await, 0, "{act:?}");
     }
+    // It may have been made, and be paid for.
     let mut counted = 0;
+    for (act, expected) in [
+        (Act::Refuse(500), "refused"),
+        (Act::Html, "broken"),
+        // It is not followed: that would take the key elsewhere.
+        (Act::Redirect, "refused"),
+    ] {
+        world.eleven.does(act);
+        let id = world.reading(1).await;
+        let before = world.eleven.spoken().len();
+        let reply = world.piece(&id, 0).await;
+        assert_eq!(trouble(&reply), (502, expected.into()), "{act:?}");
+        assert!(!reply.text().contains(MARKER), "{}", reply.text());
+        assert_eq!(world.eleven.spoken().len(), before + 1, "{act:?}");
+        assert!(world.used().await > counted, "{act:?}");
+        counted = world.used().await;
+    }
     for act in [Act::BreakOff, Act::Endless] {
         world.eleven.does(act);
         let id = world.reading(1).await;
@@ -585,9 +612,130 @@ async fn a_service_that_does_not_answer_is_given_up() {
     let id = world.reading(1).await;
     world.eleven.answers.send_replace(false);
     assert_eq!(trouble(&world.piece(&id, 0).await), (504, "slow".into()));
-    assert_eq!(world.used().await, 0);
+    // It may still have been made.
+    assert!(world.used().await > 0);
     world.eleven.answers.send_replace(true);
     assert_eq!(world.piece(&id, 0).await.status, StatusCode::OK);
+    world.finish().await;
+}
+
+/// Three of these would keep everybody else from hearing anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_does_not_listen_holds_no_place() {
+    let timing = SpeakTiming {
+        queue: Duration::from_secs(20),
+        whole: Duration::from_secs(3),
+        ..SpeakTiming::default()
+    };
+    let world = World::timed(timing).await;
+    world.confirms().await;
+    let id = world.reading(3).await;
+    world.eleven.does(Act::Endless);
+    let mut unread = world.streams(&id, 0).await;
+    assert_eq!(soon(unread.next()).await.unwrap(), silence());
+    // It has the connection still, and reads no more.
+    until(|| world.eleven.left() == 1).await;
+    world.eleven.does(Act::Speak);
+    assert_eq!(world.piece(&id, 1).await.status, StatusCode::OK);
+    while soon(unread.next()).await.is_some() {}
+    assert!(unread.is_broken, "it looks like a good end");
+
+    // Nor does one whose sound does not go on.
+    world.eleven.goes_on.send_replace(false);
+    let mut silent = world.streams(&id, 2).await;
+    assert_eq!(soon(silent.next()).await.unwrap(), silence());
+    assert!(soon(silent.next()).await.is_none());
+    assert!(silent.is_broken);
+    world.finish().await;
+}
+
+/// What was allowed when somebody began to wait may be forbidden by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_waiting_it_is_asked_again_whether_it_may_be_read() {
+    let world = World::confirmed().await;
+    let id = world.reading(2).await;
+    world.eleven.goes_on.send_replace(false);
+    let mut first = world.streams(&id, 0).await;
+    assert!(soon(first.next()).await.is_some());
+    let mut settings = json!(Values::default());
+    settings["agent_messages"] = false.into();
+    let ends = async {
+        // By then the other waits, or it would be refused without waiting: also right.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let path = "/api/me/settings";
+        world.puts(path, json!({ "settings": settings })).await;
+        drop(first);
+    };
+    let (second, ()) = tokio::join!(world.piece(&id, 1), ends);
+    assert_eq!(second.status, StatusCode::NOT_FOUND);
+    assert_eq!(world.eleven.spoken().len(), 1);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn each_piece_has_a_connection_of_its_own() {
+    let world = World::confirmed().await;
+    let id = world.reading(2).await;
+    let before = world.eleven.connections();
+    for number in 0..2 {
+        let sound = world.piece(&id, number).await;
+        assert_eq!(sound.headers["x-accel-buffering"], "no");
+    }
+    assert_eq!(world.eleven.connections(), before + 2);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn only_voices_of_the_list_are_spoken_with() {
+    let world = World::confirmed().await;
+    let not_there = "33NobodyNobodyNobo03";
+    let voice = json!({ "service": world.service, "voice": not_there });
+    let tried = world.posts(TRY, voice.clone()).await;
+    assert_eq!(tried.status, StatusCode::BAD_REQUEST, "{}", tried.text());
+    let speak = json!({ "voice": null, "states": [], "service": voice });
+    let chosen = world.puts(MINE, json!({ "speak": speak })).await;
+    assert_eq!(chosen.status, StatusCode::BAD_REQUEST);
+    let voice = json!({ "service": world.service, "voice": BERT });
+    let id = world.posts(TRY, voice).await.json()["id"].clone();
+    let sound = world.piece(id.as_str().unwrap(), 0).await;
+    assert_eq!(sound.status, StatusCode::OK);
+
+    // The one that was chosen is not there any more, since the account is another one.
+    world.eleven.voices.lock().unwrap()["voices"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|one| one["voice_id"] != ANNA);
+    let path = format!("{SERVICES}/{}", world.service);
+    let same = office("Office", "global");
+    let changed = world.admin.send(Method::PUT, &path, Some(same)).await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT);
+    world.answers(MARKER);
+    // Whose account gets the texts now is not known to anybody who agreed before.
+    assert_eq!(world.reads(json!({})).await["why"], "not_told");
+    world.confirms().await;
+    let read = world.reads(json!({})).await;
+    let instead = json!({ "texts": [format!("{MARKER}.")], "why": null, "instead": "gone" });
+    assert_eq!(read, instead);
+    assert_eq!(world.eleven.spoken().len(), 1);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn there_can_be_twenty_services() {
+    let world = World::new().await;
+    for number in 2..=20 {
+        let made = office(&format!("Office {number}"), "global");
+        let made = world.admin.send(Method::POST, SERVICES, Some(made)).await;
+        assert_eq!(
+            made.status,
+            StatusCode::CREATED,
+            "{number}: {}",
+            made.text()
+        );
+    }
+    let more = Some(office("One more", "global"));
+    let more = world.admin.send(Method::POST, SERVICES, more).await;
+    assert_eq!(more.status, StatusCode::CONFLICT, "{}", more.text());
     world.finish().await;
 }
 

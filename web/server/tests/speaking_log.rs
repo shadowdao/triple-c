@@ -18,6 +18,11 @@ const WORD: &str = "Zaunkoenig";
 
 #[tokio::test]
 async fn what_is_read_is_nowhere() {
+    // Nobody's: a proxy from the environment would be told who is asked, and nothing would
+    // be spoken below.
+    for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY"] {
+        std::env::set_var(name, "http://127.0.0.1:1");
+    }
     let log = Log::capture(Level::TRACE);
     let pool = common::test_db().await;
     let eleven = ElevenLabs::start().await;

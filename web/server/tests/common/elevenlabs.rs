@@ -61,6 +61,7 @@ struct Inside {
     wrong: Vec<String>,
     /// Callers that went before all was sent.
     left: usize,
+    connections: usize,
 }
 
 pub struct ElevenLabs {
@@ -121,7 +122,13 @@ impl ElevenLabs {
         let all = (inside.clone(), act.clone(), voices.clone());
         let holds = (goes_on.subscribe(), answers.subscribe());
         https.serve(
-            || false,
+            {
+                let inside = inside.clone();
+                move || {
+                    inside.lock().unwrap().connections += 1;
+                    false
+                }
+            },
             move |request| {
                 let (inside, act, voices) = all.clone();
                 let (goes_on, mut answers) = holds.clone();
@@ -236,6 +243,10 @@ impl ElevenLabs {
 
     pub fn lists(&self) -> usize {
         self.see(|inside| inside.lists)
+    }
+
+    pub fn connections(&self) -> usize {
+        self.see(|inside| inside.connections)
     }
 
     pub fn left(&self) -> usize {

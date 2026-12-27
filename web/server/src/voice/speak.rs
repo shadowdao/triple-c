@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use futures_util::stream::{self, Stream};
 use reqwest::{header, redirect, Certificate, StatusCode};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tokio::time::{timeout_at, Instant};
 use url::Url;
 use uuid::Uuid;
@@ -66,6 +68,8 @@ pub enum Trouble {
     NotReached,
     /// The key is not good, or may not do this.
     KeyRefused,
+    /// The account may not use this voice or model.
+    NotAllowed,
     /// It has too much to do, or the account has nothing left.
     Busy,
     Refused(u16),
@@ -75,11 +79,22 @@ pub enum Trouble {
 }
 
 impl Trouble {
+    /// Whether it said clearly that it does not do it. Of all else nobody knows whether it
+    /// was made, and is paid for.
+    pub fn is_refusal(self) -> bool {
+        match self {
+            Trouble::KeyRefused | Trouble::NotAllowed | Trouble::Busy => true,
+            Trouble::Refused(status) => (400..500).contains(&status),
+            Trouble::NotReached | Trouble::TooSlow | Trouble::Broken => false,
+        }
+    }
+
     /// By which a page chooses its words.
     pub fn as_str(self) -> &'static str {
         match self {
             Trouble::NotReached => "not_reached",
             Trouble::KeyRefused => "key_refused",
+            Trouble::NotAllowed => "not_allowed",
             Trouble::Busy => "busy",
             Trouble::Refused(_) => "refused",
             Trouble::TooSlow => "slow",
@@ -245,7 +260,8 @@ impl Clients {
         let answer = answer.map_err(|_| Trouble::NotReached)?;
         match answer.status() {
             StatusCode::OK => Ok(answer),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Trouble::KeyRefused),
+            StatusCode::UNAUTHORIZED => Err(Trouble::KeyRefused),
+            StatusCode::FORBIDDEN => Err(Trouble::NotAllowed),
             StatusCode::PAYMENT_REQUIRED | StatusCode::TOO_MANY_REQUESTS => Err(Trouble::Busy),
             other => Err(Trouble::Refused(other.as_u16())),
         }
@@ -285,6 +301,18 @@ impl Clients {
         Ok(Ok(list))
     }
 
+    /// Whether a service has this voice: people may use those that it lists, and no others.
+    pub(crate) async fn has(
+        &self,
+        open: &Open,
+        sealer: &Sealer,
+        user: Uuid,
+        voice: &str,
+    ) -> Result<Result<bool, Trouble>> {
+        let list = self.voices(open, sealer, user).await?;
+        Ok(list.map(|list| list.voices.iter().any(|one| one.id == voice)))
+    }
+
     async fn list(&self, open: &Open, key: &str) -> Result<List, Trouble> {
         #[derive(Deserialize)]
         struct Answer {
@@ -306,7 +334,12 @@ impl Clients {
         let mut url = address(open, "v2/voices")?;
         let query = format!("page_size={MOST_VOICES}&include_total_count=false");
         url.set_query(Some(&query));
-        let answer = self.ask(self.client.get(url), key, end).await?;
+        let answer = self.ask(self.client.get(url), key, end).await;
+        // No voice was named here.
+        let answer = answer.map_err(|trouble| match trouble {
+            Trouble::NotAllowed => Trouble::KeyRefused,
+            other => other,
+        })?;
         let mut sound = Sound {
             answer,
             left: MOST_ANSWER,
@@ -369,6 +402,44 @@ pub(crate) struct Sound {
 }
 
 impl Sound {
+    /// Passes it on to whoever listens, and holds `place` no longer than its time is: also
+    /// if the listener does not take what is there. `note` is told of trouble.
+    pub(crate) fn passed_on<P: Send + 'static>(
+        mut self,
+        place: P,
+        note: impl FnOnce(Trouble) + Send + 'static,
+    ) -> impl Stream<Item = Result<Bytes, std::io::Error>> {
+        // `None` is its good end. Without that it broke off.
+        let (listener, pieces) = mpsc::channel::<Option<Bytes>>(1);
+        tokio::spawn(async move {
+            let _place = place;
+            loop {
+                let piece = tokio::select! {
+                    piece = self.next() => piece,
+                    () = listener.closed() => return,
+                };
+                let piece = match piece.transpose() {
+                    Ok(piece) => piece,
+                    Err(trouble) => return note(trouble),
+                };
+                let is_end = piece.is_none();
+                match timeout_at(self.end, listener.send(piece)).await {
+                    Err(_) => return note(Trouble::TooSlow),
+                    Ok(Ok(())) if !is_end => {}
+                    Ok(_) => return,
+                }
+            }
+        });
+        stream::unfold(Some(pieces), |pieces| async move {
+            let mut pieces = pieces?;
+            match pieces.recv().await {
+                Some(Some(piece)) => Some((Ok(piece), Some(pieces))),
+                Some(None) => None,
+                None => Some((Err(std::io::Error::other("the sound broke off")), None)),
+            }
+        })
+    }
+
     /// `None` at its good end.
     pub(crate) async fn next(&mut self) -> Option<Result<Bytes, Trouble>> {
         let piece = match timeout_at(self.end, self.answer.chunk()).await {
@@ -383,5 +454,18 @@ impl Sound {
             }
             None => Err(Trouble::Broken),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No address is made without it, and none ever is to be.
+    #[tokio::test]
+    async fn nothing_goes_anywhere_unencrypted() {
+        let clients = Clients::new(SpeakTiming::default(), None).unwrap();
+        let error = clients.client.get("http://127.0.0.1:1").send().await;
+        assert!(error.unwrap_err().is_builder());
     }
 }
