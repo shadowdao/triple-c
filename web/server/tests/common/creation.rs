@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::enrol::{new_credential, with_credential, with_token};
 use super::jobs::{ended, quick, Worker};
-use super::machine::{serving, try_dial, Agent, Machine};
+use super::machine::{reach, serving, Agent, Machine};
 use super::proxmox::{FakeProxmox, Started, FIRST, STORAGE, TEMPLATE};
 use super::terminals::Setup;
 use super::{add_user, Client, Reply};
@@ -403,14 +403,16 @@ fn in_workspace(started: &Started, well: &Agent) -> Agent {
 /// What it proves itself with is not good.
 struct Refused;
 
-/// `None` if the service let it in, but gave the connection up at once.
+/// `None` if the service let it in, but gave the connection up at once, or is away.
 async fn connect(
     address: SocketAddr,
     authorization: &str,
     agent: &Agent,
 ) -> Result<Option<Machine>, Refused> {
-    let socket = try_dial(address, authorization)
-        .await
-        .map_err(|_| Refused)?;
+    let socket = match reach(address, authorization).await {
+        Ok(socket) => socket,
+        Err(Some(_)) => return Err(Refused),
+        Err(None) => return Ok(None),
+    };
     Ok(Machine::try_on(socket, agent.clone()).await)
 }
