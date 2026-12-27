@@ -377,6 +377,8 @@ pub struct Listed {
     /// Whether an admin lets them: see [`rules`]. Without that they cannot use it.
     pub is_allowed: bool,
     pub can_manage: bool,
+    /// Whether a rule names it, for whoever can manage it: see [`require_free`].
+    pub is_in_a_rule: bool,
 }
 
 /// The backends that `user` can use at `now` or manage, by name. `teams` are
@@ -394,6 +396,7 @@ pub async fn for_user(
         backend: Backend,
         can_use: bool,
         is_allowed: bool,
+        is_named: bool,
     }
     let ids: Vec<Uuid> = teams.iter().map(|view| view.team.id).collect();
     let rows: Vec<Row> = sqlx::query_as(concat!(
@@ -403,7 +406,9 @@ pub async fn for_user(
         usable!(),
         " AS can_use, ",
         rules::allowed!(),
-        " AS is_allowed
+        " AS is_allowed, ",
+        rules::is_named!(),
+        " AS is_named
          FROM backends b LEFT JOIN users u ON u.id = $1 LEFT JOIN teams t ON t.id = b.team_id
          WHERE b.scope = 'global' OR b.team_id = ANY($3) OR b.user_id = $1
          ORDER BY b.name, b.id"
@@ -423,11 +428,15 @@ pub async fn for_user(
         }
         Scope::User(_) => true,
     };
-    let each = rows.into_iter().map(|row| Listed {
-        can_manage: manages(&row.backend),
-        can_use: row.can_use && row.is_allowed,
-        is_allowed: row.is_allowed,
-        backend: row.backend,
+    let each = rows.into_iter().map(|row| {
+        let can_manage = manages(&row.backend);
+        Listed {
+            can_manage,
+            can_use: row.can_use && row.is_allowed,
+            is_allowed: row.is_allowed,
+            is_in_a_rule: can_manage && row.is_named,
+            backend: row.backend,
+        }
     });
     let is_seen = |one: &Listed| one.can_use || one.can_manage || user.sees_all();
     Ok(each.filter(is_seen).collect())
@@ -706,6 +715,35 @@ pub async fn find_for_change(
     let backend = find(tx, id, query).await?;
     check_kind(actor, backend.scope(), backend.kind)?;
     Ok(backend)
+}
+
+/// Whether `actor` may change more than the name of the backend that [`find_for_change`]
+/// found. While a rule names it, an admin has said that people may use it as it is: a team's
+/// manager could else lead them anywhere.
+pub async fn require_free(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Principal,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    if actor.is_admin() {
+        return Ok(());
+    }
+    // Whoever makes a rule locks the row of each backend first.
+    let is_named: bool = sqlx::query_scalar(concat!(
+        "SELECT ",
+        rules::is_named!(),
+        " FROM backends b WHERE b.id = $1"
+    ))
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .context("cannot look up whether a rule names a backend")?;
+    if is_named {
+        return Err(ApiError::Refused(
+            "a rule names this backend: only an admin may change more than its name".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn find(

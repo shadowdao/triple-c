@@ -469,7 +469,13 @@ async fn the_way_back_from_rules_for_backends() {
          INSERT INTO backend_rules (own_backends, own_keys, claude_login)
              VALUES (false, false, false);
          INSERT INTO backend_rule_backends
-             SELECT r.id, b.id FROM backend_rules r, backends b WHERE b.scope = 'global';",
+             SELECT r.id, b.id FROM backend_rules r, backends b WHERE b.scope = 'global';
+         INSERT INTO api_tokens (id, token_hash, name, areas, made_by, created_at, ends_at)
+             SELECT gen_random_uuid(), decode(repeat(n, 32), 'hex'), area,
+                 json_build_array(json_build_object('area', area, 'change', true)), u.id,
+                 now(), now() + interval '1 day'
+             FROM (VALUES ('01', 'backend_rules'), ('02', 'backends')) given(n, area),
+                 (SELECT id FROM users LIMIT 1) u;",
     )
     .await
     .unwrap();
@@ -487,6 +493,9 @@ async fn the_way_back_from_rules_for_backends() {
     }
 
     run(&pool, back).await.unwrap();
+    // The version before knows no such area, and could not read a token that has it.
+    let left = sqlx::query_scalar::<_, String>("SELECT name FROM api_tokens");
+    assert_eq!(left.fetch_all(&pool).await.unwrap(), ["backends"]);
     // The version before starts, and the next one has the tables again.
     let mut before = sqlx::migrate!();
     let others = before.migrations.iter();

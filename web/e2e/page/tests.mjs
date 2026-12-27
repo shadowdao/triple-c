@@ -3656,18 +3656,28 @@ const TESTS = {
     await sees(page, "It does not stop somebody who wants to get around it.");
     await sees(page, "they can start claude in a shell with a login or key of their own");
     await sees(page, "limit the network of the systems");
+    await sees(page, "such as HTTPS_PROXY, NODE_EXTRA_CA_CERTS, CLAUDE_CONFIG_DIR or CLAUDE_CODE_CUSTOM_OAUTH_URL, reach terminals as before");
+    await sees(page, "one of them is enough to allow a backend, and all of them have to allow the rest.");
+    await sees(page, "A user's own rule takes the place of all others.");
     await isWithin(page, "the list of rules");
 
     const add = (name) => api("POST", "/api/backends", { scope: "global", kind: "ollama", name, address: "http://192.0.2.1", model: "m" });
     const [house, other] = [await add("House"), await add("Other")];
+    const team = await api("POST", "/api/teams", { name: "<b>Dev</b>", oidc_group: "dev" });
+    await api("POST", "/api/backends", { scope: "team", team_id: team.id, kind: "ollama", name: "Theirs", address: "http://192.0.2.2", model: "m" });
     await button(page, "Make a rule for everybody").click();
     await isAt(page, "Rule for everybody");
     await hasFocus(page, "title");
     await sees(page, "It is for administrators too, so also for you.");
     await sees(page, "It does not stop somebody who wants to get around it.");
     // It begins with nothing allowed, and says what that means.
-    const nothing = "With this they open Claude Code only with Claude and a key that is shared with them.";
+    const nothing = "With this they open Claude Code only with Claude and a key that an administrator has shared with them.";
     await sees(page, nothing);
+    await sees(page, "Ollama at http://192.0.2.2, model m. For the team <b>Dev</b>.");
+    await sees(page, "only an administrator can change more than its name");
+    await sees(page, "if people have saved it themselves, or a team's manager for the team");
+    const takesTheirPlace = "It takes the place of all other rules for this user, also of stricter ones that are made later.";
+    check(!(await page.getByText(takesTheirPlace).isVisible()), "that is said of everybody's rule");
     const box = (name) => page.getByRole("checkbox", { name });
     const boxes = [/^House/, /^Other/, /^Backends of their own/, /^Keys of their own/, /^Claude with a login of their own/];
     const areChecked = async (...wanted) => {
@@ -3736,12 +3746,29 @@ const TESTS = {
     await page.getByRole("combobox", { name: "User", exact: true }).selectOption("ann@example.com");
     await button(page, "Make a rule for this user").click();
     await isAt(page, "Rule for ann@example.com");
+    await sees(page, takesTheirPlace);
     for (const name of boxes.slice(2)) await box(name).check();
     await button(page, "Save rule").click();
     await isAt(page, "Only these backends");
     await sees(page, "Allows their own backends, their own keys and their own login at Claude.");
     const ofAnn = (await rules()).find((rule) => rule.user !== null);
     check(ofAnn.own_backends && ofAnn.own_keys && ofAnn.claude_login && ofAnn.backends.length === 0, JSON.stringify(ofAnn));
+    const users = await page.getByRole("combobox", { name: "User", exact: true }).locator("option").allTextContents();
+    check(users.length > 0 && !users.includes("ann@example.com"), `a second one can be made for ${users}`);
+
+    // Whoever removes a backend is told whom that leaves without it.
+    await api("PUT", `/api/backend-rules?group=${encodeURIComponent(odd)}`, { ...body, name: "Odd ones" });
+    await page.goto(`${way.origin}/admin#backends`);
+    await button(page, "Remove House").click();
+    await sees(page, `The rules for everybody and group Odd ones (${odd}) name it. Whoever they are for may have nothing left then to open Claude Code with.`);
+    await button(dialog(page), "Cancel").click();
+    await button(page, "Remove Other").click();
+    await sees(page, "Systems that have it do not open Claude Code");
+    check(!/names? it\./.test(await dialog(page).textContent()), "it says so of one that no rule names");
+    await button(dialog(page), "Cancel").click();
+    await api("PUT", `/api/backend-rules?group=${encodeURIComponent(odd)}`, { ...body, name: "Odd ones", backends: [], claude_login: true });
+    await page.goto(`${way.origin}/admin#backend-rules`);
+    await isAt(page, "Only these backends");
 
     // Asked first. What was changed since is said before it goes.
     await button(page, "Remove the rule for everybody").click();
@@ -3760,6 +3787,59 @@ const TESTS = {
       await page.goto(`${way.origin}/admin${part}`);
       await isAt(page, "Only these backends");
     }
+  },
+
+  async a_teams_manager_reads_that_a_rule_names_a_backend(world) {
+    const { way, api } = world;
+    const own = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const team = await api("POST", "/api/teams", { name: "Dev", oidc_group: "developers", manager_group: "qa" });
+    way.session = own;
+    const cloud = { kind: "ollama_cloud", model: "m", small_model: null };
+    const more = { ...cloud, scope: "team", team_id: team.id, key: "made-up" };
+    const named = await api("POST", "/api/backends", { ...more, name: "Named" });
+    await api("POST", "/api/backends", { ...more, name: "Free" });
+    way.session = process.env.ADMIN_SESSION;
+    const rule = { backends: [named.id], own_backends: true, own_keys: true, claude_login: true };
+    await api("PUT", "/api/backend-rules?everybody", rule);
+    way.session = own;
+
+    const page = await world.open("#backends");
+    const why = "A rule of an administrator names this backend. As long as it does, only an administrator can change more than its name.";
+    await page.getByRole("link", { name: "Change Free" }).click();
+    await isAt(page, "Free");
+    check(!(await page.getByText(why).isVisible()), "it says so of one that no rule names");
+    await page.getByRole("link", { name: "Cancel" }).click();
+    await page.getByRole("link", { name: "Change Named" }).click();
+    await isAt(page, "Named");
+    await sees(page, why);
+    await isWithin(page, "the form of a backend that a rule names");
+    for (const title of ["Model", "Smaller model (optional)"]) {
+      check(!(await field(page, title).isEditable()), `${title} can be changed`);
+      await says(field(page, title), why);
+    }
+    check(!(await field(page, "Key").isVisible()), "a key can be entered");
+    await field(page, "Name").fill("Ours");
+    await button(page, "Save backend").click();
+    await isAt(page, "Backends");
+    await sees(page, "Ours");
+    const shown = (await api("GET", "/api/backends")).find(({ id }) => id === named.id);
+    check(shown.name === "Ours" && shown.model === "m" && shown.has_key, JSON.stringify(shown));
+
+    await button(page, "Remove Ours").click();
+    await sees(page, "A rule of an administrator names it. Whoever it is for may have nothing left then to open Claude Code with.");
+    await button(dialog(page), "Cancel").click();
+
+    // The rule is made while the form is open.
+    await page.getByRole("link", { name: "Change Free" }).click();
+    await isAt(page, "Free");
+    const free = (await api("GET", "/api/backends")).find(({ name }) => name === "Free");
+    way.session = process.env.ADMIN_SESSION;
+    await api("PUT", "/api/backend-rules?everybody", { ...rule, backends: [free.id] });
+    way.session = own;
+    await field(page, "Model").fill("other");
+    await button(page, "Save backend").click();
+    await sees(page, "The backend was not saved: a rule names this backend: only an admin may change more than its name.");
   },
 
   async who_may_not_use_a_backend_is_told(world) {
@@ -4197,7 +4277,7 @@ const TESTS = {
     await sees(page, "at http://llm.example.com, model big:cloud, smaller model small. Without a key.");
 
     // Somebody else changes it meanwhile.
-    const { id: _, scope, team_id, has_key, version, can_use, is_allowed, can_manage, is_private, is_plain, ...now } = (await all())[0];
+    const { id: _, scope, team_id, has_key, version, can_use, is_allowed, can_manage, is_in_a_rule, is_private, is_plain, ...now } = (await all())[0];
     await page.getByRole("link", { name: "Change Home" }).click();
     await field(page, "Model").fill("mine");
     await api("PUT", path, { ...now, model: "theirs", key: KEY });
@@ -4792,6 +4872,7 @@ const TESTS = {
       ["Activity", /email and IP addresses.*backends/],
       ["Users", /no administrator/],
       ["Teams", /secrets and backends/],
+      ["Rules for backends", /everybody, groups and users.*administrators too/],
     ]) {
       const said = await levelOf(page, area).evaluate((one) => one.ariaDescription);
       check(words.test(said), `${area}: ${said}`);

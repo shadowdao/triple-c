@@ -284,10 +284,11 @@ pub struct Client {
 }
 
 /// All areas, to change where that can be.
-pub const ALL_AREAS: [(&str, bool); 7] = [
+pub const ALL_AREAS: [(&str, bool); 8] = [
     ("teams", true),
     ("limits", true),
     ("backends", true),
+    ("backend_rules", true),
     ("secrets", true),
     ("platforms", true),
     ("users", true),

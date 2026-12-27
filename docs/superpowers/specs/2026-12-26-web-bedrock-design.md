@@ -312,16 +312,18 @@ For work an admin has to be able to say what may be used. This is a task of its 
 | --- | --- |
 | Backends | Which of the shared ones may be used. A team's can be named as well |
 | Own backends | Whether a person may use backends of their own |
-| Own keys | Whether a person's own Anthropic key, Bedrock secret or variable that leads Claude Code elsewhere reaches their terminals |
+| Own keys | Whether an Anthropic key, a Bedrock secret or a variable that leads Claude Code elsewhere reaches their terminals if no admin has shared it: their own, and a team's that its manager has saved |
 | Own login at Claude | Whether Claude Code may be opened with "Claude" and no shared key |
 
 **More than one rule** (mine): a person may use each backend that any of their rules names, so whoever is in two teams has both; but each of the three permissions has to be given by all of their rules. A user's own rule takes the place of all others, as with limits. Whom no rule applies to is free.
 
 **Where it counts:** at choosing a backend, at each start of a terminal, and at each request for AWS credentials. What a person has stored stays and is shown as not allowed. A system whose backend is not allowed any more opens no Claude Code and says why; it does not go to another one by itself. The list of a rule that has become empty allows no backend, not every one.
 
-**Who sets it:** admins, on the page, in the API and with Terraform. Every change is in the activity log. If a backend is removed, it leaves the rules.
+**A team's manager gets nobody round it.** It counts who saved a key's value. As long as a rule names a team's backend, only an admin can change its address, key and models; the manager can change its name and remove it.
 
-**What it does not do, said honestly:** it is a rule for what this service hands out. Whoever has a terminal is root in the system, can start `claude` in a shell with a key or login of their own, or use another program. An admin who has to prevent that needs a network that does:
+**Who sets it:** admins, on the page, in the API and with Terraform. API tokens need an area of its own, `backend_rules`: one that may only change backends must not be able to leave everybody without any. Every change is in the activity log. If a backend is removed, it leaves the rules.
+
+**What it does not do, said honestly:** it is a rule for what this service hands out. Whoever has a terminal is root in the system, can start `claude` in a shell with a key or login of their own, or use another program. Variables with other uses, such as `HTTPS_PROXY` or `CLAUDE_CONFIG_DIR`, reach terminals as before. An admin who has to prevent that needs a network that does:
 
 - a firewall that lets systems reach only this service, the Bedrock addresses of section 8, and what the work needs, and not `api.anthropic.com`, `claude.ai`, `platform.claude.com`, `ollama.com` or other providers;
 - if it must be only the company's AWS account: a private endpoint for Bedrock whose policy allows only principals of that account, and no way to the public address. A firewall by name cannot tell accounts apart.

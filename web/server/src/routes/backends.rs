@@ -20,7 +20,7 @@ use super::secrets::{scope, ScopeName};
 use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, Access, Principal};
-use crate::backends::{self, Backend, Fields, KeyChange, Kind};
+use crate::backends::{self, Backend, Fields, KeyChange, Kind, Listed};
 use crate::error::ApiError;
 use crate::secrets::Scope;
 use crate::teams;
@@ -29,9 +29,7 @@ use crate::AppState;
 pub async fn list(State(state): State<AppState>, user: Principal) -> Result<Json<Value>, ApiError> {
     let teams = teams::for_user(&state.pool, &user).await?;
     let listed = backends::for_user(&state.pool, &user, &teams, Utc::now()).await?;
-    let each = listed
-        .iter()
-        .map(|one| shown(&one.backend, one.can_use, one.is_allowed, one.can_manage));
+    let each = listed.iter().map(shown);
     Ok(Json(each.collect()))
 }
 
@@ -89,7 +87,13 @@ pub async fn create(
     let detail = values(scope, &fields);
     activity::record(&mut tx, entry(actor, "create_backend", &backend, detail)).await?;
     tx.commit().await.context(context)?;
-    let shown = shown(&backend, can_use, is_allowed, true);
+    let shown = shown(&Listed {
+        backend,
+        can_use,
+        is_allowed,
+        can_manage: true,
+        is_in_a_rule: false,
+    });
     Ok((StatusCode::CREATED, Json(shown)))
 }
 
@@ -164,6 +168,13 @@ pub async fn update(
     if is_kept && fields == old.fields() {
         return Ok(StatusCode::NO_CONTENT);
     }
+    let was = Fields {
+        name: fields.name.clone(),
+        ..old.fields()
+    };
+    if !is_kept || fields != was {
+        backends::require_free(&mut tx, &actor, id).await?;
+    }
     state.activity_limit.change(actor.id(), Instant::now())?;
     backends::update(&mut tx, &state.sealer, &old, &fields, &key).await?;
     let detail = json!({
@@ -200,7 +211,8 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn shown(backend: &Backend, can_use: bool, is_allowed: bool, can_manage: bool) -> Value {
+fn shown(listed: &Listed) -> Value {
+    let backend = &listed.backend;
     json!({
         "id": backend.id,
         "scope": backend.scope().name(),
@@ -214,9 +226,10 @@ fn shown(backend: &Backend, can_use: bool, is_allowed: bool, can_manage: bool) -
         "role_arn": backend.role_arn,
         "has_key": backend.has_key,
         "version": backend.version.to_string(),
-        "can_use": can_use,
-        "is_allowed": is_allowed,
-        "can_manage": can_manage,
+        "can_use": listed.can_use,
+        "is_allowed": listed.is_allowed,
+        "can_manage": listed.can_manage,
+        "is_in_a_rule": listed.is_in_a_rule,
         "is_private": backend.is_private(),
         "is_plain": backend.is_plain(),
     })

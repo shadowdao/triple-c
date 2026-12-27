@@ -1493,7 +1493,7 @@ function showBackends() {
     return found && asked && { ...found, rules: asked[0].rules };
   };
   const draw = (place) => {
-    const show = addBackends(place, true, askAdmin, changeAsAdmin);
+    const show = addBackends(place, true, askAdmin, changeAsAdmin, rulesOf);
     const showRules = addWayToRules(place);
     return (found) => {
       show(found);
@@ -1679,7 +1679,8 @@ function showAllSystems() {
 const AREAS = new Map([
   ["teams", ["Teams", "Which group each team is for and who manages it, and so who gets its secrets and backends."]],
   ["limits", ["Limits", "How much everybody, each group and each user may have."]],
-  ["backends", ["Backends", "The backends for everybody and for teams, and so where other people's prompts go, and who may use only some of them."]],
+  ["backends", ["Backends", "The backends for everybody and for teams, and so where other people's prompts go."]],
+  ["backend_rules", ["Rules for backends", "Which backends everybody, groups and users may use, so also to leave them none, administrators too."]],
   ["secrets", ["Secrets", "The secrets for everybody and for teams: their values cannot be read, but new ones can make programs on other people's systems run something."]],
   ["platforms", ["Platforms", "What runs on new and rebuilt systems and where they connect to, and so also their owners' files and own secrets."]],
   ["users", ["Users", "Everybody's email address and groups, and with change also to block and sign out whoever is no administrator, but to unblock nobody."]],

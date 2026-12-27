@@ -492,13 +492,18 @@ sign-in, or for one user. A rule says four things:
 | --- | --- |
 | Allowed backends | Which of those for everybody and of teams may be used. If none is chosen, none may. A team's is still only for its members |
 | Backends of their own | Whether people may use those that they have added themselves |
-| Keys of their own | Whether an Anthropic key, an AWS credential for Bedrock or a variable that leads Claude Code elsewhere reaches their terminals, if they have saved it themselves. Other secrets always do, also `AWS_ACCESS_KEY_ID` for other work |
+| Keys of their own | Whether an Anthropic key, an AWS credential for Bedrock or a variable that leads Claude Code elsewhere reaches their terminals, if they have saved it themselves, or a team's manager for the team. One that an admin has shared does in any case. So do other secrets, also `AWS_ACCESS_KEY_ID` for other work |
 | Claude with a login of their own | Whether Claude Code opens with "Claude" although no key is shared with them |
 
 **If more than one applies:** the rules for everybody and for a person's groups count together. One of them
 is enough to allow a backend, and all of them have to allow the other three. So whoever is in two teams has
-the backends of both. A rule for one user takes the place of all others, for an exception. Whom no rule
-applies to is not limited. Rules are for admins too. The groups are those of a person's last sign-in.
+the backends of both. **A rule for one user takes the place of all others**, for an exception, also of stricter ones that
+are made later. Whom no rule applies to is not limited. Rules are for admins too. The groups are those of a person's last sign-in.
+
+**What a team's manager can still do.** It counts who saved the value of a shared key: if a manager saved one for
+the team before there was a rule, an admin has to enter it again. As long as a rule names a team's backend, whomever
+the rule is for, only an admin can change its address, key and models. The manager can change its name and remove it,
+which gives nobody more.
 
 The service looks at the rules when a backend is chosen, at each start of a terminal, and each time a
 terminal gets new access to AWS. What people have saved stays, and the pages say that it is not allowed. A system
@@ -508,7 +513,9 @@ they are ended; access to Amazon Bedrock ends within the hour.
 
 **What this does not prevent.** It decides what Triple-C gives to terminals. Everybody is root in their own
 system: they can start `claude` in a shell with a login or key of their own, use `/login` inside Claude Code,
-or use another program. To stop that too, limit the network:
+or use another program. Variables that have other uses too still reach their terminals, whoever saved them: `HTTPS_PROXY` and
+`NODE_EXTRA_CA_CERTS` can send Claude Code through another server, and `CLAUDE_CONFIG_DIR` and
+`CLAUDE_CODE_CUSTOM_OAUTH_URL` can give it another login. To stop that too, limit the network:
 
 - Let systems reach only this service, the addresses of the allowed backends (for Amazon Bedrock those under
   "Ways out" [above](#backends-ollama-litellm-and-amazon-bedrock)) and what the work needs. Leave out
@@ -866,7 +873,8 @@ session. An admin gives the token areas, each to read only or to change too:
 | --- | --- |
 | `teams` | Teams: name, group and manager group |
 | `limits` | Limits for everybody, groups and users |
-| `backends` | Backends for everybody and of teams, and [who may use only some](#only-these-backends) |
+| `backends` | Backends for everybody and of teams |
+| `backend_rules` | [Which backends everybody, groups and users may use](#only-these-backends) |
 | `secrets` | Secrets for everybody and of teams. Values can be set and never read, also visible ones |
 | `platforms` | Platforms and sizes, and so what new and rebuilt systems run |
 | `users` | List users. Block them and end their sessions, but never an admin's, and unblock nobody |
@@ -882,7 +890,9 @@ themselves. What is not in a token's areas is refused with status 403 and
 - `teams` decides which groups a team is for and who manages it, and so who gets the team's secrets
   and backends.
 - With `secrets`, variables can be set that make programs on other people's systems run something. With
-  `backends`, a server can be named that everybody's prompts go to.
+  `backends`, a server can be named that everybody's prompts go to, also in a backend that a rule allows.
+- With `backend_rules`, everybody can be left without any backend, admins too. A token that has only `backends` cannot do
+  that. The rules say which users and groups they are for by ID, without email addresses.
 - `platforms` reaches people's own things. Its `image` is what runs in new **and in rebuilt** systems, with
   the owner's files, their own secrets and the shared ones. Its `connect_url` says where systems connect
   to, and they send the token there that lets them in. It also decides what systems can reach.
@@ -2639,9 +2649,10 @@ lost. The newer version can be started on the restored database at any time, and
 
 **To go back to the version from before "only these backends"**, no backup is needed, as long as no later version has
 changed the database. Stop the service (`docker compose stop web`), and in the database run
-`DROP TABLE backend_rule_backends, backend_rules; DELETE FROM _sqlx_migrations WHERE description = 'backend rules';`.
-Then get the older source and run `docker compose up -d --build`. All rules are lost, and **from then on everybody can use
-again whatever is there for them**, also a login of their own.
+`DROP TABLE backend_rule_backends, backend_rules; DELETE FROM api_tokens WHERE areas @> '[{"area": "backend_rules"}]'; DELETE FROM _sqlx_migrations WHERE description = 'backend rules';`.
+Then get the older source and run `docker compose up -d --build`. All rules are lost, and so are API tokens with the area
+`backend_rules`, which that version does not know. **From then on everybody can use again whatever is there for them**, also
+a login of their own.
 
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version than the one with
 "only these backends" has changed the database. If that is there, do the step above first. Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the

@@ -7,18 +7,20 @@
 const NOT_PREVENTED = [
   "It is a rule for what Triple-C gives to terminals. It counts when a backend is chosen, when a terminal is opened, and each time a terminal gets new access to AWS.",
   "It does not stop somebody who wants to get around it. Everybody is in charge of their own system: they can start claude in a shell with a login or key of their own, sign in to another account inside Claude Code, or use another program.",
+  "Variables that have other uses too, such as HTTPS_PROXY, NODE_EXTRA_CA_CERTS, CLAUDE_CONFIG_DIR or CLAUDE_CODE_CUSTOM_OAUTH_URL, reach terminals as before, whoever saved them. They can send Claude Code through another server, or give it another login.",
   "To stop that too, limit the network of the systems: let them reach this service, the addresses of the allowed backends and what the work needs, and not api.anthropic.com, claude.ai, platform.claude.com or other providers.",
   "Terminals that are open keep what they have until they are ended. Access to Amazon Bedrock ends within the hour.",
 ];
 const HOW_RULES_ADD_UP =
   "Rules for everybody and for groups count together: one of them is enough to allow a backend, and all of them have to allow the rest. A user's own rule takes the place of all others.";
+const MOST_RULES_SAID = 5;
 // What a rule says beside the shared backends, as the service calls it.
 const REST_OF_A_RULE = [
   ["own_backends", "Backends of their own", "Those that people add themselves, with servers and keys of their own.", "their own backends"],
   [
     "own_keys",
     "Keys of their own",
-    "An Anthropic key, an AWS credential for Bedrock or a variable that leads Claude Code elsewhere, if people have saved it themselves.",
+    "An Anthropic key, an AWS credential for Bedrock or a variable that leads Claude Code elsewhere, if people have saved it themselves, or a team's manager for the team. What an administrator has shared reaches them in any case.",
     "their own keys",
   ],
   [
@@ -28,6 +30,15 @@ const REST_OF_A_RULE = [
     "their own login at Claude",
   ],
 ];
+
+// What the question before a backend is removed says of the rules that name it.
+function rulesOf({ id }, { rules }) {
+  const named = rules.filter(({ backends }) => backends.includes(id)).map((rule) => whomInWords(rule, []));
+  if (named.length === 0) return "";
+  const some = named.length > MOST_RULES_SAID ? [...named.slice(0, MOST_RULES_SAID - 1), `${named.length - MOST_RULES_SAID + 1} more`] : named;
+  const [rule, it] = named.length === 1 ? ["rule", "names it. Whoever it is"] : ["rules", "name it. Whoever they are"];
+  return `The ${rule} for ${inARow(some)} ${it} for may have nothing left then to open Claude Code with.`;
+}
 
 async function loadBackendRules() {
   const [found, asked] = await Promise.all([loadSharedBackends(), askAll("/api/backend-rules", "/api/users")]);
@@ -74,6 +85,8 @@ function addWayToRules(place) {
 
 function addNotPrevented(place) {
   const part = addPart(place, "What this does not prevent", "So that nobody relies on more than there is.");
+  // Names of variables are longer than a small screen is wide.
+  part.classList.add("backend");
   for (const text of NOT_PREVENTED) added(part, "p", text);
 }
 
@@ -204,6 +217,8 @@ function showBackendRule(id) {
       const list = addPart(form, "Allowed backends", [
         was ? "" : "There is no rule for them yet.",
         "Whoever this is for can use these, if they are there for them at all: those of a team only as its members.",
+        "As long as a rule names a team's backend, only an administrator can change more than its name.",
+        given.user !== null && "It takes the place of all other rules for this user, also of stricter ones that are made later.",
         whom === "everybody" && "It is for administrators too, so also for you.",
         isStrange && "Nobody had this group when they last signed in. Look whether it is written as the provider writes it.",
       ].filter(Boolean));
@@ -233,7 +248,7 @@ function showBackendRule(id) {
       nothing.role = "status";
       const say = () => {
         const isNothing = [...chosen, ...rest].every(([, { checked }]) => !checked);
-        putText(nothing, isNothing ? "With this they open Claude Code only with Claude and a key that is shared with them." : "");
+        putText(nothing, isNothing ? "With this they open Claude Code only with Claude and a key that an administrator has shared with them." : "");
       };
       form.addEventListener("input", say);
       say();

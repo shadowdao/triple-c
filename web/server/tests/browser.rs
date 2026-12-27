@@ -221,6 +221,12 @@ async fn a_shared_backend_is_added_changed_and_removed() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_teams_manager_reads_that_a_rule_names_a_backend() {
+    browse_in_groups("a_teams_manager_reads_that_a_rule_names_a_backend").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn an_own_backend_is_added_and_used_for_a_new_terminal() {
     browse_in_groups("an_own_backend_is_added_and_used_for_a_new_terminal").await;
 }

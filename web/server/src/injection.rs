@@ -181,7 +181,7 @@ const LATE_FOR_BACKEND: &str = "you signed in too long ago to use the backend th
                                 sign in again, or choose another";
 const NOT_ALLOWED: &str = "an admin does not allow you the backend that was chosen: choose another";
 const NO_LOGIN: &str = "an admin does not allow Claude with a login of your own: choose a backend";
-const NO_OWN_KEYS: &str = "an admin does not allow keys of your own for Claude Code";
+const NO_KEYS: &str = "an admin allows Claude Code only keys that an admin has shared";
 pub(crate) const UNREADABLE_BACKEND: &str =
     "the key of the backend cannot be read: save it again, or choose another backend";
 const NOT_CLAUDE: &str = "another backend than Claude is chosen";
@@ -270,7 +270,7 @@ struct Beside<'a> {
     backend: &'a Backend,
     /// The variables that its settings decide about, in capitals.
     reserved: &'a [&'static str],
-    /// Whether an admin lets keys of the owner's own reach Claude Code.
+    /// Whether an admin lets keys reach Claude Code that no admin has shared.
     own_keys: bool,
 }
 
@@ -355,11 +355,12 @@ async fn judge_once(
         let names = variables(&secret.kind, &secret.meta);
         let names: Vec<String> = names.iter().map(|n| n.to_ascii_uppercase()).collect();
         let login = git_login(&secret);
-        let is_own = matches!(secret.scope, Scope::User(_));
+        // Not whom it is for but who saved it: a team's manager is no admin either.
+        let is_of_admin = secret.set_by_admin && !matches!(secret.scope, Scope::User(_));
         let mut withheld = never(&secret)
             .or_else(|| {
-                let is_kept_out = is_own && !beside.own_keys && leads_elsewhere(&names);
-                is_kept_out.then_some(NO_OWN_KEYS)
+                let is_kept_out = !is_of_admin && !beside.own_keys && leads_elsewhere(&names);
+                is_kept_out.then_some(NO_KEYS)
             })
             .or_else(|| beside.backend.keeps_out(&names).then_some(NOT_CLAUDE))
             .or_else(|| {

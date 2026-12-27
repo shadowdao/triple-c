@@ -15,12 +15,15 @@ const PATH: &str = "/api/backend-rules";
 const ELSEWHERE: &str = "http://192.0.2.7:11434";
 const NOT_ALLOWED: &str = "an admin does not allow you the backend that was chosen: choose another";
 const NO_LOGIN: &str = "an admin does not allow Claude with a login of your own: choose a backend";
-const NO_OWN_KEYS: &str = "an admin does not allow keys of your own for Claude Code";
+const NO_KEYS: &str = "an admin allows Claude Code only keys that an admin has shared";
+const IS_NAMED: &str = "a rule names this backend: only an admin may change more than its name";
 
-/// Ann's connected system, who is in the group "dev" and the team "Dev", and an admin.
+/// Ann's connected system, who is in the group "dev" and the team "Dev", its manager Lea,
+/// and an admin.
 struct World {
     setup: Setup,
     ann: Client,
+    lea: Client,
     root: Client,
     team: Uuid,
 }
@@ -53,10 +56,13 @@ impl World {
         let setup = Setup::new().await;
         let root = add_user(&setup.pool, "root", true, &[]).await;
         let root = setup.client(root).await;
-        let team = json!({ "name": "Dev", "oidc_group": "dev" });
+        let lea = add_user(&setup.pool, "lea", false, &["leads"]).await;
+        let lea = setup.client(lea).await;
+        let team = json!({ "name": "Dev", "oidc_group": "dev", "manager_group": "leads" });
         let team = id(&root.send(Method::POST, "/api/teams", Some(team)).await);
         let world = World {
             ann: setup.ann().await,
+            lea,
             root,
             setup,
             team,
@@ -142,7 +148,10 @@ impl World {
 
     /// A secret that is chosen for the system.
     async fn secret(&self, by: &Client, scope: &str, name: &str, value: Value) -> Uuid {
-        let body = json!({ "scope": scope, "name": name, "value": value });
+        let mut body = json!({ "scope": scope, "name": name, "value": value });
+        if scope == "team" {
+            body["team_id"] = json!(self.team);
+        }
         let secret = id(&by.send(Method::POST, "/api/secrets", Some(body)).await);
         sqlx::query("INSERT INTO system_secrets VALUES ($1, $2)")
             .bind(self.setup.system)
@@ -169,6 +178,15 @@ impl World {
         let path = format!("{path}/{terminal}");
         self.ann.send(Method::DELETE, &path, None).await;
         (reply, given)
+    }
+
+    /// Why no terminal gets this secret, if none does.
+    async fn withheld(&self, secret: Uuid) -> Value {
+        let path = format!("/api/systems/{}/secrets", self.setup.system.0);
+        let listed = self.ann.get(&path).await.json();
+        let secrets = listed.as_array().or(listed["secrets"].as_array()).unwrap();
+        let one = secrets.iter().find(|one| one["id"] == json!(secret));
+        one.unwrap()["withheld"].clone()
     }
 
     async fn is_refused(&self, backend: Option<Value>, why: &str) {
@@ -360,15 +378,8 @@ async fn claude_opens_only_with_a_key_if_no_login_is_allowed() {
     assert!(!given.contains(&"ANTHROPIC_API_KEY=own".into()));
 
     // The page says of her system what a terminal does.
-    let path = format!("/api/systems/{}/secrets", world.setup.system.0);
-    let listed = world.ann.get(&path).await.json();
-    let secrets = listed.as_array().or(listed["secrets"].as_array()).unwrap();
-    let why = |id: Uuid| {
-        let one = secrets.iter().find(|one| one["id"] == json!(id));
-        one.unwrap()["withheld"].clone()
-    };
-    assert_eq!(why(own), NO_OWN_KEYS);
-    assert_eq!(why(note), Value::Null);
+    assert_eq!(world.withheld(own).await, NO_KEYS);
+    assert_eq!(world.withheld(note).await, Value::Null);
     world.setup.finish().await;
 }
 
@@ -433,6 +444,170 @@ async fn keys_of_ones_own_are_kept_out() {
         .contains(&"CLAUDE_CODE_USE_BEDROCK=1".into()));
     world.set("everybody", only).await;
     assert_eq!(world.opens(None).await, [""; 0]);
+    world.setup.finish().await;
+}
+
+/// A team's manager is no admin: what they save for the team would get everybody round the
+/// rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_no_admin_has_saved_is_kept_out() {
+    let world = World::new().await;
+    let key = |key: &str| json!({ "anthropic_api_key": { "key": key } });
+    let of_team = world.secret(&world.lea, "team", "ours", key("lea")).await;
+    let note = world
+        .secret(&world.lea, "team", "note", env("HOUSE_TOKEN", "x"))
+        .await;
+    assert!(world
+        .opens(None)
+        .await
+        .contains(&"ANTHROPIC_API_KEY=lea".into()));
+
+    world.set("everybody", rule(&[], false)).await;
+    world.is_refused(None, NO_LOGIN).await;
+    assert_eq!(world.withheld(of_team).await, NO_KEYS);
+    // Other secrets of the team still come.
+    assert_eq!(world.withheld(note).await, Value::Null);
+    assert_eq!(world.open("bash", None).await.1, ["HOUSE_TOKEN=x"]);
+
+    // It counts who saved the value, and not who changed something else of it.
+    let path = format!("/api/secrets/{of_team}");
+    let change = async |by: &Client, name: &str, value: Option<&str>| {
+        let mut body = json!({ "name": name });
+        if let Some(value) = value {
+            body["value"] = key(value);
+        }
+        let reply = by.send(Method::PUT, &path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    };
+    change(&world.root, "renamed", None).await;
+    world.is_refused(None, NO_LOGIN).await;
+    change(&world.root, "renamed", Some("root")).await;
+    change(&world.lea, "ours", None).await;
+    let given = world.opens(None).await;
+    assert!(given.contains(&"ANTHROPIC_API_KEY=root".into()));
+    change(&world.lea, "ours", Some("lea")).await;
+    world.is_refused(None, NO_LOGIN).await;
+
+    // One's own is none that was shared, also if one is an admin.
+    let own = world.secret(&world.ann, "user", "own", key("own")).await;
+    sqlx::query("UPDATE secrets SET set_by_admin = true WHERE id = $1")
+        .bind(own)
+        .execute(&world.setup.pool)
+        .await
+        .unwrap();
+    world.is_refused(None, NO_LOGIN).await;
+    assert_eq!(world.withheld(own).await, NO_KEYS);
+    world.setup.finish().await;
+}
+
+/// Else a team's manager would lead all whom the rule is for elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_admins_change_a_backend_that_a_rule_names() {
+    let world = World::new().await;
+    let body = json!({ "scope": "team", "team_id": world.team, "kind": "ollama_cloud",
+        "name": "cloud", "model": "m", "small_model": "s", "key": "k" });
+    let named = id(&world
+        .lea
+        .send(Method::POST, "/api/backends", Some(body))
+        .await);
+    let path = format!("/api/backends/{named}");
+    let body = json!({ "kind": "ollama_cloud", "name": "cloud", "model": "m", "small_model": "s" });
+    let put = async |by: &Client, body: Value| by.send(Method::PUT, &path, Some(body)).await;
+    let is_named = async |by: &Client| {
+        let listed = by.get("/api/backends").await.json();
+        let mut each = listed.as_array().unwrap().iter();
+        each.find(|one| one["id"] == json!(named)).unwrap()["is_in_a_rule"].clone()
+    };
+    let changes = [
+        ("model", json!("other")),
+        ("small_model", Value::Null),
+        ("key", json!("other")),
+    ];
+    assert_eq!(is_named(&world.lea).await, false);
+
+    // Whomever the rule is for.
+    world.set("group=other", rule(&[named], false)).await;
+    assert_eq!(is_named(&world.lea).await, true);
+    // Who cannot change it does not learn of rules for others.
+    assert_eq!(is_named(&world.ann).await, false);
+    for (field, value) in &changes {
+        let reply = put(&world.lea, with(body.clone(), field, value.clone())).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{field}");
+        assert_eq!(error(&reply), IS_NAMED);
+    }
+    let renamed = with(body.clone(), "name", json!("renamed"));
+    let reply = put(&world.lea, renamed).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+
+    // An admin may, and a token that counts as one here.
+    let areas = [("backends", true)];
+    let (router, pool) = (&world.setup.router, &world.setup.pool);
+    let maker = add_user(pool, "boss", true, &[]).await;
+    let program = Client::program(router, pool, maker, &areas).await.1;
+    for by in [&world.root, &program] {
+        for (field, value) in &changes {
+            for body in [
+                with(body.clone(), field, value.clone()),
+                with(body.clone(), "key", json!("k")),
+            ] {
+                let reply = put(by, body).await;
+                assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+            }
+        }
+    }
+
+    world.unset("group=other").await;
+    let changed = with(body.clone(), "model", json!("other"));
+    let reply = put(&world.lea, changed).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+
+    // A rule that is made while somebody changes it counts too.
+    let mut making = pool.begin().await.unwrap();
+    sqlx::query(
+        "WITH rule AS (INSERT INTO backend_rules (own_backends, own_keys, claude_login)
+             VALUES (false, false, false) RETURNING id)
+         INSERT INTO backend_rule_backends SELECT id, $1 FROM rule",
+    )
+    .bind(named)
+    .execute(&mut *making)
+    .await
+    .unwrap();
+    let holder = common::process_id(&mut making).await;
+    let (reply, ()) = tokio::join!(put(&world.lea, body), async {
+        common::wait_for_blocked(pool, holder, 1).await;
+        making.commit().await.unwrap();
+    });
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+
+    // The manager may take it away, which gives nobody more.
+    let reply = world.lea.send(Method::DELETE, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert_eq!(world.rules().await[0]["backends"], json!([]));
+    world.setup.finish().await;
+}
+
+/// Neither replaces the other's unseen, and neither is told of an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_who_make_the_same_rule_one_is_told() {
+    let world = World::new().await;
+    let pool = &world.setup.pool;
+    let none = world.root.get(PATH).await.json()["version_of_none"].clone();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO backend_rules (own_backends, own_keys, claude_login)
+         VALUES (false, false, false)",
+    )
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    let holder = common::process_id(&mut other).await;
+    let mine = with(rule(&[], true), "version", none);
+    let (reply, ()) = tokio::join!(world.try_set("everybody", mine), async {
+        common::wait_for_blocked(pool, holder, 1).await;
+        other.commit().await.unwrap();
+    });
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert_eq!(world.rules().await[0]["own_keys"], false);
     world.setup.finish().await;
 }
 
@@ -594,11 +769,11 @@ async fn a_token_does_not_learn_who_users_are_and_changes_count() {
     let (router, pool) = (&world.setup.router, &world.setup.pool);
     let maker = add_user(pool, "boss", true, &["bosses"]).await;
     for (areas, label, known) in [
-        (vec![("backends", false)], Value::Null, json!([])),
+        (vec![("backend_rules", false)], Value::Null, json!([])),
         (
-            vec![("backends", false), ("users", false)],
+            vec![("backend_rules", false), ("users", false)],
             json!("ann@example.com"),
-            json!(["bosses", "dev"]),
+            json!(["bosses", "dev", "leads"]),
         ),
     ] {
         let program = Client::program(router, pool, maker, &areas).await.1;
@@ -607,8 +782,24 @@ async fn a_token_does_not_learn_who_users_are_and_changes_count() {
         assert_eq!(shown["known_groups"], known);
     }
 
-    // Two were made with the world: the team and the rule.
-    for n in 2..30 {
+    // To change backends is no right to limit people. No rule is for a token itself.
+    let areas = [("backends", true)];
+    let program = Client::program(router, pool, maker, &areas).await.1;
+    world.backend("global", "shared").await;
+    let reply = program.get(PATH).await;
+    assert_eq!(reply.json()["code"], "not_in_area", "{}", reply.text());
+    let path = format!("{PATH}?everybody");
+    let reply = program
+        .send(Method::PUT, &path, Some(rule(&[], true)))
+        .await;
+    assert_eq!(reply.json()["code"], "not_in_area", "{}", reply.text());
+    world.set("everybody", rule(&[], true)).await;
+    let listed = program.get("/api/backends").await.json();
+    assert_eq!(listed[0]["is_allowed"], true);
+    assert_eq!(listed[0]["can_use"], false);
+
+    // Four were made so far: the team, two rules and the backend.
+    for n in 4..30 {
         world.set("everybody", rule(&[], n % 2 == 0)).await;
     }
     let reply = world.try_set("everybody", rule(&[], true)).await;

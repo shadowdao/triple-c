@@ -29,7 +29,7 @@ use common::{
 
 /// Every route that a token may use, by the area that lets it in. Said here once
 /// more: whoever adds a route to an area has to mean it.
-const OF_AREAS: [(&str, &[&str]); 7] = [
+const OF_AREAS: [(&str, &[&str]); 8] = [
     (
         "teams",
         &[
@@ -58,6 +58,11 @@ const OF_AREAS: [(&str, &[&str]); 7] = [
             "POST /api/backends",
             "PUT /api/backends/{id}",
             "DELETE /api/backends/{id}",
+        ],
+    ),
+    (
+        "backend_rules",
+        &[
             "GET /api/backend-rules",
             "PUT /api/backend-rules",
             "DELETE /api/backend-rules",

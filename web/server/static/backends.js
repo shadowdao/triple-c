@@ -29,6 +29,11 @@ const NO_OWN_BACKENDS =
   "An administrator does not allow backends of your own at the moment. You keep those you have, and no terminal gets them.";
 const NO_OWN_LOGIN =
   "An administrator does not allow Claude with a login of your own. Claude Code opens with it only if Triple-C gives it a key.";
+const IS_IN_A_RULE =
+  "A rule of an administrator names this backend. As long as it does, only an administrator can change more than its name.";
+// Said before it is removed. The page for administrators says which rules.
+const isNamed = ({ is_in_a_rule }) =>
+  is_in_a_rule ? "A rule of an administrator names it. Whoever it is for may have nothing left then to open Claude Code with." : "";
 const FOR_AN_HOUR = "Terminals that are open lose access within an hour";
 // Said to whoever chooses one on Bedrock, who may never have seen its form.
 const ownLogin = (region) =>
@@ -113,8 +118,9 @@ function placesOf({ teams, isAdmin }, isForAdmins) {
 
 const isIn = ({ more }, { scope, team_id }) => more.scope === scope && (more.team_id ?? null) === team_id;
 
-// Draws the lists, and returns what shows them as they are later.
-function addBackends(place, isForAdmins, askFor, changeFor) {
+// Draws the lists, and returns what shows them as they are later. `aboutRules` says what a
+// backend and all that was found mean for whoever a rule is for.
+function addBackends(place, isForAdmins, askFor, changeFor, aboutRules = isNamed) {
   added(
     place,
     "p",
@@ -129,7 +135,7 @@ function addBackends(place, isForAdmins, askFor, changeFor) {
       const backends = found.backends.filter((backend) => isIn(where, backend));
       if (backends.length === 0) added(part, "p", where.none, "none");
       const rows = added(part, "ul", "", "rows");
-      for (const backend of backends) addBackendRow(rows, backend, where, askFor, changeFor);
+      for (const backend of backends) addBackendRow(rows, backend, where, askFor, changeFor, aboutRules(backend, found));
       const link = added(part, "a", "Add a backend", "button");
       link.href = `#new-backend=${where.key}`;
       link.ariaLabel = `Add a backend ${where.whom}`;
@@ -143,7 +149,7 @@ function addBackends(place, isForAdmins, askFor, changeFor) {
   });
 }
 
-function addBackendRow(rows, backend, where, askFor, changeFor) {
+function addBackendRow(rows, backend, where, askFor, changeFor, ofRules) {
   const { id, name, can_use, is_allowed, can_manage } = backend;
   const row = added(rows, "li", "", "row");
   const words = added(row, "div", "");
@@ -163,7 +169,7 @@ function addBackendRow(rows, backend, where, askFor, changeFor) {
   link.ariaLabel = `Change ${name}`;
   link.dataset.key = `change:${id}`;
   const remove = addKeyed(actions, "Remove", "", `remove:${id}`, () =>
-    removeBackend(backend, where, askFor, changeFor),
+    removeBackend(backend, where, askFor, changeFor, ofRules),
   );
   remove.ariaLabel = `Remove ${name}`;
 }
@@ -175,7 +181,7 @@ const PERHAPS_THE_KEY = "What is seen of it is the same, so it may be the key";
 // Asks before a backend is removed. `seen` is how it was shown. If it is another
 // one now, the service does not remove it: that is said first, and only then is
 // it removed.
-function removeBackend(seen, { isShared }, askFor, changeFor) {
+function removeBackend(seen, { isShared }, askFor, changeFor, ofRules) {
   const { id, name, kind } = seen;
   const whatIsLeft =
     kind === "bedrock"
@@ -191,6 +197,7 @@ function removeBackend(seen, { isShared }, askFor, changeFor) {
     title: `Remove ${name}?`,
     texts: [
       "Systems that have it do not open Claude Code until somebody chooses another. Nothing takes its place by itself.",
+      ofRules,
       ...whatIsLeft,
     ].filter(Boolean),
     action: "Remove it",
@@ -316,9 +323,12 @@ const HINT_OF_MODEL =
 
 function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
   let kind = backend?.kind ?? "ollama_cloud";
+  // For a team's manager, who may only change its name then.
+  const isFixed = Boolean(isCloudOnly && backend?.is_in_a_rule);
   const about = part.previousElementSibling;
   const talks = added(about, "p", "", "about");
   const reaches = added(about, "p", "", "about");
+  if (isFixed) added(part, "p", IS_IN_A_RULE, "why");
   if (isCloudOnly) {
     added(part, "p", "On Ollama Cloud. Only an administrator can add other kinds for a team.");
   } else {
@@ -355,6 +365,8 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     "For titles and other small tasks. Without one, the model above does them too.",
     { maxLength: MOST_IN_A_MODEL, required: false },
   );
+  for (const input of [model, small]) input.readOnly = isFixed;
+  if (isFixed) putHint(small, IS_IN_A_RULE);
   const ofKey = added(part, "div", "", "fields");
   const key = addBackendInput(ofKey, "Key", "", "", { required: false });
   hideWhatIsIn(key);
@@ -385,9 +397,9 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     const onlyNew = "A change reaches only terminals that are opened after it.";
     reaches.hidden = !backend;
     putText(reaches, isBedrock && isBedrockNow ? `${FOR_AN_HOUR} if the region or a model changes.` : onlyNew);
-    putHint(model, isBedrock ? HINT_OF_BEDROCK_MODEL : HINT_OF_MODEL);
+    putHint(model, isFixed ? IS_IN_A_RULE : isBedrock ? HINT_OF_BEDROCK_MODEL : HINT_OF_MODEL);
     for (const one of [help, placeOfRegion, ofBedrock]) one.hidden = !isBedrock;
-    ofKey.hidden = isBedrock;
+    ofKey.hidden = isBedrock || isFixed;
     bedrock?.show(isBedrock);
 
     const isOtherKind = backend && kind !== backend.kind;

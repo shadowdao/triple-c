@@ -1138,7 +1138,7 @@ pub fn table() -> Vec<Route> {
             get(backend_rules::mine),
         ),
         Route {
-            area: Some(Area::Backends),
+            area: Some(Area::BackendRules),
             ..route(
                 Method::GET,
                 "/api/backend-rules",
@@ -1147,7 +1147,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
-            area: Some(Area::Backends),
+            area: Some(Area::BackendRules),
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,
@@ -1157,7 +1157,7 @@ pub fn table() -> Vec<Route> {
             )
         },
         Route {
-            area: Some(Area::Backends),
+            area: Some(Area::BackendRules),
             body_limit: JSON_BODY,
             ..route(
                 Method::DELETE,

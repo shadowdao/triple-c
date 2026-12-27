@@ -49,7 +49,14 @@ macro_rules! allowed {
     };
 }
 
-pub(crate) use {allowed, counts};
+/// Whether any rule names the backend `b`, whomever it is for.
+macro_rules! is_named {
+    () => {
+        "EXISTS (SELECT FROM backend_rule_backends named WHERE named.backend_id = b.id)"
+    };
+}
+
+pub(crate) use {allowed, counts, is_named};
 
 /// What the rules leave to a user beside the shared backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, FromRow)]
@@ -57,7 +64,8 @@ pub struct Allowed {
     /// Whether there is a rule for them at all.
     pub is_limited: bool,
     pub own_backends: bool,
-    /// Whether what they have saved themselves may sign Claude Code in, or lead it elsewhere.
+    /// Whether what no admin has shared may sign Claude Code in, or lead it elsewhere: what
+    /// they or a team's manager have saved.
     pub own_keys: bool,
     /// Whether Claude Code may open with no key of this service, for a login of their own.
     pub claude_login: bool,
