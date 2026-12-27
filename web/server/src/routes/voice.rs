@@ -13,6 +13,7 @@ use axum::http::{header, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
+use chrono::Utc;
 use futures_util::stream;
 use http_body_util::BodyExt;
 use serde::Deserialize;
@@ -23,15 +24,18 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::extract::{check_text, parameters, present, ApiJson, Seen};
+use super::speaking::in_trouble;
 use super::systems::{check_version, version};
 use super::teams::MAX_GROUP;
+use super::voice_services::shown;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::dictation::{
     Dictation, Language, Place, Trouble, LANGUAGES, LEAST_BYTES, MOST_BYTES, PIECE,
 };
 use crate::error::ApiError;
-use crate::voice::{self, Announced, Rule, Speak};
+use crate::voice::speak::is_voice;
+use crate::voice::{self, counts, services, Announced, Rule, ServiceVoice, Speak};
 use crate::{limits, message, users, AppState};
 
 type Text = Result<Zeroizing<String>, Trouble>;
@@ -262,7 +266,49 @@ pub async fn mine(
         "reading": rule.reading,
         "speak": voice::speak(&state.pool, user.id).await?,
         "speaks": speaks,
+        "services": may_use(&state, user.id, &rule).await?,
+        "characters": {
+            "used": counts::used(&state.pool, user.id, Utc::now()).await?,
+            "limit": rule.speak_characters,
+        },
     })))
+}
+
+/// The voice services that somebody may use, each with what they have to know of it and
+/// whether they have said that they do.
+async fn may_use(state: &AppState, user: Uuid, rule: &Rule) -> Result<Vec<Value>, ApiError> {
+    if !rule.reading || !rule.service_voices {
+        return Ok(Vec::new());
+    }
+    let confirmed = counts::confirmed(&state.pool, user).await?;
+    let all = services::list(&state.pool).await?;
+    let own = all.iter().filter(|one| rule.has(one.id));
+    Ok(own
+        .map(|one| {
+            let mut told = json!(one.telling());
+            told["is_told"] = confirmed.contains(&one.told).into();
+            told
+        })
+        .collect())
+}
+
+/// Fails unless this is a voice of a service that `user` may use.
+async fn check_voice(state: &AppState, user: Uuid, chosen: &ServiceVoice) -> Result<(), ApiError> {
+    let wrong = || ApiError::Invalid("there is no such voice".into());
+    if !is_voice(&chosen.voice) {
+        return Err(wrong());
+    }
+    // It stays when something else is chosen, though it may not be there now.
+    if voice::speak(&state.pool, user).await?.service.as_ref() == Some(chosen) {
+        return Ok(());
+    }
+    let rule = voice::rule_of(&state.pool, user).await?;
+    let open = counts::usable(&state.pool, &rule, chosen.service).await?;
+    let open = open.ok_or_else(wrong)?;
+    let list = state.voices.voices(&open, &state.sealer, user).await?;
+    let list = list.map_err(in_trouble)?;
+    let is_there = list.voices.iter().any(|one| one.id == chosen.voice);
+    is_there.then_some(()).ok_or_else(wrong)
 }
 
 /// One of them at least. What is left out stays. As a language `null` is for finding out
@@ -304,6 +350,13 @@ pub async fn choose(
         .is_some_and(|speak| speak.states.len() > Announced::ALL.len())
     {
         return Err(ApiError::Invalid("each state can be there once".into()));
+    }
+    if let Some(service) = choice
+        .speak
+        .as_ref()
+        .and_then(|speak| speak.service.as_ref())
+    {
+        check_voice(&state, user.id, service).await?;
     }
     let context = "cannot save what a user has chosen for voice";
     let mut tx = state.pool.begin().await.context(context)?;
@@ -350,6 +403,7 @@ pub async fn show(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             }
         }
     }
+    let all = services::list(&state.pool).await?;
     let users = users::list(&state.pool).await?;
     let known: BTreeSet<&String> = users.iter().flat_map(|user| &user.groups).collect();
     Ok(Json(json!({
@@ -359,10 +413,16 @@ pub async fn show(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         "is_old": health.as_ref().is_some_and(|health| health.is_old),
         "everybody": everybody,
         "groups": groups,
+        "services": all.iter().map(shown).collect::<Vec<_>>(),
         "known_groups": known,
         "version_of_none": version(&None::<&Rule>),
     })))
 }
+
+/// The most characters that can be set for a month.
+const MOST_CHARACTERS: i32 = 100_000_000;
+/// The most services that a rule can name.
+const MOST_SERVICES: usize = 100;
 
 /// A [`Rule`], and which state the change was made from. Without that, whatever is there
 /// is replaced.
@@ -370,10 +430,16 @@ pub async fn show(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 #[serde(deny_unknown_fields)]
 pub struct Fields {
     dictation: bool,
-    /// If it is left out, it stays, and is allowed where nothing was set: a page from
-    /// before there was reading aloud does not know of it.
+    /// What is left out stays, and is as at first where nothing was set: a page from
+    /// before there was this does not know of it.
     #[serde(default, deserialize_with = "present")]
     reading: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    service_voices: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    services: Option<Option<BTreeSet<Uuid>>>,
+    #[serde(default, deserialize_with = "present")]
+    speak_characters: Option<i32>,
     version: Option<String>,
 }
 
@@ -413,6 +479,37 @@ pub async fn remove_group(
     set(&state, &admin, Some(group(query)?), None, seen).await
 }
 
+/// The rule that this makes of `old`.
+fn with(old: Option<&Rule>, new: Fields) -> Result<Rule, ApiError> {
+    let at_first = Rule {
+        dictation: false,
+        reading: true,
+        service_voices: false,
+        services: None,
+        speak_characters: voice::CHARACTERS,
+    };
+    let old = old.unwrap_or(&at_first).clone();
+    let rule = Rule {
+        dictation: new.dictation,
+        reading: new.reading.unwrap_or(old.reading),
+        service_voices: new.service_voices.unwrap_or(old.service_voices),
+        services: new.services.unwrap_or(old.services),
+        speak_characters: new.speak_characters.unwrap_or(old.speak_characters),
+    };
+    if !(0..=MOST_CHARACTERS).contains(&rule.speak_characters) {
+        let reason = format!("speak_characters must be 0 to {MOST_CHARACTERS}");
+        return Err(ApiError::Invalid(reason));
+    }
+    if rule
+        .services
+        .as_ref()
+        .is_some_and(|all| all.len() > MOST_SERVICES)
+    {
+        return Err(ApiError::Invalid("these are too many services".into()));
+    }
+    Ok(rule)
+}
+
 /// Sets or removes a rule, and records that. The same as before is no change.
 async fn set(
     state: &AppState,
@@ -428,12 +525,7 @@ async fn set(
     if let Some(seen) = seen {
         check_version(&seen, &version(&old))?;
     }
-    let new = new.map(|new| Rule {
-        dictation: new.dictation,
-        reading: new
-            .reading
-            .unwrap_or(old.as_ref().is_none_or(|old| old.reading)),
-    });
+    let new = new.map(|new| with(old.as_ref(), new)).transpose()?;
     if old == new {
         return Ok(StatusCode::NO_CONTENT);
     }

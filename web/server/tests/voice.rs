@@ -538,7 +538,7 @@ async fn a_refusal_waits_only_so_long_and_only_for_four() {
 }
 
 #[tokio::test]
-async fn the_fifth_waits_and_the_thirteenth_does_not() {
+async fn the_fourth_waits_and_the_thirteenth_does_not() {
     let world = World::new().await;
     world.stt.answers(false);
     let mut people = Vec::new();
@@ -546,12 +546,12 @@ async fn the_fifth_waits_and_the_thirteenth_does_not() {
         people.push(world.person(&format!("user{n}")).await);
     }
     let mut under_way = Vec::new();
-    for person in &people[..4] {
+    for person in &people[..3] {
         under_way.push(person.dictates_beside(sound(SECOND)));
     }
-    world.stt.until_waiting(4).await;
+    world.stt.until_waiting(3).await;
     let dictation = world.state.dictation.clone().unwrap();
-    for (n, person) in people[4..12].iter().enumerate() {
+    for (n, person) in people[3..12].iter().enumerate() {
         under_way.push(person.dictates_beside(sound(SECOND)));
         until(|| dictation.waiting() == n + 1).await;
     }
@@ -562,16 +562,16 @@ async fn the_fifth_waits_and_the_thirteenth_does_not() {
         "{}",
         reply.text()
     );
-    assert_eq!(world.stt.begun(), 4);
+    assert_eq!(world.stt.begun(), 3);
 
     // One of those who wait goes, and is not passed on.
     under_way.pop().unwrap().abort();
-    until(|| dictation.waiting() == 7).await;
+    until(|| dictation.waiting() == 8).await;
     world.stt.answers(true);
     for one in under_way {
         assert_eq!(soon(one).await.unwrap().status, StatusCode::OK);
     }
-    assert_eq!((world.stt.begun(), world.stt.most_waiting()), (11, 4));
+    assert_eq!((world.stt.begun(), world.stt.most_waiting()), (11, 3));
     assert_eq!(
         people[12].dictates(sound(SECOND)).await.status,
         StatusCode::OK
@@ -588,15 +588,15 @@ async fn who_waits_too_long_hears_that_others_dictate() {
     let world = World::with(timing).await;
     world.stt.answers(false);
     let mut under_way = Vec::new();
-    for n in 0..4 {
+    for n in 0..3 {
         let person = world.person(&format!("user{n}")).await;
         under_way.push(person.dictates_beside(sound(SECOND)));
     }
-    world.stt.until_waiting(4).await;
+    world.stt.until_waiting(3).await;
     let ann = world.person("ann").await;
     let reply = ann.dictates(sound(SECOND)).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(world.stt.begun(), 4);
+    assert_eq!(world.stt.begun(), 3);
     world.finish().await;
 }
 
@@ -605,11 +605,11 @@ async fn whoever_may_not_any_more_after_waiting_is_refused() {
     let world = World::new().await;
     world.stt.answers(false);
     let mut under_way = Vec::new();
-    for n in 0..4 {
+    for n in 0..3 {
         let person = world.person(&format!("user{n}")).await;
         under_way.push(person.dictates_beside(sound(SECOND)));
     }
-    world.stt.until_waiting(4).await;
+    world.stt.until_waiting(3).await;
     let ann = world.person("ann").await;
     let late = ann.dictates_beside(sound(SECOND));
     let dictation = world.state.dictation.clone().unwrap();
@@ -617,7 +617,7 @@ async fn whoever_may_not_any_more_after_waiting_is_refused() {
     rule(&world.pool, None, false).await;
     world.stt.answers(true);
     assert_eq!(soon(late).await.unwrap().status, StatusCode::FORBIDDEN);
-    assert_eq!(world.stt.begun(), 4);
+    assert_eq!(world.stt.begun(), 3);
     world.finish().await;
 }
 
@@ -895,7 +895,10 @@ async fn an_admin_switches_it_on_and_off() {
         let detail = json!({ "old": old, "new": new });
         ("set_voice".to_owned(), target.to_owned(), detail)
     };
-    let of = |dictation: bool| json!({ "dictation": dictation, "reading": true });
+    let of = |dictation: bool| {
+        json!({ "dictation": dictation, "reading": true, "service_voices": false,
+                "services": null, "speak_characters": 100_000 })
+    };
     let (on, off) = (of(true), of(false));
     assert_eq!(
         logged,

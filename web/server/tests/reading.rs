@@ -453,8 +453,13 @@ async fn switched_off_there_is_nothing_to_hear() {
 async fn voice_and_states_are_remembered_for_the_person() {
     let world = World::new().await;
     let mine = async || world.ann.get(MINE).await.json();
+    // A page from before there were voice services leaves that out.
+    let with_service = |mut speak: Value| {
+        speak["service"] = Value::Null;
+        speak
+    };
     let all = json!({ "voice": null, "states": ["done", "needs_you", "failed"] });
-    assert_eq!(mine().await["speak"], all);
+    assert_eq!(mine().await["speak"], with_service(all.clone()));
     let choose = async |body: Value| world.ann.send(Method::PUT, MINE, Some(body)).await;
     let voice = json!({ "name": "Anna (made up)", "language": "de-DE" });
     for speak in [
@@ -464,12 +469,13 @@ async fn voice_and_states_are_remembered_for_the_person() {
     ] {
         let reply = choose(json!({ "speak": speak })).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        let speak = with_service(speak);
         assert_eq!(reply.json()["speak"], speak);
         assert_eq!(mine().await["speak"], speak);
         assert_eq!(mine().await["language"], Value::Null);
     }
     // One does not change the other.
-    let kept = json!({ "voice": voice, "states": ["failed"] });
+    let kept = with_service(json!({ "voice": voice, "states": ["failed"] }));
     choose(json!({ "speak": kept })).await;
     let reply = choose(json!({ "language": "de" })).await;
     assert_eq!(

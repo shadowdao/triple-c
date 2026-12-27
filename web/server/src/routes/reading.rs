@@ -1,5 +1,6 @@
-//! Reading aloud: the last answer of a terminal, and what a page says by itself. Here with
-//! voices of the device: the page gets texts, which are made here and kept nowhere.
+//! Reading aloud: the last answer of a terminal, and what a page says by itself. For a voice
+//! of the device the page gets texts, which are made here and kept nowhere. For one of a
+//! voice service it gets a reading, whose sound is in `speaking.rs`.
 //!
 //! **No request says what is to be spoken.** The page names a terminal, and the service
 //! looks itself what there is, so nothing gets past [`speech`].
@@ -20,9 +21,12 @@ use super::extract::ApiJson;
 use super::terminals::Named;
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
+use crate::readings::What;
 use crate::reports::{self, Seen};
 use crate::systems::{self, SystemId};
-use crate::{settings, speech, voice, AppState};
+use crate::voice::services::Telling;
+use crate::voice::{self, counts, ServiceVoice};
+use crate::{settings, speech, AppState};
 
 /// How many announcements are said one by one.
 const MOST_AT_ONCE: usize = 3;
@@ -32,11 +36,11 @@ const MOST_NAMED: usize = 200;
 const PLACE_WAIT: Duration = Duration::from_secs(5);
 
 /// Texts, or why there are none.
-fn reading(texts: &[String], why: Option<&str>) -> Json<Value> {
+pub(super) fn reading(texts: &[String], why: Option<&str>) -> Json<Value> {
     Json(json!({ "texts": texts, "why": why }))
 }
 
-async fn may_read(state: &AppState, user: Uuid) -> Result<(), ApiError> {
+pub(super) async fn may_read(state: &AppState, user: Uuid) -> Result<(), ApiError> {
     match voice::rule_of(&state.pool, user).await?.reading {
         true => Ok(()),
         false => Err(ApiError::Refused(
@@ -45,12 +49,74 @@ async fn may_read(state: &AppState, user: Uuid) -> Result<(), ApiError> {
     }
 }
 
+/// Whose voice reads something to a person.
+enum Mouth {
+    /// The device's. With whether the one that they have chosen is not to be had.
+    Device(bool),
+    Service(ServiceVoice, String),
+    /// They have to be told first where their text goes.
+    Untold(Telling),
+}
+
+/// Nobody is asked anything for this, and nothing is counted yet.
+async fn mouth(state: &AppState, user: Uuid, on_device: bool) -> Result<Mouth, ApiError> {
+    let chosen = voice::speak(&state.pool, user).await?.service;
+    let Some(chosen) = chosen.filter(|_| !on_device) else {
+        return Ok(Mouth::Device(false));
+    };
+    let rule = voice::rule_of(&state.pool, user).await?;
+    let open = counts::usable(&state.pool, &rule, chosen.service).await?;
+    let Some(open) = open else {
+        return Ok(Mouth::Device(true));
+    };
+    let told = counts::confirmed(&state.pool, user).await?;
+    Ok(match told.contains(&open.service.told) {
+        true => Mouth::Service(chosen, open.service.name),
+        false => Mouth::Untold(open.service.telling()),
+    })
+}
+
+/// What the page says first, before anything goes to a voice service.
+pub(super) fn not_told(telling: &Telling) -> Json<Value> {
+    Json(json!({ "texts": [], "why": "not_told", "telling": telling }))
+}
+
+/// A reading by a voice service, whose pieces the page asks for one by one. If there is no
+/// room for it, the device reads it.
+pub(super) fn of_service(
+    state: &AppState,
+    user: Uuid,
+    what: What,
+    voice: ServiceVoice,
+    name: &str,
+    pieces: &[String],
+) -> Json<Value> {
+    let id = state.kept_readings.add(user, what, voice, pieces);
+    match id {
+        Some(id) => Json(json!({
+            "texts": [], "why": null, "id": id, "pieces": pieces.len(), "service": name,
+        })),
+        None => reading(pieces, None),
+    }
+}
+
+/// How a page wants to have something read.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct How {
+    /// By the device, whatever is chosen: nothing leaves the installation then.
+    #[serde(default)]
+    on_device: bool,
+}
+
 /// What Claude answered last in a terminal, as it is spoken.
 pub async fn answer(
     State(state): State<AppState>,
     user: CurrentUser,
     Named(system, terminal): Named,
+    how: Option<ApiJson<How>>,
 ) -> Result<Json<Value>, ApiError> {
+    let how = how.map(|ApiJson(how)| how).unwrap_or_default();
     let system = systems::find(&state.pool, &user, system).await?.id;
     state
         .activity_limit
@@ -59,6 +125,10 @@ pub async fn answer(
     let shows = async || settings::showing_messages(&state.pool, user.id, &[system]).await;
     if !shows().await?.contains(&system) {
         return Ok(reading(&[], Some("off")));
+    }
+    let mouth = mouth(&state, user.id, how.on_device).await?;
+    if let Mouth::Untold(telling) = &mouth {
+        return Ok(not_told(telling));
     }
     let agent = state.hub.agent(system)?;
     let answer = reports::answer(&agent, terminal).await?;
@@ -73,8 +143,17 @@ pub async fn answer(
     let place = place.wait_until(Instant::now() + PLACE_WAIT).await;
     let _place = place.map_err(|_| ApiError::Busy("others have answers read; try again"))?;
     let texts = speech::of(&answer);
-    let why = texts.is_empty().then_some("code");
-    Ok(reading(&texts, why))
+    if texts.is_empty() {
+        return Ok(reading(&[], Some("code")));
+    }
+    Ok(match mouth {
+        Mouth::Service(voice, name) => {
+            let what = What::Answer(Some(system));
+            of_service(&state, user.id, what, voice, &name, &texts)
+        }
+        Mouth::Device(true) => Json(json!({ "texts": texts, "why": null, "instead": "gone" })),
+        _ => reading(&texts, None),
+    })
 }
 
 #[derive(Deserialize)]
@@ -82,6 +161,9 @@ pub async fn answer(
 pub struct News {
     device: Uuid,
     of: Vec<One>,
+    /// As in [`How`].
+    #[serde(default)]
+    on_device: bool,
 }
 
 /// A state of a terminal that the page has seen begin.
@@ -142,9 +224,18 @@ pub async fn announce(
         )
     });
     let texts: Vec<String> = texts.collect();
-    Ok(match texts.len() {
-        0..=MOST_AT_ONCE => reading(&texts, None),
-        more => reading(&[speech::summary(more)], None),
+    let texts = match texts.len() {
+        0 => return Ok(reading(&[], None)),
+        1..=MOST_AT_ONCE => texts,
+        more => vec![speech::summary(more)],
+    };
+    // Nobody is asked anything by an announcement: until they have confirmed a voice
+    // service, the device says it.
+    Ok(match mouth(&state, user.id, news.on_device).await? {
+        Mouth::Service(voice, name) => {
+            of_service(&state, user.id, What::News, voice, &name, &texts)
+        }
+        _ => reading(&texts, None),
     })
 }
 

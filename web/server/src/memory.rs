@@ -131,7 +131,7 @@ const _: () = assert!(
 
 /// How many recordings can be on their way to the speech container, or be written down there.
 /// It works on one at a time; those of others wait before anything of them is read.
-pub const MOST_DICTATIONS: usize = 4;
+pub const MOST_DICTATIONS: usize = 3;
 /// What each takes beside the browser's connection: a piece that waits and one on its way,
 /// 416 KiB that the client collects for its socket, its task, and the answer in both forms.
 pub const DICTATION: usize = MIB;
@@ -179,8 +179,9 @@ const WITHOUT_PORTS: usize = HEAP + fragmentation(HEAP) + SOCKETS + REST;
 /// And what they add.
 const OF_PORTS: usize = PORTS + fragmentation(PORTS) + MOST_PORT_REQUESTS * SOCKET;
 
-/// And what dictation adds.
-const VOICE: usize = MOST_DICTATIONS * DICTATION;
+/// And what dictation and voice services add.
+const VOICE: usize =
+    MOST_DICTATIONS * DICTATION + MOST_KEPT_READINGS * KEPT_READING + MOST_SPEAKING * SPEAKING;
 const OF_VOICE: usize = VOICE + fragmentation(VOICE) + MOST_DICTATIONS * DICTATION_SOCKET;
 
 const _: () = assert!(
@@ -414,6 +415,19 @@ impl Readings {
     }
 }
 
+/// How many readings by voice services are kept, for ten minutes at most.
+pub const MOST_KEPT_READINGS: usize = 16;
+/// What each takes: an answer in pieces.
+pub const KEPT_READING: usize = 64 * KIB;
+/// How many pieces of sound can be on their way from voice services. One takes some seconds,
+/// and is heard for most of a minute.
+pub const MOST_SPEAKING: usize = 3;
+/// The most of a piece: two minutes with 64 kbit/s.
+pub const MOST_SOUND: usize = MIB;
+/// What each takes, with what the kernel holds of it: the sound, wherever that is on its way,
+/// and its connection with TLS. A list of voices takes no more.
+pub const SPEAKING: usize = MOST_SOUND + 256 * KIB;
+
 /// How many sign-ins can be finished at once on a system. They are requests like
 /// others: this keeps one that hangs from being tried again and again.
 const MOST_FINISHING: usize = 2;
@@ -500,6 +514,8 @@ mod tests {
             ("Streams to programs", MOST_PORT_STREAMS, PORT_STREAM),
             ("What is remembered", 200, 0),
             ("[Dictation]", MOST_DICTATIONS, DICTATION),
+            ("Answers that voice", MOST_KEPT_READINGS, KEPT_READING),
+            ("Sound of", MOST_SPEAKING, SPEAKING),
             ("Reserve", 0, 0),
             ("What the kernel", sockets, SOCKET),
             (

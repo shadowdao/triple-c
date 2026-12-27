@@ -41,6 +41,7 @@ pub mod ports;
 pub mod preferences;
 pub mod proxmox;
 pub mod push;
+pub mod readings;
 pub mod reconcile;
 pub mod reports;
 pub mod routes;
@@ -133,6 +134,10 @@ pub struct AppState {
     pub dictation: Option<Arc<dictation::Dictation>>,
     /// The room for answers that are made into what is read aloud.
     pub readings: Arc<memory::Readings>,
+    /// What voice services are reading to people.
+    pub kept_readings: Arc<readings::Readings>,
+    /// The way to them.
+    pub voices: Arc<voice::speak::Clients>,
     /// Cancelled when the service stops. Every WebSocket must then close with
     /// 1001.
     pub stopping: CancellationToken,
@@ -148,6 +153,7 @@ impl AppState {
         let dictation = config.dictation_url.as_ref();
         let dictation = dictation.map(|url| dictation::Dictation::new(url, Default::default()));
         let dictation = dictation.transpose()?.map(Arc::new);
+        let voices = voice::speak::Clients::new(Default::default(), None)?;
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
             sealer,
@@ -187,6 +193,8 @@ impl AppState {
             push,
             dictation,
             readings: Arc::default(),
+            kept_readings: Arc::default(),
+            voices: Arc::new(voices),
             stopping: CancellationToken::new(),
             sockets: TaskTracker::new(),
         })

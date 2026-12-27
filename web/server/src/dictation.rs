@@ -34,7 +34,7 @@ pub const MOST_BYTES: u64 = 120 * SECOND;
 pub const PIECE: usize = 64 * 1024;
 /// How many can wait for one of [`MOST_DICTATIONS`] places. The container works on one at
 /// a time.
-const MOST_WAITING: usize = 8;
+const MOST_WAITING: usize = 9;
 /// How many refusals can wait for the rest of what they refuse.
 const MOST_RESTS: usize = 4;
 /// The most that is read of an answer, and of the text in it.

@@ -5,6 +5,8 @@
 //! groups counts for their members instead of what is set for everybody, and off wins among
 //! them: nobody gets past a rule that forbids by being in another group too.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
@@ -14,35 +16,93 @@ use uuid::Uuid;
 use crate::dictation::Language;
 use crate::reports::State;
 
+pub mod counts;
+pub mod services;
+pub mod speak;
+
+/// What a person may have spoken in a month at first.
+pub const CHARACTERS: i32 = 100_000;
+
 /// What is set for everybody or for a group.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rule {
     pub dictation: bool,
     /// Whether answers and announcements may be read aloud.
     pub reading: bool,
+    /// Whether that may be by voices of voice services.
+    pub service_voices: bool,
+    /// By which of them, or `None` for all. Some may be gone.
+    pub services: Option<BTreeSet<Uuid>>,
+    /// How many characters each person may have spoken there in a month. 0 for no limit.
+    pub speak_characters: i32,
 }
 
-/// What applies to `user`: each part is allowed only if all rules that count allow it.
+#[derive(FromRow)]
+struct Row {
+    oidc_group: Option<String>,
+    dictation: bool,
+    reading: bool,
+    service_voices: bool,
+    services: Option<Vec<Uuid>>,
+    speak_characters: i32,
+}
+
+impl Row {
+    fn apart(self) -> (Option<String>, Rule) {
+        let rule = Rule {
+            dictation: self.dictation,
+            reading: self.reading,
+            service_voices: self.service_voices,
+            services: self.services.map(BTreeSet::from_iter),
+            speak_characters: self.speak_characters,
+        };
+        (self.oidc_group, rule)
+    }
+}
+
+impl Rule {
+    /// Whether voices of this service may be used.
+    pub fn has(&self, service: Uuid) -> bool {
+        let is_in = |all: &BTreeSet<Uuid>| all.contains(&service);
+        self.service_voices && self.services.as_ref().is_none_or(is_in)
+    }
+
+    /// Only what both allow.
+    fn and(self, other: Rule) -> Rule {
+        Rule {
+            dictation: self.dictation && other.dictation,
+            reading: self.reading && other.reading,
+            service_voices: self.service_voices && other.service_voices,
+            services: match (self.services, other.services) {
+                (Some(one), Some(other)) => Some(&one & &other),
+                (one, other) => one.or(other),
+            },
+            speak_characters: match (self.speak_characters, other.speak_characters) {
+                (0, one) | (one, 0) => one,
+                (one, other) => one.min(other),
+            },
+        }
+    }
+}
+
+/// What applies to `user`: of each part what the strictest of the rules says that count.
 pub async fn rule_of(db: impl PgExecutor<'_>, user: Uuid) -> Result<Rule> {
-    sqlx::query_as(
-        "SELECT coalesce(
-             bool_and(dictation) FILTER (WHERE oidc_group IS NOT NULL),
-             bool_and(dictation) FILTER (WHERE oidc_group IS NULL),
-             false
-         ) AS dictation,
-         coalesce(
-             bool_and(reading) FILTER (WHERE oidc_group IS NOT NULL),
-             bool_and(reading) FILTER (WHERE oidc_group IS NULL),
-             false
-         ) AS reading
-         FROM voice_rules
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT * FROM voice_rules
          WHERE oidc_group IS NULL
              OR oidc_group = ANY(SELECT unnest(groups) FROM users WHERE id = $1)",
     )
     .bind(user)
-    .fetch_one(db)
+    .fetch_all(db)
     .await
-    .context("cannot look up what a user may do with voice")
+    .context("cannot look up what a user may do with voice")?;
+    let has_group = rows.iter().any(|row| row.oidc_group.is_some());
+    let count = rows
+        .into_iter()
+        .filter(|row| row.oidc_group.is_some() == has_group);
+    let rule = count.map(|row| row.apart().1).reduce(Rule::and);
+    // There is always one for everybody.
+    rule.context("there is no rule for voice")
 }
 
 /// Whether `user` may dictate, if there is a speech container.
@@ -52,16 +112,12 @@ pub async fn may_dictate(db: impl PgExecutor<'_>, user: Uuid) -> Result<bool> {
 
 /// All rules: first that for everybody, then those of groups by their names.
 pub async fn list(pool: &PgPool) -> Result<Vec<(Option<String>, Rule)>> {
-    let rows: Vec<(Option<String>, bool, bool)> = sqlx::query_as(
-        "SELECT oidc_group, dictation, reading FROM voice_rules ORDER BY oidc_group NULLS FIRST",
-    )
-    .fetch_all(pool)
-    .await
-    .context("cannot list who may dictate")?;
-    let rules = rows.into_iter();
-    Ok(rules
-        .map(|(group, dictation, reading)| (group, Rule { dictation, reading }))
-        .collect())
+    let rows: Vec<Row> =
+        sqlx::query_as("SELECT * FROM voice_rules ORDER BY oidc_group NULLS FIRST")
+            .fetch_all(pool)
+            .await
+            .context("cannot list who may dictate")?;
+    Ok(rows.into_iter().map(Row::apart).collect())
 }
 
 /// What is set for `group`, or for everybody. No other change can be made to any rule
@@ -74,13 +130,13 @@ pub async fn find_for_update(
         .execute(&mut **tx)
         .await
         .context("cannot lock who may dictate")?;
-    sqlx::query_as(
-        "SELECT dictation, reading FROM voice_rules WHERE oidc_group IS NOT DISTINCT FROM $1",
-    )
-    .bind(group)
-    .fetch_optional(&mut **tx)
-    .await
-    .context("cannot look up who may dictate")
+    let row: Option<Row> =
+        sqlx::query_as("SELECT * FROM voice_rules WHERE oidc_group IS NOT DISTINCT FROM $1")
+            .bind(group)
+            .fetch_optional(&mut **tx)
+            .await
+            .context("cannot look up who may dictate")?;
+    Ok(row.map(|row| row.apart().1))
 }
 
 pub async fn save(
@@ -89,12 +145,19 @@ pub async fn save(
     rule: &Rule,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO voice_rules (oidc_group, dictation, reading) VALUES ($1, $2, $3)
-         ON CONFLICT (oidc_group) DO UPDATE SET dictation = $2, reading = $3",
+        "INSERT INTO voice_rules
+             (oidc_group, dictation, reading, service_voices, services, speak_characters)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (oidc_group) DO UPDATE
+         SET dictation = $2, reading = $3, service_voices = $4, services = $5,
+             speak_characters = $6",
     )
     .bind(group)
     .bind(rule.dictation)
     .bind(rule.reading)
+    .bind(rule.service_voices)
+    .bind(rule.services.as_ref().map(Vec::from_iter))
+    .bind(rule.speak_characters)
     .execute(&mut **tx)
     .await
     .context("cannot save who may dictate")?;
@@ -148,6 +211,18 @@ pub struct Speak {
     pub voice: Option<DeviceVoice>,
     /// Which states are announced.
     pub states: Vec<Announced>,
+    /// A voice of a voice service instead. That of the device is for when it cannot be had.
+    #[serde(default)]
+    pub service: Option<ServiceVoice>,
+}
+
+/// A voice of a voice service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceVoice {
+    pub service: Uuid,
+    /// What it is called there.
+    pub voice: String,
 }
 
 /// One of a browser's voices. Another device may have none of that name.
@@ -186,6 +261,7 @@ impl Default for Speak {
         Speak {
             voice: None,
             states: Announced::ALL.into(),
+            service: None,
         }
     }
 }

@@ -1237,17 +1237,20 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | Requests to [ports](#web-ports), with those that wait for a stream | 200 | 240 KiB: a connection as above, and 64 for its head | 47 MiB |
 | Streams to programs on ports | 64 | 1408 KiB: 960 for the stream, 448 for its WebSocket, its pipes, both sides of HTTP and the head of the answer | 88 MiB |
 | What is remembered of who may see ports | 200 cookies, and wrong ones | 11 KiB, with the names of 64 other cookies | 4 MiB |
-| [Dictation](#dictation): recordings on their way to its container, or being written down there | 4 | 1024 KiB: pieces of 64 on their way, what waits for its socket, and the text. The recording is nowhere whole | 4 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 366 MiB |
+| [Dictation](#dictation): recordings on their way to its container, or being written down there | 3 | 1024 KiB: pieces of 64 on their way, what waits for its socket, and the text. The recording is nowhere whole | 3 MiB |
+| Answers that voice services read, for up to 10 minutes | 16 | 64 KiB | 1 MiB |
+| Sound of voice services on its way, or a list of their voices | 3 | 1280 KiB: a whole piece, wherever that is, and TLS | 4 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 367 MiB |
 | What the kernel holds for the connections of systems, attached terminals, push services, requests to ports and all others | 1044 | 320 KiB: 192 to send, 128 received | 326 MiB |
-| What it holds of recordings for the container of dictation | 4 | 4096 KiB: a whole one, if the container does not read | 16 MiB |
+| What it holds of recordings for the container of dictation | 3 | 4096 KiB: a whole one, if the container does not read | 12 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
 | **All** | | | **2303 MiB** |
 
 That is below the 2304 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
-[ports](#web-ports), and 21 MiB for [dictation](#dictation)**: without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL` nothing takes
-them, and `mem_limit: 2g`, which the example had before, is still enough. Raise it to `2304m` before you set one of them: the
+[ports](#web-ports), and 22 MiB for [dictation](#dictation) and [voice services](#voices-of-elevenlabs)**: without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL`
+and a voice service nothing takes
+them, and `mem_limit: 2g`, which the example had before, is still enough. Raise it to `2304m` before you set one of them or add a voice service: the
 service does not look whether you have. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
 
@@ -1305,7 +1308,7 @@ takes 50 ms, and 1 MiB where it takes 100.
 
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
-limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_PORTS_DOMAIN` and `TCW_DICTATION_URL`.
+limit was in the example, add `mem_limit: 2304m` to `web`, or `2g` without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL` and voice services.
 
 ### Write to Claude in a box
 
@@ -1386,7 +1389,7 @@ recordings of people who read aloud:
 - `small` is the default. All know about 99 languages. For other languages than English `turbo` makes fewer errors, and
   needs `mem_limit: 3g`. `base` is quick, and often wrong.
 - With 2 processors it takes about twice as long. Change `cpus` in the file if you have others.
-- The container works on one recording at a time. Up to 4 people can be there at once and 8 more wait, each for 30 seconds
+- The container works on one recording at a time. Up to 3 people can be there at once and 9 more wait, each for 30 seconds
   at most. All of it may take 115 seconds: whoever is over that reads that others are dictating, and can try again.
 - `WHISPER_PINNED` in the file takes only the models that this version was made with, and compares their files. If one is another, the container
   does not start, and its log says which.
@@ -1422,7 +1425,8 @@ top, **Reading aloud**, where the voice is chosen too, and which of the three yo
 - A device that sleeps says nothing: for that there are [notifications](#an-app-and-notifications). In a tab that nobody sees, browsers can make it a minute late.
 - After the page was loaded again it may speak only once somebody has clicked or pressed a key on it. It says so.
 
-**Everything is spoken by the voices of the device itself**: no text leaves your installation, and there is no key and no bill. Voices of a browser that
+**At first everything is spoken by the voices of the device itself**: no text leaves your installation, and there is no key and no bill. Better voices are
+[those of ElevenLabs](#voices-of-elevenlabs). Voices of a browser that
 send the text to its maker are not offered. Some Linux desktops have no voices; `speech-dispatcher` with a voice brings them.
 
 **What is left out of an answer:** blocks of code and tables, which are only named; of an address all but the host; and **what may be a secret**. That is a word
@@ -1430,7 +1434,7 @@ that looks like a key, and a whole sentence that speaks of a password, a token o
 it is not read, so some harmless sentences are missing: they are on the screen. **A password that is an ordinary word, in a sentence that does not say what it is, is read.**
 
 The answer comes from the system when somebody asks for it: a hook writes up to 15,000 characters of it into the system's memory, beside
-[what the overview shows](#how-the-claude-terminals-are-doing), readable only by your account there. It is gone with the next answer or the terminal. The service keeps none of it, and nothing is logged. If
+[what the overview shows](#how-the-claude-terminals-are-doing), readable only by your account there. It is gone with the next answer or the terminal. The service logs nothing of it, and keeps none: only while a voice service reads it, for up to 10 minutes and in its memory. If
 **Messages in the overview** is off, there is no answer to read. Terminals that were opened before this version have none either.
 
 **Admins** can forbid it under **Voice** on `/admin`, for everybody or for a group: it is allowed at first. If somebody is in several groups that have a rule, off wins.
@@ -1439,6 +1443,36 @@ The answer comes from the system when somebody asks for it: a hook writes up to 
 the service, and in the database run
 `ALTER TABLE voice_rules DROP COLUMN reading; ALTER TABLE preferences DROP COLUMN speak, DROP COLUMN speaks_on; DELETE FROM _sqlx_migrations WHERE description = 'reading';`.
 Then it is lost who may not have answers read and what each has chosen for it. That works only while no later migration was applied.
+
+#### Voices of ElevenLabs
+
+[ElevenLabs](https://elevenlabs.io/) turns text into sound for money, and **gets the text for that**. Nobody uses it until an admin has done both of these on `/admin`, under **Voice**:
+
+1. **Add a voice service**: a name that people see, and a [key](https://elevenlabs.io/docs/api-reference/authentication). Make one that has only the right to
+   *Text to Speech* and to read *Voices*, and give it a quota there: that is a second wall. It is kept encrypted with `TCW_SECRET_KEY` and never shown again. **Test** has it say a short sentence.
+   In your `compose.yml`, `mem_limit` of `web` has to be `2304m`: see "Memory" under [Terminals](#terminals).
+2. **Allow voices of voice services**, for everybody or first for one group, and say how many characters each person may have spoken in a month.
+
+Then people choose a voice under **Reading aloud**.
+
+- **Before the first word goes there, each person is told where it goes, and says yes.** Again if the region changes, or if it may keep what it did not before. Until then the device speaks.
+- **What is sent** is what is spoken: an answer without code, tables and what may be a secret, and announcements with the names of terminals and systems. With it goes the ID of a voice, and nothing of who it is for.
+  ElevenLabs may keep it. **It keeps nothing** is an agreement that it has with some customers only (*zero retention*): with others it refuses then.
+- **The regions** EU, India and Singapore are for its Enterprise customers. A key of one is not good in another.
+- **Whoever may use a voice service may use all voices of its account**, also cloned ones. The list has the first 100, and is asked for once an hour.
+- **The limit** is 100,000 characters a month for each person at first, about 1,000 characters for a minute of speech. With the price of Flash of December 2026, $0.04 for 1,000 characters,
+  that is $4; look at [the prices](https://elevenlabs.io/pricing/api) of your plan. A month is one of UTC. Each piece of up to 900 characters is counted before it is asked for, and given back if it was refused, not if somebody stops it.
+  When they are used up, the device goes on. Admins see how much each person has used this month, and never what. Earlier months are not kept.
+- **Whoever is root in a system can have words of their own spoken**, by writing them where the answer is. The limit is for that too: with `0` there is none.
+- If somebody is in several groups that have a rule, the strictest counts, of each part for itself: voices off wins, the services that all of them have, and the smallest number.
+- Changes of rules and voice services are in the activity log; being read to is not.
+
+If a voice service fails in the middle of an answer, the page says why and offers to go on from there with a voice of the device.
+
+**Going back to a version without voice services** needs the [backup](#backups) from before the update. To keep the rest, stop
+the service, and in the database run
+`DROP TABLE voice_use, voice_services; ALTER TABLE voice_rules DROP COLUMN service_voices, DROP COLUMN services, DROP COLUMN speak_characters; ALTER TABLE preferences DROP COLUMN told; UPDATE preferences SET speak = speak - 'service'; DELETE FROM _sqlx_migrations WHERE description = 'voice services';`.
+Then the keys, the counts and who may use them are lost. That works only while no later migration was applied.
 
 ### How the Claude terminals are doing
 
