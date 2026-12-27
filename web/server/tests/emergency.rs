@@ -598,6 +598,7 @@ async fn one_that_is_half_way_back_is_not_done() {
     begins(&site).await;
     stays_open(&site).await;
     assert_ne!(anns(&site).await[0]["systems"][0]["state"], "done");
+    assert_eq!(site.state().hub.shut(system), EMERGENCY);
     site.finish().await;
 }
 
