@@ -590,6 +590,29 @@ async fn no_connection_to_the_database_is_held_meanwhile() {
     world.finish().await;
 }
 
+/// It was let in, and waits for another request of the same terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_ends_while_a_request_waits_ends_it_too() {
+    let world = World::new().await;
+    let terminal = world.terminal("ann").await;
+    world.aws.hold(true);
+    let ended = async {
+        while world.aws.at_once().0 < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Long enough for the second to be let in. If it is not, it is refused all the same.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        terminal::ended(&world.pool, terminal.system, terminal.terminal).await;
+        world.aws.hold(false);
+    };
+    let both = [world.ask(&terminal), world.ask(&terminal)];
+    let (both, ()) = tokio::join!(join_all(both), ended);
+    let mut statuses = both.iter().map(|reply| reply.status).collect::<Vec<_>>();
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::UNAUTHORIZED]);
+    world.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn aws_does_not_answer() {
     let world = World::with(Duration::from_secs(2)).await;
