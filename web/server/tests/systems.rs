@@ -91,6 +91,9 @@ async fn owners_see_their_systems_by_name() {
     assert!(one.as_object_mut().unwrap().remove("setup").is_some());
     let snapshots = one.as_object_mut().unwrap().remove("snapshots").unwrap();
     assert_eq!(snapshots, json!({ "max": 2, "snapshots": [] }));
+    // Its owner has set it up, and updates it.
+    let updates = one.as_object_mut().unwrap().remove("updates");
+    assert_eq!(updates, Some(Value::Null));
     assert_eq!(one, shown[1]);
     shown[0]["last_seen"] = json!(first.to_rfc3339());
     for system in shown.as_array_mut().unwrap() {

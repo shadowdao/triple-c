@@ -222,7 +222,7 @@ This part is separate: without it everything else works, and the VM starts as it
 - With a snapshot there is no rebuild, and the storage fills up.
 - Going back would bring back the hole that was just closed, and all files of `/workspace` of then.
 
-The way back for the system disk is the rebuild, which keeps files. The page offers "Take a snapshot first" beside "Update now". Systems **with** snapshots are updated like all others. After going back to a snapshot a system counts as not updated, so it is updated before anybody gets in.
+The way back for the system disk is the rebuild, which keeps files. The page offers "Snapshot first" beside "Update now". Systems **with** snapshots are updated like all others. After going back to a snapshot a system counts as not updated, so it is updated before anybody gets in.
 
 ## 5. Windows
 

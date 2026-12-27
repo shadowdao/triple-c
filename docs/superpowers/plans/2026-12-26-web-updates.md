@@ -481,9 +481,11 @@ Its state is on disk before each step (`trying`, `stopping`, `starting`, `opened
 
 ## A. See and update — *after snapshots is merged*
 
-### 6. [ ] Migration, the way in, and looking
+### 6. [x] Migration, the way in, and looking
 
 **Files:** `migrations/0023_updates.sql`, `src/updates/{send,look}.rs`, `src/updates.rs`, `src/main.rs`, `tests/updates_look.rs` (new), `tests/common/kit.rs` (new: an agent that plays the kit), `tests/db.rs`.
+
+*As built:* `check` fetches no lists, so a look also asks for `prepare` if they are older than 20 hours. A system that gave no answer, or could not download, is left alone for 30 minutes.
 
 A worker as in `reconcile.rs`: each minute, whichever system is due for its daily look or for preparing, at most 4 at once.
 
@@ -496,9 +498,11 @@ A worker as in `reconcile.rs`: each minute, whichever system is due for its dail
 - `Said` becomes the column `facts`: only the fields of the page, and reading it back is tested with each example.
 - `the_newest_migration_can_be_taken_back`, and the test that compares the constraint with `JobKind`.
 
-### 7. [ ] The job
+### 7. [x] The job
 
 **Files:** `src/machines/update.rs` (new), `src/{jobs,machines}.rs`, `src/machines/work.rs`, `src/routes/{mod,updates}.rs`, `tests/{update,update_crash}.rs` (new), `tests/access.rs`.
+
+*As built:* the job has a step `count` after `prepare`, a second `check` that says whether there is anything to do, and `leave` for a VM that `back` did not help: it is switched off, and only then has the update failed. A run that never arrives is sent 5 times and then called off. "Update now" and what is known are on the page of a system already (`static/updates.js`), and also in `GET /api/systems/{id}`, so that the page needs no second question. The button is called "Snapshot first", since the longer name does not fit a small screen with large text.
 
 In this pull request the steps `close` and `open` only count and end terminals; the door itself comes with task 12.
 
