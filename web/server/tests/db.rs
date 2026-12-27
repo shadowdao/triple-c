@@ -339,7 +339,8 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
     empty(&pool).await;
     let mut older = sqlx::migrate!();
     let others = older.migrations.iter();
-    let others = others.filter(|one| one.description != "snapshots");
+    // Emergencies are newer than both, and look at what snapshots have added.
+    let others = others.filter(|one| !["snapshots", "emergencies"].contains(&&*one.description));
     older.migrations = others.cloned().collect::<Vec<_>>().into();
     older.run(&pool).await.unwrap();
     let user = common::add_user(&pool, "ann", false, &[]).await;
