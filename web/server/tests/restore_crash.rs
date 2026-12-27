@@ -6,8 +6,8 @@ mod common;
 use common::cases::{all, assert_all_hit, hit, pairs, At};
 use common::managed::{die, Dies, DEATHS};
 use common::rebuild::mixed;
-use common::restore::{assert_went_back, times};
-use common::restore_calls::{asked, calls, is_rollback, ROLLBACK, SETTINGS, SHUTDOWN, START};
+use common::restore::assert_went_back;
+use common::restore_calls::{asked, calls, ROLLBACK, SETTINGS, SHUTDOWN, START};
 
 async fn a_crash_at_any_point(runs: bool) {
     let calls = calls(runs).await;
@@ -24,10 +24,17 @@ async fn a_crash_at_any_point(runs: bool) {
         assert_went_back(&site, system, id, runs, &case).await;
         worker.stop().await;
         let hit = hit(&site, before, call);
-        // Once more only if it died in that very call, and does not know the task.
-        let most = 1 + usize::from(is_rollback(&hit));
-        let all = times(&site, before, ROLLBACK);
-        assert!((1..=most).contains(&all), "{case}: {all}");
+        // Once more only if it died before it knew the task. That may be in a call after the
+        // one that the test waited for.
+        let calls = site.proxmox.calls().split_off(before);
+        let asked: Vec<_> = calls.split(|call| call.ends_with(ROLLBACK)).collect();
+        assert!((2..=3).contains(&asked.len()), "{case}: {calls:#?}");
+        if let [_, between, _] = &asked[..] {
+            let about = |what: &str| between.iter().any(|call| call.contains(what));
+            assert!(!about(":qmrollback:"), "{case}: {between:#?}");
+            // It looked for one that still runs.
+            assert!(about("source=active"), "{case}: {between:#?}");
+        }
         site.finish().await;
         hit
     })
