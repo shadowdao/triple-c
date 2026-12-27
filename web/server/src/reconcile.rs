@@ -493,8 +493,9 @@ async fn stop_blocked(state: &AppState) -> Result<()> {
              AND NOT EXISTS (SELECT 1 FROM jobs j
                  WHERE j.system_id = s.id AND j.state = 'waiting'
                      AND j.kind <> 'setup' AND j.step <> $3
-                     -- Whoever is blocked could make one last for hours.
-                     AND j.kind <> 'update')
+                     -- Whoever is blocked could make one last for hours, also the first one.
+                     AND j.kind <> 'update'
+                     AND j.data ->> 'updates_first' IS DISTINCT FROM 'true')
              AND (failed.count = 0 OR failed.last <= now() - make_interval(secs =>
                  least($1 * 2::float8 ^ least(failed.count - 1, 30), $2)))",
     )
