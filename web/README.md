@@ -694,7 +694,7 @@ all, without showing them. Ask the team first: its members can export them.
 rest, stop the service, and in the database run
 `DROP TABLE note_versions, notes, terminal_credentials; DELETE FROM _sqlx_migrations WHERE version = 19;`. Then
 all notes are lost, so let people export them first. That works only while no later migration was applied: take
-back that of [snapshots](#backups), 21, and then that of [web ports](#web-ports), 20, first.
+back all that came after it first, in the order under "To go back to an older version" in [Backups](#backups).
 
 ### Block a user
 
@@ -1723,7 +1723,7 @@ why. `POST` there with `{"port": 3000}` gives one, and
 rest, stop the service, and in the database run
 `DROP TABLE port_sessions, port_codes, ports; DELETE FROM _sqlx_migrations WHERE version = 20;`. Then all
 addresses are lost, and nothing else. That works only while no later migration was applied: take back those of
-[snapshots](#backups) and of the [writing box](#write-to-claude-in-a-box) first.
+[dictation](#dictation), of [snapshots](#backups) and of the [writing box](#write-to-claude-in-a-box) first, in this order.
 
 ## Rebuild a system
 
@@ -2617,13 +2617,13 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**If you go back by more than one of the ways in this file**, take the newest first: dictation, then snapshots,
-then the box. The numbers of their migrations are not in that order. Each older version starts only
+**If you go back by more than one of the ways in this file**, take the newest first: dictation, snapshots,
+the box, web ports, shared memory, settings. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back, as [for dictation](#dictation). First delete all snapshots on the page, and wait until that is done: the older version
-cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
+changed the database, or what it changed is taken back, as [for dictation](#dictation). First delete all
+snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
 
 ```sql
