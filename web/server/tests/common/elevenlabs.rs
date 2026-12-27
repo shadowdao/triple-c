@@ -181,7 +181,12 @@ impl ElevenLabs {
                     };
                     let missing: Option<Lacks> = *lacking.lock().unwrap();
                     if let Some((_, status, said)) = missing.filter(|(right, ..)| *right == needs) {
-                        return Ok(answer(status, "application/json", Body::from(said)));
+                        let body = match said {
+                            // It begins, and does not end.
+                            "" => Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>()),
+                            said => Body::from(said),
+                        };
+                        return Ok(answer(status, "application/json", body));
                     }
                     if path == "/v2/voices" && head.method == Method::GET {
                         if query != "page_size=100&include_total_count=false" {

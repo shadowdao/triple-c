@@ -2964,7 +2964,8 @@ lost. The newer version can be started on the restored database at any time, and
 
 **If you go back by more than one of the ways in this file**, take the newest first: Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
-once all that it does not know is taken back.
+once all that it does not know is taken back. After the last of them, get the older source
+and run `docker compose up -d --build`, also where a way does not say so.
 
 **To go back to the version from before "only these backends"**, no backup is needed, as long as no later version has
 changed the database. Stop the service (`docker compose stop web`), and in the database run

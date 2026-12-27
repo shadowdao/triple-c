@@ -566,6 +566,19 @@ async fn a_refusal_is_given_back_and_a_cut_is_not() {
         assert_eq!(world.eleven.spoken().len(), before + 1, "{act:?}");
         assert_eq!(world.used().await, 0, "{act:?}");
     }
+    // Whatever its answer is worth, it says no, and nobody waits for the rest of it.
+    let missing = r#"{"detail":{"status":"missing_permissions"}}"#;
+    for (said, status) in [(missing, 401), (missing, 403), ("", 401)] {
+        *world.eleven.lacks.lock().unwrap() = Some(("text_to_speech", status, said));
+        let id = world.reading(1).await;
+        let began = Instant::now();
+        let reply = world.piece(&id, 0).await;
+        assert_eq!(trouble(&reply), (502, "key_refused".into()), "{said}");
+        // Sound has 15 seconds to begin.
+        assert!(began.elapsed() < Duration::from_secs(10), "{said}");
+        assert_eq!(world.used().await, 0, "{said}");
+    }
+    *world.eleven.lacks.lock().unwrap() = None;
     // Nor could it be asked at all.
     world.eleven.does(Act::Speak);
     let id = world.reading(1).await;

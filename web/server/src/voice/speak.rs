@@ -37,6 +37,9 @@ const MAX_NAME: usize = 100;
 /// The kind of sound that is asked for.
 pub const SOUND: &str = "audio/mpeg";
 
+/// How long the reason of a refusal may take to arrive.
+const REASON: Duration = Duration::from_secs(2);
+
 /// How long things take. The defaults, except in tests.
 #[derive(Clone, Copy)]
 pub struct SpeakTiming {
@@ -625,6 +628,8 @@ async fn lacks_a_right(answer: reqwest::Response, end: Instant) -> bool {
         status: Option<String>,
         code: Option<String>,
     }
+    // It has said no: the reason is not worth a long wait.
+    let end = end.min(Instant::now() + REASON);
     let Ok(Refusal { detail }) = read(answer, end).await else {
         return false;
     };
