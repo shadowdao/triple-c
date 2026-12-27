@@ -4416,6 +4416,12 @@ const TESTS = {
     await isSaid(house, everybody, "The rule for everybody names it.");
     await rule(`user=${ann}`);
     await isSaid(house, everybody, "The rule for everybody names it.", "Not ann@example.com, who has a rule of their own that does not name it.");
+    // Said of whom it takes something from, and not where nobody has it anyway.
+    await rule("everybody");
+    const only = "Of them only group developers: there is a rule for everybody, and only the rules for these name it.";
+    await isSaid(house, everybody, only, "Not ann@example.com, who has a rule of their own that does not name it.");
+    await isSaid(theirs, ofTeam, "Of them nobody at the moment: there is a rule for everybody, and no rule names it.");
+    await rule("everybody", house);
     // In the list too, in short.
     await page.goto(`${way.origin}/admin#backends`);
     await isAt(page, "Backends");
@@ -4449,6 +4455,18 @@ const TESTS = {
     await areListed("developers \u2013 1 person", "qa \u2013 1 person");
     await sees(page, "Listed are the groups that people had when they last signed in, and those that something is set for here.");
     await isWithin(page, "the choice of a group");
+    // One that goes from the list while it is chosen stays, as one that was typed.
+    const limits = { name: null, max_systems: 1, max_cores: 1, max_memory_mib: 1024, max_data_gib: 10, sizes: null };
+    await api("PUT", "/api/limits/groups?group=ghost", limits);
+    await button(page, "Refresh").click();
+    await areListed("developers \u2013 1 person", "ghost \u2013 nobody yet, limits", "qa \u2013 1 person");
+    await chooseGroup(page, "ghost");
+    await sees(page, "Set already: limits.");
+    await api("DELETE", "/api/limits/groups?group=ghost");
+    await button(page, "Refresh").click();
+    await areListed("developers \u2013 1 person", "qa \u2013 1 person");
+    check((await groupField(page).inputValue()) === "ghost", "what was chosen is gone");
+    await group.selectOption("");
     // Nothing is chosen yet.
     await button(page, "Set limits for this group").click();
     await mustFill(group);
