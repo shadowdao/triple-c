@@ -11984,6 +11984,28 @@ const TESTS = {
     check(!(await writeButton(page).isVisible()), "the list has a box");
   },
 
+  async shift_enter_makes_a_line_in_a_terminal_of_claude({ open, create, api }) {
+    const { id, part } = await withClaude({ create, api });
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "work" });
+    const press = async (page, ...keys) => {
+      const typed = await notesWhatIsTyped(page);
+      await page.locator(".xterm-helper-textarea").focus();
+      for (const key of keys) await page.keyboard.press(key);
+      return JSON.stringify(await typed());
+    };
+    const page = await open(part);
+    await isAttached(page);
+    await writeButton(page).waitFor();
+    const all = await press(page, "a", "Shift+Enter", "b", "Alt+Enter", "Enter");
+    check(all === JSON.stringify("a\x1b\rb\x1b\r\r"), `typed for Claude: ${all}`);
+    // It would run what is there.
+    const other = await open(`#terminal=${id}/${shell}`);
+    await isAttached(other);
+    await isAt(other, "work");
+    const inShell = await press(other, "a", "Shift+Enter");
+    check(inShell === JSON.stringify("a\r"), `typed for the shell: ${inShell}`);
+  },
+
   async enter_makes_a_line_and_only_ctrl_enter_sends({ way, open, create, api }) {
     const { part } = await withClaude({ create, api });
     const page = await openBox(open, part);

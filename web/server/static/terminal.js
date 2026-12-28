@@ -160,7 +160,7 @@ function newTerminal(path) {
   const mine = { path, term, fit, tries: 0, failures: 0, works: false, isHalf: false };
   term.loadAddon(fit);
   term.open(box);
-  term.attachCustomKeyEventHandler((event) => isForTerminal(term, event));
+  term.attachCustomKeyEventHandler((event) => isForTerminal(mine, event));
   term.onData((text) => sendTyped(mine, encoder.encode(text)));
   term.onBinary((text) => sendTyped(mine, Uint8Array.from(text, (c) => c.charCodeAt(0))));
   term.onResize(() => sendSize(mine));
@@ -248,6 +248,7 @@ async function sayLater(mine, most = NAME_TRIES) {
     if (shown !== mine) return;
     if (found?.kind) {
       mine.system = found.system;
+      mine.kind = found.kind;
       sayTerminal(found);
       globalThis.warnOfUpdate?.(mine);
       return startWriting(mine, found.kind);
@@ -580,6 +581,7 @@ function openTerminal(terminal, find = null) {
   say("Attaching.", "busy");
   shown = newTerminal(`/api/systems/${encodeURIComponent(system.id)}/terminals/${encodeURIComponent(id)}`);
   shown.system = system;
+  shown.kind = terminal.kind;
   shown.find = find;
   startWriting(shown, terminal.kind);
   showAgents();
@@ -1038,7 +1040,18 @@ function addCreation(place, path, system, load, latest) {
 // pastes. The browser does both, if xterm.js leaves the key alone.
 // Ctrl+Shift+Up leaves the terminal, which takes every other key, Tab too. Only while
 // there is a box below it, Ctrl+Shift+Down goes there.
-function isForTerminal(term, event) {
+function isForTerminal({ term, kind }, event) {
+  const { key, ctrlKey, shiftKey, altKey, metaKey } = event;
+  // xterm.js sends the same for Shift+Enter as for Enter. Claude takes this one, that of
+  // Alt+Enter, as a new line. A shell would run the line, whatever is sent.
+  if (kind === "claude" && key === "Enter" && shiftKey && !ctrlKey && !altKey && !metaKey && !event.isComposing) {
+    if (event.type === "keydown") {
+      // Or the browser goes on with a "keypress", which xterm.js takes as Enter.
+      event.preventDefault();
+      term.input("\x1b\r");
+    }
+    return false;
+  }
   if (event.key === "ArrowUp" && event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
     if (event.type === "keydown") element("list").focus();
     return false;

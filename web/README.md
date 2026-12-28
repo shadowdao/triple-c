@@ -1396,6 +1396,9 @@ A [snapshot](#snapshots) is no backup: it is on the same storage, and gone with 
 Claude Code or a shell. A terminal runs on its system and goes on when nobody is attached. While you
 use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back to the list.
 
+- **Shift+Enter makes a new line** in a terminal of Claude Code, and so does Alt+Enter. Where neither arrives, as
+  can be with a remote desktop, type `\` and then Enter. In a shell, and for a `claude` that you started in one,
+  Shift+Enter is Enter.
 - **What scrolled away while you were not attached is not shown.** Attaching, also after a lost
   connection, shows what is on the terminal's screen at that moment, and what is printed from then
   on.
