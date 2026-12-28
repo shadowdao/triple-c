@@ -13463,6 +13463,8 @@ const TESTS = {
     await button(page, "Try it").click();
     await sees(page, "Somebody else is signed in now, in another tab.");
     check((await question(page).count()) === 0, "it asks something");
+    const sounds = way.asked.filter(({ path }) => /^\/api\/voice\/readings\/[^/]+\/0$/.test(path));
+    check(sounds.length > 0 && sounds.every(({ headers, status }) => headers["x-account"] && status === 401), "a sound was asked for without saying for whom");
     way.session = mine;
   },
 

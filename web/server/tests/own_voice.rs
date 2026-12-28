@@ -546,6 +546,19 @@ async fn beside_a_voice_service_each_is_for_itself() {
     }
     let spoken: Vec<String> = world.tts.spoken().into_iter().map(|one| one.text).collect();
     assert_eq!(spoken[before..].join(" "), ENGLISH);
+    // Where that voice fails itself, it is not asked again.
+    let rest = format!(
+        "/api/voice/readings/{}/0/texts",
+        goes_on["id"].as_str().unwrap()
+    );
+    let texts = world
+        .posts(&rest, json!({ "no_voices": true }))
+        .await
+        .json();
+    assert!(
+        texts["id"].is_null() && texts["texts"].is_array(),
+        "{texts}"
+    );
     assert_eq!(used().await, characters);
 
     // Forbidding one leaves the other.

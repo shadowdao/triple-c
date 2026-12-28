@@ -926,8 +926,6 @@ function savesItself(part, what, { chosen, show, about = () => "" }) {
       }
       // Something else was chosen meanwhile, and that counts.
       if (isDue) continue;
-      SPEAK_OF[what](savedSpeak);
-      show();
       if (why === null) done.textContent = ["Saved.", about()].join(" ").trim();
       else if (why === "") askToSignIn(problem, `This was not done: ${whyNobody()}. What is saved is shown again.`);
       else problem.textContent = isKnown ? `${whyNotSaved(why)} What is saved is shown again.` : `It is not known whether this was saved: ${why}. What was saved before is shown.`;
@@ -935,7 +933,7 @@ function savesItself(part, what, { chosen, show, about = () => "" }) {
   };
   const save = () => {
     clearTimeout(timer);
-    // The other part shows what another window has changed there.
+    // Then all shows what is saved, also what another window has changed.
     return (running ??= goOn().finally(() => {
       running = null;
       showSaved();
