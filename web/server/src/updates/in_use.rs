@@ -36,7 +36,8 @@ pub enum Work {
     Program(Option<String>),
     /// It does not say what it is doing.
     Silent,
-    /// Claude Code runs without a terminal, as scheduled tasks do.
+    /// Claude Code runs without a terminal, as scheduled tasks do, or in one that this
+    /// service did not open, as those of the editor.
     Scheduled,
     Port,
     /// The service has not been there for long enough to know.
@@ -83,7 +84,9 @@ impl Work {
             Work::Program(name) => format!("A program runs in {}.", named(name)),
             Work::Silent => "A terminal does not say what it is doing.".into(),
             Work::Scheduled => {
-                "Claude Code works without a terminal, such as on a scheduled task.".into()
+                "Claude Code works without a terminal, such as on a scheduled task, or in one of the \
+                 editor."
+                    .into()
             }
             Work::Port => "One of the system's ports was used a short time ago.".into(),
             Work::MaybePort => {
@@ -127,10 +130,20 @@ impl AtWork {
 /// the kit says. Empty if nobody works.
 pub async fn look(state: &AppState, system: SystemId) -> Result<Vec<Work>> {
     let mut work = in_terminals(state, system).await;
-    let lately = state.update_timing.lately;
-    for (kind, is_used, may_be_used) in [
-        (PortKind::Program, Work::Port, Work::MaybePort),
-        (PortKind::Editor, Work::Editor, Work::MaybeEditor),
+    let timing = &state.update_timing;
+    for (kind, lately, is_used, may_be_used) in [
+        (
+            PortKind::Program,
+            timing.lately,
+            Work::Port,
+            Work::MaybePort,
+        ),
+        (
+            PortKind::Editor,
+            timing.editor_lately,
+            Work::Editor,
+            Work::MaybeEditor,
+        ),
     ] {
         match state.ports_used.within(system, kind, lately) {
             Use::Yes => work.push(is_used),

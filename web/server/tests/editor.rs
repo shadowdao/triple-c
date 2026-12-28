@@ -7,8 +7,9 @@ use futures_util::future::join_all;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use triple_c_web::editor::pinned::{Release, RELEASES};
-use triple_c_web::editor::EDITOR_PORT;
+use triple_c_web::editor::{EDITOR_PORT, IDLE};
 use triple_c_web::updates::in_use::{self, Work};
+use triple_c_web::updates::UpdateTiming;
 
 mod common;
 
@@ -234,6 +235,17 @@ async fn without_web_ports_there_is_no_editor() {
 }
 
 #[tokio::test]
+async fn an_admin_is_told_that_there_are_no_addresses_for_editors() {
+    let pool = common::test_db().await;
+    let router = triple_c_web::app(common::state_with(pool.clone(), &[]));
+    let root = common::add_user(&pool, "root", true, &[]).await;
+    let admin = common::Client::signed_in(&router, &pool, root).await;
+    let shown = admin.get("/api/admin/editor").await.json();
+    assert_eq!(shown["has_ports"], false);
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
 async fn an_admin_says_who_may_use_the_editor() {
     const PATH: &str = "/api/admin/editor";
     let world = World::new().await;
@@ -244,6 +256,8 @@ async fn an_admin_says_who_may_use_the_editor() {
     assert_eq!(first["has_ports"], true);
     assert_eq!(first["everybody"]["allowed"], true);
     assert_eq!(first["groups"], json!([]));
+    // To choose from.
+    assert_eq!(first["known_groups"], json!(["staff"]));
     let set = async |method: Method, whom: &str, body: Value| {
         let path = format!("{PATH}/{whom}");
         admin.send(method, &path, Some(body)).await.status
@@ -535,6 +549,7 @@ async fn an_open_editor_is_in_use_by_a_name_of_its_own() {
     }
     let mut state = world.state.clone();
     state.update_timing.lately = Duration::from_secs(60);
+    state.update_timing.editor_lately = Duration::from_secs(120);
     let work = async || in_use::look(&state, world.system).await.unwrap();
     // Step by step, or the machine would seem to be gone.
     let a_minute = async || {
@@ -551,6 +566,8 @@ async fn an_open_editor_is_in_use_by_a_name_of_its_own() {
     let program = world.open(3000).await;
     assert_eq!(work().await, [Work::MaybePort, Work::MaybeEditor]);
     a_minute().await;
+    assert_eq!(work().await, [Work::MaybeEditor]);
+    a_minute().await;
     assert_eq!(work().await, []);
 
     let at_editor = world.let_in(&editor).await;
@@ -560,8 +577,12 @@ async fn an_open_editor_is_in_use_by_a_name_of_its_own() {
     let at_program = world.let_in(&program).await;
     assert_eq!(at_program.file(&program).await, StatusCode::OK);
     assert_eq!(work().await, [Work::Port, Work::Editor]);
+    // Its terminals go on for an hour without a tab.
+    a_minute().await;
+    assert_eq!(work().await, [Work::Editor]);
     a_minute().await;
     assert_eq!(work().await, []);
+    assert!(UpdateTiming::default().editor_lately >= IDLE);
     for work in [Work::Editor, Work::MaybeEditor] {
         assert!(work.sentence().contains("editor"), "{}", work.sentence());
     }

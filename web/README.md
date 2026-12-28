@@ -2093,7 +2093,8 @@ one, give them no cookies for all of it, or use a domain of its own. What differ
 
 - Cookies that the program sets are for its address alone, whatever `Domain` says.
 - Pages are not kept in any cache, and other files are checked for changes each time. Service workers do not
-  work. Headers that give orders to a proxy or for the whole domain are left out.
+  work, except for the one of [the editor](#the-editor), which the service hands out itself. Headers that give orders
+  to a proxy or for the whole domain are left out.
 - Pages elsewhere, also at the address of another port, can only link to it. They cannot embed it, load files
   from it or send forms to it.
 - The browser has to say where a request comes from (`Sec-Fetch-Site`), as those from 2023 and later do. A reverse
@@ -2251,7 +2252,8 @@ What users chose is kept then, and counts again later, also if it was off meanwh
 
 - **Somebody who works is not interrupted.** These count: Claude Code that works, waits for an answer or does not say how
   it is doing, also without a terminal; a terminal in which something happened in the last 30 minutes, or with another
-  program in front; and a [web port](#web-ports) that was used in the last 30 minutes. **What runs in the background of a
+  program in front; a [web port](#web-ports) that was used in the last 30 minutes; and [the editor](#the-editor) while a tab of it is
+  open and for an hour after that, or longer if Claude Code runs in one of its terminals. **What runs in the background of a
   shell, or in a container, is not seen, and ends.**
 - **That goes on for at most 7 days.** After that it is done at the last of the times within these days, whatever runs. The
   page says when that is, and in the last 24 hours it also stands above the terminals. Whoever was not told of it a day before,

@@ -14,6 +14,7 @@ use sqlx::{PgExecutor, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::activity::Actor;
+use crate::editor::IDLE;
 use crate::error::ApiError;
 use crate::jobs::{self, JobId, JobKind};
 use crate::machines::{self, set_up, Power, Wanted};
@@ -194,6 +195,9 @@ pub struct UpdateTiming {
     pub prepare: Duration,
     /// How long after something happened in a terminal or at a port somebody still works.
     pub lately: Duration,
+    /// The same for the editor, which goes on that long without a tab, with the programs in
+    /// its terminals.
+    pub editor_lately: Duration,
 }
 
 impl Default for UpdateTiming {
@@ -204,6 +208,8 @@ impl Default for UpdateTiming {
             answer: Duration::from_secs(2 * 60),
             prepare: Duration::from_secs(15 * 60),
             lately: Duration::from_secs(30 * 60),
+            // It looks at the time only now and then.
+            editor_lately: IDLE + Duration::from_secs(5 * 60),
         }
     }
 }

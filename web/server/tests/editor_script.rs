@@ -218,7 +218,10 @@ fn it_is_installed_once_and_started() {
         "--auth none",
         &format!("--bind-addr 127.0.0.1:{}", system.port),
         "--disable-telemetry --disable-update-check --disable-proxy",
-        "--idle-timeout-seconds 3600",
+        &format!(
+            "--idle-timeout-seconds {}",
+            triple_c_web::editor::IDLE.as_secs()
+        ),
         "--reconnection-grace-time 3600",
     ] {
         assert!(call.contains(part), "{call}");

@@ -7,6 +7,8 @@
 //! members instead of what is set for everybody, and off wins among them. Where web ports are
 //! off there is no editor either: whoever is root on a system can put any program in its place.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
@@ -16,8 +18,12 @@ pub mod on_system;
 pub mod pinned;
 
 /// Where it listens. Below those that Linux gives to connections that go out, which could else
-/// be there first.
+/// be there first. An address keeps the number that it was made with, and nobody can remove
+/// what a person had at a new one from the page: **another number needs a migration** as 0032.
 pub const EDITOR_PORT: u16 = 27901;
+
+/// How long it goes on without a tab: `editor.sh` tells it so.
+pub const IDLE: Duration = Duration::from_secs(60 * 60);
 
 pub const FORBIDDEN: &str = "the editor is turned off by an admin";
 
