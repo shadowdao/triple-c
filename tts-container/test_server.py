@@ -351,6 +351,16 @@ class Real(unittest.TestCase):
                 self.assertEqual(str(broken), "ValueError")
         self.assertGreater(self.seconds("It still works.", "am_fenrir"), 0.5)
 
+    def test_the_libraries_say_nothing_of_a_text(self):
+        root, lines = logging.getLogger(), Lines()
+        before = root.level
+        root.addHandler(lines)
+        self.addCleanup(root.removeHandler, lines)
+        self.addCleanup(root.setLevel, before)
+        root.setLevel(logging.DEBUG)
+        self.seconds("The heron has landed. " * 40, "am_fenrir")
+        self.assertEqual(lines.all, [])
+
     def test_it_can_be_ended_in_the_middle(self):
         long = "So it goes on and on without a comma " * 12
         began = time.monotonic()
