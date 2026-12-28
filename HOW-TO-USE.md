@@ -459,7 +459,20 @@ it. The sidebar row carries only the two hover controls.
 > lose: your `claude login`, anything installed inside the container, and every saved
 > session transcript. Your mounted project folders live on the host and are not touched.
 
-> The backup archive includes the Claude config volume, which may contain API keys. Keep it private.
+> **What is not in the backup:** Claude's sign-in, and the API keys that Claude Code and Triple-C
+> store in the container (environment variables, `env` and key helpers in Claude's settings, the
+> values of an MCP server's `env` and `headers`), and Claude Code's own temporary state, including
+> the file copies behind `/rewind`. After a restore, sign in again and fill in the MCP values that
+> are empty. A marketplace that no longer updates has to be added again.
+>
+> **What is in it:** your workspace, complete except for `node_modules` and `target`, and Claude's
+> conversations, memory, plans, skills, agents, commands, plugins, settings and scheduled tasks. A
+> key in one of *your* files, in a conversation or in an unusual place of an MCP server's command
+> line is therefore still there. Keep the archive private.
+>
+> **Backups made by an earlier version hold your API keys**, and can hold older copies of Claude's
+> configuration with the values of your MCP servers. Delete those you no longer need, and replace
+> the keys if an archive was ever shared or stored where others can read it.
 
 ### Renaming a Project
 

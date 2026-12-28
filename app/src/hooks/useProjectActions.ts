@@ -234,7 +234,7 @@ Reset again, or remove ${resetLeftoverPronoun(outcome)} manually once stopped.`,
         kind: "success",
         message: `Backup saved (${size}).`,
         detail:
-          "Includes Claude config — may contain API keys. Keep the archive private.",
+          "Claude's sign-in and the API keys Claude Code and Triple-C store are not in it, so sign in again after a restore. Your workspace and conversations are complete and may hold secrets of their own: keep the archive private.",
       });
     } catch (e) {
       fail("Backup failed", e);
