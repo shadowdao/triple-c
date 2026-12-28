@@ -1695,7 +1695,7 @@ If an answer is clearly in another language than the voice, the first voice that
 
 - So a small server reads to one person at a time without gaps. **If more listen at once there are pauses**, or the page says that the voice is busy and offers to go on with the device. Up to 4 pieces are asked for at once, one for each person, and up to 8 wait for 10 seconds.
 - `TTS_AT_ONCE` in its environment is how many it works on at once, and `TTS_THREADS` how many processors each has: all that it may use, if that is not set. Leave both as they are below 8 processors. From there `TTS_AT_ONCE: 2` with `mem_limit: 2g` is better.
-- MIXED
+- **Together with dictation**, on 2 processors of the fast machine and with one person who dictates all the time: dictation takes as long as alone, since it comes first. The voice needs 0.34 instead of 0.18 for a second of speech, and 0.68 for two people at once. On the small server that would be about 0.9 for one person, which is calculated and not measured: just enough, and only while somebody dictates.
 
 **It has no way to the internet** in the example, as dictation has none, and onnxruntime's messages to Microsoft are switched off in the image. Neither texts nor sound are written to a file or a log. When somebody stops, the work for them ends within a moment.
 
@@ -1726,7 +1726,7 @@ The containers for this voice and for dictation can stand anywhere that the serv
    sudo chown 10001 certs/tts.key
    ```
 
-   With a name it is `subjectAltName=DNS:tts.example.com`. For dictation the files are `certs/stt.crt` and `certs/stt.key`, made with the same authority, and nothing has to be done for their owner. Keep `voice-ca.key` somewhere else.
+   With a name it is `subjectAltName=DNS:tts.example.com`. For dictation the files are `certs/stt.crt` and `certs/stt.key`, made with the same authority, and the owner of the key has to be root: `sudo chown 0 certs/stt.key`. Keep `voice-ca.key` somewhere else.
    In a network that only the two machines are in, such as one of WireGuard, it can be left out: the file says which lines go, and the address of the service begins with `http`.
 4. **Start it** with `docker compose up -d --build`. A firewall should let only the service in, to port 9877, or 9876 for dictation.
 5. **Tell the service**, in a file for `web` such as `compose.voice.yml`, with `voice-ca.crt` beside it:

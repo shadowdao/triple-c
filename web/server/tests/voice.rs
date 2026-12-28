@@ -1054,3 +1054,31 @@ async fn an_admin_switches_reading_aloud_off_and_an_old_page_does_not_undo_it() 
     assert_eq!(may().await, (true, false));
     world.finish().await;
 }
+
+#[tokio::test]
+#[ignore = "needs the real container: TCW_LIVE_DICTATION_URL, a recording of speech in _SOUND, and _TOKEN and _CA if it has them"]
+async fn the_real_container_takes_a_recording() {
+    let live = |name: &str| std::env::var(format!("TCW_LIVE_DICTATION_{name}")).ok();
+    let ca = live("CA").map(|path| std::fs::read_to_string(path).unwrap());
+    let given = [
+        ("TCW_DICTATION_URL", live("URL")),
+        ("TCW_DICTATION_TOKEN", live("TOKEN")),
+        ("TCW_VOICE_CA", ca),
+    ];
+    let given = given.iter();
+    let given: Vec<_> = given
+        .filter_map(|(name, value)| Some((*name, value.as_deref()?)))
+        .collect();
+    let mut world = World::new().await;
+    world.state.dictation = common::state_with(world.pool.clone(), &given).dictation;
+    let id = add_user(&world.pool, "root", true, &[]).await;
+    let admin = Client::signed_in(&world.router(), &world.pool, id).await;
+    println!("{}", admin.get("/api/admin/voice").await.text());
+    let ann = world.person("ann").await;
+    let sound = std::fs::read(live("SOUND").unwrap()).unwrap();
+    let reply = send(&ann.router, ann.request(sound.into())).await;
+    println!("{}", reply.text());
+    // The status is sent before it is known whether that goes well.
+    assert_ne!(reply.json()["text"].as_str().unwrap(), "");
+    world.finish().await;
+}

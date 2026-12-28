@@ -184,6 +184,7 @@ async fn speech(
     if inside.is_let_in(&headers) == Some(false) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let quoted = format!("I cannot say this: {}", spoken.text);
     inside.spoken.lock().unwrap().push(spoken);
     inside.working.lock().unwrap().0 += 1;
     let mut works = Works(inside.clone(), false);
@@ -191,7 +192,7 @@ async fn speech(
     answers.wait_for(|does| *does).await.unwrap();
     works.1 = true;
     if let Some(status) = *inside.refuses.lock().unwrap() {
-        return StatusCode::from_u16(status).unwrap().into_response();
+        return (StatusCode::from_u16(status).unwrap(), quoted).into_response();
     }
     (
         [(header::CONTENT_TYPE, "audio/mpeg")],
