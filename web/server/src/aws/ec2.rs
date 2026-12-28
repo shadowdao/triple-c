@@ -4,8 +4,7 @@
 //!   [`OwnedInstance`], which only [`Ec2::prove`] makes. The one exception is [`Ec2::run`],
 //!   when there is no instance yet.
 //! - **Nothing is ever sent twice here**, whatever comes back. Whoever asks for a change knows
-//!   whether it may be asked for again, and [`Ec2Error::has_done_nothing`] says what is
-//!   certain.
+//!   whether it may be asked for again. For a launch [`SoFar`] says what is certain.
 //! - What AWS says goes to the log, without what is secret. People read an [`Ec2Error`].
 
 use std::fmt;
@@ -31,7 +30,7 @@ mod proof;
 mod types;
 mod xml;
 
-pub use launch::{Launch, Tagged, UserData, DATA_DEVICE, MOST_USER_DATA};
+pub use launch::{Launch, NotMade, SoFar, Tagged, UserData, DATA_DEVICE, MOST_USER_DATA};
 pub use proof::{
     marks, ExpectedInstance, NotOurs, OwnedInstance, INSTALLATION_TAG, OF_SYSTEM, PROOF_VALID,
     SERVICE_TAG, SYSTEM_TAG,
@@ -44,8 +43,8 @@ pub use types::{
 use xml::{Answer, Odd, Part};
 
 const VERSION: &str = "2016-11-15";
-/// How long a call may take, with everything. It has to be over before a job counts it as
-/// lost.
+/// How long a call may take, with everything, and a question with all its pages. It has to be
+/// over before a job counts it as lost.
 const LIMIT: Duration = Duration::from_secs(15);
 const MOST_READ: usize = 4 * 1024 * 1024;
 /// How many instances there are on a page at most: they have some KiB each.
@@ -64,7 +63,8 @@ pub enum Ec2Error {
     Unreachable,
     TimedOut,
     /// AWS does not take the credentials. Those of the service's own role may have ended: the
-    /// next call asks for others, so that it is worth another try.
+    /// next call asks for others, so that it is worth another try. AWS's help pages name a
+    /// wrong clock among the causes too.
     Unauthorized,
     /// This service has no role of its own at AWS, or cannot find out which. Nothing was sent.
     NoIdentity,
@@ -93,9 +93,9 @@ pub enum Ec2Error {
 }
 
 impl Ec2Error {
-    /// Whether it is certain that **this one sending** has made and changed nothing. It says
-    /// nothing of an earlier one of the same request, which may have come through.
-    pub fn has_done_nothing(&self) -> bool {
+    /// Whether it is certain that **this one sending** has made nothing. An earlier one of the
+    /// same request may have come through, so nobody else sees this: they see [`SoFar`].
+    fn is_certain_refusal(&self) -> bool {
         match self {
             Ec2Error::Unauthorized
             | Ec2Error::NoIdentity
@@ -117,17 +117,19 @@ impl Ec2Error {
     }
 
     /// What it means that AWS answered with this. Only what comes with a status of the 400
-    /// kind may become an error that [has done nothing](Ec2Error::has_done_nothing), and the
-    /// one other code of which that is known.
+    /// kind may become a [certain refusal](Ec2Error::is_certain_refusal), and the one other code
+    /// of which that is known.
     fn of(status: StatusCode, code: &str, message: &str) -> Ec2Error {
         let message = message.to_ascii_lowercase();
         // AWS says so by the code of a wrong signature, and an admin would replace a good key.
         let is_late = message.starts_with("signature expired")
             || message.starts_with("signature not yet current");
+        let is_of_server = status.is_server_error() || code.starts_with("Server.");
+        let code = plain(code);
         match code {
             "InsufficientInstanceCapacity" => Ec2Error::NoCapacity,
             "RequestLimitExceeded" | "Throttling" | "ThrottlingException" => Ec2Error::Throttled,
-            _ if status.is_server_error() => Ec2Error::Fault,
+            _ if is_of_server => Ec2Error::Fault,
             _ if !status.is_client_error() => Ec2Error::Broken,
             "IdempotentParameterMismatch" => Ec2Error::OtherRequest,
             "IdempotentInstanceTerminated" => Ec2Error::EndedSince,
@@ -150,6 +152,12 @@ impl Ec2Error {
             _ => Ec2Error::Refused(code.into()),
         }
     }
+}
+
+/// AWS's documentation has its codes with these in front in some places.
+fn plain(code: &str) -> &str {
+    let of_client = code.strip_prefix("Client.");
+    of_client.or(code.strip_prefix("Server.")).unwrap_or(code)
 }
 
 impl fmt::Display for Ec2Error {
@@ -240,7 +248,7 @@ struct Inner {
     region: Region,
     host: String,
     who: AsWhom,
-    /// For a call, with the credentials for it.
+    /// For a call with the credentials for it, and for all pages of a question.
     limit: Duration,
 }
 
@@ -291,9 +299,13 @@ impl Ec2 {
         (self.0.region.clone(), who)
     }
 
+    /// Until when what is begun now has to be over.
+    fn end(&self) -> Instant {
+        Instant::now() + self.0.limit
+    }
+
     /// What the next call is signed with, and until when that has to be over.
-    async fn begin(&self) -> Result<(Credentials, Instant), Ec2Error> {
-        let end = Instant::now() + self.0.limit;
+    async fn begin(&self, end: Instant) -> Result<(Credentials, Instant), Ec2Error> {
         let by = match &self.0.who {
             AsWhom::Key(key) => Credentials::Key(key.clone()),
             AsWhom::Service(sts) => match tokio::time::timeout_at(end, sts.own()).await {
@@ -317,13 +329,17 @@ impl Ec2 {
 
     /// What [`Launch::job`] has made, if AWS shows it.
     pub async fn instances_of_job(&self, job: Uuid) -> Result<Vec<Instance>, Ec2Error> {
-        self.instances(("client-token", &job.to_string())).await
+        let job = job.to_string();
+        let found = self.instances(("client-token", &job)).await?;
+        all(found, |one| one.client_token.as_ref() == Some(&job))
     }
 
     /// All instances with the tag of this installation, also those that have ended.
     pub async fn instances_of(&self, installation: Uuid) -> Result<Vec<Instance>, Ec2Error> {
         let name = format!("tag:{INSTALLATION_TAG}");
-        self.instances((&name, &installation.to_string())).await
+        let ours = installation.to_string();
+        let found = self.instances((&name, &ours)).await?;
+        all(found, |one| one.tags.get(INSTALLATION_TAG) == Some(&ours))
     }
 
     async fn instances(&self, filter: (&str, &str)) -> Result<Vec<Instance>, Ec2Error> {
@@ -352,7 +368,7 @@ impl Ec2 {
         let action = "DescribeImages";
         // By its ID: a filter looks through every public image, page after page.
         let asked = [("ImageId.1".into(), id.to_string())];
-        let text = match self.ask(action, &asked).await {
+        let text = match self.ask(action, &asked, self.end()).await {
             Ok(text) => text,
             Err(no)
                 if ["InvalidAMIID.NotFound", "InvalidAMIID.Unavailable"].contains(&&*no.code) =>
@@ -366,7 +382,7 @@ impl Ec2 {
         Ok(found.map(|(_, image)| image))
     }
 
-    /// Everything that `filter` lets through, from all pages.
+    /// Everything that `filter` lets through, from all pages, within the time for one call.
     async fn list<T>(
         &self,
         action: &str,
@@ -379,9 +395,9 @@ impl Ec2 {
             ("Filter.1.Name".into(), filter.0.into()),
             ("Filter.1.Value.1".into(), filter.1.into()),
         ];
-        let mut all = Vec::new();
+        let (mut all, end) = (Vec::new(), self.end());
         for _ in 0..MOST_PAGES {
-            let text = self.ask(action, &asked).await;
+            let text = self.ask(action, &asked, end).await;
             let text = text.map_err(|no| no.error)?;
             let (found, next) = page(&text, action, set, &read).map_err(|_| odd(action))?;
             all.extend(found);
@@ -398,16 +414,41 @@ impl Ec2 {
 
     // Changing.
 
-    /// Makes the instance, or gives the one that the same call has made before. **After an
-    /// error that has not certainly [done nothing](Ec2Error::has_done_nothing) there may be
-    /// one**: the only thing to do then is to call this again with the same values.
-    pub async fn run(&self, launch: &Launch, data: &UserData) -> Result<Instance, Ec2Error> {
+    /// Makes the instance, or gives the one that the same call has made before.
+    ///
+    /// Nobody may pay for a machine that nobody knows. For that a job notes:
+    ///
+    /// 1. Before the first sending: the [`Launch`], the [`UserData`] (sealed), the region and
+    ///    the account, and the time. None of them changes afterwards. If the platform has
+    ///    another region or account by then, this is not called: AWS would make a second one.
+    /// 2. Before **each** sending: [`SoFar::MaybeMade`]. `so_far` is what was noted before that.
+    ///    If the service ends in the middle, `MaybeMade` stands.
+    /// 3. After an error: its [`NotMade::so_far`]. Only at [`SoFar::NothingMade`] may the job be
+    ///    given up or a new one take its place. Otherwise this is called again with the same
+    ///    values, for as long as AWS surely remembers the job (counted from the first sending),
+    ///    and after that [`Ec2::instances_of_job`] is asked.
+    ///    [`Ec2Error::EndedSince`] ends the job too: the one instance is terminated.
+    /// 4. After an answer: the ID. The account is not compared here, [`Ec2::prove`] does that.
+    pub async fn run(
+        &self,
+        launch: &Launch,
+        data: &UserData,
+        so_far: SoFar,
+    ) -> Result<Instance, NotMade> {
+        let made = self.send_launch(launch, data).await;
+        made.map_err(|error| NotMade {
+            so_far: so_far.after(&error),
+            error,
+        })
+    }
+
+    async fn send_launch(&self, launch: &Launch, data: &UserData) -> Result<Instance, Ec2Error> {
         let action = "RunInstances";
         let (job, encoded) = (launch.job.to_string(), data.encoded());
         let asked = launch.parameters(Tagged::Yes);
         let more = [("ClientToken", &*job), ("UserData", &encoded)];
         let secrets = [data.expose(), &encoded];
-        let begun = self.begin().await?;
+        let begun = self.begin(self.end()).await?;
         let sent = self.send(begun, action, &asked, &more, &secrets).await;
         let text = sent.map_err(|no| no.error)?;
         let made = Answer::parse(&text).and_then(|answer| {
@@ -424,7 +465,7 @@ impl Ec2 {
     pub async fn dry_run(&self, launch: &Launch, tagged: Tagged) -> Result<DryRun, Ec2Error> {
         let mut asked = launch.parameters(tagged);
         asked.push(("DryRun".into(), "true".into()));
-        match self.ask("RunInstances", &asked).await {
+        match self.ask("RunInstances", &asked, self.end()).await {
             Err(no) if no.code == "DryRunOperation" => Ok(DryRun::Allowed),
             Err(no) if no.error == Ec2Error::Denied => Ok(DryRun::Denied),
             Err(no) => Err(no.error),
@@ -448,7 +489,7 @@ impl Ec2 {
     }
 
     async fn change(&self, action: &str, owned: &OwnedInstance) -> Result<InstanceState, NotOurs> {
-        let begun = self.begin().await?;
+        let begun = self.begin(self.end()).await?;
         // After that, which may take some seconds: the proof is good for few.
         let id = owned.check(self)?;
         let asked = [("InstanceId.1".into(), id.to_string())];
@@ -459,8 +500,13 @@ impl Ec2 {
 
     // Sending.
 
-    async fn ask(&self, action: &str, asked: &[(String, String)]) -> Result<String, Failure> {
-        let begun = self.begin().await.map_err(|error| Failure {
+    async fn ask(
+        &self,
+        action: &str,
+        asked: &[(String, String)],
+        end: Instant,
+    ) -> Result<String, Failure> {
+        let begun = self.begin(end).await.map_err(|error| Failure {
             error,
             code: String::new(),
         })?;
@@ -531,6 +577,7 @@ impl Ec2 {
             let status = status.as_u16();
             tracing::warn!("EC2: {action}: {error} ({status}, {code}): {shown}");
         }
+        let code = plain(&code).into();
         Err(Failure { error, code })
     }
 
@@ -615,6 +662,15 @@ fn only<T>(
         None => Ok(None),
         Some(one) if found.is_empty() && is_it(&one) => Ok(Some(one)),
         Some(_) => Err(odd(action)),
+    }
+}
+
+/// All that were found, if each is what was asked for: a filter that AWS did not keep to would
+/// give this service the machines of others.
+fn all(found: Vec<Instance>, is_it: impl Fn(&Instance) -> bool) -> Result<Vec<Instance>, Ec2Error> {
+    match found.iter().all(is_it) {
+        true => Ok(found),
+        false => Err(odd("DescribeInstances")),
     }
 }
 
@@ -714,6 +770,19 @@ mod tests {
             (500, "InvalidParameterCombination", free, Fault, false),
             (503, "RequestLimitExceeded", "", Throttled, false),
             (400, "RequestLimitExceeded", "", Throttled, false),
+            // As some pages of AWS's documentation have them.
+            (400, "Client.RequestLimitExceeded", "", Throttled, false),
+            (403, "Client.UnauthorizedOperation", "", Denied, true),
+            (400, "Client.InstanceLimitExceeded", "", Quota, true),
+            (400, "Client.Unsupported", "", refused("Unsupported"), true),
+            (
+                500,
+                "Server.InsufficientInstanceCapacity",
+                "",
+                NoCapacity,
+                true,
+            ),
+            (400, "Server.InternalError", "", Fault, false),
             (302, "UnauthorizedOperation", "", Broken, false),
             (400, "IdempotentParameterMismatch", "", OtherRequest, false),
             (400, "IdempotentInstanceTerminated", "", EndedSince, false),
@@ -751,11 +820,11 @@ mod tests {
             let status = StatusCode::from_u16(status).unwrap();
             let found = Ec2Error::of(status, code, message);
             assert_eq!(found, error, "{status} {code}");
-            assert_eq!(found.has_done_nothing(), is_certain, "{status} {code}");
+            assert_eq!(found.is_certain_refusal(), is_certain, "{status} {code}");
         }
-        assert!(NoIdentity.has_done_nothing());
+        assert!(NoIdentity.is_certain_refusal());
         for error in [Unreachable, TimedOut] {
-            assert!(!error.has_done_nothing(), "{error}");
+            assert!(!error.is_certain_refusal(), "{error}");
         }
     }
 

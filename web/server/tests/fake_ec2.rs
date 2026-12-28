@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use triple_c_web::aws::ec2::{
-    Ec2Error, InstanceId, InstanceState, UserData, INSTALLATION_TAG, SERVICE_TAG,
+    Ec2Error, InstanceId, InstanceState, SoFar, UserData, INSTALLATION_TAG, SERVICE_TAG,
 };
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
@@ -16,7 +16,8 @@ mod common;
 
 use common::aws::Aws;
 use common::ec2::{
-    FakeEc2, How, Parameters, Started, ACCOUNT, INSTALLATION, LONG, OTHER_ACCOUNT, POLICY, SUBNET,
+    FakeEc2, How, Parameters, Started, ACCOUNT, INSTALLATION, LONG, OTHER_ACCOUNT, OTHER_SUBNET,
+    POLICY, SUBNET,
 };
 
 const SYSTEM: SystemId = SystemId(Uuid::from_u128(2));
@@ -30,7 +31,11 @@ async fn good(fake: &FakeEc2, job: u128) -> Parameters {
     let launch = fake.launch(Uuid::from_u128(job), SYSTEM);
     let before = fake.calls().len();
     fake.fail(before + 1, How::LoseRequest);
-    assert!(fake.client().run(&launch, &data()).await.is_err());
+    assert!(fake
+        .client()
+        .run(&launch, &data(), SoFar::NothingMade)
+        .await
+        .is_err());
     fake.calls()[before].parameters.clone()
 }
 
@@ -80,6 +85,13 @@ async fn the_same_token_and_request_give_the_same_instance() {
     let other = with(&asked, "ClientToken", Some("another"));
     assert_ne!(id_in(&fake.ask(ACCOUNT, &other).unwrap()), first);
     assert_eq!(fake.states().len(), 2);
+    // And so does the same one in another zone.
+    let other = with(&asked, "NetworkInterface.1.SubnetId", Some(OTHER_SUBNET));
+    let second = id_in(&fake.ask(ACCOUNT, &other).unwrap());
+    assert_ne!(second, first);
+    assert_eq!(id_in(&fake.ask(ACCOUNT, &other).unwrap()), second);
+    assert_eq!(id_in(&fake.ask(ACCOUNT, &asked).unwrap()), first);
+    assert_eq!(fake.states().len(), 3);
 }
 
 #[tokio::test]
@@ -136,7 +148,7 @@ async fn a_terminated_instance_loses_its_tags_and_then_disappears() {
     let fake = FakeEc2::start().await;
     let ec2 = fake.client();
     let launch = fake.launch(Uuid::from_u128(1), SYSTEM);
-    let made = ec2.run(&launch, &data()).await.unwrap();
+    let made = ec2.run(&launch, &data(), SoFar::NothingMade).await.unwrap();
     let proof = ec2.prove(&fake.expected(&made.id, SYSTEM)).await.unwrap();
     ec2.terminate(&proof).await.unwrap();
     let found = ec2.instance(&made.id).await.unwrap().unwrap();
@@ -272,7 +284,7 @@ async fn a_launch_says_everything_that_the_policy_asks_for() {
         assert_eq!(said, Some(*value), "{name}");
         let refused = code(&fake, &with(&asked, name, None));
         assert!(
-            ["UnauthorizedOperation", "MissingParameter"].contains(&&*refused),
+            ["UnauthorizedOperation", "MissingParameter"].contains(&refused),
             "{name}: {refused:?}"
         );
     }
@@ -404,7 +416,11 @@ async fn a_new_instance_is_not_seen_and_a_changed_one_looks_as_before() {
     let ec2 = fake.client();
     fake.unseen_for(2);
     let launch = fake.launch(Uuid::from_u128(1), SYSTEM);
-    let id = ec2.run(&launch, &data()).await.unwrap().id;
+    let id = ec2
+        .run(&launch, &data(), SoFar::NothingMade)
+        .await
+        .unwrap()
+        .id;
     let stop = call("StopInstances", &[("InstanceId.1", id.as_str())]);
     assert_eq!(code(&fake, &stop), "InvalidInstanceID.NotFound");
     for _ in 0..2 {
@@ -459,9 +475,13 @@ async fn who_starts_finds_the_user_data_and_hears_of_the_end() {
     });
     let ec2 = fake.client();
     let launch = fake.launch(Uuid::from_u128(1), SYSTEM);
-    let id = ec2.run(&launch, &data()).await.unwrap().id;
+    let id = ec2
+        .run(&launch, &data(), SoFar::NothingMade)
+        .await
+        .unwrap()
+        .id;
     // The same request again starts nothing.
-    ec2.run(&launch, &data()).await.unwrap();
+    ec2.run(&launch, &data(), SoFar::NothingMade).await.unwrap();
     let mut next = async || {
         tokio::time::timeout(LONG, told.recv())
             .await
@@ -514,4 +534,25 @@ async fn a_session_token_has_to_be_the_one_of_its_credentials() {
     fake.knows_key(&id, &secret, ACCOUNT);
     let said = ec2.instances_of(INSTALLATION).await;
     assert_eq!(said, Err(Ec2Error::Unauthorized));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tags_may_be_shown_later_than_the_instance() {
+    let fake = FakeEc2::start().await;
+    let ec2 = fake.client();
+    fake.unseen_for(1);
+    fake.untagged_for(3);
+    let launch = fake.launch(Uuid::from_u128(1), SYSTEM);
+    let made = ec2.run(&launch, &data(), SoFar::NothingMade).await.unwrap();
+    let look = async || ec2.instance(&made.id).await.unwrap();
+    assert_eq!(look().await, None);
+    assert!(look().await.unwrap().tags.is_empty());
+    // Nor is it found by them, or can be changed.
+    assert_eq!(ec2.instances_of(INSTALLATION).await, Ok(Vec::new()));
+    let end = call("TerminateInstances", &[("InstanceId.1", made.id.as_str())]);
+    assert_eq!(code(&fake, &end), "UnauthorizedOperation");
+    assert!(look().await.unwrap().tags.is_empty());
+    assert_eq!(look().await.unwrap().tags.len(), 4);
+    assert_eq!(ec2.instances_of(INSTALLATION).await.unwrap().len(), 1);
+    assert_eq!(code(&fake, &end), "");
 }

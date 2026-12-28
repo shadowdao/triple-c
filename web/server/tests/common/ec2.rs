@@ -4,8 +4,8 @@
 //! `aws_signature.rs`, and refuses what `tests/fixtures/ec2-policy.json` does not allow, which
 //! is the policy that people give their key.
 //!
-//! What it does not do: capacity, quotas and plans (use [`How::Refuse`]), networks, and more
-//! than one region. Where the documentation leaves something open, a comment says so.
+//! What it does not do: capacity, quotas and plans (use [`How::Refuse`] and
+//! [`FakeEc2::end_at_once`]), networks, and more than one region. Where the documentation leaves something open, a comment says so.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -40,6 +40,8 @@ pub const ACCOUNT: &str = "123456789012";
 pub const OTHER_ACCOUNT: &str = "210987654321";
 pub const IMAGE: &str = "ami-1234567890abcdef0";
 pub const SUBNET: &str = "subnet-1234567890abcdef0";
+/// In another zone.
+pub const OTHER_SUBNET: &str = "subnet-1234567890abcdef1";
 pub const GROUP: &str = "sg-1234567890abcdef0";
 /// Whose systems the policy is for.
 pub const INSTALLATION: Uuid = Uuid::from_u128(0x1111);
@@ -47,7 +49,8 @@ pub const INSTALLATION: Uuid = Uuid::from_u128(0x1111);
 pub const LONG: Duration = Duration::from_secs(20);
 
 const VPC: &str = "vpc-1234567890abcdef0";
-const ZONE: &str = "us-west-2a";
+/// Each subnet with its zone.
+const ZONES: [(&str, &str); 2] = [(SUBNET, "us-west-2a"), (OTHER_SUBNET, "us-west-2b")];
 const NAMESPACE: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 /// A copy of `web/aws/policy.json`: a test compares them.
 pub const POLICY: &str = include_str!("../fixtures/ec2-policy.json");
@@ -124,9 +127,9 @@ struct State {
     image: Image,
     group_lets_in: bool,
     machines: BTreeMap<String, Machine>,
-    /// With what each `ClientToken` was used, and which instance it made. The place is one
-    /// zone, so that a token counts once for each account.
-    tokens: BTreeMap<(String, String), (Parameters, String)>,
+    /// With what each `ClientToken` was used, and which instance it made. With a subnet it
+    /// counts for the zone of that: account, zone and token.
+    tokens: BTreeMap<(String, &'static str, String), (Parameters, String)>,
     /// The instance of each disk that there is.
     disks: BTreeMap<String, String>,
     cards: BTreeMap<String, String>,
@@ -134,6 +137,8 @@ struct State {
     /// How long an instance takes to start, stop and end.
     takes: Duration,
     unseen_for: usize,
+    untagged_for: usize,
+    ends_at_once: Option<&'static str>,
     stale_for: usize,
     page: usize,
     empty_pages: usize,
@@ -173,6 +178,11 @@ struct Machine {
     next: Option<(&'static str, Instant)>,
     /// So many descriptions do not show it yet.
     unseen: usize,
+    /// So many descriptions show it without its tags.
+    untagged: usize,
+    /// Why it ended by itself.
+    reason: Option<&'static str>,
+    subnet: &'static str,
     /// So many descriptions show this instead of its state.
     stale: (usize, &'static str),
     starts: usize,
@@ -232,6 +242,8 @@ impl FakeEc2 {
                 made: 0,
                 takes: Duration::ZERO,
                 unseen_for: 0,
+                untagged_for: 0,
+                ends_at_once: None,
                 stale_for: 0,
                 page: 1000,
                 empty_pages: 0,
@@ -376,6 +388,18 @@ impl FakeEc2 {
         self.lock().unseen_for = descriptions;
     }
 
+    /// The next `descriptions` show an instance that is made from now on without its tags, once
+    /// they show it. AWS promises nothing on when they are there.
+    pub fn untagged_for(&self, descriptions: usize) {
+        self.lock().untagged_for = descriptions;
+    }
+
+    /// An instance that is made from now on never runs: after `pending` it ends by itself for
+    /// this reason, such as `Client.VolumeLimitExceeded`.
+    pub fn end_at_once(&self, reason: Option<&'static str>) {
+        self.lock().ends_at_once = reason;
+    }
+
     /// After each change from now on the next `descriptions` show the state before it.
     pub fn stale_for(&self, descriptions: usize) {
         self.lock().stale_for = descriptions;
@@ -447,7 +471,7 @@ impl FakeEc2 {
         let disks = vec![("/dev/sda1".to_owned(), true)];
         let id = state.make(account, "t3.large", owned(tags), disks, true);
         let machine = state.machines.get_mut(&id).unwrap();
-        (machine.state, machine.unseen) = ("running", 0);
+        (machine.state, machine.unseen, machine.untagged) = ("running", 0, 0);
         InstanceId::parse(&id).unwrap()
     }
 
@@ -634,7 +658,7 @@ fn escaped(text: &str) -> String {
 type Did = (String, Option<(String, String, bool, CancellationToken)>);
 
 /// Every parameter that is taken, with `N` for each number.
-const KNOWN: [&str; 41] = [
+const KNOWN: [&str; 42] = [
     "Action",
     "Version",
     "DryRun",
@@ -656,6 +680,7 @@ const KNOWN: [&str; 41] = [
     "MetadataOptions.HttpEndpoint",
     "MetadataOptions.InstanceMetadataTags",
     "Placement.Tenancy",
+    "CapacityReservationSpecification.CapacityReservationPreference",
     "NetworkInterface.N.DeviceIndex",
     "NetworkInterface.N.SubnetId",
     "NetworkInterface.N.SecurityGroupId.N",
@@ -826,8 +851,8 @@ impl State {
             .policy
             .replace("INSTALLATION", &self.installation.to_string());
         // One word stands for a list, as `web/aws/setup.sh` fills it in.
-        let subnet = format!("\"arn:aws:ec2:{REGION}:{account}:subnet/{SUBNET}\"");
-        let policy = policy.replace("\"SUBNETS\"", &subnet);
+        let arn = |(subnet, _)| format!("\"arn:aws:ec2:{REGION}:{account}:subnet/{subnet}\"");
+        let policy = policy.replace("\"SUBNETS\"", &ZONES.map(arn).join(", "));
         let policy = policy.replace("REGION", REGION);
         let policy = policy.replace("security-group/GROUP", &format!("security-group/{GROUP}"));
         let policy = policy.replace("ACCOUNT", account);
@@ -881,22 +906,41 @@ impl State {
                         continue;
                     }
                     let is_asked = ids.is_empty() || ids.contains(&id);
-                    if machine.account == account && is_asked && machine.fits(id, &filters)? {
+                    if machine.account != account || !is_asked {
+                        continue;
+                    }
+                    // A filter by tag does not find them either.
+                    let mut hidden = Parameters::new();
+                    let is_late = machine.untagged > 0;
+                    if is_late {
+                        machine.untagged -= 1;
+                        std::mem::swap(&mut hidden, &mut machine.tags);
+                    }
+                    let fits = machine.fits(id, &filters);
+                    if matches!(fits, Ok(true)) {
                         entries.push(machine.shown(id));
                     }
+                    if is_late {
+                        machine.tags = hidden;
+                    }
+                    fits?;
                 }
                 ("reservationSet", entries)
             }
             "DescribeSubnets" => {
-                let is_it = account == ACCOUNT && is_only(&filters, "subnet-id", SUBNET)?;
-                let entry = format!(
-                    "<item><subnetId>{SUBNET}</subnetId><state>available</state>\
-                     <ownerId>{ACCOUNT}</ownerId><vpcId>{VPC}</vpcId>\
-                     <cidrBlock>192.0.2.0/24</cidrBlock><ipv6CidrBlockAssociationSet/>\
-                     <availableIpAddressCount>251</availableIpAddressCount>\
-                     <availabilityZone>{ZONE}</availabilityZone></item>"
-                );
-                ("subnetSet", is_it.then_some(entry).into_iter().collect())
+                let mut entries = Vec::new();
+                for (subnet, zone) in ZONES {
+                    if is_only(&filters, "subnet-id", subnet)? && account == ACCOUNT {
+                        entries.push(format!(
+                            "<item><subnetId>{subnet}</subnetId><state>available</state>\
+                             <ownerId>{ACCOUNT}</ownerId><vpcId>{VPC}</vpcId>\
+                             <cidrBlock>192.0.2.0/24</cidrBlock><ipv6CidrBlockAssociationSet/>\
+                             <availableIpAddressCount>251</availableIpAddressCount>\
+                             <availabilityZone>{zone}</availabilityZone></item>"
+                        ));
+                    }
+                }
+                ("subnetSet", entries)
             }
             "DescribeSecurityGroups" => {
                 let is_it = account == ACCOUNT && is_only(&filters, "group-id", GROUP)?;
@@ -1022,9 +1066,9 @@ impl State {
         }
 
         self.may_run(account, asked, &disks, (subnet, group))?;
-        if subnet != SUBNET {
+        let Some((subnet, zone)) = ZONES.into_iter().find(|(id, _)| *id == subnet) else {
             return no("InvalidSubnetID.NotFound", "The subnet ID does not exist");
-        }
+        };
         if group != GROUP {
             return no("InvalidGroup.NotFound", "The security group does not exist");
         }
@@ -1033,7 +1077,7 @@ impl State {
             return no("DryRunOperation", message);
         }
 
-        let used = (account.to_owned(), token.to_owned());
+        let used = (account.to_owned(), zone, token.to_owned());
         if let Some((before, id)) = self.tokens.get(&used) {
             if before != asked {
                 return no(
@@ -1056,18 +1100,23 @@ impl State {
         let machine = self.machines.get_mut(&id).unwrap();
         machine.token = token.into();
         machine.user_data = String::from_utf8(user_data).unwrap();
-        machine.next = Some(("running", Instant::now() + takes));
+        machine.subnet = subnet;
+        machine.reason = self.ends_at_once;
+        let then = match machine.reason {
+            Some(_) => "terminated",
+            None => "running",
+        };
+        machine.next = Some((then, Instant::now() + takes));
         machine.starts = 1;
-        let started = (
-            id.clone(),
-            machine.user_data.clone(),
-            true,
-            machine.off.clone(),
-        );
+        // Nothing runs on one that never does.
+        let started = machine.reason.is_none().then(|| {
+            let (data, off) = (machine.user_data.clone(), machine.off.clone());
+            (id.clone(), data, true, off)
+        });
         if !token.is_empty() {
             self.tokens.insert(used, (asked.clone(), id.clone()));
         }
-        Ok((self.ran(&id), Some(started)))
+        Ok((self.ran(&id), started))
     }
 
     /// Whether the policy allows everything that this makes, uses and tags. AWS asks it for
@@ -1178,6 +1227,9 @@ impl State {
             state: "pending",
             next: None,
             unseen: self.unseen_for,
+            untagged: self.untagged_for,
+            reason: None,
+            subnet: SUBNET,
             stale: (0, "pending"),
             starts: 0,
             off: CancellationToken::new(),
@@ -1207,7 +1259,8 @@ impl State {
             let message = format!("The instance ID '{id}' does not exist");
             return no("InvalidInstanceID.NotFound", message);
         };
-        let tags = machine.tags.iter();
+        // Whether the policy sees tags that are not shown yet is not documented.
+        let tags = machine.tags.iter().filter(|_| machine.untagged == 0);
         let tags = tags.map(|(key, value)| (format!("aws:ResourceTag/{key}"), value.clone()));
         let arn = format!("arn:aws:ec2:{REGION}:{account}:instance/{id}");
         self.may(action, &arn, &tags.collect(), account)?;
@@ -1356,8 +1409,13 @@ impl Machine {
             token,
             card,
             card_goes,
+            subnet,
             ..
         } = self;
+        let reason = match state {
+            "terminated" => self.reason.unwrap_or(state),
+            _ => state,
+        };
         let disks = self.disks.iter().map(|disk| {
             format!(
                 "<item><deviceName>{}</deviceName><ebs><volumeId>{}</volumeId>\
@@ -1379,8 +1437,8 @@ impl Machine {
              <instancesSet><item><instanceId>{id}</instanceId><imageId>{IMAGE}</imageId>\
              <instanceState><code>{}</code><name>{state}</name></instanceState><reason/>\
              <instanceType>{kind}</instanceType><launchTime>2026-01-07T12:19:54.000Z</launchTime>\
-             <subnetId>{SUBNET}</subnetId><vpcId>{VPC}</vpcId>{groups}\
-             <stateReason><code>{state}</code><message>{state}</message></stateReason>\
+             <subnetId>{subnet}</subnetId><vpcId>{VPC}</vpcId>{groups}\
+             <stateReason><code>{reason}</code><message>{reason}</message></stateReason>\
              <blockDeviceMapping>{disks}</blockDeviceMapping><clientToken>{}</clientToken>{}\
              <networkInterfaceSet><item><networkInterfaceId>{card}</networkInterfaceId>\
              <ownerId>amazon</ownerId>{groups}<attachment><deviceIndex>0</deviceIndex>\

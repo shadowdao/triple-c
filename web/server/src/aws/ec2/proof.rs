@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::types::{AccountId, Instance, InstanceId};
+use super::types::{AccountId, Instance, InstanceId, InstanceState};
 use super::{Ec2, Ec2Error, Place};
 use crate::systems::SystemId;
 
@@ -45,9 +45,16 @@ pub enum NotOurs {
     /// AWS does not list it. **That alone does not say that it is gone**: a new one is not
     /// listed at first, and the key may be one of another account.
     Unseen,
-    /// There is one, but it is not proven to be ours. The text completes "the machine was
-    /// left alone: ".
+    /// There is one, but it is somebody else's. The text completes "the machine was left
+    /// alone: ".
     Foreign(&'static str),
+    /// Our tags are not there, or not all, and nothing else speaks against it. **That says
+    /// neither that it is ours nor that it is not**: AWS promises nothing on when it shows the
+    /// tags of a new one, and takes them away from one that has ended. In any other state it is
+    /// to be looked at again.
+    Untagged(InstanceState),
+    /// The look at it was too long ago, or took too long. It is to be looked at again.
+    TooOld,
     Ec2(Ec2Error),
 }
 
@@ -62,6 +69,8 @@ impl fmt::Display for NotOurs {
         match self {
             NotOurs::Unseen => f.write_str("AWS does not show the machine, or not yet"),
             NotOurs::Foreign(reason) => write!(f, "the machine was left alone: {reason}"),
+            NotOurs::Untagged(_) => f.write_str("AWS does not show the machine's tags, or not yet"),
+            NotOurs::TooOld => f.write_str("what AWS showed of the machine is too old by now"),
             NotOurs::Ec2(error) => error.fmt(f),
         }
     }
@@ -96,7 +105,7 @@ impl OwnedInstance {
             return Err(NotOurs::Foreign("it was looked at on another platform"));
         }
         if self.since.elapsed() > PROOF_VALID {
-            return Err(NotOurs::Foreign("it was looked at too long ago"));
+            return Err(NotOurs::TooOld);
         }
         Ok(&self.expected.instance)
     }
@@ -110,8 +119,11 @@ impl Ec2 {
         let since = Instant::now();
         let instance = self.instance(&expected.instance).await?;
         let instance = instance.ok_or(NotOurs::Unseen)?;
-        if let Some(reason) = refusal(&instance, expected) {
-            return Err(NotOurs::Foreign(reason));
+        if let Some(refusal) = refusal(&instance, expected) {
+            return Err(refusal);
+        }
+        if since.elapsed() > PROOF_VALID {
+            return Err(NotOurs::TooOld);
         }
         Ok(OwnedInstance {
             at: self.place(),
@@ -123,13 +135,14 @@ impl Ec2 {
 }
 
 /// Why it is not `expected`, if it is not.
-fn refusal(instance: &Instance, expected: &ExpectedInstance) -> Option<&'static str> {
+fn refusal(instance: &Instance, expected: &ExpectedInstance) -> Option<NotOurs> {
+    let foreign = |reason| Some(NotOurs::Foreign(reason));
     // AWS was asked for this one, but whoever ends a machine does not rely on that.
     if instance.id != expected.instance {
-        return Some("it is another one than was asked for");
+        return foreign("it is another one than was asked for");
     }
     if instance.account != expected.account {
-        return Some("it is in another account");
+        return foreign("it is in another account");
     }
     let marks = marks(expected.installation, expected.system);
     let found = marks
@@ -137,15 +150,19 @@ fn refusal(instance: &Instance, expected: &ExpectedInstance) -> Option<&'static 
         .map(|(key, ours)| instance.tags.get(*key).map(|value| value == ours));
     match found {
         [Some(true), Some(true), Some(true)] => None,
-        [_, Some(false), _] => Some("its tags name another installation"),
-        [_, _, Some(false)] => Some("its tags name another system"),
-        _ => Some("it does not carry this service's tags"),
+        [_, Some(false), _] => foreign("its tags name another installation"),
+        [_, _, Some(false)] => foreign("its tags name another system"),
+        [Some(false), _, _] => foreign("it does not carry this service's tags"),
+        // Somebody has given it others.
+        [None, None, None] if !instance.tags.is_empty() => {
+            foreign("it does not carry this service's tags")
+        }
+        _ => Some(NotOurs::Untagged(instance.state)),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::InstanceState;
     use super::*;
 
     #[test]
@@ -173,22 +190,33 @@ mod tests {
 
         let mut other = ours.clone();
         other.id = InstanceId::parse("i-1234567890abcdef1").unwrap();
-        assert!(refusal(&other, &expected).unwrap().contains("another one"));
+        let another = NotOurs::Foreign("it is another one than was asked for");
+        assert_eq!(refusal(&other, &expected), Some(another));
         let mut other = ours.clone();
         other.account = AccountId::parse("210987654321").unwrap();
-        assert!(refusal(&other, &expected).unwrap().contains("account"));
+        let elsewhere = NotOurs::Foreign("it is in another account");
+        assert_eq!(refusal(&other, &expected), Some(elsewhere));
         for (key, says) in [
-            (SERVICE_TAG, "this service's tags"),
-            (INSTALLATION_TAG, "another installation"),
-            (SYSTEM_TAG, "another system"),
+            (SERVICE_TAG, "it does not carry this service's tags"),
+            (INSTALLATION_TAG, "its tags name another installation"),
+            (SYSTEM_TAG, "its tags name another system"),
         ] {
             let mut other = ours.clone();
             other.tags.remove(key).unwrap();
-            let reason = refusal(&other, &expected).unwrap();
-            assert!(reason.contains("this service's tags"), "{key}: {reason}");
+            let untagged = NotOurs::Untagged(InstanceState::Running);
+            assert_eq!(refusal(&other, &expected), Some(untagged), "{key}");
             other.tags.insert(key.into(), Uuid::nil().to_string());
-            let reason = refusal(&other, &expected).unwrap();
-            assert!(reason.contains(says), "{key}: {reason}");
+            let foreign = NotOurs::Foreign(says);
+            assert_eq!(refusal(&other, &expected), Some(foreign), "{key}");
         }
+        // None at all is not the same as those of somebody else.
+        let mut other = ours.clone();
+        other.tags.clear();
+        other.state = InstanceState::Terminated;
+        let untagged = NotOurs::Untagged(InstanceState::Terminated);
+        assert_eq!(refusal(&other, &expected), Some(untagged));
+        other.tags.insert("Name".into(), "database".into());
+        let foreign = NotOurs::Foreign("it does not carry this service's tags");
+        assert_eq!(refusal(&other, &expected), Some(foreign));
     }
 }

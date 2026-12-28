@@ -8,7 +8,7 @@ use axum::response::Response;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use tracing::Level;
-use triple_c_web::aws::ec2::{Tagged, UserData};
+use triple_c_web::aws::ec2::{SoFar, Tagged, UserData};
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -34,7 +34,7 @@ async fn nothing_secret_is_in_a_log_or_an_error() {
     let mut shown = format!("{:?} {data:?} {launch:?} {ec2:?}", key());
 
     // As it goes, and with every fault.
-    let made = ec2.run(&launch, &data).await.unwrap();
+    let made = ec2.run(&launch, &data, SoFar::NothingMade).await.unwrap();
     let expected = fake.expected(&made.id, system);
     let proof = ec2.prove(&expected).await.unwrap();
     shown += &format!("{made:?} {proof:?}");
@@ -48,7 +48,10 @@ async fn nothing_secret_is_in_a_log_or_an_error() {
         How::Refuse("InvalidParameterValue"),
     ] {
         fake.fail(fake.calls().len() + 1, how);
-        let error = hurried.run(&launch, &data).await.unwrap_err();
+        let error = hurried
+            .run(&launch, &data, SoFar::NothingMade)
+            .await
+            .unwrap_err();
         shown += &format!("{error:?} {error} {:#}", anyhow::Error::new(error.clone()));
         fake.recover();
     }
@@ -84,7 +87,10 @@ async fn nothing_secret_is_in_a_log_or_an_error() {
                 let answer = Response::builder().status(status);
                 answer.body(text.clone().into()).unwrap()
             });
-            let error = ec2.run(&launch, &data).await.unwrap_err();
+            let error = ec2
+                .run(&launch, &data, SoFar::NothingMade)
+                .await
+                .unwrap_err();
             shown += &format!("{error:?} {error}\n");
         }
     }
@@ -101,7 +107,7 @@ async fn nothing_secret_is_in_a_log_or_an_error() {
                 let answer = Response::builder().status(400);
                 answer.body(text.clone().into()).unwrap()
             });
-            shown += &format!("{:?}", ec2.run(&launch, &data).await);
+            shown += &format!("{:?}", ec2.run(&launch, &data, SoFar::NothingMade).await);
             shown += &format!("{:?}", ec2.prove(&expected).await);
         }
     }
@@ -112,7 +118,9 @@ async fn nothing_secret_is_in_a_log_or_an_error() {
         let text = refusal("UnauthorizedOperation", said);
         answer.body(text.into()).unwrap()
     });
-    ec2.run(&launch, &data).await.unwrap_err();
+    ec2.run(&launch, &data, SoFar::NothingMade)
+        .await
+        .unwrap_err();
 
     let log = log.take();
     // What helps an admin is there.
