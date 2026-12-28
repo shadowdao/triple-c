@@ -9,6 +9,7 @@ use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
+use triple_c_web::voice::own::Own;
 use triple_c_web::voice::speak::{Clients, SpeakTiming};
 use triple_c_web::AppState;
 use uuid::Uuid;
@@ -978,10 +979,17 @@ async fn dictating_makes_it_silent() {
 /// The same where Claude has given an answer of three pieces everywhere, and everybody may
 /// use the voices of a service that is not real. `voices` is how it sounds.
 async fn browse_with_voices(name: &'static str) -> (ElevenLabs, Aws) {
+    browse_with_voices_and(name, None).await
+}
+
+/// And with a voice of this server's own, if there is one.
+async fn browse_with_voices_and(name: &'static str, own: Option<Own>) -> (ElevenLabs, Aws) {
     let (eleven, aws) = (ElevenLabs::start().await, Aws::with_polly().await);
     // What the page enters.
     aws.knows(aws::ID, "fake+secret/of+nobody", None);
     let voices = aws.voices(SpeakTiming::default(), Some(eleven.elsewhere()));
+    let voices = Arc::into_inner(voices).unwrap().with_own(own);
+    let voices = Arc::new(voices);
     let look = Duration::from_millis(20);
     let change = |state: &mut AppState| state.voices = voices;
     let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
@@ -1086,4 +1094,17 @@ with_own_voice! {
     without_the_own_voice_the_device_reads_and_says_why: &["am_fenrir"];
     the_own_voice_says_announcements: &["am_fenrir", "am_fenrir"];
     an_admin_sees_tests_and_forbids_the_own_voice: &["af_alloy"];
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_own_voice_stands_beside_those_of_services() {
+    let tts = Tts::start().await;
+    let name = "the_own_voice_stands_beside_those_of_services";
+    let (eleven, aws) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    let voices = aws.said().into_iter().map(|one| one.voice);
+    assert_eq!(voices.collect::<Vec<_>>(), ["Vicki"]);
+    assert_eq!(eleven.texts().len(), 0);
+    let voices = tts.spoken().into_iter().map(|one| one.voice);
+    assert_eq!(voices.collect::<Vec<_>>(), ["am_fenrir"]);
 }

@@ -767,6 +767,12 @@ const asAnAdmin = async ({ way, api }, ...asked) => {
   way.session = process.env.SESSION;
   return answer;
 };
+const asSomebody = async ({ way, api }, ...asked) => {
+  way.session = process.env.SESSION;
+  const answer = await api(...asked);
+  way.session = process.env.ADMIN_SESSION;
+  return answer;
+};
 const spokenPieces = (way) => way.asked.map(({ path }) => /^\/api\/voice\/readings\/[^/]+\/(\d+)$/.exec(path)?.[1]).filter(Boolean);
 const question = (page) => page.getByRole("dialog");
 // At a terminal whose last answer has three pieces.
@@ -12272,6 +12278,50 @@ const TESTS = {
     const about = await open("#aloud");
     await reads(partOf(about, "Voice"), "This server's voice cannot be reached. Its voices cannot be shown.");
     check((await optionsOf(listOf(about, "Voice"))).length === 3, "there are other voices");
+  },
+
+  async the_own_voice_stands_beside_those_of_services(world) {
+    const { open, api } = world;
+    await withVoices(world.context);
+    await withSound(world.context);
+    const service = { kind: "polly", name: "Cloud", region: "us-west-2", model: "neural", no_logging: false, key: Object.values(AWS_KEY).join(":") };
+    const made = await asAnAdmin(world, "POST", "/api/admin/voice/services", service);
+    const page = await open("#aloud");
+    const part = partOf(page, "Voice");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    check((await chosenIn(select)) === "American English: Fenrir", await chosenIn(select));
+    const groups = await select.evaluate((one) => [...one.querySelectorAll("optgroup")].map(({ label }) => label));
+    check(String(groups) === "This server,This device,Cloud (Amazon Polly),Office (ElevenLabs)", String(groups));
+    await reads(part, "This server's voice costs nothing either");
+    await reads(part, "Those of a voice service get the text sent, and count.");
+    await reads(part, "sent to Amazon Polly in us-west-2 (“Cloud”)");
+    check(!(await part.innerText()).includes("sent to This server"), "it says that this server gets it sent");
+    await button(page, "Try it").click();
+    await hasPlayed(page, 1);
+    check((await question(page).count()) === 0, "it asks for this server");
+    const used = async () => (await api("GET", "/api/me/voice")).characters.used;
+    check((await used()) === 0, "this server's voice is counted");
+    // Polly is asked about first, as ever, and counts.
+    await select.selectOption(await select.evaluate((one) => [...one.options].find(({ text }) => text.includes("Vicki")).value));
+    await reads(part, "Saved.");
+    await button(page, "Try it").click();
+    await reads(question(page), "Amazon Polly in us-west-2");
+    await isRead(page);
+    await question(page).getByRole("button", { name: "I know, use it" }).click();
+    await hasPlayed(page, 2);
+    check((await used()) > 0, "Polly is not counted");
+    await isWithin(page, "the voices");
+    // For admins they are two things, with a switch each.
+    const admin = await openAsAdmin(world, "#voice");
+    const services = partOf(admin, "Voice services");
+    await reads(services, "Amazon Polly in us-west-2, neural voices");
+    check(!(await services.innerText()).includes("This server"), "this server is among the services");
+    await button(admin, "Forbid this server's voice for everybody").click();
+    await reads(partOf(admin, "For everybody"), "Nobody may use this server's voice, except where a group may.");
+    const { own, services: left } = await asSomebody(world, "GET", "/api/me/voice");
+    check(own === null && left.length === 2, "a voice service went with it");
+    check(Boolean(made.id), "it was not made");
   },
 
   async the_own_voice_says_announcements(world) {

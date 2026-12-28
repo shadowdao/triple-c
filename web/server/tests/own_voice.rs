@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 mod common;
 
+use common::aws::{self, Aws};
 use common::https::Https;
 use common::machine::until;
 use common::terminals::Setup;
@@ -55,7 +56,11 @@ impl World {
     async fn of(tts: Tts, own: Own) -> World {
         let sts = common::aws::to_nobody().into();
         let clients = Clients::new(SpeakTiming::default(), sts, None).unwrap();
-        let clients = Arc::new(clients.with_own(Some(own)));
+        World::by(tts, clients.with_own(Some(own))).await
+    }
+
+    async fn by(tts: Tts, clients: Clients) -> World {
+        let clients = Arc::new(clients);
         let mut setup = Setup::empty(|state| state.voices = clients).await;
         let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
         (setup.system, setup.machine) = (system, Some(machine));
@@ -325,6 +330,72 @@ async fn one_of_several_groups_is_enough_to_forbid_it() {
         let mine = world.ann.get(MINE).await.json();
         assert_eq!(!mine["own"].is_null(), is_there, "{group}");
     }
+    world.finish().await;
+}
+
+/// With Polly, whose AWS is in this process: what is so of one is not so of the other.
+#[tokio::test]
+async fn beside_a_voice_service_each_is_for_itself() {
+    let (tts, aws) = (Tts::start().await, Aws::with_polly().await);
+    let clients = Arc::into_inner(aws.voices(SpeakTiming::default(), None)).unwrap();
+    let own = tts.own(None);
+    let world = World::by(tts, clients.with_own(Some(own))).await;
+    let cloud = json!({ "kind": "polly", "name": "Cloud", "region": "us-west-2", "model": "neural",
+                        "no_logging": false, "key": format!("{}:{}", aws::ID, aws::SECRET) });
+    let path = "/api/admin/voice/services";
+    let made = world.admin.send(Method::POST, path, Some(cloud)).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let cloud = made.json()["id"].clone();
+    world.rule(json!({ "service_voices": true })).await;
+    let used = async || {
+        let mine = world.ann.get(MINE).await.json();
+        assert_eq!(mine["services"].as_array().unwrap().len(), 1, "{mine}");
+        assert_eq!(mine["own"]["name"], own::NAME);
+        mine["characters"]["used"].as_u64().unwrap()
+    };
+
+    // That there is one is no choice of it.
+    assert_eq!(world.hears(ENGLISH).await, own::VOICE);
+    assert_eq!((used().await, aws.said().len()), (0, 0));
+
+    let of_cloud = json!({ "service": { "service": cloud, "voice": "Vicki" } });
+    let chosen = world.chooses(of_cloud.clone()).await;
+    assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.text());
+    // It is told where that goes, and this server does not read it instead.
+    let untold = world.reads(ENGLISH).await;
+    assert_eq!(untold["telling"]["name"], "Cloud", "{untold}");
+    let telling = &world.ann.get(MINE).await.json()["services"][0];
+    let told = json!({ "service": cloud, "told": telling["told"] });
+    let agreed = world
+        .ann
+        .send(Method::PUT, "/api/me/voice/told", Some(told));
+    assert_eq!(agreed.await.status, StatusCode::OK);
+    let before = world.tts.spoken().len();
+    let read = world.reads(ENGLISH).await;
+    // Not in the short pieces of this server, and in no language that it looks for.
+    assert_eq!(read["pieces"], 1, "{read}");
+    assert_eq!(world.piece(&read, 0).await.status, StatusCode::OK);
+    let characters = ENGLISH.chars().count() as u64;
+    assert_eq!((used().await, aws.said().len()), (characters, 1));
+
+    // If it fails, this server does not step in: the page offers the device.
+    let read = world.reads(GERMAN).await;
+    aws.refuses(Some((403, "AccessDeniedException")));
+    let refused = world.piece(&read, 0).await;
+    assert_eq!(trouble(&refused), (502, "no_access".into()));
+    aws.refuses(None);
+    assert_eq!(world.tts.spoken().len(), before);
+    assert_eq!(used().await, characters);
+
+    // Forbidding one leaves the other.
+    world.rule(json!({ "own_voice": false })).await;
+    assert!(world.reads(ENGLISH).await["id"].is_string());
+    world
+        .rule(json!({ "own_voice": true, "service_voices": false }))
+        .await;
+    assert_eq!(world.reads(ENGLISH).await["instead"], "gone");
+    world.chooses(json!({})).await;
+    assert_eq!(world.hears(ENGLISH).await, own::VOICE);
     world.finish().await;
 }
 
