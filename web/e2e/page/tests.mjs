@@ -12304,14 +12304,24 @@ const TESTS = {
   },
 
   async without_voices_on_the_device_this_server_reads(world) {
-    const { open, api } = world;
+    const { way, open, api } = world;
     const speak = { states: ["done"], voice: { name: "Samantha", language: "en-US" } };
     await api("PUT", "/api/me/voice", { speak });
     const { page: terminal } = await atAnAnswer(world, { voices: [] });
     const words = "This device has no voices of its own, so this server's voice reads.";
+    // Whether it has any is waited for once: that takes two seconds.
+    await terminal.evaluate(() => {
+      const listen = speechSynthesis.addEventListener.bind(speechSynthesis);
+      loud.waits = 0;
+      speechSynthesis.addEventListener = (...how) => {
+        loud.waits += 1;
+        listen(...how);
+      };
+    });
     await button(terminal, "Read the last answer").click();
     await saidAloud(terminal, words);
     await hasPlayed(terminal, 2);
+    check((await terminal.evaluate(() => loud.waits)) === 1, "it waits for voices again and again");
     const page = await open("#aloud");
     const part = partOf(page, "Voice");
     const select = listOf(page, "Voice");
@@ -12320,6 +12330,15 @@ const TESTS = {
     await reads(part, words);
     await button(page, "Try it").click();
     await hasPlayed(page, 1);
+    // Announcements too: the service is told that this device has none.
+    newsIs(way, agent("talk", "working", { change: 1 }));
+    await button(page, "Switch on for this device").click();
+    await hasPlayed(page, 2);
+    await speaksNow(page);
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    const news = () => bodies(way, "POST", "/api/voice/announcements").at(-1);
+    await until("it asks what to say", async () => Boolean(news()));
+    check(news().no_voices === true, JSON.stringify(news()));
     // Where it is forbidden nothing can read, and the page says what to do.
     const rule = { dictation: false, own_voice: false };
     await asAnAdmin(world, "PUT", "/api/admin/voice/everybody", rule);
@@ -12417,6 +12436,7 @@ const TESTS = {
     }
     check((await button(page, "Test this server's voice").count()) === 0, "what is not there can be tested");
     check((await button(page, "Forbid this server's voice for everybody").count()) === 0, "what is not there can be forbidden");
+    check((await listOf(page, "This server's voice").count()) === 0, "a rule can speak of what is not there");
     state = {};
     await button(page, "Refresh").click();
     const mine = async () => {

@@ -302,6 +302,12 @@ mod tests {
             "Fixed.\n\n- `src/config.rs`: reads `TCW_SPEECH_URL`\n- `src/lib.rs`: passes it on\n\
              - `README.md`: says so",
             "Installed: nginx, postgresql, redis, certbot, fail2ban, ufw.",
+            // By their letters these are surely French or German.
+            "Reviewed (incomplete badge plus removable bad connections, partition regions, format \
+             chars, store modify, docs).",
+            "Label \"f\u{fc}r die \u{fc}brigen benutzer nicht verf\u{fc}gbar\".",
+            "The title is now \"tous les fichiers sont d\u{e9}j\u{e0} pass\u{e9}s avec le \
+             nouveau serveur\", and that was it.",
             "Removed: lodash, minimist, axios, semver, braces, tokio, serde, clippy, diesel.",
             "The capital of Italy is Rome, la citt\u{e0} eterna.",
             "Translated: \"Buenos d\u{ed}as, \u{bf}c\u{f3}mo puedo ayudarle hoy con su pedido?\" \

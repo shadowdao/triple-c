@@ -1094,7 +1094,7 @@ with_own_voice! {
     without_the_own_voice_the_device_reads_and_says_why: &["am_fenrir"];
     the_own_voice_says_announcements: &["am_fenrir", "am_fenrir"];
     a_chosen_voice_that_is_not_on_this_device_is_shown_as_that: &[];
-    without_voices_on_the_device_this_server_reads: &["am_fenrir", "am_fenrir", "am_fenrir"];
+    without_voices_on_the_device_this_server_reads: &["am_fenrir", "am_fenrir", "am_fenrir", "am_fenrir"];
     an_admin_sees_tests_and_forbids_the_own_voice: &["af_alloy"];
 }
 

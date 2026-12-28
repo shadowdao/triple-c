@@ -688,9 +688,9 @@ fn pieces_with_numbers_are_shorter() {
 
 #[test]
 fn plain_words_are_those_of_a_language() {
-    let answer = "## Done\n\nI have moved `parse_config` to src/config.rs, as Anna said. All 214 \
+    let answer = "## Done\n\nI have moved the `session` of `parse_config` to src/config.rs, as Anna said. All 214 \
         tests pass in CI: see https://example.com/x and myFunction.\n\n```\nlet x = 1;\n```\n\n\
         | a | b |\n|---|---|\n| le | la |\n\n- `README.md`: says so";
-    let expected = "done i have moved to as said all tests pass in see and says so";
+    let expected = "done i have moved the of to as said all tests pass in see and says so";
     assert_eq!(plain_words(answer).join(" "), expected);
 }
