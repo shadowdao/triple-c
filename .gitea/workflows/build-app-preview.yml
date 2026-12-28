@@ -308,6 +308,7 @@ jobs:
             libxdo-dev \
             pkg-config \
             build-essential \
+            jq \
             curl
 
       - name: Install Rust stable
