@@ -46,8 +46,9 @@ is_taken() {
 }
 size_of_part() { stat -c %s "$ed_part" 2> /dev/null || echo 0; }
 
-# When a process began. No later one with its number has that too.
-began() { sed 's/.*) //' "/proc/$1/stat" 2> /dev/null | cut -d ' ' -f 20; }
+# When a process began. No later one with its number has that too. One that has ended (`Z`) says
+# nothing, also if nobody has asked for how it ended yet, and nobody may ever.
+began() { sed -n 's/.*) \([^Z] \)/\1/p' "/proc/$1/stat" 2> /dev/null | cut -d ' ' -f 20; }
 note() { put "$1" "$2 $(began "$2") $ed_version"; }
 # Whether the process that `note` wrote down as `$1` is there: then `ed_pid` is its number.
 is_there() {
@@ -56,18 +57,23 @@ is_there() {
   case $ed_pid in '' | *[!0-9]*) return 1 ;; esac
   [ -n "$ed_began" ] && [ "$(began "$ed_pid")" = "$ed_began" ]
 }
+# Whether anything of a group still runs.
+runs() {
+  cat /proc/[0-9]*/stat 2> /dev/null | sed 's/.*) //' |
+    awk -v group="$1" '$1 != "Z" && $3 == group { some = 1 } END { exit !some }'
+}
 # Ends it with all of its session's group. The editor is two processes: the first can be gone
 # while the other, which listens, hangs. So this looks at the group, not at the first one.
 end() {
   is_there "$1" || return 0
   kill -s TERM -- "-$ed_pid" 2> /dev/null
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    kill -s 0 -- "-$ed_pid" 2> /dev/null || return 0
+    runs "$ed_pid" || return 0
     sleep 0.5
   done
   kill -s KILL -- "-$ed_pid" 2> /dev/null
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    kill -s 0 -- "-$ed_pid" 2> /dev/null || return 0
+    runs "$ed_pid" || return 0
     sleep 0.2
   done
 }
