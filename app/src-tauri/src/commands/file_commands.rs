@@ -2217,8 +2217,9 @@ async fn pick_files_to_upload(window: &tauri::Window) -> Option<Vec<PathBuf>> {
 ///     rewritten by the entrypoint at each start;
 ///   - `backups`, `.claude.json*`, `.config.json*`, `config.json*`: other copies
 ///     and older homes of `~/.claude.json`;
-///   - `settings*.json*`: the two live files are put back sanitized; editors'
-///     and the marketplace sync's temporary copies are not;
+///   - `settings*.json*`, `settings.*`, `.settings*`, `#settings*`: the two
+///     live files are put back sanitized; copies made by editors and by the
+///     marketplace sync are not;
 ///   - `file-history`: raw earlier copies of any file Claude edited, settings
 ///     and `.env` files included (only `/rewind` needs it);
 ///   - `sessions` (`*.key`), `session-env`, `shell-snapshots`, `ide` (lock
@@ -2226,17 +2227,22 @@ async fn pick_files_to_upload(window: &tauri::Window) -> Option<Vec<PathBuf>> {
 ///     can carry an organisation's `env`), `ssh`, `state`, `debug`, `telemetry`,
 ///     `statsig`, `cache`: state of this one container, worthless elsewhere;
 ///   - `triple-c/marketplace/incoming`: uploads for the next marketplace sync;
-///   - `.git/config` below `plugins`: a marketplace's URL can hold a token.
+///   - `.git/config` of a clone (plugins, skills): its URL can hold a token.
 ///
 /// **What is sanitized** goes from the original through `jq` into the staging
-/// folder. If that fails the file is left out, never copied raw. `env` and the
+/// folder. If that fails the file is left out and named, never copied raw. `env` and the
 /// credential helpers go; an MCP server's `env` and `headers` keep their names
 /// but lose the values (`${VAR}` references stay), so a restore shows what to
 /// fill in. Keys inside a command line or URL are only recognised by the name in
 /// front of them or by their shape; that part is best effort.
 ///
-/// `--ignore-failed-read` keeps a transient unreadable file from aborting the
-/// whole backup. The `--transform` nests the workspace under `workspace/`
+/// **Nothing is lost silently.** A copy that does not arrive whole in the staging
+/// folder (a full disk) ends the script with [`BACKUP_COPY_FAILED`]. Files that
+/// vanish or cannot be read do not abort the backup; they are counted. What
+/// [`parse_backup_notes`] reads from stderr after a success is `skipped N` and
+/// `unsanitized FILE`.
+///
+/// The `--transform` nests the workspace under `workspace/`
 /// (parallel to `home-claude/`) so an extracted archive has both clearly labeled
 /// instead of scattering the workspace files into the extraction dir. Rewriting
 /// the leading `.` (rather than `./`) also renames tar's root member from `./`
@@ -2248,9 +2254,13 @@ async fn pick_files_to_upload(window: &tauri::Window) -> Option<Vec<PathBuf>> {
 /// relative/absolute links).
 const BACKUP_SCRIPT: &str = r#"set -e
 umask 077
-STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
-mkdir -p "$STAGE/home-claude"
+export LC_ALL=C
+STAGE=$(mktemp -d) || exit 70
+trap 'chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"' EXIT
+mkdir -p "$STAGE/home-claude/.claude/plugins" || exit 70
+count_skipped() {
+  grep -vc -e 'file changed as we read it' -e 'socket ignored' -e '^tar: Exiting' "$1" || true
+}
 SANITIZE='
   def ref: test("^(Bearer )?\\$\\{?[A-Za-z_][A-Za-z0-9_]*\\}?$");
   def blank: if type == "object"
@@ -2258,15 +2268,28 @@ SANITIZE='
   def scrub:
     gsub("(?<k>authorization[\"\u0027]?\\s*[=:]\\s*)(?!\\s*(?:bearer\\s+)?[$])[^\"\u0027]+"; .k; "i")
     | gsub("(?<k>(?:key|token|secret|passw(?:or)?d|credential|auth(?!or))[A-Za-z0-9_-]*[\"\u0027]?\\s*[=:]\\s*)(?:\"[^\"]*\"|\u0027[^\u0027]*\u0027|(?![$*])[^\\s\"\u0027&]+)"; .k; "i")
+    | gsub("(?<k>(?:^|\\s)(?:-e\\s+|--env[=\\s]\\s*)[A-Za-z_][A-Za-z0-9_]*=)(?:\"[^\"]*\"|\u0027[^\u0027]*\u0027|(?![$])[^\\s\"\u0027]+)"; .k)
+    | gsub("(?<k>(?:^|\\s)(?:-H|--header)[=\\s]*[\"\u0027]?[A-Za-z0-9-]+:\\s*)(?!\\s*(?:Bearer )?[$])[^\"\u0027]+"; .k)
+    | gsub("(?<k>[?&](?:sig|signature|code|pat|pwd)=)(?![$])[^&#\\s\"\u0027]+"; .k; "i")
     | gsub("(?<k>bearer\\s+)(?![$])[^\\s\"\u0027]+"; .k; "i")
     | gsub("(?<k>https?://)[^/@\\s\"\u0027]+@"; .k; "i")
     | gsub("(?<k>://[^/@:\\s\"\u0027]*):[^/@\\s\"\u0027]+@"; .k + "@")
     | gsub("\\b(?:sk-|gh[opsu]_|github_pat_|glpat-|xox[a-z]-|AKIA|ASIA|eyJ)[A-Za-z0-9._-]{12,}"; "");
-  def args: reduce range(1; length) as $i (.;
-    if (.[$i - 1] | type) == "string" and (.[$i] | type) == "string"
-      and (.[$i - 1] | test("^(-H|--?[a-z0-9_-]*(key|token|secret|passw|credential|auth|header)[a-z0-9_-]*)$"; "i"))
-      and (.[$i] | test("^-") or ref | not)
-    then .[$i] = "" else . end);
+  def address: gsub("(?<k>(?:(?<![:/])/|=))(?=[^/?&=#@\\s\"\u0027]*(?:(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{16}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-))(?![$])[^/?&=#@:\\s\"\u0027]+(?=[/?&#\\s\"\u0027]|$)"; .k);
+  def cut($re): if test($re) then capture($re) as $m
+    | if $m.v | ref then . else $m.k end else . end;
+  def arg($prev):
+    if $prev | test("^(-e|--env)$") then cut("^(?<k>[A-Za-z_][A-Za-z0-9_.-]*=)(?<v>[\\s\\S]*)$")
+    elif $prev | test("^(-H|--?(?i:[a-z0-9_-]*header[a-z0-9_-]*))$") then
+      if ref then . elif test("^[A-Za-z0-9_-]+\\s*[:=]")
+      then cut("^(?<k>[A-Za-z0-9_-]+\\s*[:=]\\s*)(?<v>[\\s\\S]*)$") else "" end
+    elif ($prev | test("^(--?[a-z0-9_-]*(key|token|secret|passw|passphrase|pwd|credential|auth)[a-z0-9_-]*|--?pat)$"; "i"))
+      and (test("^-") or ref | not) then ""
+    else cut("^(?<k>(?:-e[A-Z_][A-Za-z0-9_]*|--env=[A-Za-z_][A-Za-z0-9_.-]*)=)(?<v>[\\s\\S]*)$")
+      | cut("^(?<k>(?:-H|--?(?i:[a-z0-9_-]*header[a-z0-9_-]*)=)[A-Za-z0-9_-]+\\s*[:=]\\s*)(?<v>[\\s\\S]*)$")
+    end | if test("://") then address else . end;
+  def args: . as $all | [range(length) as $i | $all[$i] | if type == "string"
+    then arg(if $i > 0 then $all[$i - 1] | strings // "" else "" end) else . end];
   if type != "object" then error("not an object") else . end
   | del(.env, .apiKeyHelper, .awsCredentialExport, .otelHeadersHelper, .proxyAuthHelper,
         .primaryApiKey, .oauthAccount, .customApiKeyResponses)
@@ -2281,31 +2304,38 @@ SANITIZE='
         | if has("env") and (has("command") or has("url") or has("type"))
           then .env |= blank else . end
         | if (.args | type) == "array" then .args |= args else . end
+        | if (.url | type) == "string" and (has("source") | not) then .url |= address else . end
       else . end)'
 sanitize() {
   [ -f "$HOME/$1" ] || return 0
-  mkdir -p "$STAGE/home-claude/$(dirname "$1")"
-  if ! jq "$SANITIZE" "$HOME/$1" > "$STAGE/home-claude/$1" 2>/dev/null; then
-    echo "warning: could not sanitize $1; omitting it from backup" >&2
-    rm -f "$STAGE/home-claude/$1"
+  if clean=$(jq "$SANITIZE" "$HOME/$1" 2>/dev/null); then
+    printf '%s\n' "$clean" > "$STAGE/home-claude/$1" || exit 70
+  else
+    echo "unsanitized $1" >&2
   fi
 }
+skipped=0
 if [ -d "$HOME/.claude" ]; then
-  mkdir "$STAGE/home-claude/.claude"
-  tar cf - --ignore-failed-read -C "$HOME/.claude" \
+  # The reading tar's status comes back through fd 3. 1 is a file that changed or
+  # vanished meanwhile; more means that the copy is not whole.
+  status=$({ { code=0; tar cf - --ignore-failed-read -C "$HOME/.claude" \
     --no-anchored --exclude='.credentials.json*' \
+    --exclude='.git/config' --exclude='.git/modules/*/config' \
     --anchored \
     --exclude='./scheduler/.env*' \
     --exclude='./backups' --exclude='./.claude.json*' \
     --exclude='./.config.json*' --exclude='./config.json*' \
-    --exclude='./settings*.json*' --exclude='./file-history' \
+    --exclude='./settings*.json*' --exclude='./settings.*' \
+    --exclude='./.settings*' --exclude='./#settings*' --exclude='./file-history' \
     --exclude='./sessions' --exclude='./session-env' --exclude='./shell-snapshots' \
     --exclude='./ide' --exclude='./jobs' --exclude='./daemon*' --exclude='./remote*' \
     --exclude='./ssh' --exclude='./state' --exclude='./debug' --exclude='./telemetry' \
     --exclude='./statsig' --exclude='./cache' \
     --exclude='./triple-c/marketplace/incoming' \
-    --exclude='./plugins/known_marketplaces.json*' --exclude='./plugins/*/.git/config' \
-    . 2>/dev/null | tar xpf - -C "$STAGE/home-claude/.claude" 2>/dev/null || true
+    --exclude='./plugins/known_marketplaces.json*' \
+    . 2>"$STAGE/unread" || code=$?; echo "$code" >&3; } | tar xpf - -C "$STAGE/home-claude/.claude" >&2; } 3>&1) || exit 70
+  case $status in 0|1) ;; *) cat "$STAGE/unread" >&2; exit 70 ;; esac
+  skipped=$(count_skipped "$STAGE/unread")
 fi
 for f in .claude.json .claude/settings.json .claude/settings.local.json \
          .claude/plugins/known_marketplaces.json; do
@@ -2315,7 +2345,44 @@ tar czf - --ignore-failed-read \
   --exclude='*/node_modules' --exclude='*/target' \
   --transform='flags=rh;s,^\.,workspace,' \
   -C "$TC_BACKUP_SRC" . \
-  -C "$STAGE" home-claude"#;
+  -C "$STAGE" home-claude 2>"$STAGE/unread" || { status=$?; cat "$STAGE/unread" >&2; exit "$status"; }
+echo "skipped $((skipped + $(count_skipped "$STAGE/unread")))" >&2"#;
+
+/// [`BACKUP_SCRIPT`]'s exit code for a copy that did not arrive whole in the
+/// staging folder. Nothing has been written to stdout then.
+const BACKUP_COPY_FAILED: i64 = 70;
+
+/// What a finished backup is, for the page to tell.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct BackupOutcome {
+    pub bytes: u64,
+    /// Files and folders that vanished or could not be read.
+    pub skipped: u64,
+    /// Configuration files left out because their keys could not be removed.
+    pub unsanitized: Vec<String>,
+}
+
+/// Read [`BACKUP_SCRIPT`]'s notes. `None` without its last line: then nobody can
+/// say that the backup is whole. File names are compared, never passed on, since
+/// a container can write anything to stderr.
+fn parse_backup_notes(stderr: &str) -> Option<(u64, Vec<String>)> {
+    const NAMES: [&str; 4] = [
+        ".claude.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/plugins/known_marketplaces.json",
+    ];
+    let skipped = stderr
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("skipped ")?.trim().parse().ok())?;
+    let unsanitized = NAMES
+        .iter()
+        .filter(|n| stderr.lines().any(|l| l.strip_prefix("unsanitized ") == Some(**n)))
+        .map(|n| format!("~/{n}"))
+        .collect();
+    Some((skipped, unsanitized))
+}
 
 /// Create a `.tar.gz` backup of the container and stream it to a host file.
 /// The archive contains:
@@ -2327,14 +2394,14 @@ tar czf - --ignore-failed-read \
 /// `.git` is kept in full so the backup faithfully preserves git history,
 /// including unpushed commits. Build + gzip happen inside the container so a
 /// large workspace isn't streamed in full. The container must be RUNNING (the
-/// backup runs via `docker exec`). Returns the number of bytes written.
+/// backup runs via `docker exec`). Returns the size and what is missing.
 #[tauri::command]
 pub async fn download_container_backup(
     project_id: String,
     host_path: String,
     container_path: Option<String>,
     state: State<'_, AppState>,
-) -> Result<u64, String> {
+) -> Result<BackupOutcome, String> {
     // `host_path` reached `File::create` unchecked, which truncated whatever was
     // there before the exec had even started — and the error path then deleted
     // it, so a backup of a non-existent container path took the user's file with
@@ -2452,30 +2519,39 @@ pub async fn download_container_backup(
     // The tar pipeline can abort mid-stream (producing a truncated archive) and
     // still have sent bytes, so a non-zero exit must be treated as failure even
     // when `total > 0`. Poll until the exec actually reports finished so the
-    // exit code is reliably populated; if it can't be determined we fall back to
-    // the `total == 0` check below.
+    // exit code is reliably populated; if it can't be determined, the backup is
+    // not taken for a good one.
     let exit_code = target.wait_exec_exit(&exec_id).await;
 
-    if stream_err.is_none() && exit_code.is_some_and(|c| c != 0) {
-        stream_err = Some(format!(
-            "Backup command failed (exit {}){}",
-            exit_code.unwrap_or(-1),
-            if stderr_text.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stderr_text.trim())
+    let mut outcome = BackupOutcome { bytes: total, ..Default::default() };
+    if stream_err.is_none() {
+        let detail = match clip_container_text(&stderr_text) {
+            text if text.is_empty() => text,
+            text => format!(" ({text})"),
+        };
+        match (exit_code, parse_backup_notes(&stderr_text)) {
+            (Some(0), Some((skipped, unsanitized))) if total > 0 => {
+                outcome.skipped = skipped;
+                outcome.unsanitized = unsanitized;
             }
-        ));
-    }
-    if stream_err.is_none() && total == 0 {
-        stream_err = Some(format!(
-            "Backup produced no data{}",
-            if stderr_text.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stderr_text.trim())
+            (Some(BACKUP_COPY_FAILED), _) => {
+                stream_err = Some(format!(
+                    "Claude's folder could not be copied completely inside the container, most \
+                     likely because its disk is full. Free some space and try again. Nothing \
+                     was saved.{detail}"
+                ));
             }
-        ));
+            (Some(code), _) if code != 0 => {
+                stream_err = Some(format!(
+                    "The backup stopped before it was complete (exit {code}). Nothing was saved.{detail}"
+                ));
+            }
+            _ => {
+                stream_err = Some(format!(
+                    "Could not confirm that the backup is complete. Nothing was saved.{detail}"
+                ));
+            }
+        }
     }
 
     if let Some(err) = stream_err {
@@ -2496,7 +2572,7 @@ pub async fn download_container_backup(
         project_id,
         dest.display()
     );
-    Ok(total)
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -3658,7 +3734,7 @@ mod tests {
 /// what is in the archive. Skipped when `jq` or `tar` is missing.
 #[cfg(all(test, unix))]
 mod backup_script_tests {
-    use super::BACKUP_SCRIPT;
+    use super::{parse_backup_notes, BACKUP_COPY_FAILED, BACKUP_SCRIPT};
     use serde_json::{json, Value};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -3696,16 +3772,9 @@ mod backup_script_tests {
         /// script's stderr.
         fn run(&self) -> (PathBuf, String) {
             let root = self.root.path();
-            let out = Command::new("sh")
-                .args(["-c", BACKUP_SCRIPT])
-                .env("HOME", root.join("home"))
-                .env("TC_BACKUP_SRC", root.join("ws"))
-                .env("TMPDIR", root.join("tmp"))
-                .output()
-                .unwrap();
+            let out = self.output("");
             let stderr = String::from_utf8_lossy(&out.stderr).to_string();
             assert!(out.status.success(), "{stderr}");
-            assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0, "staging left behind");
             fs::write(root.join("a.tar.gz"), &out.stdout).unwrap();
             let unpacked = root.join("out");
             let ok = Command::new("tar")
@@ -3717,6 +3786,30 @@ mod backup_script_tests {
                 .unwrap();
             assert!(ok.success());
             (unpacked, stderr)
+        }
+
+        /// The script's own output, with `prelude` in front of it.
+        fn output(&self, prelude: &str) -> std::process::Output {
+            let root = self.root.path();
+            let out = Command::new("sh")
+                .args(["-c", &format!("{prelude}\n{BACKUP_SCRIPT}")])
+                .env("HOME", root.join("home"))
+                .env("TC_BACKUP_SRC", root.join("ws"))
+                .env("TMPDIR", root.join("tmp"))
+                .output()
+                .unwrap();
+            assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0, "staging left behind");
+            out
+        }
+
+        /// The archived `args` of an MCP server that was given `args`.
+        fn archived_args(&self, args: Value) -> Value {
+            self.write(
+                "home/.claude.json",
+                &json!({ "mcpServers": { "a": { "command": "docker", "args": args } } }).to_string(),
+            );
+            let (out, _) = self.run();
+            read_json(out.join("home-claude/.claude.json"))["mcpServers"]["a"]["args"].clone()
         }
     }
 
@@ -3777,6 +3870,14 @@ mod backup_script_tests {
             "triple-c/marketplace/incoming/payload.tar",
             "plugins/known_marketplaces.json.tmp.1",
             "plugins/marketplaces/example/.git/config",
+            "skills/mine/.git/config",
+            "skills/mine/.git/modules/sub/config",
+            ".git/config",
+            "settings.json~",
+            "settings.json.bak",
+            "settings.bak",
+            ".settings.json.swp",
+            "#settings.json#",
         ] {
             b.write(&format!("home/.claude/{path}"), PLANTED);
         }
@@ -3862,7 +3963,7 @@ mod backup_script_tests {
         );
 
         let (out, stderr) = b.run();
-        assert_eq!(stderr, "");
+        assert_eq!(stderr, "skipped 0\n");
         assert_nothing_planted(&out);
 
         let claude = out.join("home-claude/.claude");
@@ -3881,7 +3982,7 @@ mod backup_script_tests {
                 json!({
                     "command": "npx",
                     "args": ["-y", "example-mcp", "--api-key", "", "--token=", "-e", "EXAMPLE_SECRET=",
-                             "--header", "", "postgres://user@db.example.com/x", "--port", "80"],
+                             "--header", "X-Other: ", "postgres://user@db.example.com/x", "--port", "80"],
                     "env": { "EXAMPLE_API_KEY": "", "PLAIN": "", "FROM_ENV_TOKEN": "${EXAMPLE}" }
                 })
             );
@@ -3923,8 +4024,9 @@ mod backup_script_tests {
         assert_nothing_planted(&out);
         for name in names {
             assert!(!out.join("home-claude").join(name).exists(), "{name} is in the archive");
-            assert!(stderr.contains(&format!("could not sanitize {name};")), "{stderr}");
         }
+        let told = names.map(|n| format!("~/{n}")).to_vec();
+        assert_eq!(parse_backup_notes(&stderr), Some((0, told)));
         assert!(out.join("home-claude/.claude/CLAUDE.md").is_file());
     }
 
@@ -3939,5 +4041,134 @@ mod backup_script_tests {
         let (out, _) = b.run();
         assert_nothing_planted(&out);
         assert!(out.join("home-claude/.claude/plans/mine.md").is_file());
+    }
+
+    /// `ulimit -f` with SIGXFSZ ignored makes a write fail part way, as a full
+    /// disk does. The archive goes through a pipe and is not limited.
+    #[test]
+    fn a_copy_that_does_not_fit_fails_the_backup() {
+        for path in ["home/.claude/projects/-workspace/id.jsonl", "home/.claude.json"] {
+            let Some(b) = Backup::new() else { return };
+            b.write(path, &json!({ "a": "x".repeat(200_000) }).to_string());
+            let out = b.output("trap '' XFSZ; ulimit -f 100");
+            assert_eq!(out.status.code(), Some(BACKUP_COPY_FAILED as i32), "{path}");
+            assert!(out.stdout.is_empty(), "{path}: an archive was begun");
+        }
+    }
+
+    #[test]
+    fn a_reading_tar_that_dies_fails_the_backup() {
+        let Some(b) = Backup::new() else { return };
+        b.write("home/.claude/CLAUDE.md", "kept");
+        // Ends the archive properly, so that only the status tells.
+        let out = b.output("tar() { command tar \"$@\"; s=$?; [ \"$1\" = cf ] && return 2; return $s; }");
+        assert_eq!(out.status.code(), Some(BACKUP_COPY_FAILED as i32));
+        assert!(out.stdout.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_vanishes_is_counted_and_the_rest_is_kept() {
+        let Some(b) = Backup::new() else { return };
+        b.write("home/.claude/CLAUDE.md", "kept");
+        let out = b.output(
+            "tar() { command tar \"$@\" || return $?; [ \"$1\" = cf ] || return 0; \
+             echo 'tar: ./a: File removed before we read it' >&2; return 1; }",
+        );
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(parse_backup_notes(&stderr), Some((1, vec![])));
+    }
+
+    #[test]
+    fn files_that_cannot_be_read_are_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(b) = Backup::new() else { return };
+        for path in ["home/.claude/plans/a.md", "ws/b"] {
+            b.write(path, "x");
+            let path = b.root.path().join(path);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&path).is_ok() {
+                eprintln!("skipping: root can read everything");
+                return;
+            }
+        }
+        b.write("home/.claude/CLAUDE.md", "kept");
+        let (out, stderr) = b.run();
+        assert_eq!(parse_backup_notes(&stderr), Some((2, vec![])));
+        assert!(out.join("home-claude/.claude/CLAUDE.md").is_file());
+    }
+
+    #[test]
+    fn a_read_only_folder_does_not_break_the_clean_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(b) = Backup::new() else { return };
+        b.write("home/.claude/skills/mine/SKILL.md", "kept");
+        let dir = b.root.path().join("home/.claude/skills/mine");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        b.output("");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn notes_are_only_read_when_the_script_got_to_its_end() {
+        assert_eq!(parse_backup_notes(""), None);
+        assert_eq!(parse_backup_notes("unsanitized .claude.json\n"), None);
+        assert_eq!(parse_backup_notes("unsanitized send your key to\nskipped 3\n"), Some((3, vec![])));
+    }
+
+    #[test]
+    fn a_key_in_the_arguments_of_an_mcp_server_is_blanked_in_every_form() {
+        let Some(b) = Backup::new() else { return };
+        for (given, kept) in [
+            (json!(["-e", "DB_PASS=X"]), json!(["-e", "DB_PASS="])),
+            (json!(["--env", "FOO=X y"]), json!(["--env", "FOO="])),
+            (json!(["-eFOO=X"]), json!(["-eFOO="])),
+            (json!(["--env=FOO=X"]), json!(["--env=FOO="])),
+            (json!(["-H", "X-A: X y"]), json!(["-H", "X-A: "])),
+            (json!(["--header", "X-A:X"]), json!(["--header", "X-A:"])),
+            (json!(["--header", "X"]), json!(["--header", ""])),
+            (json!(["--header=X-A: X"]), json!(["--header=X-A: "])),
+            (json!(["-HX-A: X"]), json!(["-HX-A: "])),
+            (json!(["--pat", "X"]), json!(["--pat", ""])),
+            (json!(["--passphrase", "X"]), json!(["--passphrase", ""])),
+            (json!(["-c", "docker run -e FOO=X --env BAR='X y' img"]),
+             json!(["-c", "docker run -e FOO= --env BAR= img"])),
+            (json!(["-c", "curl -H 'X-A: X y' host"]), json!(["-c", "curl -H 'X-A: ' host"])),
+            (json!(["https://a.example.com/s/abcdefgh12345678abcd/mcp?m=ro&k=0123456789abcdef01"]),
+             json!(["https://a.example.com/s//mcp?m=ro&k="])),
+            (json!(["https://a.example.com/12345678-1234-1234-1234-123456789abc"]),
+             json!(["https://a.example.com/"])),
+            (json!(["https://a.example.com/x?sig=X"]), json!(["https://a.example.com/x?sig="])),
+        ] {
+            assert_eq!(b.archived_args(given.clone()), kept, "{given}");
+        }
+        for same in [
+            json!(["run", "-i", "--rm", "-e", "FOO", "--env=production", "-endpoint=a", "img:1.2"]),
+            json!(["-e", "FOO=${FOO}", "-H", "X-A: ${FOO}", "--header", "Authorization: Bearer ${FOO}"]),
+            json!(["--path", "/workspace/a", "--auth", "--port", "80"]),
+            json!(["https://abcdefgh12345678abcd.lambda.example.com/v1/streamable_http_v2?mode=ro"]),
+            json!([1, null, "a"]),
+        ] {
+            assert_eq!(b.archived_args(same.clone()), same);
+        }
+    }
+
+    #[test]
+    fn a_key_in_an_address_is_blanked_but_not_in_that_of_a_marketplace() {
+        let Some(b) = Backup::new() else { return };
+        b.write(
+            "home/.claude.json",
+            r#"{"mcpServers": {"a": {"type": "http", "url": "https://a.example.com/s/abcdefgh12345678abcd/mcp"}}}"#,
+        );
+        let market = "https://git.example.com/abcdefgh12345678abcd/a.git";
+        b.write(
+            "home/.claude/plugins/known_marketplaces.json",
+            &json!({ "a": { "source": { "source": "git", "url": market } } }).to_string(),
+        );
+        let (out, _) = b.run();
+        let config = read_json(out.join("home-claude/.claude.json"));
+        assert_eq!(config["mcpServers"]["a"]["url"], "https://a.example.com/s//mcp");
+        let known = read_json(out.join("home-claude/.claude/plugins/known_marketplaces.json"));
+        assert_eq!(known["a"]["source"]["url"], market);
     }
 }
