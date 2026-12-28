@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use triple_c_web::agent::{AgentClient, AgentError, Attached, ExecSpec};
 use triple_c_web::finishing::{self, Address, Problem};
 use triple_c_web::git_access::{self, GitLogin};
@@ -750,6 +751,15 @@ async fn a_program_asks_each_attached_page_once() {
                 aHR0cDovL2EuYi8=;end\\a\\033\\\\\"";
     types(&client, id, fake).await;
     assert_eq!(pages(&mut one, 1, QUIET).await.0, [""; 0]);
+    // Nor in two pieces, in a title, or in a link, which tmux passes on.
+    for fake in [
+        "printf \"\\033]77\"; sleep 1; printf \"77;open;aHR0cDovL2EuYi8=;end\\a\"",
+        "printf \"\\033]2;x\\033]7777;open;aHR0cDovL2EuYi8=;end\\a\\033\\134\"",
+        "printf \"\\033]8;;http://a/\\033]7777;open;aHR0cDovL2EuYi8=;end\\aT\\033]8;;\\a\"",
+    ] {
+        types(&client, id, fake).await;
+        assert_eq!(pages(&mut one, 1, QUIET).await.0, [""; 0], "{fake}");
+    }
 
     // With a character for ESC ] that is different: tmux passes it on as text, at once and
     // to a page that comes later. So the page must not take it for a sequence, and does not:
@@ -798,5 +808,103 @@ time.sleep(60)' > /dev/null 2>&1 &",
     );
     let heard = tokio::time::timeout(Duration::from_secs(20), reads);
     assert!(heard.await.unwrap().unwrap() == wanted);
+    assert!(soon(terminals::end(&client, id)).await.unwrap());
+}
+
+/// A program that listens at a port, and has the stand-in open a sign-in that ends there, in
+/// the way that it is told.
+const SIGNS_IN: &str = r#"
+import os, socket, subprocess, sys, time, urllib.parse, webbrowser
+way, tool = sys.argv[1], "/tmp/open.sh"
+there = socket.create_server(("", 0), family=socket.AF_INET6 if way == "six" else socket.AF_INET)
+port = there.getsockname()[1]
+end = f"http://localhost:{port}/callback"
+if way == "six":
+    end = f"http://[::1]:{port}/callback"
+if way == "elsewhere":
+    end = f"http://localhost:{port - 1 or 1}/callback"
+if way == "encoded":
+    end = urllib.parse.quote(f"http://127.0.0.1:{port}/callback", safe="")
+page = f"https://example.com/{way}?a=b&redirect_uri={end}&state=x"
+if way == "two":
+    page += f"&redirect_uri={end}"
+if way == "fragment":
+    page = f"https://example.com/{way}?a=b#&redirect_uri={end}"
+if way == "shell":
+    subprocess.run(["sh", "-c", f"sh -c \"{tool} '{page}'; true\"; true"])
+elif way == "webbrowser":
+    os.environ["BROWSER"] = tool
+    webbrowser.open_new_tab(page)
+elif way == "session":
+    subprocess.Popen([tool, page], start_new_session=True).wait()
+elif way == "detached":
+    # What has started it is gone before it looks.
+    subprocess.run(["sh", "-c", f"(sleep 1; exec {tool} '{page}') &"])
+    time.sleep(3)
+elif way == "beside" and os.fork() == 0:
+    # Listens, but has not asked for the page.
+    time.sleep(3)
+elif way == "beside":
+    there.close()
+    subprocess.run([tool, page])
+elif way == "over":
+    there.close()
+    subprocess.run([tool, page])
+else:
+    subprocess.run([tool, page])
+"#;
+
+/// Whoever signs in listens where the sign-in ends, and starts the browser itself. One that
+/// opens a link in somebody else's text does not, so nothing says that it waits for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a container of its own, see the top of the file"]
+async fn only_a_program_that_listens_there_is_said_to_wait() {
+    assert_disposable();
+    const QUIET: Duration = Duration::from_secs(6);
+    let (client, _live) = connect(AGENT_TOKEN).await;
+    let open = include_str!("../../server/src/pages/open.sh");
+    for (name, text) in [("open.sh", open), ("signs_in.py", SIGNS_IN)] {
+        let mut spec = command(&format!(
+            "printf %s \"$TEXT\" > /tmp/{name} && chmod 755 /tmp/{name}"
+        ));
+        spec.env = vec![format!("TEXT={text}")];
+        assert_eq!(soon(client.exec(&spec, 1024)).await.unwrap().exit_code, 0);
+    }
+    let id = TerminalId(Uuid::new_v4());
+    let none = given(&[]);
+    soon(terminals::create(&client, id, Kind::Bash, "work", &none))
+        .await
+        .unwrap();
+    let mut one = page(&client, id).await;
+    pages(&mut one, 1, Duration::from_secs(3)).await;
+    for (way, is_waited_for) in [
+        ("direct", true),
+        ("encoded", true),
+        ("six", true),
+        ("shell", true),
+        ("webbrowser", true),
+        ("session", true),
+        ("detached", false),
+        ("beside", false),
+        ("over", false),
+        ("elsewhere", false),
+        ("two", false),
+        ("fragment", false),
+    ] {
+        types(&client, id, &format!("python3 /tmp/signs_in.py {way}")).await;
+        let (asked, drawn) = pages(&mut one, 1, QUIET).await;
+        assert!(
+            asked.len() == 1 && asked[0].contains(way),
+            "{way}: {asked:?}"
+        );
+        let drawn = String::from_utf8_lossy(&drawn);
+        let said = drawn.split("\x1b]7777;waits;").nth(1);
+        let said = said.map(|one| STANDARD.decode(one.split(";end\x07").next().unwrap()));
+        let said = said.map(|one| String::from_utf8(one.unwrap()).unwrap());
+        assert_eq!(said.is_some(), is_waited_for, "{way}");
+        assert!(said.is_none_or(|one| one == asked[0]), "{way}");
+        // What it still says is not of the next one.
+        pages(&mut one, 1, Duration::from_secs(1)).await;
+    }
     assert!(soon(terminals::end(&client, id)).await.unwrap());
 }

@@ -84,11 +84,12 @@ export async function startFirefox({ package: file, directory }) {
       await session("POST", "/moz/context", { context: "content" });
     }
   };
-  await session("POST", "/moz/addon/install", { path: file, temporary: true });
+  const update = () => session("POST", "/moz/addon/install", { path: file, temporary: true });
+  await update();
 
   // One tab is driven at a time, so each step first goes to its own.
-  const open = async () => {
-    const { handle } = await session("POST", "/window/new", { type: "tab" });
+  const open = async () => tabOf((await session("POST", "/window/new", { type: "tab" })).handle);
+  const tabOf = (handle) => {
     const inTab =
       (step) =>
       async (...given) => {
@@ -128,6 +129,27 @@ export async function startFirefox({ package: file, directory }) {
       return own;
     },
     inBrowser,
+    // The same package again, which is an update for Firefox.
+    async update() {
+      await update();
+      // It has closed the extension's own pages, maybe the one that was driven last.
+      const [handle] = await session("GET", "/window/handles");
+      await session("POST", "/window", { handle });
+    },
+    // Does something with the page at `path`, which something else has opened.
+    async inWindow(path, run) {
+      for (const end = Date.now() + 120_000; ; await pause(50)) {
+        let found = 0;
+        for (const handle of await session("GET", "/window/handles")) {
+          const tab = tabOf(handle);
+          if (new URL(await tab.url().catch(() => "about:blank")).pathname !== path) continue;
+          await run(tab);
+          found += 1;
+        }
+        if (found) return;
+        if (Date.now() > end) throw new Error(`there is no page at ${path}`);
+      }
+    },
     // Answers the browser's question for a permission, as a click on its button
     // does, and gives what it asked for.
     answer: (isYes) =>

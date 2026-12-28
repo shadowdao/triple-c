@@ -522,20 +522,24 @@ class Test(unittest.TestCase):
         self.answers["--download-only"] = lambda _: next(answers, (0, ""))
 
         def configure(_):
-            time.sleep(1.5)
+            self.seconds += 200
             self.kit.is_free = lambda path: False
             return 0, ""
 
         self.answers["--configure"] = configure
-        self.ask(seconds=1)
+        self.ask(seconds=100)
         self.kit.run(FIRST)
         self.assertEqual(self.obey("state")["run"]["result"], "ok")
         (download,) = {call for call in self.called("--download-only") if "exec" not in call}
         self.assertGreater(self.given[download], 500)
 
     def test_what_a_cut_has_left_is_not_finished_after_the_time(self):
-        self.answers["--download-only"] = lambda _: (time.sleep(1.5), (100, "E: dpkg was interrupted"))[1]
-        self.ask(seconds=1)
+        def download(_):
+            self.seconds += 200
+            return 100, "E: dpkg was interrupted"
+
+        self.answers["--download-only"] = download
+        self.ask(seconds=100)
         self.kit.run(FIRST)
         self.assertEqual(self.step(), "cancelled")
         self.assertEqual(self.called("--configure"), [])

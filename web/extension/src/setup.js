@@ -1,7 +1,7 @@
 // The address of the service. A page of its own, because the browser closes a
 // popup when it asks for a permission.
 
-import { askFor, getService, giveBack, serviceIn, setService, whyNot } from "./service.js";
+import { askFor, getService, giveBack, isLinked, link, serviceIn, setService, whyNot } from "./service.js";
 import { stop } from "./waiting.js";
 
 const field = document.getElementById("address");
@@ -24,16 +24,24 @@ const setBusy = (isBusy) => {
 };
 
 async function save(service) {
-  // First of all, as the browser only asks right after a click.
-  if (!(await askFor(service))) return say("Not saved, because the browser was not allowed to use this address.", true);
+  // Nothing is waited for before it: the browser only asks right after a click.
+  const [had, isGiven] = await Promise.all([isLinked(service), askFor(service)]);
+  if (!isGiven) return say("Not saved, because the browser was not allowed to use this address.", true);
   say("Asking the service...");
-  const reason = await whyNot(service).finally(() => giveBack(service));
-  if (reason) return say(`Not saved. ${reason}`, true);
+  const reason = await whyNot(service);
+  if (reason) {
+    if (!had) await giveBack(service);
+    return say(`Not saved. ${reason}`, true);
+  }
   // It would wait for the service before.
   await stop();
+  const before = await getService();
   await setService(service);
+  if (before && new URL(before).hostname !== new URL(service).hostname) await giveBack(before);
+  await link();
   field.value = service;
-  say("Saved. When a program asks you to sign in, press the button of this extension in the browser's bar.");
+  button.textContent = "Save";
+  say("Saved. When a program in your system asks you to sign in, press Open in its terminal, and sign in. The rest goes by itself.");
 }
 
 document.querySelector("form").addEventListener("submit", async (event) => {
@@ -60,3 +68,8 @@ document.querySelector("form").addEventListener("submit", async (event) => {
 const service = await getService();
 // Somebody may have typed already.
 if (service && !field.value) field.value = service;
+// As version 1.0 has left it, or somebody has taken the permission away.
+if (service && field.value === service && !(await isLinked(service))) {
+  button.textContent = "Allow";
+  say("Your browser has to let this extension use the pages of your service, so that it can take sign-ins by itself. Press Allow.");
+}

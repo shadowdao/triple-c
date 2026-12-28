@@ -888,9 +888,13 @@ const openNote = async (page, title) => {
 // Snapshots.
 // What a program on the system asks for: the machine shows everybody what is typed there.
 const showsAll = (page, text) => page.evaluate((text) => sendTyped(shown, encoder.encode(text)), text);
+const pageSequence = (kind, address) => `\x1b]7777;${kind};${Buffer.from(address).toString("base64")};end\x07`;
+// As the stand-in for a browser does. Of a sign-in it says that the program waits for it.
 const asksFor = (page, ...addresses) =>
-  showsAll(page, addresses.map((one) => `\x1b]7777;open;${Buffer.from(one).toString("base64")};end\x07`).join(""));
-const offersOf = (page) => page.getByRole("region", { name: "Pages that programs want to open" }).getByRole("group", { name: "A program in" });
+  showsAll(page, addresses.map((one) => (one.includes("redirect_uri=") ? pageSequence("waits", one) : "") + pageSequence("open", one)).join(""));
+// Where no parent of the stand-in waits for it, or the stand-in is one from before.
+const passesOn = (page, address) => showsAll(page, pageSequence("open", address));
+const offersOf = (page) => page.getByRole("region", { name: "Pages that programs want to open" }).getByRole("group", { name: /^A (program|link) in/ });
 const hostsOf = (page) => offersOf(page).locator(".host").allTextContents();
 const comeUp = (page, ...hosts) =>
   until(`these are offered: ${hosts}`, async () => String(await hostsOf(page)) === String(hosts));
@@ -910,6 +914,32 @@ const inTerminal = async ({ open, api, create }, name = "work") => {
   await isAttached(page);
   return { id, at, page };
 };
+const STATE = "Zm9vYmFy-0123456789_abcdef";
+const signInAt = (port, state = STATE) =>
+  `https://claude.example/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A${port}%2Fcallback&state=${state}`;
+// What the script of the extension does in a page. Each page keeps what it says to it.
+const pretendExtension = (context) =>
+  context.addInitScript(() => {
+    globalThis.toExtension = [];
+    globalThis.extensionSays = "yes";
+    const say = (message) => postMessage({ from: "triple-c-sign-in", ...message }, location.origin);
+    addEventListener("message", ({ data }) => {
+      if (data?.to !== "triple-c-sign-in") return;
+      toExtension.push(data);
+      if (data.kind === "hello") say({ kind: "here", version: "1.1.0" });
+      if (data.kind === "expect" && extensionSays !== "silent") say({ kind: "expected", id: data.id, isExpected: extensionSays === "yes" });
+    });
+  });
+const toExtension = (page, kind) => page.evaluate((kind) => toExtension.filter((one) => one.kind === kind), kind);
+// How the page opens others is in `openedWith`.
+const noteOpening = (page) =>
+  page.evaluate(() => {
+    const open = window.open;
+    window.open = (...given) => {
+      globalThis.openedWith = given.slice(1).join(" ");
+      return open(...given);
+    };
+  });
 const CLAUDE = "https://claude.example/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A41341%2Fcallback&state=s3cret";
 
 const snapshot = (label, minutes, state = "ready") => ({
@@ -3119,6 +3149,17 @@ const TESTS = {
     await showsAll(page, later);
     // With each end that such a sequence can have.
     for (const end of ["\x07", "\u009c", "\x1b\\"]) await showsAll(page, `\u009d7777;open;${bad};end${end}\r\n`);
+    // In a link, which tmux passes on as a sequence of its own, and in two pieces.
+    const inLink = `\x1b]8;id=tmux1;http://a/\u009c\u009d7777;open;${bad};end\u009c\x1b\\link\x1b]8;;\x1b\\\r\n`;
+    await showsAll(page, inLink);
+    for (const cut of [inLink.indexOf("\u009d"), inLink.indexOf("7777")]) {
+      const bytes = Buffer.from(inLink);
+      // Between the two bytes of the character too.
+      const at = Buffer.byteLength(inLink.slice(0, cut)) + (inLink[cut] === "\u009d" ? 1 : 0);
+      await page.evaluate((pieces) => {
+        for (const piece of pieces) shown.socket.onmessage({ data: Uint8Array.from(piece).buffer });
+      }, [[...bytes.subarray(0, at)], [...bytes.subarray(at)]]);
+    }
     // The others: colours, modes, questions that xterm.js answers as if somebody had typed it,
     // links, and what hides all that follows.
     await showsAll(page, "a\u009b31mb\u009b?2004hc\u009b?1000hd\u009b?1049he\u009b2Jf\u009b5ng\u009bch\r\n");
@@ -3355,6 +3396,435 @@ const TESTS = {
       await button(offer, "Dismiss").click();
       await areOffered(page);
     }
+  },
+
+  async a_sign_in_that_the_extension_brings_is_handed_over_by_itself(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { id, page } = await inTerminal(world);
+    await context.route("https://claude.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    await asksFor(page, signInAt(8250));
+    await areOffered(page, "claude.example");
+    const offer = offersOf(page);
+    await reads(offer, "Your browser extension brings it there.");
+    check(!(await offer.textContent()).includes("Wait for a sign-in"), "it asks for a press in the extension");
+    await noteOpening(page);
+    const opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    const there = await opened;
+    await there.waitForURL("https://claude.example/**");
+    const [expected] = await toExtension(page, "expect");
+    check(expected.end === "http://localhost:8250/callback" && expected.state === STATE, JSON.stringify(expected));
+    const given = await page.evaluate(() => openedWith);
+    check(/^_blank popup,noopener,noreferrer,width=\d+,height=\d+/.test(given), `it is opened with ${given}`);
+    check((await there.evaluate(() => window.opener)) === null, "it can reach this page");
+    await reads(offer, "Sign in in the window that has opened.");
+    await inPictures(page, "offer-extension");
+    await isWithin(page, "the offer", "#over");
+
+    // The rule of the extension leads that window here.
+    const address = `http://localhost:8250/callback?code=s3cret%2Fa&state=${STATE}`;
+    await there.goto(`${way.origin}/finish#${address}`);
+    await sees(there, "The address was handed to the program on box by the page that opened this sign-in.");
+    await until("it is to be closed", async () => (await toExtension(there, "close")).length === 1);
+    check((await there.getByRole("button", { name: /^Finish it/ }).count()) === 0, "it can be finished again");
+    await reads(offer, "Handed to the program on box.");
+    await until("it is said", async () => (await page.locator("#pages-said").textContent()).includes("Handed to the program on box"));
+    await until("the terminal has the focus", () => hasTerminalFocus(page));
+    const [only, ...more] = sent(way);
+    check(more.length === 0 && only.path === `/api/systems/${id}/sign-in`, "it was sent elsewhere, or twice");
+    check(JSON.parse(only.body).address === address, "it was changed on its way");
+    check(only.headers["x-account"], "it does not say for whom");
+    check(!way.asked.some(({ path }) => path.includes("s3cret")), "the address was asked for");
+    for (const one of [page, there]) {
+      check(!(await one.content()).includes("s3cret") && !one.url().includes("s3cret"), "the code is left somewhere");
+    }
+    // An address is for one time, also while the offer still says so.
+    await there.goto(`${way.origin}/finish?#${address}`);
+    await button(there, "Finish it on box, port 8250").waitFor();
+    check(sent(way).length === 1, "it was sent again");
+    // Nothing is left to press.
+    await until("the offer goes by itself", async () => (await offer.count()) === 0, 20_000);
+  },
+
+  async only_the_sign_in_that_was_opened_goes_without_a_press(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    await context.route("https://claude.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const offer = offersOf(page);
+    const opens = async (address) => {
+      await asksFor(page, address);
+      await areOffered(page, "claude.example");
+      const opened = context.waitForEvent("page");
+      await button(offer, "Open").click();
+      await (await opened).close();
+    };
+    const waits = async (address, why) => {
+      const finish = await world.open(`#${address}`, false, "/finish");
+      const { port } = new URL(address);
+      await finish.getByText(new RegExp(`Finish it on box|that waits on port ${port}`)).first().waitFor();
+      await pause(500);
+      check(sent(way).length === 0, `it was sent, but ${why}`);
+      await finish.close();
+    };
+    const right = `http://localhost:8250/callback?code=s3cret&state=${STATE}`;
+    await waits(right, "nothing was opened");
+    await asksFor(page, signInAt(8250));
+    await areOffered(page, "claude.example");
+    await waits(right, "Open was not pressed");
+    await button(offer, "Dismiss").click();
+    await areOffered(page);
+    const other = "another-0123456789abcdef";
+    await opens(signInAt(8250, other));
+    await waits(right, "the state is another");
+    await waits(right.replace(STATE, `${other}&state=${other}`), "there are two");
+    await waits("http://localhost:8250/callback?code=s3cret", "there is no state");
+    await waits(right.replace(STATE, other).replace("/callback", "/elsewhere"), "the path is another");
+    await waits(right.replace(STATE, other).replace("localhost", "127.0.0.1"), "the host is another");
+    await waits(right.replace(STATE, other).replace("8250", "8300"), "the port is another");
+    await button(offer, "Dismiss").click();
+    await areOffered(page);
+    await waits(right.replace(STATE, other), "it was dismissed");
+    // A short one can be guessed.
+    await opens(signInAt(8250, "short"));
+    await waits(right.replace(STATE, "short"), "the state is short");
+    await button(offer, "Dismiss").click();
+    // Loaded again, the page knows nothing of it.
+    const last = "last-one-0123456789abcdef";
+    await opens(signInAt(8250, last));
+    await page.reload();
+    await isAttached(page);
+    await waits(right.replace(STATE, last), "the page was loaded again");
+  },
+
+  async a_link_that_is_only_printed_needs_the_press(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    // Whoever wrote the text has chosen the state too.
+    await context.route("https://notes.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const link = signInAt(8250).replace("claude.example", "notes.example");
+    // As tmux passes a link on.
+    await showsAll(page, `\x1b]8;id=tmux1;${link}\x1b\\release notes\x1b]8;;\x1b\\ of a project\r\n`);
+    const row = page.locator(".xterm-rows > div", { hasText: "release notes" }).first();
+    await until("it leads to an offer", async () => {
+      const { x, y, height } = await row.boundingBox();
+      await page.mouse.move(x + 30, y + height / 2);
+      await page.mouse.move(x + 32, y + height / 2);
+      await page.mouse.click(x + 32, y + height / 2);
+      return (await offersOf(page).count()) === 1;
+    });
+    await areOffered(page, "notes.example");
+    const offer = offersOf(page);
+    await reads(offer, "A link in “work” on box leads to a page of");
+    await reads(offer, "No program has asked for it.");
+    check((await page.locator("#pages-said").textContent()).startsWith("A link on box leads to a page of notes.example."), "it is said to be of a program");
+    const opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    await (await opened).close();
+    check((await toExtension(page, "expect")).length === 1, "the extension does not bring it");
+    await reads(offer, "Then finish it on the page that comes");
+    const finish = await world.open(`#http://localhost:8250/callback?code=of-the-attacker&state=${STATE}`, false, "/finish");
+    const press = button(finish, "Finish it on box, port 8250");
+    await press.waitFor();
+    await sees(finish, "Go on only if you have just started this sign-in yourself.");
+    await pause(500);
+    check(sent(way).length === 0, "it was sent without a press");
+    // Not either when the text has the link twice, or a program asks for the same after it.
+    await asksFor(page, link);
+    await finish.reload();
+    await finish.goto(`${way.origin}/finish?again#http://localhost:8250/callback?code=of-the-attacker&state=${STATE}`);
+    await press.waitFor();
+    await pause(500);
+    check(sent(way).length === 0, "it was sent without a press after the second");
+    await press.click();
+    await until("it is sent", () => sent(way).length === 1);
+  },
+
+  async a_link_that_a_program_opens_needs_the_press(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    await context.route("https://notes.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const offer = offersOf(page);
+    const opens = async () => {
+      await areOffered(page, "notes.example");
+      await reads(offer, "A program in “work” on box wants to open a page of");
+      await reads(offer, "It is not known whether a program waits for this sign-in. Go on only if you have just started it yourself.");
+      const opened = context.waitForEvent("page");
+      await button(offer, "Open").click();
+      await (await opened).close();
+      await reads(offer, "Then finish it on the page that comes");
+    };
+    // A program that listens there itself says so. One that opens a link of somebody else's text
+    // does not, nor does a stand-in from before.
+    const link = (state) => signInAt(8250, state).replace("claude.example", "notes.example");
+    const isAsked = async (state, times) => {
+      const finish = await world.open(`#http://localhost:8250/callback?code=of-the-attacker&state=${state}`, false, "/finish");
+      const press = button(finish, "Finish it on box, port 8250");
+      await press.waitFor();
+      await pause(500);
+      check(sent(way).length === times, "it was sent without a press");
+      await press.click();
+      await until("it is sent", () => sent(way).length === times + 1);
+      await finish.close();
+    };
+    await passesOn(page, link(STATE));
+    await opens();
+    await isAsked(STATE, 0);
+    await button(offer, "Dismiss").click();
+    await areOffered(page);
+    // Which of two ends the stand-in has looked at is not clear.
+    const two = "two-0123456789abcdef";
+    await asksFor(page, `${link(two)}&redirect_uri=http://localhost:9999/`);
+    await opens();
+    await isAsked(two, 1);
+  },
+
+  async an_address_is_sent_once_however_many_pages_there_are(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { at, page } = await inTerminal(world);
+    const other = await world.open(at);
+    await isAttached(other);
+    await context.route("https://claude.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const opensInBoth = async (state) => {
+      await asksFor(page, signInAt(8250, state));
+      for (const one of [page, other]) {
+        await one.bringToFront();
+        await areOffered(one, "claude.example");
+        const opened = context.waitForEvent("page");
+        await button(offersOf(one), "Open").click();
+        await (await opened).close();
+      }
+    };
+    await opensInBoth(STATE);
+    const address = `http://localhost:8250/callback?code=a&state=${STATE}`;
+    const finish = await world.open(`#${address}`, false, "/finish");
+    await sees(finish, "The address was handed to the program on box");
+    await pause(1500);
+    check(sent(way).length === 1, `it was sent ${sent(way).length} times`);
+    await finish.close();
+    for (const one of [page, other]) await one.reload();
+    for (const one of [page, other]) await isAttached(one);
+
+    // The page that takes it is held up for longer than the other waits.
+    const late = "late-0123456789abcdef";
+    await asksFor(page, signInAt(8250, late));
+    await page.bringToFront();
+    await areOffered(page, "claude.example");
+    const opened = context.waitForEvent("page");
+    await button(offersOf(page), "Open").click();
+    await (await opened).close();
+    await page.evaluate(() => {
+      const { onmessage } = signIns;
+      signIns.onmessage = (event) => (event.data.kind === "whose" ? onmessage(event) : setTimeout(() => onmessage(event), 8000));
+    });
+    const again = await world.open(`#${address.replace(STATE, late)}`, false, "/finish");
+    await sees(again, "The page that opened this sign-in has not answered yet.");
+    check((await again.getByRole("button", { name: /^Finish it/ }).count()) === 0, "it can be sent a second time");
+    // Another address that comes to the same page meanwhile is not taken for that one.
+    await again.evaluate(() => (location.hash = "#http://localhost:8250/callback?code=b&state=of-nobody-0123456789"));
+    await button(again, "Finish it on box, port 8250").waitFor();
+    await until("the late one is sent", () => sent(way).length === 2);
+    await pause(500);
+    check(await button(again, "Finish it on box, port 8250").isVisible(), "the other was lost");
+    check(sent(way).length === 2, "it was sent twice");
+  },
+
+  async a_sign_in_under_way_is_not_pushed_out(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    await context.route("https://claude.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    await asksFor(page, signInAt(8250));
+    await areOffered(page, "claude.example");
+    const opened = context.waitForEvent("page");
+    await button(offersOf(page), "Open").click();
+    await (await opened).close();
+    // Neither the mouse nor the keyboard is at it.
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.mouse.move(5, 5);
+    await asksFor(page, "https://a.example/", "https://b.example/", "https://c.example/");
+    await comeUp(page, "claude.example", "a.example", "b.example", "c.example");
+    await asksFor(page, "https://d.example/");
+    await until("the oldest of the others goes", async () => String(await hostsOf(page)) === "claude.example,b.example,c.example,d.example", 20_000);
+    await world.open(`#http://localhost:8250/callback?code=a&state=${STATE}`, false, "/finish");
+    await reads(offersOf(page).first(), "Handed to the program on box.");
+    check(sent(way).length === 1, "it was not sent");
+  },
+
+  async what_the_extension_cannot_bring_is_said(world) {
+    const { context } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    await context.route("https://claude.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const offer = offersOf(page);
+    // Without one state it could be any program's, and a form or a fragment it does not see.
+    const right = signInAt(8250);
+    for (const [n, address] of [right.replace(/&state=.*/, ""), `${right}&state=${STATE}`, `${right}&response_mode=form_post`, `${right}&response_mode=fragment`].entries()) {
+      await asksFor(page, address);
+      await areOffered(page, "claude.example");
+      await reads(offer, "press “Wait for a sign-in” in it before you open the page");
+      const opened = context.waitForEvent("page");
+      await button(offer, "Open").click();
+      await (await opened).close();
+      check((await toExtension(page, "expect")).length === 0, `it is asked to bring number ${n}`);
+      await areOffered(page, "claude.example");
+      await button(offer, "Dismiss").click();
+      await areOffered(page);
+    }
+    // It is there, and says no.
+    await page.evaluate(() => (globalThis.extensionSays = "no"));
+    await asksFor(page, signInAt(8250, "refused-0123456789"));
+    await areOffered(page, "claude.example");
+    let opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    await (await opened).close();
+    await reads(offer, "Your browser extension cannot wait for this one by itself: press “Wait for a sign-in” in it before you sign in.");
+    await areOffered(page, "claude.example");
+    await button(offer, "Dismiss").click();
+    // A window that a browser has not let come up.
+    await page.evaluate(() => (globalThis.extensionSays = "yes"));
+    await asksFor(page, signInAt(8250, "blocked-0123456789"));
+    await areOffered(page, "claude.example");
+    opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    await (await opened).close();
+    opened = context.waitForEvent("page");
+    await offer.getByRole("link", { name: "open it in a tab" }).click();
+    const tab = await opened;
+    await tab.waitForURL("https://claude.example/**");
+    check((await tab.evaluate(() => window.opener)) === null, "it can reach this page");
+  },
+
+  async two_sign_ins_go_each_to_its_own_program(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    await context.route("https://*.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const [one, two] = ["one-0123456789abcdef", "two-0123456789abcdef"];
+    await asksFor(page, signInAt(8250, one), signInAt(41369, two).replace("claude.example", "other.example"));
+    await areOffered(page, "claude.example", "other.example");
+    const [first, second] = [offersOf(page).nth(0), offersOf(page).nth(1)];
+    for (const offer of [first, second]) {
+      await areOffered(page, "claude.example", "other.example");
+      const opened = context.waitForEvent("page");
+      await button(offer, "Open").click();
+      await (await opened).close();
+    }
+    // The one that was opened last ends first, and its program says no.
+    await world.open(`#http://localhost:41369/callback?code=b&state=${two}`, false, "/finish");
+    await reads(second, "The program on box was given the address, and answered with error 400:");
+    await reads(second, "Invalid state parameter");
+    await reads(first, "Sign in in the window that has opened.");
+    await world.open(`#http://localhost:8250/callback?code=a&state=${one}`, false, "/finish");
+    await reads(first, "Handed to the program on box.");
+    check(sent(way).map(({ body }) => JSON.parse(body).address.slice(0, 22)).join() === "http://localhost:41369,http://localhost:8250/", "they were mixed up");
+    // What went wrong stays until somebody has read it.
+    await until("the other goes by itself", async () => (await offersOf(page).count()) === 1, 20_000);
+    await reads(offersOf(page), "Invalid state parameter");
+  },
+
+  async a_sign_in_that_comes_for_nobody_is_not_sent(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    await context.route("https://claude.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const offer = offersOf(page);
+    const opens = async (state) => {
+      await asksFor(page, signInAt(8250, state));
+      await areOffered(page, "claude.example");
+      const opened = context.waitForEvent("page");
+      await button(offer, "Open").click();
+      await (await opened).close();
+    };
+    // The session ends while somebody signs in, and then somebody else is there.
+    const answers = [
+      [{ status: 401 }, "you are not signed in any more"],
+      [{ status: 401, body: { code: "other_account", error: "x" }, headers: { "x-account": "another" } }, "somebody else is signed in now"],
+    ];
+    for (const [n, [answer, why]] of answers.entries()) {
+      const state = `number-${n}-0123456789abcdef`;
+      await opens(state);
+      way.meddle = ({ path }) => (path.endsWith("/sign-in") ? answer : undefined);
+      const finish = await world.open(`#http://localhost:8250/callback?code=s3cret&state=${state}`, false, "/finish");
+      await reads(offer, `The address was not given to the program on box: ${why}.`);
+      check(sent(way).length === n + 1, "it was tried again");
+      check(!(await page.content()).includes("s3cret"), "the code is left");
+      way.meddle = () => undefined;
+      await finish.close();
+      await button(offer, "Dismiss").click();
+      await page.reload();
+      await isAttached(page);
+    }
+    // A page that knows that nobody is signed in leaves it to the other.
+    await opens("last-one-0123456789abcdef");
+    await page.evaluate(() => signedOut());
+    const finish = await world.open("#http://localhost:8250/callback?code=s3cret&state=last-one-0123456789abcdef", false, "/finish");
+    await button(finish, "Finish it on box, port 8250").waitFor();
+    check(sent(way).length === answers.length, "it was sent");
+  },
+
+  async an_extension_that_does_not_answer_changes_nothing(world) {
+    const { context } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    await context.route("https://claude.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const offer = offersOf(page);
+    await noteOpening(page);
+    // Where it cannot catch it, it is not asked, and nobody is told that it does.
+    await asksFor(page, signInAt(8250).replace("localhost", "%5B::1%5D"));
+    await areOffered(page, "claude.example");
+    await reads(offer, "press “Wait for a sign-in” in it before you open the page");
+    await button(offer, "Dismiss").click();
+    await areOffered(page);
+    for (const [n, way] of ["no", "silent"].entries()) {
+      await page.evaluate((way) => (globalThis.extensionSays = way), way);
+      await asksFor(page, signInAt(8250, `number-${n}-0123456789abcdef`));
+      await areOffered(page, "claude.example");
+      const opened = context.waitForEvent("page");
+      await button(offer, "Open").click();
+      // More presses open no more.
+      await page.evaluate(() => {
+        for (const one of document.querySelectorAll("#pages button")) if (one.textContent === "Open") one.click();
+      });
+      await (await opened).close();
+      check((await page.evaluate(() => openedWith)) === "_blank noopener,noreferrer", "it is opened in another way");
+      await reads(offer, "It was opened in a new tab.");
+      check((await toExtension(page, "expect")).length === n + 1, "it was asked twice");
+      await areOffered(page, "claude.example");
+      await button(offer, "Dismiss").click();
+      await areOffered(page);
+    }
+    // Set up while the page is open, the offer says so.
+    check(await page.evaluate(() => theExtension.version === null), "it is still counted on");
+    await asksFor(page, signInAt(8250, "third-0123456789abcdef"));
+    await reads(offer, "press “Wait for a sign-in” in it before you open the page");
+    await page.evaluate(() => postMessage({ from: "triple-c-sign-in", kind: "here", version: "1.1.0" }, location.origin));
+    await reads(offer, "Your browser extension brings it there.");
+  },
+
+  async a_link_to_a_sign_in_in_a_terminal_is_offered(world) {
+    const { page } = await inTerminal(world);
+    await page.evaluate(() => {
+      globalThis.asked = [];
+      globalThis.confirm = (text) => void asked.push(text);
+    });
+    const follow = (address) => page.evaluate((address) => shown.term.options.linkHandler.activate(new MouseEvent("click"), address), address);
+    await follow("https://docs.example/a");
+    check((await page.evaluate(() => asked.join())).includes("https://docs.example/a"), "it does not ask first");
+    await pause(1500);
+    check((await offersOf(page).count()) === 0, "a page like all is offered");
+    await follow(signInAt(8250));
+    await areOffered(page, "claude.example");
+    check((await page.evaluate(() => asked.length)) === 1, "it asks for a sign-in too");
+    // Dismissed, and pressed again at once.
+    await button(offersOf(page), "Dismiss").click();
+    await areOffered(page);
+    await follow(signInAt(8250));
+    await areOffered(page, "claude.example");
   },
 
   async people_choose_when_their_systems_are_updated({ open, way, api }) {
@@ -13944,6 +14414,16 @@ const OPEN_TABS = new Set([
   "without_tabs_a_terminal_is_shown_in_the_page",
   "an_address_that_is_brought_waits_for_a_click",
   "a_page_is_offered_and_opened_by_a_press", "a_sign_in_that_ends_on_the_system_is_finished_from_its_offer",
+  "a_sign_in_that_the_extension_brings_is_handed_over_by_itself",
+  "only_the_sign_in_that_was_opened_goes_without_a_press",
+  "two_sign_ins_go_each_to_its_own_program",
+  "a_sign_in_that_comes_for_nobody_is_not_sent",
+  "an_extension_that_does_not_answer_changes_nothing",
+  "a_link_that_is_only_printed_needs_the_press",
+  "a_link_that_a_program_opens_needs_the_press",
+  "an_address_is_sent_once_however_many_pages_there_are",
+  "a_sign_in_under_way_is_not_pushed_out",
+  "what_the_extension_cannot_bring_is_said",
 ]);
 const name = process.argv[2];
 const run = TESTS[name];

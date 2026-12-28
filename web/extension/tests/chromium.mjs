@@ -1,6 +1,6 @@
 // Chromium with the extension. Its question for a permission is a window of the
 // browser's own, which nothing here can answer: the copy that is tested has the
-// permission for `service.example` from the start.
+// permission for one service from the start.
 
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -8,12 +8,12 @@ import { NAMES } from "./servers.mjs";
 
 const require = createRequire(new URL("../../e2e/page/", import.meta.url));
 
-export async function startChromium({ extension, directory, options = {} }) {
+export async function startChromium({ extension, directory, options = {}, allowed = "service.example" }) {
   const { chromium } = require("playwright-core");
   const copy = `${directory}/chromium-extension`;
   fs.cpSync(extension, copy, { recursive: true });
   const manifest = JSON.parse(fs.readFileSync(`${copy}/manifest.json`));
-  manifest.host_permissions.push("https://service.example/*");
+  manifest.host_permissions.push(`https://${allowed}/*`);
   fs.writeFileSync(`${copy}/manifest.json`, JSON.stringify(manifest));
 
   let context;
@@ -61,6 +61,15 @@ export async function startChromium({ extension, directory, options = {} }) {
       const own = await open();
       await own.page.goto(`chrome-extension://${id}/${path}`);
       return own;
+    },
+    // Does something with the page at `path`, which something else has opened.
+    async inWindow(path, run) {
+      const find = () => context.pages().filter((page) => new URL(page.url()).pathname === path);
+      for (const end = Date.now() + 120_000; find().length === 0; ) {
+        if (Date.now() > end) throw new Error(`there is no page at ${path}`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      for (const page of find()) await run(tab(page));
     },
     // Its storage answers only when the page is told `letStorageAnswer()`.
     async openSlow(path) {

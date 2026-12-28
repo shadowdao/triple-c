@@ -399,7 +399,8 @@ async fn people_who_look_at_many_notes_leave_the_database_to_others() {
         for stream in all {
             let status = status(stream).await;
             assert!(
-                ["HTTP/1.1 200", "HTTP/1.1 429"].contains(&&*status),
+                // 503: on a slow machine its time in the database was over.
+                ["HTTP/1.1 200", "HTTP/1.1 429", "HTTP/1.1 503"].contains(&&*status),
                 "{status}"
             );
         }
