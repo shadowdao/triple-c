@@ -32,7 +32,7 @@
 //!
 //! **One machine at once, and an hour at most.** Mostly it needs ten minutes. After 45 minutes it
 //! gives up, and then it cleans up for up to 15: it ends whatever it has made, and says so if
-//! something may be left. A shorter limit from outside kills it before that.
+//! something may be left, also if AWS has not shown the end of a machine that it knows of. A shorter limit from outside kills it before that.
 //!
 //! If it is killed, the machine **goes on running and costs money**. The test says the machine's
 //! ID as soon as it is known. In the console its tag `triple-c-installation` is the ID above.
@@ -54,7 +54,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::aws::ec2::{
-    AccountId, Ec2, ExpectedInstance, Instance, InstanceState, NotOurs, SYSTEM_TAG,
+    AccountId, Ec2, ExpectedInstance, Instance, InstanceId, InstanceState, NotOurs, SYSTEM_TAG,
 };
 use triple_c_web::aws::Sts;
 use triple_c_web::jobs::JobTiming;
@@ -85,6 +85,8 @@ struct Limits {
     clean_up: Duration,
     /// For so long AWS must show nothing of the test's after a launch: it shows things late.
     quiet: Duration,
+    /// The same, if a launch was sent and nobody knows what it made.
+    unsure: Duration,
     poll: Duration,
 }
 
@@ -92,6 +94,7 @@ const REAL: Limits = Limits {
     test: Duration::from_secs(45 * 60),
     clean_up: Duration::from_secs(15 * 60),
     quiet: Duration::from_secs(90),
+    unsure: Duration::from_secs(10 * 60),
     poll: Duration::from_secs(3),
 };
 
@@ -153,6 +156,8 @@ struct Live {
     timing: JobTiming,
     /// The one system that the test asks for.
     system: OnceLock<SystemId>,
+    /// Its machine, also after the service has forgotten both.
+    machine: OnceLock<InstanceId>,
     start: Instant,
 }
 
@@ -194,6 +199,7 @@ impl Live {
             limits,
             timing,
             system: OnceLock::new(),
+            machine: OnceLock::new(),
             start: Instant::now(),
         };
         let there = live.there().await.expect("AWS does not list machines");
@@ -263,6 +269,7 @@ impl Live {
         })
         .await;
         if let Some(id) = machine().await.instance {
+            let _ = self.machine.set(id.clone());
             self.says(&format!(
                 "it is {id}: end it by hand if this test is killed"
             ));
@@ -345,22 +352,46 @@ impl Live {
         assert!(left.is_none_or(|left| left.state == InstanceState::Terminated));
     }
 
-    /// Ends whatever the test has made, and says what may be left.
+    /// The one that the test has asked for, also if it never got the answer.
+    async fn asked_for(&self) -> Option<SystemId> {
+        if let Some(system) = self.system.get() {
+            return Some(*system);
+        }
+        let system = sqlx::query_scalar("SELECT id FROM systems");
+        let system = system.fetch_optional(&self.setup.pool).await;
+        system.expect("cannot look for the system")
+    }
+
+    /// Ends whatever the test has made, and says what may be left. A machine that is known has
+    /// to be seen `terminated`: that AWS does not show it proves nothing.
     async fn clean_up(&self) -> Vec<String> {
-        let Some(system) = self.system.get() else {
+        let Some(system) = self.asked_for().await else {
             return Vec::new();
         };
         let end = Instant::now() + self.limits.clean_up;
         let mut quiet_since = Instant::now();
-        let mut left;
+        let mut known: BTreeSet<String> = BTreeSet::new();
+        let mut ended: BTreeSet<String> = BTreeSet::new();
         loop {
-            left = BTreeSet::new();
-            match self.there().await {
+            let mut left = BTreeSet::new();
+            let row = machines::find(&self.setup.pool, system).await;
+            let row = row.expect("cannot look for the machine");
+            let launch = row.as_ref().and_then(|row| row.launch_job);
+            let ids = row.and_then(|row| row.instance);
+            let ids = ids.iter().chain(self.machine.get());
+            known.extend(ids.map(|id| id.to_string()));
+            match self.of_the_test(launch, &known).await {
                 Ok(there) => {
                     for one in &there {
-                        left.insert(match self.end(one, *system).await {
-                            Ok(()) => format!("{} is ending", one.id),
-                            Err(why) => format!("{}: {why}", one.id),
+                        let id = one.id.to_string();
+                        known.insert(id.clone());
+                        if one.state == InstanceState::Terminated {
+                            ended.insert(id);
+                            continue;
+                        }
+                        left.insert(match self.end(one, system).await {
+                            Ok(()) => format!("{id} is ending"),
+                            Err(why) => format!("{id}: {why}"),
                         });
                     }
                 }
@@ -368,9 +399,18 @@ impl Live {
                     left.insert(why);
                 }
             }
+            let is_shown = |id: &String| left.iter().any(|one| one.starts_with(id.as_str()));
+            let unseen: Vec<String> = known.difference(&ended).cloned().collect();
+            let unseen: Vec<String> = unseen.into_iter().filter(|id| !is_shown(id)).collect();
+            left.extend(unseen.iter().map(|id| format!("{id} was not seen to end")));
+            let is_unsure = known.is_empty() && launch.is_some();
+            let quiet = match is_unsure {
+                true => self.limits.unsure,
+                false => self.limits.quiet,
+            };
             if !left.is_empty() {
                 quiet_since = Instant::now();
-            } else if quiet_since.elapsed() >= self.limits.quiet {
+            } else if quiet_since.elapsed() >= quiet {
                 return Vec::new();
             }
             if Instant::now() >= end {
@@ -379,6 +419,27 @@ impl Live {
             }
             sleep(self.limits.poll).await;
         }
+    }
+
+    /// All that AWS shows of the test, by its tag, its launch and its ID, also what has ended.
+    async fn of_the_test(
+        &self,
+        launch: Option<Uuid>,
+        known: &BTreeSet<String>,
+    ) -> Result<Vec<Instance>, String> {
+        let text = |error: triple_c_web::aws::ec2::Ec2Error| error.to_string();
+        let tagged = self.ec2.instances_of(self.setup.state.installation).await;
+        let mut all = tagged.map_err(text)?;
+        if let Some(launch) = launch {
+            all.extend(self.ec2.instances_of_job(launch).await.map_err(text)?);
+        }
+        for id in known {
+            let id = InstanceId::parse(id).expect("it is an ID");
+            all.extend(self.ec2.instance(&id).await.map_err(text)?);
+        }
+        all.sort_by_key(|one| one.id.to_string());
+        all.dedup_by_key(|one| one.id.to_string());
+        Ok(all)
     }
 
     /// Only what is proven to be this system's right before.
@@ -485,6 +546,7 @@ const QUICK: Limits = Limits {
     test: Duration::from_secs(60),
     clean_up: Duration::from_secs(10),
     quiet: Duration::from_millis(100),
+    unsure: Duration::from_secs(5),
     poll: Duration::from_millis(5),
 };
 
@@ -553,6 +615,60 @@ async fn a_live_test_that_fails_leaves_nothing_either() {
         .contains("it took too long"));
     assert!(ec2.costs().0.is_empty(), "{:?}", ec2.states());
     assert_eq!(ec2.states().len(), 1);
+}
+
+/// The test ends while AWS does not show the machine yet. What is known of it is enough to say
+/// that it may be left, and to end it once it is shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_machine_that_is_shown_late_is_not_taken_for_none() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Knows {
+        Id,
+        // The answer to the launch was lost, and the one to the test's own request.
+        Launch,
+    }
+    for knows in [Knows::Id, Knows::Launch] {
+        let limits = Limits {
+            clean_up: Duration::from_secs(3),
+            unsure: Duration::from_secs(60),
+            ..QUICK
+        };
+        let (live, ec2) = with_a_fake(limits).await;
+        ec2.unseen_for(1_000_000_000);
+        if knows == Knows::Launch {
+            ec2.fail_each("RunInstances", common::ec2::How::LoseAnswer);
+        }
+        let work = Arc::new(MachineWork(live.setup.state.clone()));
+        let worker = Worker::start(&live.setup.pool, work, live.timing);
+        let ann = live.setup.ann().await;
+        let new = json!({ "name": NAME, "size_id": live.size });
+        let reply = ann.send(Method::POST, "/api/systems", Some(new)).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+        let system = live.asked_for().await.unwrap();
+        common::machine::soon(async {
+            loop {
+                let row = machines::find(&live.setup.pool, system).await.unwrap();
+                let row = row.unwrap();
+                let is_there = !ec2.costs().0.is_empty();
+                if is_there && (row.instance.is_some() || knows == Knows::Launch) {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        worker.kill().await;
+        let left = live.clean_up().await;
+        assert!(!left.is_empty(), "{knows:?}: nothing is said to be left");
+        let id = ec2.costs().0[0].clone();
+        let is_named = left.iter().any(|one| one.contains(&id));
+        assert_eq!(is_named, knows == Knows::Id, "{left:?}");
+        ec2.recover();
+        ec2.hide(&id, 0);
+        assert_eq!(live.clean_up().await, [""; 0], "{knows:?}");
+        assert!(ec2.costs().0.is_empty(), "{knows:?}");
+        live.setup.finish().await;
+    }
 }
 
 #[test]
