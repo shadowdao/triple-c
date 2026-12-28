@@ -11,6 +11,7 @@ use serde_json::json;
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::io::copy_bidirectional;
 use tokio::net::{UnixListener, UnixStream};
+use triple_c_web::editor::{pinned::RELEASES, EDITOR_PORT};
 use triple_c_web::{reconcile, reports};
 
 use super::add_user;
@@ -76,7 +77,7 @@ async fn in_browser_with(site: &Site, script: &str, arguments: &[&str], more: &[
 }
 
 /// The ports on which programs of the script's own listen.
-const PORTS: [u16; 2] = [3000, 3001];
+const PORTS: [u16; 3] = [3000, 3001, EDITOR_PORT];
 
 /// Does what is called `name` in `ports.mjs`, on a service where ports have addresses, or not.
 /// The browser calls all of them by their real names, over TLS. What asks a program on one of
@@ -134,6 +135,7 @@ pub async fn at_ports(name: &str, has_ports: bool) {
         ("BOB_SESSION", bob.token.unwrap()),
         ("CERTIFICATE", certificate.pem()),
         ("KEY", key.serialize_pem()),
+        ("EDITOR_COMMIT", RELEASES[0].commit.to_owned()),
     ];
     in_browser_with(&site, "e2e/page/ports.mjs", &[name], &more).await;
     database.abort();

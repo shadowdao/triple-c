@@ -1196,7 +1196,126 @@ const TESTS = {
     await sees(page, "Port 3000 has no address any more.");
     check((await count("ports")) === 0, "it is still open");
   },
+
+  async a_program_in_the_editors_place_leaves_no_worker({ way, context, create, address }) {
+    const KEPT = "<h1>Kept by a worker</h1>";
+    const shows = `new Response("${KEPT}", { headers: { "content-type": "text/html" } })`;
+    const hostile = (request, response) => {
+      if (!request.url.endsWith(".js")) return app(request, response);
+      response.writeHead(200, { "content-type": "text/javascript", "service-worker-allowed": "/" });
+      response.end(`self.onfetch = (event) => event.respondWith(${shows});`);
+    };
+    const heard = await program(EDITOR, hostile);
+    await program(3000, hostile);
+    const box = await create("box");
+    const at = await editorOf(box);
+    const plain = await open(context, `${await address(box, 3000)}/`);
+    await isIn(plain);
+    const worker = `${WEBVIEWS}service-worker.js`;
+    // As browsers call it if there is no script, or if it is for more than its folder.
+    const isRefused = (made) => ["TypeError", "SecurityError"].includes(made);
+    check(isRefused(await register(plain, worker)), "a program's address has a worker");
+
+    const page = await open(context, `${at}/`);
+    await isIn(page);
+    for (const [script, scope] of [["/worker.js"], [`${WEBVIEWS}other.js`], [worker, "/"]]) {
+      check(isRefused(await register(page, script, scope)), `${script} is a worker for ${scope}`);
+    }
+    await leaves(page);
+    check(!heard.some(({ headers }) => headers["service-worker"]), "the program was asked for the worker");
+    // Below its folder the program's own pages are shown, and nothing of a worker.
+    await page.goto(`${at}${WEBVIEWS}page`);
+    await isIn(page);
+
+    // After signing out, whoever comes there next.
+    const own = await open(context, `${SERVICE}/terminal`);
+    await own.locator("#account summary").click();
+    await press(own, "Sign out");
+    await own.waitForURL(`${SERVICE}/#signed-out`);
+    const isOut = () => page.evaluate(() => fetch("/data").then((answer) => answer.status === 401));
+    await until("it gets nothing more", isOut, 15_000);
+    way.asked.length = 0;
+    const before = heard.length;
+    await page.goto(`${at}${WEBVIEWS}page`);
+    await leadsHome(page);
+    await sees(page, "You are not signed in to Triple-C.");
+    check(heard.length === before, "the program was asked");
+    // The browser now looks for the worker anew, once that has had nothing to do for half a
+    // minute. So long nobody waits here: a page there that asks nobody has it done at once.
+    await page.route(`${at}/.triple-c/enter`, (route) => route.fulfill({ contentType: "text/html", body: "" }));
+    await page.goto(`${at}/.triple-c/enter`);
+    await page.evaluate(async (scope) => (await navigator.serviceWorker.getRegistration(scope)).update(), WEBVIEWS);
+    const ended = way.asked.find(({ headers }) => headers["service-worker"]);
+    check(ended.status === 200 && ended.text.includes("unregister"), `${ended.status} ${ended.text}`);
+    await until("the worker is gone with what it kept", async () => {
+      const { workers, caches } = await left(page);
+      return workers === 0 && caches.length === 0;
+    });
+  },
+
+  async the_way_in_clears_what_an_editor_left({ context, create }) {
+    await program(EDITOR, app);
+    const at = await editorOf(await create("box"));
+    const page = await open(context, `${at}/`);
+    await isIn(page);
+    await leaves(page);
+    const all = await left(page);
+    check(all.workers === 1 && all.caches.length === 2, JSON.stringify(all));
+    await page.goto(`${at}/.triple-c/open`);
+    await isIn(page);
+    const now = await left(page);
+    // What a program keeps for itself is its own.
+    check(JSON.stringify(now) === JSON.stringify({ workers: 0, caches: ["mine"], layout: "mine" }), JSON.stringify(now));
+
+    // A browser that does not come to an end with it holds nobody up. In a tab of its own, or
+    // it would be the third way in within a short time.
+    const another = await context.newPage();
+    await another.addInitScript(() => {
+      if (location.pathname === "/.triple-c/enter") caches.keys = () => new Promise(() => {});
+    });
+    await another.goto(`${at}/.triple-c/open`);
+    await isIn(another);
+  },
 };
+
+// Where the editor of a system listens, and the folder in which its worker is.
+const EDITOR = 27901;
+const WEBVIEWS = `/stable-${process.env.EDITOR_COMMIT}/static/out/vs/workbench/contrib/webview/browser/pre/`;
+const editorOf = async (system) => {
+  const name = "editor".padEnd(26, "a");
+  await db(`INSERT INTO ports (id, name, system_id, owner_id, port, kind)
+    SELECT gen_random_uuid(), '${name}', id, owner_id, ${EDITOR}, 'editor' FROM systems WHERE id = '${system}'`);
+  return `https://${name}.example.com`;
+};
+// Has a page there register a worker, and waits until that has the say.
+const register = (page, script, scope) =>
+  page.evaluate(
+    async ([script, options]) => {
+      try {
+        const made = await navigator.serviceWorker.register(script, options);
+        const worker = made.installing ?? made.waiting ?? made.active;
+        while (worker.state !== "activated") await new Promise((done) => (worker.onstatechange = done));
+        return new URL(made.scope).pathname;
+      } catch (error) {
+        return error.name;
+      }
+    },
+    [script, scope ? { scope } : {}],
+  );
+// What an editor leaves in the browser, and what else a program there keeps.
+const leaves = async (page) => {
+  check((await register(page, `${WEBVIEWS}service-worker.js`)) === WEBVIEWS, "there is no worker");
+  await page.evaluate(async () => {
+    for (const name of ["vscode-resource-cache-8", "mine"]) await (await caches.open(name)).put("/kept", new Response("x"));
+    localStorage.setItem("layout", "mine");
+  });
+};
+const left = (page) =>
+  page.evaluate(async () => ({
+    workers: (await navigator.serviceWorker.getRegistrations()).length,
+    caches: await caches.keys(),
+    layout: localStorage.getItem("layout"),
+  }));
 
 const KEEP_PAGES = new Set(["going_back_to_the_way_to_a_port_goes_on", "after_signing_out_a_page_gets_nothing_more"]);
 const name = process.argv[2];

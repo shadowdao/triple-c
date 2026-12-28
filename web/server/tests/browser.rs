@@ -974,6 +974,8 @@ at_ports! {
     a_hostile_neighbour_gets_nowhere
     ports_fit_a_small_screen_and_are_only_text
     an_admin_forbids_ports
+    a_program_in_the_editors_place_leaves_no_worker
+    the_way_in_clears_what_an_editor_left
 }
 
 #[tokio::test(flavor = "multi_thread")]
