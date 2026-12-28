@@ -19,6 +19,7 @@ mod common;
 use common::aws::{self, Aws};
 use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
+use common::ec2::{FakeEc2, ACCOUNT, LONG, REGION};
 use common::elevenlabs::{self, ElevenLabs};
 use common::kit::Stage;
 use common::machine::until;
@@ -231,6 +232,47 @@ in_a_browser! {
     reading_aloud_works_by_keys_and_says_how_it_is
     the_part_about_reading_aloud_fits
     switching_it_off_for_everybody_makes_it_silent
+}
+
+/// The same with an AWS that is not real, where everything is that `web/aws` makes. This
+/// service has a role there, and somebody a key.
+async fn browse_at_aws(name: &'static str) {
+    let (aws, ec2) = (
+        Aws::start_as(&[REGION], &["sts"]).await,
+        FakeEc2::start().await,
+    );
+    // What the page enters.
+    let (id, secret) = (aws::ID, "fake+secret/of+nobody");
+    aws.knows(id, secret, None);
+    ec2.knows_key(id, secret, ACCOUNT);
+    ec2.knows_role(&aws, ACCOUNT);
+    ec2.add_subnet();
+    let look = Duration::from_millis(20);
+    let change = |state: &mut AppState| {
+        state.sts = Arc::new(aws.sts(LONG));
+        state.ec2_elsewhere = Some(ec2.elsewhere(LONG));
+    };
+    let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
+    ec2.set_installation(site.state().installation);
+    browse_on(&site, name).await;
+    assert!(ec2.states().is_empty(), "something was made at AWS");
+    site.finish().await;
+}
+
+macro_rules! at_aws {
+    ($($name:ident)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            browse_at_aws(stringify!($name)).await;
+        }
+    )*};
+}
+
+at_aws! {
+    a_platform_at_aws_is_added_from_what_is_there
+    a_platform_at_aws_keeps_what_an_admin_does_not_change
+    a_platform_at_aws_needs_no_key_where_this_service_has_a_role
 }
 
 /// The same with a user who is in groups.

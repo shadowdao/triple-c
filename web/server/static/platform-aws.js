@@ -4,7 +4,7 @@
 // in admin.js, whose helpers are used here.
 
 // What the API says of one besides its settings, and besides what it says of all.
-const NO_SETTINGS_AT_AWS = new Set(["account", "signs_in_with", "max_running_cores", "max_running_memory_mib", "not_yet"]);
+const NO_SETTINGS_AT_AWS = new Set(["account", "signs_in_with", "max_running_cores", "max_running_memory_mib", "connect_ca", "not_yet"]);
 const REGION_FIRST_AT_AWS = "us-west-2";
 
 const isAtAws = (platform) => platform?.kind === "aws";
@@ -112,7 +112,7 @@ function addAwsPlatformFields(form, platform, about) {
   };
   subnets.addEventListener("input", tick);
   const offer = (input, title, all) => {
-    const list = added(input.parentElement, "datalist", "");
+    const list = added(there, "datalist", "");
     list.id = title;
     for (const [id, words] of all) Object.assign(added(list, "option", words), { value: id, label: words });
     input.setAttribute("list", title);
@@ -138,6 +138,7 @@ function addAwsPlatformFields(form, platform, about) {
     offer(image, "images-at-aws", images.map(({ id, name, is_ready }) => [id, is_ready ? name : `${name}, not finished`]));
     offer(group, "groups-at-aws", security_groups.map(({ id, name, network }) => [id, `${name ?? "without a name"}, in ${network}`]));
     // Only where nothing is: what somebody has chosen stays.
+    const wereEmpty = [image, group, subnets].filter((input) => !input.value.trim());
     if (!image.value.trim()) image.value = images.find((one) => one.is_ready)?.id ?? "";
     if (!group.value.trim()) group.value = security_groups[0]?.id ?? "";
     const network = security_groups.find(({ id }) => id === group.value.trim())?.network;
@@ -159,7 +160,7 @@ function addAwsPlatformFields(form, platform, about) {
       all.subnets.length === 0 && "no subnet, which setup.sh network makes",
     ].filter(Boolean);
     const counted = [count(images.length, "image"), count(security_groups.length, "security group"), count(all.subnets.length, "subnet")];
-    found.textContent = `Signed in to the account ${account} as ${signed_in_as}. ${missing.length > 0 ? `There is ${missing.join("; ")}.` : `Found ${inARow(counted)}. The fields that were empty are filled in.`}`;
+    found.textContent = `Signed in to the account ${account} as ${signed_in_as}. ${missing.length > 0 ? `There is ${missing.join("; ")}.` : `Found ${inARow(counted)}.${wereEmpty.some((input) => input.value) ? " The fields that were empty are filled in." : ""}`}`;
     form.dispatchEvent(new Event("input"));
     return all;
   };
@@ -213,10 +214,12 @@ function addAwsPlatformFields(form, platform, about) {
 // The fields of a new size, and what gives them.
 function addAwsSizeFields(place, about) {
   const name = addInput(place, "Name", "", "", { maxLength: 100 });
-  const type = addField(place, "Machine", "select", "Where AWS counts by a plan without costs, only the two flex types can be had.");
+  const type = addField(place, "Machine", "select", "An account on the free plan of AWS can only have the two flex types.");
   for (const one of about.types) {
     added(type, "option", `${one.name}: ${coresInWords(one.cores)}, ${gigabytes(one.memory_mib)} memory`).value = one.name;
   }
   const data = addNumber(place, "Disk in GB", 20, `For the home folder and /workspace. At most ${about.most_data_gib}.`, 1, { max: about.most_data_gib });
+  // To which it goes back after one was added.
+  data.defaultValue = data.value;
   return { name, read: () => ({ name: name.value, instance_type: type.value, data_gib: Number(data.value) }) };
 }
