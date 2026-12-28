@@ -29,6 +29,8 @@ pub fn quick() -> UpdateTiming {
         // Of ports: what they did before this is not known, so it would count.
         lately: Duration::ZERO,
         editor_lately: Duration::ZERO,
+        doors: Duration::from_millis(20),
+        start: UpdateTiming::default().start,
     }
 }
 
@@ -175,4 +177,60 @@ pub fn switched(site: &Site) -> (usize, usize) {
     let off = count("/status/stop") + count("/status/shutdown");
     // The first one is its creation's.
     (off, count("/status/start") - 1)
+}
+
+/// Whether a system that was off is updated before anybody gets in.
+pub async fn at_start(site: &Site, is_on: bool) {
+    let query = "UPDATE update_windows SET at_start = $1 WHERE user_id IS NULL";
+    let done = sqlx::query(query).bind(is_on).execute(site.pool()).await;
+    assert_eq!(done.unwrap().rows_affected(), 1);
+}
+
+/// What moves the doors, until it is dropped.
+pub struct Doors(tokio::task::JoinHandle<()>);
+
+impl Doors {
+    pub fn of(site: &Site) -> Doors {
+        let state = site.state().clone();
+        let stopping = state.stopping.clone();
+        Doors(tokio::spawn(updates::door::run(state, stopping)))
+    }
+}
+
+impl Drop for Doors {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Ann stops it and starts it, and it has connected again.
+pub async fn starts_again(site: &Site, system: SystemId) {
+    use super::managed::{does, done, Does};
+    assert_eq!(does(site, Does::Stop, system).await, done());
+    assert!(!site.state().hub.is_connected(system));
+    assert_eq!(does(site, Does::Start, system).await, done());
+    until(|| site.state().hub.is_connected(system)).await;
+}
+
+/// Waits until its door stands like this.
+pub async fn until_shut(site: &Site, system: SystemId, why: Option<updates::door::Shut>) {
+    let hub = &site.state().hub;
+    until(|| hub.is_connected(system) && hub.shut(system) == why).await;
+}
+
+/// The editor may have been open a short time ago, and a Claude Code runs in one of its
+/// terminals.
+pub async fn works_in_the_editor(site: &mut Site, system: SystemId) {
+    let timing = &mut site.setup.state.update_timing;
+    timing.editor_lately = UpdateTiming::default().editor_lately;
+    site.setup.fake.tmux().kit.facts["works"] = true.into();
+    sqlx::query(
+        "INSERT INTO ports (id, name, system_id, owner_id, port, kind)
+         SELECT gen_random_uuid(), repeat('a', 26), id, owner_id, 27901, 'editor'
+         FROM systems WHERE id = $1",
+    )
+    .bind(system)
+    .execute(site.pool())
+    .await
+    .unwrap();
 }

@@ -448,6 +448,7 @@ async fn a_hub_that_was_not_told_is_put_right() {
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let agent = wire(site.setup.fake.agent());
     let _live = hub.register(caller, agent, token).ok().unwrap();
+    hub.move_door(system, triple_c_web::updates::door::Leaf::Open);
     assert!(!hub.is_connected(system));
     leftover::once(site.state()).await;
     assert!(hub.is_connected(system));

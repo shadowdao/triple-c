@@ -27,6 +27,9 @@ pub enum Verb {
     State,
     /// Begins to download, and does not wait for that.
     Prepare,
+    /// The same, after it has asked the package sources anew, unless that was only minutes
+    /// ago. The kit does so if it is asked for a package by name.
+    PrepareAnew,
     /// Begins to install, unless the VM has started anew since or its clock is past `until`.
     /// The same `id` a second time begins nothing new.
     Run { id: Uuid, boot: Uuid, until: u32 },
@@ -40,6 +43,7 @@ impl Verb {
             Verb::Check => vec!["check".into()],
             Verb::State => vec!["state".into()],
             Verb::Prepare => vec!["prepare".into()],
+            Verb::PrepareAnew => ["prepare", "--need", "apt"].map(String::from).into(),
             Verb::Run { id, boot, until } => vec![
                 "run".into(),
                 id.to_string(),

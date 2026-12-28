@@ -36,6 +36,7 @@ fn client(fake: &Fake) -> (AgentClient, Registration) {
     let hub = Hub::default();
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let registration = hub.register(caller, wire(fake.agent()), token).unwrap();
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
     (hub.agent(caller.system).unwrap(), registration)
 }
 

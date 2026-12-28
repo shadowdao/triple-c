@@ -134,6 +134,7 @@ async fn bedrock_can_be_taken_back() {
     // That of updates came later, and the older version would not know it.
     let error = run(&pool, sql).await.unwrap_err().to_string();
     assert!(error.contains("before-updates.sql"), "{error}");
+    run(&pool, &common::before_emergencies()).await.unwrap();
     run(&pool, &common::before_updates()).await.unwrap();
     run(&pool, sql).await.unwrap();
 
@@ -265,9 +266,19 @@ async fn the_way_back_from_snapshots() {
         let rows = sqlx::query_scalar::<_, String>(rows);
         rows.fetch_one(&pool).await.unwrap()
     };
-    let before = rows().await;
 
     // Those came later, and the older version would not know them.
+    let done = "UPDATE jobs SET state = 'done', finished_at = now() WHERE state = 'waiting'";
+    let error = run(&common::before_emergencies()).await.unwrap_err();
+    assert!(error.to_string().contains("made or rebuilt"), "{error}");
+    run(done).await.unwrap();
+    let before = rows().await;
+    let error = run(&common::before_updates()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("first before-emergencies.sql"),
+        "{error}"
+    );
+    run(&common::before_emergencies()).await.unwrap();
     for later in [common::before_updates(), common::before_bedrock()] {
         let error = run(sql).await.unwrap_err().to_string();
         assert!(error.contains("first before-updates.sql"), "{error}");
@@ -328,7 +339,8 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
     empty(&pool).await;
     let mut older = sqlx::migrate!();
     let others = older.migrations.iter();
-    let others = others.filter(|one| one.description != "snapshots");
+    // Emergencies are newer than both, and look at what snapshots have added.
+    let others = others.filter(|one| !["snapshots", "emergencies"].contains(&&*one.description));
     older.migrations = others.cloned().collect::<Vec<_>>().into();
     older.run(&pool).await.unwrap();
     let user = common::add_user(&pool, "ann", false, &[]).await;
@@ -351,6 +363,7 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_eq!(there().await, (true, true));
         for newer in [
+            common::before_emergencies(),
             common::before_updates(),
             common::before_bedrock(),
             common::before_snapshots(),
@@ -372,7 +385,7 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
     empty(&pool).await;
     let mut older = sqlx::migrate!();
     let others = older.migrations.iter();
-    let others = others.filter(|one| one.description != "updates");
+    let others = others.filter(|one| !["updates", "emergencies"].contains(&&*one.description));
     older.migrations = others.cloned().collect::<Vec<_>>().into();
     older.run(&pool).await.unwrap();
     let run = async |sql: &str| {
@@ -422,6 +435,7 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
         sqlx::migrate!().run(&pool).await.unwrap();
         assert_ne!(there().await.unwrap(), 0);
         assert_eq!(rows().await, before);
+        run(&common::before_emergencies()).await.unwrap();
         // Nothing is installed by itself before an admin wants it.
         assert_eq!(windows().await.unwrap(), 0);
         run(
@@ -527,11 +541,11 @@ async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
 
 /// They come from branches that were merged one after the other. A service that runs already
 /// had preferences first; a new one begins with all of them. Dictation, reading aloud and
-/// voice services need preferences, updates need snapshots, Polly needs voice services, and the
-/// own voice needs dictation. The editor needs none of them.
+/// voice services need preferences, updates need snapshots, Polly needs voice services, the
+/// own voice needs dictation, and emergencies need updates. The editor needs none of them.
 #[tokio::test]
 async fn the_newest_migrations_give_the_same_in_each_order() {
-    const NEWEST: [i64; 11] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32];
+    const NEWEST: [i64; 12] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
     const ORDERS: &[&[&[i64]]] = &[
         // Most likely that of the service that runs.
         &[
@@ -542,7 +556,9 @@ async fn the_newest_migrations_give_the_same_in_each_order() {
             &[29],
             &[31],
             &[32],
+            &[30],
         ],
+        &[&[24], &[21, 22], &[25], &[23, 26, 27, 28], &[29]],
         &[&[21, 22, 24, 25], &[23, 26, 27, 28], &[29]],
         // A service that runs with preferences, and takes the others one by one, or together.
         &[
@@ -555,27 +571,86 @@ async fn the_newest_migrations_give_the_same_in_each_order() {
             &[28],
             &[23],
             &[29],
-            &[31],
-            &[32],
+            &[30],
         ],
-        &[&[24], &[21, 22], &[25], &[26, 27], &[28], &[23], &[29]],
-        &[&[24], &[21, 22], &[25], &[26, 27, 28], &[23, 29]],
-        &[&[24], &[21, 22, 25], &[23, 26, 27, 28, 29]],
-        &[&[24], &[21, 22, 23, 25, 26, 27, 28, 29]],
-        &[&[24, 25], &[21, 22, 23], &[26, 27, 28], &[29]],
+        &[
+            &[24],
+            &[21, 22],
+            &[25],
+            &[26, 27],
+            &[28],
+            &[23],
+            &[29],
+            &[30],
+        ],
+        &[&[24], &[21, 22], &[25], &[26, 27, 28], &[23, 29], &[30]],
+        &[&[24], &[21, 22, 25], &[23, 26, 27, 28, 29], &[30]],
+        &[&[24], &[21, 22, 23, 25, 26, 27, 28, 29], &[30]],
+        &[&[24, 25], &[21, 22, 23], &[26, 27, 28], &[29], &[30]],
         // Polly needs nothing but voice services.
-        &[&[24, 25, 26, 27], &[29], &[21, 22], &[23, 28]],
-        &[&[24, 25, 26, 27, 29], &[21, 22, 23, 28]],
-        // And the own voice nothing but dictation.
+        &[&[24, 25, 26, 27], &[29], &[21, 22], &[23, 28], &[30]],
+        &[&[24, 25, 26, 27, 29], &[21, 22, 23, 28], &[30]],
+        // A new one, also of a version without the last ones.
+        &[&[21, 22, 23, 24, 25, 26, 27, 28, 29], &[30]],
+        &[&[21, 22, 24], &[23, 25, 26, 27, 28, 29], &[30]],
+        &[&[21, 22, 24, 25], &[23], &[26, 27, 28], &[29], &[30]],
+        &[&[21, 22, 24, 25, 26, 27, 28], &[23], &[29], &[30]],
+        &[&[21, 22, 24, 25, 26, 27, 29], &[28], &[23], &[30]],
+        // Emergencies need nothing of Polly.
+        &[&[24], &[21, 22], &[25], &[23, 26, 27, 28], &[30], &[29]],
+        &[&[21, 22, 23, 24, 25], &[30], &[26, 27, 28, 29]],
+        // Both together, on the service that runs and on a new one.
+        &[&[24], &[21, 22], &[25], &[23, 26, 27, 28], &[29, 30]],
+        &[&[21, 22, 24, 25], &[23, 26, 27, 28], &[29, 30]],
+        &[&[24], &[21, 22, 23, 25, 26, 27, 28, 29, 30]],
+        &[&[21, 22, 24, 25, 26, 27, 28], &[23, 29, 30]],
+        &[&[21, 22, 23, 24, 25, 26, 27, 28, 29, 30]],
+        // The own voice needs nothing but dictation.
         &[&[24, 25, 31], &[21, 22, 23], &[26, 27, 28, 29]],
         // The editor needs web ports, which were there before all of these.
         &[&[32], &[21, 22, 24, 25, 31], &[23, 26, 27, 28, 29]],
-        // A new one, also of a version without the last ones.
-        &[&[21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32]],
-        &[&[21, 22, 24], &[23, 25, 26, 27, 28, 29]],
-        &[&[21, 22, 24, 25], &[23], &[26, 27, 28], &[29]],
-        &[&[21, 22, 24, 25, 26, 27, 28], &[23], &[29]],
-        &[&[21, 22, 24, 25, 26, 27, 29], &[28], &[23]],
+        // With the own voice and the editor, and then emergencies, or all at once.
+        &[&[21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32], &[30]],
+        &[
+            &[24],
+            &[21, 22],
+            &[25],
+            &[23, 26, 27, 28],
+            &[29],
+            &[31],
+            &[30, 32],
+        ],
+        &[
+            &[24],
+            &[21, 22],
+            &[25],
+            &[23, 26, 27, 28],
+            &[29],
+            &[30, 31, 32],
+        ],
+        &[
+            &[24],
+            &[21, 22],
+            &[25],
+            &[23, 26, 27, 28],
+            &[29],
+            &[30],
+            &[31, 32],
+        ],
+        &[
+            &[24],
+            &[21],
+            &[22],
+            &[25],
+            &[26],
+            &[27],
+            &[28],
+            &[23],
+            &[29],
+            &[31],
+            &[32],
+        ],
+        &[&[21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]],
         // And others.
         &[
             &[21],
@@ -587,12 +662,32 @@ async fn the_newest_migrations_give_the_same_in_each_order() {
             &[27],
             &[28],
             &[29],
+            &[30],
         ],
-        &[&[21], &[23], &[24], &[25], &[22], &[28], &[26, 27, 29]],
-        &[&[21], &[24], &[23], &[22], &[25, 26, 27, 28, 29]],
-        &[&[22], &[21], &[24], &[23], &[25, 26, 27, 28, 29]],
-        &[&[22], &[24], &[28], &[25], &[21], &[23], &[26, 27], &[29]],
-        &[&[24], &[22], &[21], &[28], &[23], &[25, 26, 27, 29]],
+        &[
+            &[21],
+            &[23],
+            &[24],
+            &[25],
+            &[22],
+            &[28],
+            &[26, 27, 29],
+            &[30],
+        ],
+        &[&[21], &[24], &[23], &[22], &[25, 26, 27, 28, 29], &[30]],
+        &[&[22], &[21], &[24], &[23], &[25, 26, 27, 28, 29], &[30]],
+        &[
+            &[22],
+            &[24],
+            &[28],
+            &[25],
+            &[21],
+            &[23],
+            &[26, 27],
+            &[29],
+            &[30],
+        ],
+        &[&[24], &[22], &[21], &[28], &[23], &[25, 26, 27, 29], &[30]],
     ];
     let mut shapes = Vec::new();
     for steps in ORDERS {
@@ -859,7 +954,7 @@ async fn a_voice_service_has_a_key_or_a_role() {
     common::drop_test_db(pool).await;
 }
 
-/// Right after updates, with the words of the README.
+/// Right after emergencies, the own voice, Polly and updates, with the words of the README.
 #[tokio::test]
 async fn the_way_back_from_rules_for_backends() {
     let readme = include_str!("../../README.md");
@@ -899,8 +994,9 @@ async fn the_way_back_from_rules_for_backends() {
         assert!(error.contains(constraint), "{error}");
     }
 
-    go_back(&pool, OWN_BACK, &["own voice"]).await;
-    go_back(&pool, POLLY_BACK, &["own voice", "polly"]).await;
+    run(&pool, &common::before_emergencies()).await.unwrap();
+    go_back(&pool, OWN_BACK, &["emergencies", "own voice"]).await;
+    go_back(&pool, POLLY_BACK, &["emergencies", "own voice", "polly"]).await;
     run(&pool, &common::before_updates()).await.unwrap();
     run(&pool, back).await.unwrap();
     // The version before knows no such area, and could not read a token that has it.
@@ -909,9 +1005,14 @@ async fn the_way_back_from_rules_for_backends() {
     // The version before starts, and the next one has the tables again.
     let mut before = sqlx::migrate!();
     let others = before.migrations.iter();
-    let others = others.filter(|one| {
-        !["backend rules", "updates", "polly", "own voice"].contains(&&*one.description)
-    });
+    let later = [
+        "backend rules",
+        "updates",
+        "polly",
+        "own voice",
+        "emergencies",
+    ];
+    let others = others.filter(|one| !later.contains(&&*one.description));
     before.migrations = others.cloned().collect::<Vec<_>>().into();
     before.run(&pool).await.unwrap();
     run(&pool, &common::before_bedrock()).await.unwrap();
@@ -966,7 +1067,13 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     without(
         &[
             &voice[..],
-            &["snapshots", "bedrock", "updates", "backend rules"],
+            &[
+                "snapshots",
+                "bedrock",
+                "updates",
+                "backend rules",
+                "emergencies",
+            ],
         ]
         .concat(),
     )
@@ -977,7 +1084,14 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
         .execute(&pool)
         .await
         .unwrap();
-    without(&[&voice[..], &["bedrock", "updates", "backend rules"]].concat()).await;
+    without(
+        &[
+            &voice[..],
+            &["bedrock", "updates", "backend rules", "emergencies"],
+        ]
+        .concat(),
+    )
+    .await;
     sqlx::query(
         "INSERT INTO limits (user_id, max_systems, max_cores, max_memory_mib, max_data_gib,
              max_snapshots)
@@ -994,13 +1108,22 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     };
     let is_open = "SELECT count(*) FROM preferences WHERE writing_box";
     let allowed = "SELECT max_snapshots::bigint FROM limits WHERE user_id IS NOT NULL";
-    without(&[&voice[..], &["updates", "backend rules"]].concat()).await;
-    without(&["updates"]).await;
+    without(&[&voice[..], &["updates", "backend rules", "emergencies"]].concat()).await;
+    without(&["updates", "emergencies"]).await;
+    without(&["emergencies"]).await;
     sqlx::migrate!().run(&pool).await.unwrap();
     assert_eq!((kept(is_open).await, kept(allowed).await), (1, 7));
     assert_eq!(kept("SELECT count(*) FROM voice_rules").await, 1);
 
-    let mut gone = vec!["own voice"];
+    sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut gone = vec!["emergencies"];
+    without(&gone).await;
+    gone.push("editor");
+    go_back(&pool, EDITOR_BACK, &gone).await;
+    gone.push("own voice");
     go_back(&pool, OWN_BACK, &gone).await;
     gone.push("polly");
     go_back(&pool, POLLY_BACK, &gone).await;
@@ -1042,6 +1165,58 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     common::drop_test_db(pool).await;
 }
 
+/// Whoever has set a time was not told that a start would wait too, so nothing of it begins
+/// because of the new version.
+#[tokio::test]
+async fn emergencies_change_nothing_that_was_set_and_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter();
+    let others = others.filter(|one| one.description != "emergencies");
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    run(
+        "INSERT INTO update_windows (id, days, starts, minutes, zone)
+             VALUES (gen_random_uuid(), 127, '03:00', 120, 'UTC');
+         UPDATE update_windows SET at_start = true;
+         INSERT INTO users (id, issuer, subject) VALUES (gen_random_uuid(), 'i', 's');
+         INSERT INTO systems (id, owner_id, name)
+             SELECT gen_random_uuid(), u.id, n FROM users u, unnest(ARRAY['one', 'two']) n;
+         INSERT INTO system_updates (system_id, failure, failed_at)
+             SELECT id, CASE name WHEN 'one' THEN 'workspace' ELSE 'no_network' END, now()
+             FROM systems",
+    )
+    .await;
+    let of_all = "SELECT string_agg(concat_ws('|', days, starts, minutes, at_start), ';')
+                  FROM update_windows";
+    let of_all = || sqlx::query_scalar::<_, String>(of_all).fetch_one(&pool);
+    let older_shape = shape(&pool).await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_eq!(of_all().await.unwrap(), "127|03:00:00|120|f");
+        // One that has failed waits its days to the end, and one that had no network does not.
+        let paused = "SELECT count(*), count(*) FILTER (WHERE paused_by = 'workspace'
+                          AND paused_at = failed_at AND paused_at IS NOT NULL)
+                      FROM system_updates WHERE paused_by IS NOT NULL";
+        let paused = sqlx::query_as::<_, (i64, i64)>(paused).fetch_one(&pool);
+        assert_eq!(paused.await.unwrap(), (1, 1));
+        run(
+            "INSERT INTO emergencies (id, reason, for_all, created_label, starts_at)
+                 VALUES (gen_random_uuid(), 'why', true, 'a', now())",
+        )
+        .await;
+        let back = sqlx::AssertSqlSafe(common::before_emergencies());
+        sqlx::raw_sql(back).execute(&pool).await.unwrap();
+        assert_eq!(shape(&pool).await, older_shape);
+        // The version before starts.
+        older.run(&pool).await.unwrap();
+        assert_eq!(of_all().await.unwrap(), "127|03:00:00|120|f");
+    }
+    common::drop_test_db(pool).await;
+}
+
 /// All ways back of the README, in the order that it gives, from a database that took the
 /// migrations as the service that runs has. The version before each of them starts.
 #[tokio::test]
@@ -1050,7 +1225,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let (_, order) = readme.split_once("take the newest first: ").unwrap();
     let (order, _) = order.split_once(". ").unwrap();
     let order: Vec<_> = order.split(',').map(|name| name.trim()).collect();
-    assert_eq!(order.len(), 13, "{order:?}");
+    assert_eq!(order.len(), 14, "{order:?}");
 
     let pool = common::test_db().await;
     empty(&pool).await;
@@ -1067,6 +1242,8 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     up_to(&|version, _| version <= 25 && version != 23).await;
     up_to(&|version, _| version <= 28).await;
     up_to(&|version, _| version <= 29).await;
+    up_to(&|version, _| version != 30 && version <= 31).await;
+    up_to(&|version, _| version != 30).await;
     sqlx::migrate!().run(&pool).await.unwrap();
     // Something of each, as far as that does not have to be gone before.
     run(
@@ -1094,6 +1271,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let mut gone = Vec::new();
     for name in order {
         let (migration, back) = match name {
+            "emergencies" => ("emergencies", common::before_emergencies()),
             "the editor" => ("editor", command(EDITOR_BACK)),
             "this server's own voice" => ("own voice", command(OWN_BACK)),
             "Amazon Polly" => ("polly", command(POLLY_BACK)),

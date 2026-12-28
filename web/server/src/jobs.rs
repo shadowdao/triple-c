@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 use crate::activity::{self, Actor, Entry, Outcome, Target};
 use crate::error::ApiError;
+use crate::machines::update;
 use crate::systems::SystemId;
 use crate::updates;
 
@@ -302,6 +303,10 @@ pub(crate) async fn in_the_way(
         JobKind::Restore => Some("this system is being taken back to a snapshot"),
         JobKind::DropSnapshot => Some("a snapshot of this system is being deleted"),
         JobKind::Update => Some("this system is being updated"),
+        _ if update::comes_before_set_up(job) => Some(match job.kind {
+            JobKind::Rebuild => "this system was rebuilt and gets its first updates",
+            _ => "this system is new and gets its first updates",
+        }),
         _ => None,
     });
     Ok(match (what, job) {
@@ -357,8 +362,9 @@ pub(crate) async fn end_early(
     Ok(())
 }
 
-/// The same for the update that this system has, whatever step it is at, if it has one. Says
-/// whether somebody was running it at that moment.
+/// The same for the update that this system has, whatever step it is at, if it has one: also
+/// for its first one, with which the job that has made it ends. Its set-up is left out then.
+/// Says whether somebody was running it at that moment.
 pub(crate) async fn end_update(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
@@ -368,7 +374,9 @@ pub(crate) async fn end_update(
     // From here on whoever runs it has to wait, and then finds that it is not theirs.
     let row: Option<Row> = sqlx::query_as(
         "SELECT *, 0::float8 AS step_age FROM jobs
-         WHERE system_id = $1 AND kind = 'update' AND state = 'waiting' FOR UPDATE",
+         WHERE system_id = $1 AND state = 'waiting' AND (kind = 'update'
+             OR kind IN ('create', 'rebuild') AND data ->> 'updates_first' = 'true')
+         FOR UPDATE",
     )
     .bind(system)
     .fetch_optional(&mut **tx)

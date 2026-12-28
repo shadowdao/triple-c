@@ -125,6 +125,11 @@ pub fn before_bedrock() -> String {
     from_the_readme("before-bedrock")
 }
 
+/// The one that takes back migration 30.
+pub fn before_emergencies() -> String {
+    from_the_readme("before-emergencies")
+}
+
 /// The one that takes back migration 23.
 pub fn before_updates() -> String {
     from_the_readme("before-updates")

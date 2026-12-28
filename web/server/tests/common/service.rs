@@ -72,6 +72,7 @@ impl Service {
         let looks = tokio::spawn(reconcile::run(state.clone(), stopping.clone()));
         let asks = tokio::spawn(updates::look::run(state.clone(), stopping.clone()));
         let begins = tokio::spawn(updates::due::run(state.clone(), stopping.clone()));
+        let doors = tokio::spawn(updates::door::run(state.clone(), stopping.clone()));
         let work = Arc::new(MachineWork(state.clone()));
         let (pool, wake) = (state.pool.clone(), state.wake_jobs.clone());
         let jobs = tokio::spawn(jobs::work(pool, work, wake, timing, stopping));
@@ -102,7 +103,7 @@ impl Service {
             state,
             stop: Some(stop),
             has_ended: false,
-            tasks: vec![runs, looks, asks, begins],
+            tasks: vec![runs, looks, asks, begins, doors],
         }
     }
 

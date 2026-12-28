@@ -143,6 +143,9 @@ pub struct ForAll {
     window: Chosen,
     /// Whether people cannot choose their own. Those that they have count again later.
     enforced: bool,
+    /// Whether a system that was off is updated before anybody gets in.
+    #[serde(default)]
+    at_start: bool,
 }
 
 /// From then on updates are installed by themselves.
@@ -152,7 +155,7 @@ pub async fn choose_for_everybody(
     ApiJson(new): ApiJson<ForAll>,
 ) -> Result<StatusCode, ApiError> {
     let window = new.window.window(&state).await?;
-    change_for_everybody(&state, &admin, Some((window, new.enforced))).await
+    change_for_everybody(&state, &admin, Some((window, new.enforced, new.at_start))).await
 }
 
 /// From then on nothing is installed by itself, for nobody.
@@ -166,15 +169,15 @@ pub async fn switch_off(
 async fn change_for_everybody(
     state: &AppState,
     admin: &CurrentUser,
-    new: Option<(Window, bool)>,
+    new: Option<(Window, bool, bool)>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change when updates are installed";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, admin, Access::Admin, None).await?;
     state.activity_limit.change(admin.id, Instant::now())?;
     match &new {
-        Some((window, enforced)) => {
-            rules::save_everybody(&mut *tx, window, *enforced).await?;
+        Some((window, enforced, at_start)) => {
+            rules::save_everybody(&mut *tx, window, *enforced, *at_start).await?;
             updates::forget_last_turns(&mut *tx).await?;
         }
         None => {
@@ -194,8 +197,9 @@ async fn change_for_everybody(
         }),
         result: Outcome::Ok,
         detail: json!({
-            "window": new.as_ref().map(|(window, _)| shown(window)),
-            "enforced": new.as_ref().is_some_and(|(_, enforced)| *enforced),
+            "window": new.as_ref().map(|(window, ..)| shown(window)),
+            "enforced": new.as_ref().is_some_and(|(_, enforced, _)| *enforced),
+            "at_start": new.as_ref().is_some_and(|(.., at_start)| *at_start),
         }),
     };
     activity::record(&mut tx, entry).await?;

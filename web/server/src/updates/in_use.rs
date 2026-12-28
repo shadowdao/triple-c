@@ -164,7 +164,7 @@ async fn has_ports(state: &AppState, system: SystemId, kind: PortKind) -> Result
 }
 
 async fn in_terminals(state: &AppState, system: SystemId) -> Vec<Work> {
-    let Ok(agent) = state.hub.agent(system) else {
+    let Ok(agent) = state.hub.agent_behind(system) else {
         return vec![Work::NoAnswer];
     };
     let command = ["timeout", "-k", "2", "25", "sh", "-c", LOOK].map(String::from);

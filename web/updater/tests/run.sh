@@ -31,10 +31,10 @@ done
 
 # All at the same time: they mostly wait.
 declare -A RUNS
-python3 -I test_updater.py >"$LOGS/fast" 2>&1 &
+python3 -I -B test_updater.py >"$LOGS/fast" 2>&1 &
 RUNS[fast]=$!
 for part in $(seq "$PARTS"); do
-  python3 -I test_compose.py --part "$part" "$PARTS" >"$LOGS/compose-$part" 2>&1 &
+  python3 -I -B test_compose.py --part "$part" "$PARTS" >"$LOGS/compose-$part" 2>&1 &
   RUNS[compose-$part]=$!
 done
 failed=0

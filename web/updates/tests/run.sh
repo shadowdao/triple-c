@@ -33,7 +33,7 @@ apt_part() {
       sh -c 'mkdir /t && tar -x -C /t && exec python3 -I /t/updates/tests/test_apt.py --part "$@"' sh "$1" "$PARTS"
 }
 declare -A RUNS
-python3 -I updates/tests/test_kit.py >"$LOGS/kit" 2>&1 &
+python3 -I -B updates/tests/test_kit.py >"$LOGS/kit" 2>&1 &
 RUNS[kit]=$!
 for part in $(seq "$PARTS"); do
   apt_part "$part" >"$LOGS/apt-$part" 2>&1 &

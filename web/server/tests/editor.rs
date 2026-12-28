@@ -1,19 +1,28 @@
 //! The editor of a system: its address, which is one of a kind of its own, and who may use it.
 
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ws::WebSocketUpgrade;
 use axum::http::{Method, StatusCode};
+use axum::routing::{any, get};
+use axum::Router;
 use futures_util::future::join_all;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use triple_c_web::editor::pinned::{Release, RELEASES};
 use triple_c_web::editor::{EDITOR_PORT, IDLE};
+use triple_c_web::updates::door::{Leaf, Shut};
 use triple_c_web::updates::in_use::{self, Work};
 use triple_c_web::updates::UpdateTiming;
 use uuid::Uuid;
 
 mod common;
 
+use common::machine::{soon, until};
 use common::ports::*;
 use common::provider::Provider;
 use common::sign_in::{service, Browser as SignsIn};
@@ -765,5 +774,85 @@ async fn one_tab_too_many_is_told_so() {
     );
     let reply = at_program.asks(&program, "/", "document").await;
     assert_eq!(reply.status, StatusCode::OK);
+    world.finish().await;
+}
+
+/// A tab that was open is cut off, what it asks for is refused, and both with the reason.
+#[tokio::test]
+async fn closing_the_system_ends_open_tabs_of_the_editor() {
+    let world = World::new().await;
+    let fake = Fake::default();
+    let _machine = world.connects(&fake);
+    let begun = Arc::new(AtomicUsize::new(0));
+    let count = begun.clone();
+    let program = Router::new()
+        .route("/", get(async || "the editor"))
+        .route(
+            "/slow",
+            get(async move || {
+                count.fetch_add(1, SeqCst);
+                std::future::pending::<()>().await
+            }),
+        )
+        .route(
+            "/ws",
+            any(async |upgrade: WebSocketUpgrade| {
+                upgrade.on_upgrade(async |mut socket| {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        let _ = socket.send(message).await;
+                    }
+                })
+            }),
+        );
+    runs(&fake, EDITOR_PORT, app(program));
+    let name = world.open_editor().await;
+    let browser = world.let_in(&name).await;
+    let served = world.serves(|_| ()).await;
+    let mut tab = TcpStream::connect(served.address).await.unwrap();
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let asks = browser.head(&name, "GET /ws", upgrade);
+    tab.write_all(asks.as_bytes()).await.unwrap();
+    let answer = soon(head(&mut tab)).await;
+    assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
+    // "hi", masked with zeros, and back without a mask.
+    let mut says_hi = async || {
+        tab.write_all(b"\x81\x82\0\0\0\0hi").await.unwrap();
+        let mut back = [0; 4];
+        soon(tab.read_exact(&mut back)).await.unwrap();
+        assert_eq!(&back, b"\x81\x02hi");
+    };
+    says_hi().await;
+
+    let hub = &world.state.hub;
+    let is_told = async |why: Shut| {
+        for kind in ["document", "empty"] {
+            let reply = browser.asks(&name, "/", kind).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+            let says = reply.text().to_lowercase();
+            assert!(says.contains(&why.sentence().to_lowercase()), "{says}");
+        }
+    };
+    // Until it is known whether somebody works, whoever is in stays.
+    hub.move_door(world.system, Leaf::Barred(Shut::Update));
+    is_told(Shut::Update).await;
+    says_hi().await;
+    hub.move_door(world.system, Leaf::Open);
+
+    let waits = browser.asks(&name, "/slow", "empty");
+    let closes = async {
+        until(|| begun.load(SeqCst) == 1).await;
+        hub.move_door(world.system, Leaf::Closed(Shut::Emergency));
+    };
+    let (cut_off, ()) = soon(async { tokio::join!(waits, closes) }).await;
+    assert_eq!(cut_off.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(cut_off.text(), Shut::Emergency.sentence());
+    let mut rest = Vec::new();
+    let _ = soon(tab.read_to_end(&mut rest)).await;
+    is_told(Shut::Emergency).await;
+
+    hub.move_door(world.system, Leaf::Open);
+    let reply = browser.asks(&name, "/", "document").await;
+    assert_eq!(reply.text(), "the editor");
     world.finish().await;
 }

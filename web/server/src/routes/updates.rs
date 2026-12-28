@@ -21,7 +21,7 @@ use crate::systems::{self, System, SystemId};
 use crate::updates::facts::{Facts, Packages};
 use crate::updates::in_use::Work;
 use crate::updates::window::Turn;
-use crate::updates::{self, due, rules, Known, Why};
+use crate::updates::{self, door, due, rules, Known, Why};
 use crate::AppState;
 
 /// Of a system of the user's own.
@@ -55,6 +55,7 @@ pub(super) async fn of(state: &AppState, of: &System) -> Result<Value, ApiError>
     let rule = rules::of(&state.pool, &[of.owner_id]).await?;
     let stopped = updates::windows_stopped_for(&state.pool, machine.platform, of.owner_id).await?;
     shown["windows_stopped_for"] = json!(stopped);
+    shown["at_start"] = json!(door::is_on(&state.pool).await?);
     for unknown in ["next_window", "window_from", "put_off", "pause"] {
         shown[unknown] = Value::Null;
     }
@@ -90,8 +91,12 @@ pub(super) fn described(known: Option<&Known>, now: DateTime<Utc>) -> Value {
     let facts = known.and_then(|known| known.facts.as_deref());
     let sum = |of: fn(&Packages) -> Option<u32>| facts.and_then(|facts| facts.sum(of));
     let stayed = facts.and_then(|facts| facts.stayed);
+    let is_held_up = facts.is_some_and(|facts| facts.is_held_up(now));
+    let is_up_to_date = facts.and_then(|facts| facts.is_up_to_date(now));
     json!({
-        "is_up_to_date": facts.and_then(|facts| facts.is_up_to_date(now)),
+        "is_up_to_date": is_up_to_date.map(|is_so| is_so && !is_held_up),
+        // Nothing can be installed, and yet it has not all.
+        "is_held_up": is_held_up,
         "waiting": sum(|place| place.waiting),
         "security": sum(|place| place.security),
         "kept_back": sum(|place| place.kept_back),

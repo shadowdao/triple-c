@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::facts::{Facts, Outcome, Said};
 use super::send::{self, NotAsked, Verb};
-use super::{rules, window, Failure};
+use super::{emergency, rules, window, Failure};
 use crate::agent::AgentClient;
 use crate::jobs;
 use crate::systems::SystemId;
@@ -56,6 +56,8 @@ pub struct Due {
     pub system: SystemId,
     /// Its window begins soon, so all is downloaded, however fresh the lists are.
     pub is_for_window: bool,
+    /// An emergency is to come, or goes on, and nothing was downloaded since it was declared.
+    pub is_for_emergency: bool,
     /// By the database's clock.
     now: DateTime<Utc>,
 }
@@ -134,6 +136,8 @@ struct Row {
     owner: Uuid,
     facts: Option<Json<Facts>>,
     checked_at: Option<DateTime<Utc>>,
+    /// The update at its last start failed, and is downloaded anew then.
+    try_again_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 }
 
@@ -143,7 +147,7 @@ pub async fn due(state: &AppState) -> Result<Vec<Due>> {
     let connected = state.hub.connected();
     let connected: Vec<Uuid> = connected.iter().map(|one| one.system.0).collect();
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT s.id AS system, s.owner_id AS owner, u.facts, u.checked_at,
+        "SELECT s.id AS system, s.owner_id AS owner, u.facts, u.checked_at, u.try_again_at,
                 clock_timestamp() AS now
          FROM systems s JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id
              LEFT JOIN system_updates u ON u.system_id = s.id
@@ -169,6 +173,8 @@ pub async fn due(state: &AppState) -> Result<Vec<Due>> {
             }
         }
     }
+    let systems: Vec<SystemId> = rows.iter().map(|row| row.system).collect();
+    let declared = emergency::declared(&state.pool, &systems).await?;
     let mut due = Vec::new();
     for row in rows {
         if state.looks.was_lately(row.system, row.now) {
@@ -180,15 +186,21 @@ pub async fn due(state: &AppState) -> Result<Vec<Due>> {
             .copied()
             .flatten()
             .is_some_and(|starts| prepared_at.is_none_or(|at| at < starts - BEFORE));
-        if is_for_window || is_due(row.system, row.checked_at, row.now) {
+        let is_for_emergency = declared
+            .get(&row.system)
+            .is_some_and(|declared| prepared_at.is_none_or(|at| at < *declared));
+        let is_again = row.try_again_at.is_some_and(|at| at <= row.now);
+        let is_for_window = is_for_window || is_again;
+        if is_for_emergency || is_for_window || is_due(row.system, row.checked_at, row.now) {
             due.push(Due {
                 system: row.system,
                 is_for_window,
+                is_for_emergency,
                 now: row.now,
             });
         }
     }
-    due.sort_by_key(|due| !due.is_for_window);
+    due.sort_by_key(|due| (!due.is_for_emergency, !due.is_for_window));
     Ok(due)
 }
 
@@ -198,6 +210,12 @@ async fn look(state: &AppState, due: Due) {
     let looked = asks(state, due).await;
     if !matches!(looked, Ok(None) | Err(Ended::Busy)) {
         state.looks.note(system, due.now);
+    }
+    if !matches!(looked, Err(Ended::Busy)) {
+        let is_there = matches!(looked, Ok(None));
+        if let Err(error) = tried_again(state, system, is_there).await {
+            tracing::error!("{error:#}");
+        }
     }
     match looked {
         Ok(_) => {}
@@ -211,6 +229,26 @@ async fn look(state: &AppState, due: Due) {
         Err(Ended::Busy) => {}
         Err(Ended::Here(error)) => tracing::error!("{error:#}"),
     }
+}
+
+/// After an update at a start that failed: what it could not get is there now, or is asked
+/// for again in an hour.
+async fn tried_again(state: &AppState, system: SystemId, is_there: bool) -> Result<()> {
+    sqlx::query(
+        "UPDATE system_updates SET
+             try_again_at = CASE WHEN NOT $2 THEN clock_timestamp() + make_interval(secs => $3) END,
+             failure = CASE WHEN $2 AND failure = ANY($4) THEN NULL ELSE failure END,
+             failed_at = CASE WHEN $2 AND failure = ANY($4) THEN NULL ELSE failed_at END
+         WHERE system_id = $1 AND try_again_at <= clock_timestamp()",
+    )
+    .bind(system)
+    .bind(is_there)
+    .bind(super::door::TRY_AGAIN.num_seconds() as f64)
+    .bind(vec!["no_network", "no_answer", "not_begun", "locked"])
+    .execute(&state.pool)
+    .await
+    .context("cannot save that updates were downloaded again")?;
+    Ok(())
 }
 
 /// Why a look ended before its end.
@@ -235,15 +273,20 @@ impl From<anyhow::Error> for Ended {
 
 /// Says why it could not download all, if so.
 async fn asks(state: &AppState, due: Due) -> Result<Option<Outcome>, Ended> {
-    let agent = state.hub.agent(due.system);
+    let agent = state.hub.agent_behind(due.system);
     let agent = agent.map_err(|_| NotAsked::NotConnected)?;
     let said = until_it_answers(state, &agent, Verb::Check).await?;
     save(state, due, &said).await?;
     let now = Utc::now();
-    if !due.is_for_window && Facts::of(&said, now).are_lists_fresh(now) {
+    let is_wanted = due.is_for_window || due.is_for_emergency;
+    if !is_wanted && Facts::of(&said, now).are_lists_fresh(now) {
         return Ok(None);
     }
-    let mut said = until_it_answers(state, &agent, Verb::Prepare).await?;
+    let verb = match due.is_for_emergency {
+        true => Verb::PrepareAnew,
+        false => Verb::Prepare,
+    };
+    let mut said = until_it_answers(state, &agent, verb).await?;
     let begun = Instant::now();
     while said.preparing && begun.elapsed() < state.update_timing.prepare {
         sleep(state.update_timing.again).await;

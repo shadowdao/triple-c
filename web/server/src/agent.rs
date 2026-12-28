@@ -20,9 +20,11 @@ use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{pending, Future};
-use std::pin::pin;
+use std::io;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -36,17 +38,19 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{split, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{client_async_with_config, WebSocketStream};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use triple_c_mux::{Kind, MuxStream, Opener};
 
 use crate::error::ApiError;
 use crate::hub::{PortRoom, Streams, TerminalRoom};
+use crate::updates::door::Shut;
 
 /// The most output of a command that [`AgentClient::exec`] takes, whatever its
 /// caller allows.
@@ -112,6 +116,8 @@ pub enum AgentError {
     NoSettings(&'static str),
     /// The agent could not start a terminal's command.
     NotStarted,
+    /// Nobody gets in now, because of the system's updates.
+    Shut(Shut),
     /// The answer broke off or makes no sense. That can also be the first sign
     /// that the connection has ended.
     Broken,
@@ -138,6 +144,7 @@ impl AgentError {
             }
             AgentError::NoSettings(reason) => reason,
             AgentError::NotStarted => "the system could not start the command",
+            AgentError::Shut(why) => why.sentence(),
             AgentError::Broken => "the system did not answer as expected",
         }
     }
@@ -147,8 +154,8 @@ impl AgentError {
     /// Whether the agent could not be asked, or went away meanwhile: something
     /// that time may change.
     pub fn is_out_of_reach(self) -> bool {
-        use AgentError::{Busy, Full, NotConnected, Starting};
-        matches!(self, NotConnected | Starting | Busy | Full)
+        use AgentError::{Busy, Full, NotConnected, Shut, Starting};
+        matches!(self, NotConnected | Starting | Busy | Full | Shut(_))
     }
 }
 
@@ -167,6 +174,7 @@ impl From<AgentError> for ApiError {
             AgentError::Full => ApiError::Full,
             AgentError::Starting => ApiError::Starting(error.message()),
             AgentError::Absent => ApiError::Absent(error.message()),
+            AgentError::Shut(_) => ApiError::Shut(error.message()),
             _ => ApiError::Unavailable(error.message()),
         }
     }
@@ -248,6 +256,96 @@ pub struct AgentClient {
     connected: Instant,
     /// Whether anything has answered since.
     has_answered: Arc<AtomicBool>,
+    /// `None` for what the service itself does, which a closed door does not end.
+    opening: Option<Opening>,
+}
+
+/// One time that the door of a system is open: see [`crate::updates::door`]. When that is
+/// over, all that was given out in it ends.
+#[derive(Clone, Default)]
+pub(crate) struct Opening {
+    end: CancellationToken,
+    why: Arc<Mutex<Option<Shut>>>,
+}
+
+impl Opening {
+    fn why(&self) -> MutexGuard<'_, Option<Shut>> {
+        self.why.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn ends(&self, why: Shut) {
+        // First, so that whoever is ended by it finds it.
+        self.why().get_or_insert(why);
+        self.end.cancel();
+    }
+
+    /// Why it is over, if it is.
+    fn is_over(&self) -> Option<Shut> {
+        self.end
+            .is_cancelled()
+            .then(|| self.why().unwrap_or(Shut::Unknown))
+    }
+}
+
+/// A stream to an agent, which ends with the opening that it belongs to.
+struct Stream {
+    inner: MuxStream,
+    // One for each direction, since two tasks can wait for them.
+    ends: Option<[Pin<Box<WaitForCancellationFutureOwned>>; 2]>,
+    is_over: bool,
+}
+
+impl Stream {
+    fn new(inner: MuxStream, opening: Option<&Opening>) -> Stream {
+        let end = |opening: &Opening| Box::pin(opening.end.clone().cancelled_owned());
+        Stream {
+            inner,
+            ends: opening.map(|opening| [end(opening), end(opening)]),
+            is_over: false,
+        }
+    }
+
+    /// An error once it is over. Whoever waits is woken then.
+    fn goes_on(&mut self, direction: usize, cx: &mut Context<'_>) -> io::Result<()> {
+        if let (false, Some(ends)) = (self.is_over, &mut self.ends) {
+            self.is_over = ends[direction].as_mut().poll(cx).is_ready();
+        }
+        match self.is_over {
+            true => Err(io::ErrorKind::ConnectionAborted.into()),
+            false => Ok(()),
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.goes_on(0, cx)?;
+        Pin::new(&mut self.inner).poll_read(cx, into)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.goes_on(1, cx)?;
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.goes_on(1, cx)?;
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 impl AgentClient {
@@ -260,6 +358,15 @@ impl AgentClient {
             commands: Arc::new(Semaphore::new(MOST_COMMANDS)),
             connected: Instant::now(),
             has_answered: Arc::default(),
+            opening: None,
+        }
+    }
+
+    /// The same, for as long as this opening lasts.
+    pub(crate) fn within(&self, opening: &Opening) -> AgentClient {
+        AgentClient {
+            opening: Some(opening.clone()),
+            ..self.clone()
         }
     }
 
@@ -406,7 +513,7 @@ impl AgentClient {
         &self,
         room: impl Send + Sync + 'static,
         path: &str,
-    ) -> Result<WebSocketStream<MuxStream>, AgentError> {
+    ) -> Result<WebSocketStream<Stream>, AgentError> {
         let mut request = format!("ws://localhost{path}")
             .into_client_request()
             .map_err(|_| AgentError::Broken)?;
@@ -438,7 +545,7 @@ impl AgentClient {
     /// Starts the command of an attach.
     async fn start(
         &self,
-        socket: &mut WebSocketStream<MuxStream>,
+        socket: &mut WebSocketStream<Stream>,
         spec: Message,
     ) -> Result<ExecId, AgentError> {
         socket.send(spec).await.map_err(|_| self.broken())?;
@@ -492,14 +599,23 @@ impl AgentClient {
         Ok(token.0.clone())
     }
 
-    async fn stream(&self, room: impl Send + Sync + 'static) -> Result<MuxStream, AgentError> {
+    async fn stream(&self, room: impl Send + Sync + 'static) -> Result<Stream, AgentError> {
+        self.is_let_in()?;
         let stream = self.opener.open_with(Kind::Agent, room).await;
-        stream.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::QuotaExceeded {
+        let stream = stream.map_err(|error| {
+            if error.kind() == io::ErrorKind::QuotaExceeded {
                 return AgentError::Busy;
             }
             AgentError::NotConnected
-        })
+        })?;
+        // The door may have closed since, and then the stream ends before anything is sent.
+        Ok(Stream::new(stream, self.opening.as_ref()))
+    }
+
+    /// An error if the door has closed since this was given out.
+    pub(crate) fn is_let_in(&self) -> Result<(), AgentError> {
+        let over = self.opening.as_ref().and_then(Opening::is_over);
+        over.map_or(Ok(()), |why| Err(AgentError::Shut(why)))
     }
 
     /// Something listens in the agent's place, whatever it says.
@@ -509,7 +625,9 @@ impl AgentClient {
 
     /// Why an answer broke off, or did not even begin.
     fn broken(&self) -> AgentError {
-        if self.token.strong_count() == 0 {
+        if let Err(shut) = self.is_let_in() {
+            shut
+        } else if self.token.strong_count() == 0 {
             AgentError::NotConnected
         } else if self.has_answered.load(Ordering::Relaxed) {
             AgentError::Broken
@@ -667,7 +785,7 @@ fn relay(port: u16, longest: Duration) -> ExecSpec {
 
 /// A connection to a program on a system. Dropped, it is closed.
 pub struct Channel {
-    socket: WebSocketStream<MuxStream>,
+    socket: WebSocketStream<Stream>,
     /// Whether it goes through [`relay`].
     is_relayed: bool,
 }
@@ -758,7 +876,7 @@ pub struct Attached {
     pub output: TerminalOutput,
 }
 
-pub struct TerminalInput(SplitSink<WebSocketStream<MuxStream>, Message>);
+pub struct TerminalInput(SplitSink<WebSocketStream<Stream>, Message>);
 
 impl TerminalInput {
     /// Types something. Waits as long as the system takes nothing.
@@ -780,7 +898,7 @@ pub enum Output {
     Ended(i64),
 }
 
-pub struct TerminalOutput(SplitStream<WebSocketStream<MuxStream>>);
+pub struct TerminalOutput(SplitStream<WebSocketStream<Stream>>);
 
 impl TerminalOutput {
     /// Waits for more. While nobody asks, the system is held up.
@@ -857,6 +975,7 @@ mod tests {
             (OldTokens, false),
             (NoSettings(""), false),
             (NotStarted, false),
+            (Shut(crate::updates::door::Shut::Start), true),
             (Broken, false),
         ] {
             assert_eq!(error.is_out_of_reach(), is, "{error:?}");
@@ -869,6 +988,7 @@ mod tests {
         for (error, code) in [
             (AgentError::Starting, Some("starting")),
             (AgentError::Absent, Some("absent")),
+            (AgentError::Shut(Shut::Update), Some("shut")),
             (AgentError::NotConnected, None),
             (AgentError::Broken, None),
         ] {

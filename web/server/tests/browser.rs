@@ -31,7 +31,7 @@ use common::snapshots::{failed, goes_back, taken};
 use common::stt::Stt;
 use common::terminals::ANY;
 use common::tts::Tts;
-use common::updates::{plays, quick};
+use common::updates::{plays, quick, Doors};
 use triple_c_web::updates::look;
 
 /// Does what is called `name` in `tests.mjs`, which has to end well.
@@ -88,6 +88,7 @@ in_a_browser! {
     each_page_that_is_attached_offers_it_once
     a_system_from_its_creation_to_its_end
     a_deletion_needs_the_name_and_is_sent_once
+    a_session_that_ends_ends_the_questions_about_emergencies
     a_session_that_ends_takes_nothing_that_was_typed
     the_page_asks_no_more_than_it_has_to
     two_tabs_do_not_overwrite_each_other
@@ -696,6 +697,7 @@ async fn an_update_from_the_first_click_to_the_end() {
     site.setup.fake.tmux().kit.waits(12);
     look::once(site.state()).await.unwrap();
     plays(&site, &[&[Stage::Installing]]);
+    let doors = Doors::of(&site);
     let (fake, pool) = (site.setup.fake.clone(), site.pool().clone());
     tokio::spawn(async move {
         let query = "SELECT EXISTS (SELECT 1 FROM secrets WHERE name = 'Go on')";
@@ -708,6 +710,7 @@ async fn an_update_from_the_first_click_to_the_end() {
         script.extend([Stage::Restarting, Stage::Ended("ok", Some(0))]);
     });
     browse_on(&site, name).await;
+    drop(doors);
     assert_eq!(site.setup.fake.tmux().kit.installed, 1);
     site.finish().await;
 }
@@ -729,6 +732,34 @@ async fn an_admin_need_not_wait_for_an_update() {
     worker.stop().await;
     browse_on(&site, name).await;
     site.finish().await;
+}
+
+/// A new system gets its first updates, which would take a long time.
+async fn browse_at_first_updates(name: &'static str) {
+    let mut site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.state.update_timing = quick();
+    common::updates::window_in(&site, chrono::TimeDelta::hours(12)).await;
+    common::updates::at_start(&site, true).await;
+    site.setup.fake.tmux().kit.waits(12);
+    plays(&site, &[&[Stage::Installing]]);
+    let system = site.create("box").await;
+    let worker = site.worker();
+    common::updates::until_waits_for(&site, system, "wait", "the installation").await;
+    browse_on(&site, name).await;
+    worker.stop().await;
+    site.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn first_updates_keep_nobody_from_deleting() {
+    browse_at_first_updates("first_updates_keep_nobody_from_deleting").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_stops_a_system_during_its_first_updates() {
+    browse_at_first_updates("an_admin_stops_a_system_during_its_first_updates").await;
 }
 
 /// Somebody is in the middle of something, in a terminal whose name says something.
@@ -788,6 +819,12 @@ with_a_system_in_a_browser! {
     an_admin_sets_when_all_are_updated
     what_waits_on_all_systems_is_said_in_words
     an_admin_sees_snapshots_and_deletes_them
+    a_set_up_that_was_left_out_is_said
+    an_emergency_is_said_on_every_page
+    a_system_that_is_closed_for_updates_says_so
+    an_admin_declares_an_emergency_and_ends_it
+    a_page_shows_and_changes_updates_only_for_the_account_it_was_opened_in
+    what_becomes_of_an_emergency_is_said_in_words
 }
 
 /// The same with agents at work in terminals that are there already.
@@ -1044,6 +1081,7 @@ at_ports! {
     what_goes_wrong_with_an_editor_is_said_in_its_tab
     an_editor_opens_after_signing_in_again
     an_admin_says_who_may_use_the_editor
+    an_editor_of_a_closed_system_says_why
 }
 
 #[tokio::test(flavor = "multi_thread")]

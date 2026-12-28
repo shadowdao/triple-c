@@ -18,6 +18,7 @@ use crate::jobs::{Job, Next, Phase, Running, StepError, To};
 use crate::ports;
 use crate::proxmox::Marks;
 use crate::systems::{self, SystemId};
+use crate::updates::door;
 
 const PROVE: &str = "prove";
 const START: &str = "start";
@@ -233,6 +234,8 @@ pub(super) async fn pause(
 }
 
 async fn end_use(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> anyhow::Result<()> {
+    // It may be updated before anybody gets in again.
+    door::was_off(&mut **tx, system).await?;
     // No terminal outlives that.
     terminal::withdraw_all(&mut **tx, system).await?;
     // Nor does anybody who was let in at one of its ports.

@@ -5,6 +5,9 @@
 //! changed it tells the hub, once the change is committed. A connection that is
 //! being made reads the database after it is registered. So one of the two
 //! always sees the other.
+//!
+//! Each connection has a door, which is closed at first: see [`crate::updates::door`]. What
+//! people do on a system goes through [`Hub::agent`], which refuses while it is closed.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -15,7 +18,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use triple_c_mux::Opener;
 use uuid::Uuid;
 
-use crate::agent::{AgentClient, AgentError, AgentToken};
+use crate::agent::{AgentClient, AgentError, AgentToken, Opening};
 use crate::error::ApiError;
 use crate::memory::{
     Each, FullLog, NoPlace, Places, Taken, UserPlaces, MOST_PLAIN, MOST_PORT_LASTING,
@@ -24,6 +27,7 @@ use crate::memory::{
 };
 use crate::reports::Connected;
 use crate::systems::{Caller, CredentialId, State, SystemId};
+use crate::updates::door::{Leaf, Shut};
 
 // Machines are their owners', and each can make the service hold as much as
 // `triple_c_mux` allows. `crate::memory` has the sum of these bounds.
@@ -313,9 +317,46 @@ struct Connection {
     number: u64,
     caller: Caller,
     agent: AgentClient,
+    door: Door,
     /// Nobody else keeps it.
     _token: Arc<AgentToken>,
     _end: DropGuard,
+}
+
+struct Door {
+    /// Why nobody gets in, if so.
+    shut: Option<Shut>,
+    /// What was opened and may go on.
+    opening: Option<Opening>,
+    /// How often it was moved.
+    moved: u64,
+}
+
+impl Door {
+    fn moves(&mut self, to: Leaf) {
+        self.moved += 1;
+        self.shut = match to {
+            Leaf::Open => None,
+            Leaf::Barred(why) | Leaf::Closed(why) => Some(why),
+        };
+        match to {
+            Leaf::Open => drop(self.opening.get_or_insert_default()),
+            Leaf::Barred(_) => {}
+            Leaf::Closed(why) => {
+                if let Some(opening) = self.opening.take() {
+                    opening.ends(why);
+                }
+            }
+        }
+    }
+}
+
+/// A door as somebody saw it, to be moved only if nobody else has moved it since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenDoor {
+    pub system: SystemId,
+    connection: u64,
+    moved: u64,
 }
 
 /// There are as many connections as there may be.
@@ -336,6 +377,14 @@ impl Registration {
         self.end.cancelled().await;
     }
 
+    /// Its door as it is now. `None` if the hub has given the connection up.
+    pub fn door(&self) -> Option<SeenDoor> {
+        let connections = self.hub.lock();
+        let mut live = connections.live.iter();
+        live.find(|one| one.number == self.number)
+            .map(Connection::seen)
+    }
+
     /// Corrects the state, which may have changed before the connection was
     /// registered. It never goes from active back to pending: then `state` is
     /// what is out of date.
@@ -351,6 +400,20 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         self.hub.end(|connection| connection.number == self.number);
+    }
+}
+
+impl Connection {
+    fn counts(&self) -> bool {
+        self.caller.state == State::Active && self.door.shut != Some(Shut::Unknown)
+    }
+
+    fn seen(&self) -> SeenDoor {
+        SeenDoor {
+            system: self.caller.system,
+            connection: self.number,
+            moved: self.door.moved,
+        }
     }
 }
 
@@ -442,6 +505,11 @@ impl Hub {
             number,
             caller,
             agent: AgentClient::new(opener, &token, streams),
+            door: Door {
+                shut: Some(Shut::Unknown),
+                opening: None,
+                moved: 0,
+            },
             _token: token,
             _end: end.clone().drop_guard(),
         });
@@ -463,11 +531,11 @@ impl Hub {
         self.lock().full.clone()
     }
 
-    /// Every connection that the owner of its system can use.
+    /// Every connection of a system's own machine, once it is known who gets in.
     pub fn connected(&self) -> Vec<Connected> {
         let connections = self.lock();
         let active = connections.live.iter();
-        let active = active.filter(|c| c.caller.state == State::Active);
+        let active = active.filter(|c| c.counts());
         let each = active.map(|connection| Connected {
             owner: connection.caller.owner,
             system: connection.caller.system,
@@ -476,15 +544,74 @@ impl Hub {
         each.collect()
     }
 
-    /// Whether the system has a connection its owner can use.
+    /// Whether the system has a connection of its own machine, and it is known who gets in.
     pub fn is_connected(&self, system: SystemId) -> bool {
-        self.find(system, State::Active).is_ok()
+        let connections = self.lock();
+        let mut live = connections.live.iter();
+        live.any(|one| one.caller.system == system && one.counts())
     }
 
-    /// The agent of a system, through the connection of its active credential.
-    /// Which system someone may ask for is the caller's to check.
+    /// The agent of a system, for what people do there: through the connection of its
+    /// active credential, and only while its door is open. All that is begun with it ends
+    /// when the door closes. Which system someone may ask for is the caller's to check.
     pub fn agent(&self, system: SystemId) -> Result<AgentClient, ApiError> {
+        let connections = self.lock();
+        let mut live = connections.live.iter();
+        let found = live.find(|one| {
+            let caller = &one.caller;
+            caller.system == system && caller.state == State::Active
+        });
+        let found = found.ok_or(AgentError::NotConnected)?;
+        match (found.door.shut, &found.door.opening) {
+            (None, Some(opening)) => Ok(found.agent.within(opening)),
+            (why, _) => Err(AgentError::Shut(why.unwrap_or(Shut::Unknown)).into()),
+        }
+    }
+
+    /// The same whatever its door is, for the service's own work. **Never for what a person
+    /// or a program of theirs asks for.**
+    pub fn agent_behind(&self, system: SystemId) -> Result<AgentClient, ApiError> {
         self.find(system, State::Active)
+    }
+
+    /// Why nobody gets into a system that is connected, if so.
+    pub fn shut(&self, system: SystemId) -> Option<Shut> {
+        let connections = self.lock();
+        let mut live = connections.live.iter();
+        let found = live.find(|one| {
+            let caller = &one.caller;
+            caller.system == system && caller.state == State::Active
+        });
+        found.and_then(|one| one.door.shut)
+    }
+
+    /// The doors of all connections that count. Of one that has just come, whoever has
+    /// registered it decides first: only they know whether it is a new start.
+    pub fn doors(&self) -> Vec<SeenDoor> {
+        let connections = self.lock();
+        let active = connections.live.iter();
+        let active = active.filter(|one| one.counts());
+        active.map(Connection::seen).collect()
+    }
+
+    /// Moves a door, unless it is another connection's by now, or somebody else has moved it
+    /// since: they knew more.
+    pub fn settle(&self, seen: SeenDoor, to: Leaf) {
+        let mut connections = self.lock();
+        let mut live = connections.live.iter_mut();
+        let found = live.find(|one| one.number == seen.connection);
+        if let Some(one) = found.filter(|one| one.door.moved == seen.moved) {
+            one.door.moves(to);
+        }
+    }
+
+    /// Moves the door of a system, on each connection that it has.
+    pub fn move_door(&self, system: SystemId, to: Leaf) {
+        let mut connections = self.lock();
+        let live = connections.live.iter_mut();
+        for one in live.filter(|one| one.caller.system == system) {
+            one.door.moves(to);
+        }
     }
 
     /// The agent on a machine that is to become this system, but is not yet.

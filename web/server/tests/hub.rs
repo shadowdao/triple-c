@@ -24,6 +24,7 @@ use triple_c_web::hub::{
 use triple_c_web::routes::{router, ConnectTiming};
 use triple_c_web::serve::serve;
 use triple_c_web::systems::{self, Caller, CredentialId, State, SystemId};
+use triple_c_web::updates::door::Shut;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -218,7 +219,9 @@ async fn newer_connection_replaces_the_older() {
 /// Registers a connection that is not a WebSocket.
 fn register(hub: &Hub, caller: Caller, name: &str) -> Option<Registration> {
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
-    hub.register(caller, wire(stand_in(name)), token).ok()
+    let live = hub.register(caller, wire(stand_in(name)), token).ok()?;
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
+    Some(live)
 }
 
 /// A machine of a new system of `owner`.
@@ -355,7 +358,9 @@ async fn the_state_is_read_again_after_registering() {
     socket.send(hello(AGENT_TOKEN)).await.unwrap();
     common::wait_for_blocked(&setup.pool, holder, 1).await;
 
-    assert!(setup.state.hub.is_connected(system));
+    // Its door is still closed, so for others it is not there yet.
+    assert_eq!(setup.state.hub.shut(system), Some(Shut::Unknown));
+    assert!(!setup.state.hub.is_connected(system));
     hold.rollback().await.unwrap();
 
     setup.finish().await;

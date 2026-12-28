@@ -290,6 +290,24 @@ impl Facts {
         let is_known = vm.is_some() && workspace.is_some() && self.old_runs.is_some();
         (is_known && self.are_lists_from(now, LISTS_GOOD)).then_some(true)
     }
+
+    /// Since when the system is known to have all that there is: when it asked the package
+    /// sources, if all of them have answered and there is nothing left. What Ubuntu keeps
+    /// back counts only while somebody holds something: that may be what it needs.
+    pub fn has_all_since(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let has_none = |of: fn(&Packages) -> Option<u32>| self.sum(of) == Some(0);
+        let is_free = has_none(|place| place.held) || has_none(|place| place.kept_back);
+        let is_all = self.is_up_to_date(now) == Some(true) && self.prepare_failed.is_none();
+        (is_all && is_free).then(|| self.lists_at()).flatten()
+    }
+
+    /// Whether nothing can be installed only because somebody holds something, which others
+    /// may need: nobody but them can change that.
+    pub fn is_held_up(&self, now: DateTime<Utc>) -> bool {
+        let has_some = |of: fn(&Packages) -> Option<u32>| self.sum(of) > Some(0);
+        let is_so = has_some(|place| place.held) && has_some(|place| place.kept_back);
+        is_so && self.is_up_to_date(now) == Some(true)
+    }
 }
 
 /// Reads the one line that the kit has printed.

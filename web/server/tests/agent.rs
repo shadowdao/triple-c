@@ -41,6 +41,7 @@ fn client(agent: Agent) -> (AgentClient, Registration) {
     let hub = Hub::default();
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let registration = hub.register(caller, wire(agent), token).unwrap();
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
     (hub.agent(caller.system).unwrap(), registration)
 }
 
@@ -489,6 +490,7 @@ async fn a_way_to_ipv6_lasts() {
     let agent = serving(Router::new().route("/v1/attach", attach));
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let _live = hub.register(caller, wire(agent), token).unwrap();
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
     let client = hub.agent(caller.system).unwrap();
     for (longest, seconds) in [
         (None, "90"),

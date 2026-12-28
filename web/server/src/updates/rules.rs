@@ -110,13 +110,15 @@ pub async fn save_everybody(
     db: impl PgExecutor<'_>,
     window: &Window,
     enforced: bool,
+    at_start: bool,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO update_windows (id, days, starts, minutes, zone, enforced)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO update_windows (id, days, starts, minutes, zone, enforced, at_start)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT ((true)) WHERE user_id IS NULL AND oidc_group IS NULL
          DO UPDATE SET days = excluded.days, starts = excluded.starts,
-             minutes = excluded.minutes, zone = excluded.zone, enforced = excluded.enforced",
+             minutes = excluded.minutes, zone = excluded.zone, enforced = excluded.enforced,
+             at_start = excluded.at_start",
     )
     .bind(Uuid::new_v4())
     .bind(window.days.bits())
@@ -124,6 +126,7 @@ pub async fn save_everybody(
     .bind(i32::from(window.minutes))
     .bind(window.zone.as_str())
     .bind(enforced)
+    .bind(at_start)
     .execute(db)
     .await
     .context("cannot save when updates are installed")?;

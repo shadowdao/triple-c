@@ -22,11 +22,16 @@ function updatesInWords(count) {
   return count === 1 ? "1 update" : `${count} updates`;
 }
 
+// Nothing fails then, so it has to be said why it does not go on.
+const HELD_UP =
+  "It is not up to date, and an update cannot change that: somebody has set in the system that some packages stay as they are, and newer versions of others may have to wait for them.";
+
 // What there is to say about the updates, in one sentence or two.
-function whatWaits({ is_up_to_date, waiting, security, needs_restart, checked_at }) {
+function whatWaits({ is_held_up, is_up_to_date, waiting, security, needs_restart, checked_at }) {
   if (!checked_at) {
     return "Whether there are updates is not known yet. The service asks each system once a day while it is running.";
   }
+  if (is_held_up) return `${HELD_UP} Whoever has set that can undo it with “apt-mark unhold”.`;
   if (is_up_to_date) return "Up to date: there is nothing to install.";
   if (waiting > 0) {
     const all = `${updatesInWords(waiting)} can be installed.`;
@@ -60,14 +65,20 @@ function whyNoUpdate(system) {
 
 // After an update that has failed.
 function whyPaused({ unless_new }, next_window) {
-  const until = `The next time that something is installed by itself is ${moment(next_window)}`;
+  const until = `The next time for updates is ${moment(next_window)}`;
   const why = "The last update did not work, and to try the same again each time would end the terminals for nothing.";
   if (unless_new) return `${why} ${until}, or earlier if there is something new to install.`;
   return `${why} ${until}. Security updates that come before that wait until then too. “Update now” does not wait.`;
 }
 
 // When it is done by itself, for one that is not being updated.
-function whenByItself({ next_window, window_from, windows_stopped_for, put_off, pause }, { state }) {
+function whenByItself(updates, system) {
+  // That does not wait for the time.
+  const start = updates.at_start && !updates.windows_stopped_for ? "After it was off, it is updated when it starts, before anybody gets in." : "";
+  return [whenInWindow(updates, system), start].filter(Boolean).join(" ");
+}
+
+function whenInWindow({ next_window, window_from, windows_stopped_for, put_off, pause }, { state }) {
   if (!window_from) return "Nothing is installed by itself: no administrator has set a time for that. “Update now” installs what there is.";
   if (windows_stopped_for === "owner") {
     return "Nothing is installed by itself in your systems on this platform at present, because 3 of them did not come back after an update. Press “Update now” in one of them. Once that has worked, it goes on by itself.";
@@ -163,7 +174,7 @@ function addUpdates(place, path, parts) {
     const wasReady = !["creating", "deleting"].includes(state) && (state !== "failed" || system.is_between);
     part.parentElement.hidden = !updates || !wasReady;
     if (part.parentElement.hidden) return;
-    const { checked_at, updated_at, failure, terminals_ended, kept_back, held, job } = updates;
+    const { checked_at, updated_at, failure, terminals_ended, kept_back, held, is_held_up, job } = updates;
     setText(doing, job ? updateGoesOn(updates) : "");
     setText(what, job ? "" : whatWaits(updates));
     setText(putOff, job ? "" : whyPutOff(updates));
@@ -182,7 +193,7 @@ function addUpdates(place, path, parts) {
     ];
     setText(when, `${times.filter(Boolean).join(" ")}${ended}`);
     const stays = [
-      kept_back > 0 && `${updatesInWords(kept_back)} ${kept_back === 1 ? "is" : "are"} given out by Ubuntu bit by bit, and ${kept_back === 1 ? "comes" : "come"} later by itself.`,
+      kept_back > 0 && !is_held_up && `${updatesInWords(kept_back)} ${kept_back === 1 ? "is" : "are"} given out by Ubuntu bit by bit, and ${kept_back === 1 ? "comes" : "come"} later by itself.`,
       held > 0 && `${updatesInWords(held)} ${held === 1 ? "is" : "are"} left out because somebody has set that in the system.`,
     ];
     setText(stay, stays.filter(Boolean).join(" "));
@@ -325,6 +336,8 @@ async function addMyWindow(place, mine) {
     added(fields, "p", `${from === "own" ? "You have chosen this." : "This is what counts for everybody, unless they choose something else."}${said}`, "seen");
     const form = added(fields, "form", "", "fields");
     const value = addWindowFields(form, window);
+    // All of it belongs together: with half of a change the time could be now.
+    added(form, "p", "Unlike the settings above, this counts only once you press “Save the time”.", "hint");
     const problem = addProblem(form);
     const done = added(form, "p", "", "done");
     done.role = "status";
@@ -387,7 +400,7 @@ function addPlatformOfUpdates(place, { id, name, stopped_at, stopped_for, no_tur
 }
 
 function addSystemOfUpdates(place, one, platforms) {
-  const { id, name, owner, platform, job, failure, facts, checked_at, updated_at, next_window, pause, put_off_since, was_in_use, is_connected } = one;
+  const { id, name, owner, platform, job, failure, facts, checked_at, updated_at, next_window, pause, put_off_since, was_in_use, is_connected, shut } = one;
   const which = `${name} of ${owner.label}`;
   const section = added(place, "section", "", "system");
   const about = added(section, "div", "", "about");
@@ -401,6 +414,7 @@ function addSystemOfUpdates(place, one, platforms) {
   added(side, "p", job ? "It is being updated now." : whatWaits(one), "title");
   if (failure && !job) added(side, "p", `${failure.text} (${moment(failure.at)})`, "problem");
   const notes = [
+    WHY_CLOSED.get(shut),
     !is_connected && !job && "It is not connected, so nothing can be installed now.",
     pause && !job && (pause.unless_new
       ? "After the last update failed, it waits for something new, or for the next time below."
@@ -420,6 +434,12 @@ function addSystemOfUpdates(place, one, platforms) {
   ]);
   if (facts) addVersions(side, facts);
 }
+
+const WHY_CLOSED = new Map([
+  ["start", "Nobody gets in yet: it was off, and is looked at for updates first."],
+  ["update", "Nobody gets in while updates are installed."],
+  ["emergency", "Nobody gets in, because of an emergency: see above."],
+]);
 
 // Asks first whether somebody works. If so, it takes a second yes.
 function updateAny({ id }, which) {
@@ -481,13 +501,15 @@ function addWindowOfAll(place, first, mine) {
     if (!window && document.activeElement === off) save.focus();
     off.hidden = !window;
   };
-  const draw = ({ window, enforced }) => {
-    seen = JSON.stringify([window, enforced]);
+  const draw = ({ window, enforced, at_start }) => {
+    seen = JSON.stringify([window, enforced, at_start]);
     area.replaceChildren();
     const chosen = addWindowFields(area, window ?? proposedWindow());
     const box = addChoice(area, "checkbox", "Nobody can choose another time", "What people have chosen does not count then. It counts again once this is off.");
     box.checked = enforced;
-    value = () => ({ window: chosen(), enforced: box.checked });
+    const start = addChoice(area, "checkbox", "Update a system that was off before anybody gets in", "When somebody starts it, they wait at most 5 minutes until installing begins, and then until it is done. If it does not begin, or fails, they get in without the updates. Not more often than once a day.");
+    start.checked = at_start;
+    value = () => ({ window: chosen(), enforced: box.checked, at_start: start.checked });
   };
   let isTyped = false;
   const { button: save, done } = addSave(form, "Save the time", () => changeAsAdmin("PUT", "/api/admin/update-windows/everybody", value()), "This was not saved", async () => {
@@ -512,9 +534,155 @@ function addWindowOfAll(place, first, mine) {
   saved = watch(form, () => value(), (is) => (isTyped = is));
   return (found) => {
     say(found);
-    if (isTyped || JSON.stringify([found.window, found.enforced]) === seen) return;
+    if (isTyped || JSON.stringify([found.window, found.enforced, found.at_start]) === seen) return;
     draw(found);
     saved();
+  };
+}
+
+// Emergencies, for admins
+
+// What is so in a system, in the order in which somebody has to look at them.
+const IN_EMERGENCY = new Map([
+  ["locked", "closed, not updated yet"],
+  ["half_way_back", "half way back to a snapshot"],
+  ["not_connected", "not connected"],
+  ["updating", "being updated"],
+  ["being_made", "being made or taken back, updated right after that"],
+  ["waits", "waiting for the beginning"],
+  ["off", "off, updated when they start"],
+  ["let_in", "open without the updates"],
+  ["done", "done"],
+]);
+
+function addOpenEmergency(place, { id, reason, for_all, by, starts_at, has_begun, systems, counts }) {
+  const path = `/api/admin/emergencies/${encodeURIComponent(id)}`;
+  const notice = added(place, "section", "", "attention");
+  added(notice, "h3", reason);
+  added(notice, "p", `${has_begun ? "Began" : "Begins"} on ${moment(starts_at)}, for ${for_all ? "all systems" : count(systems.length, "chosen system")}. Declared by ${by}.`);
+  const sums = [...IN_EMERGENCY].filter(([state]) => counts[state]).map(([state, words]) => `${counts[state]} ${words}`);
+  added(notice, "p", sums.length > 0 ? `Systems: ${sums.join(", ")}.` : "It concerns no system at present.", "title");
+  const order = [...IN_EMERGENCY.keys()];
+  const left = systems.filter(({ state }) => state !== "done").sort((one, other) => order.indexOf(one.state) - order.indexOf(other.state));
+  if (left.length > 0) {
+    const list = added(notice, "ul", "", "emergency");
+    for (const { id: system, name, owner, state, failure, is_held_up } of left) {
+      const which = `${name} of ${owner.label}`;
+      const line = added(list, "li", "");
+      added(line, "p", `${which}: ${state === "off" ? "off, updated when it starts" : IN_EMERGENCY.get(state) ?? state}.${state === "half_way_back" ? " It cannot be updated like that. Look at it in Proxmox first, as the README says under “A system between two moments”. Then its owner goes back again, or deletes it. You can also delete it under All systems, or end the emergency." : ""}${failure ? ` Its last update failed: ${failure}` : ""}${is_held_up ? ` ${HELD_UP} Its owner can undo that once you let people in.` : ""}`);
+      if (!has_begun || !["locked", "not_connected", "off"].includes(state)) continue;
+      addKeyed(line, "Let people in", "wraps", `in:${id}:${system}`, () =>
+        confirmFirst({
+          title: `Let people into ${which}?`,
+          texts: ["They get in without the updates, for as long as this emergency goes on. What is dangerous without them stays so there.", "It is not updated because of this emergency any more. “Update now” still works."],
+          action: "Let people in",
+          doing: "Saving",
+          isDanger: true,
+          run: () => changeAsAdmin("POST", `${path}/systems/${encodeURIComponent(system)}/let-in`),
+        }),
+      ).ariaLabel = `Let people into ${which}`;
+    }
+  }
+  added(notice, "p", "It ends by itself once all of these systems are done, also those that are being made.", "advice");
+  addKeyed(notice, "End the emergency", "wraps", `end:${id}`, () =>
+    confirmFirst({
+      title: "End this emergency?",
+      texts: [reason, "People get into all of these systems again, also into those that are not updated. What is being installed is finished first."],
+      action: "End it",
+      doing: "Saving",
+      isDanger: true,
+      run: () => changeAsAdmin("POST", `${path}/end`),
+    }),
+  ).ariaLabel = `End the emergency: ${reason}`;
+}
+
+// What is typed and chosen stays while the lists around it change.
+function addEmergencyForm(place, mine) {
+  const more = added(place, "details", "", "more");
+  added(more, "summary", "Declare an emergency");
+  const form = added(more, "form", "", "fields");
+  const reason = addInput(form, "What people read", "", "One line: what is wrong, and why it cannot wait. Everybody concerned sees it on every page.", { maxLength: 500 });
+  const minutes = addNumber(form, "Minutes until it begins", 15, "From 5 to 1440. Until then people are told, and the updates are downloaded.", 5, { max: 1440 });
+  const all = addChoice(form, "radio", "All systems", "Also those that are made meanwhile.");
+  const some = addChoice(form, "radio", "Only these", "");
+  all.name = some.name = "whom";
+  all.checked = true;
+  const chosen = new Set();
+  const area = added(form, "div", "", "fields");
+  const value = () => ({ reason: reason.value.trim(), systems: some.checked ? [...chosen].sort() : null, notice_minutes: Number(minutes.value) });
+  const show = addArea(area, (list, systems) => {
+    // One that is gone cannot be named.
+    for (const id of chosen) if (!systems.some((one) => one.id === id)) chosen.delete(id);
+    if (systems.length === 0) added(list, "p", "There is no system that the service made.", "gone");
+    for (const { id, which } of systems) {
+      const box = addChoice(list, "checkbox", which, "");
+      box.dataset.key = `for:${id}`;
+      box.checked = chosen.has(id);
+      box.addEventListener("change", () => (box.checked ? chosen.add(id) : chosen.delete(id)));
+    }
+  });
+  const showList = () => (area.hidden = !some.checked);
+  form.addEventListener("input", showList);
+  showList();
+  const problem = addProblem(form);
+  const done = added(form, "p", "", "done");
+  done.role = "status";
+  const declare = added(form, "button", "Declare it", "danger wraps");
+  const saved = watch(form, value);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (isTooSoon(declare)) return;
+    problem.textContent = done.textContent = "";
+    const asked = value();
+    if (!asked.reason) return (problem.textContent = "Say what people read.");
+    if (asked.systems?.length === 0) return (problem.textContent = "Choose at least one system.");
+    const whom = asked.systems ? count(asked.systems.length, "system") : "all systems";
+    confirmFirst({
+      title: `Declare an emergency for ${whom}?`,
+      texts: [
+        `“${asked.reason}”`,
+        `In ${asked.notice_minutes} minutes all terminals in ${asked.systems?.length === 1 ? "it" : "them"} end, also where somebody works, and nobody gets in before the updates are installed.`,
+        "Nobody who uses a system can put this off. You can end it at any time.",
+      ],
+      action: "Declare it",
+      doing: "Saving",
+      isDanger: true,
+      run: async () => {
+        const answer = await changeAsAdmin("POST", "/api/admin/emergencies", asked);
+        if (!answer || listing !== mine) return answer;
+        form.reset();
+        chosen.clear();
+        for (const box of area.querySelectorAll("input")) box.checked = false;
+        showList();
+        saved();
+        done.textContent = "Declared.";
+        return answer;
+      },
+    });
+  });
+  return (systems) => show(systems.map(({ id, name, owner }) => ({ id, which: `${name} of ${owner.label}` })));
+}
+
+function addEmergencies(place, mine) {
+  const fields = addPart(place, "Emergencies", [
+    "If something must be closed today, all updates can be declared urgent. After a short notice nobody gets into the systems before they are updated, and nobody can put it off.",
+    "It closes the way through this service, and nothing in the machine. Nothing but an admin ever begins one.",
+  ]);
+  const showOpen = addArea(fields, (area, open) => {
+    if (open.length === 0) added(area, "p", "There is no emergency.", "title");
+    for (const one of open) addOpenEmergency(area, one);
+  });
+  const showForm = addEmergencyForm(fields, mine);
+  const showOver = addArea(fields, (area, over) => {
+    if (over.length === 0) return;
+    const more = added(area, "details", "", "more");
+    added(more, "summary", "The last ones that are over");
+    addFacts(more, over.map(({ reason, by, starts_at, ended_at, has_begun }) => [reason, `Declared by ${by}. ${has_begun ? `From ${moment(starts_at)} to ${moment(ended_at)}.` : `Ended on ${moment(ended_at)}, before it began.`}`]));
+  });
+  return ({ open, over }, systems) => {
+    showOpen(open);
+    showForm(systems);
+    showOver(over);
   };
 }
 
@@ -527,12 +695,14 @@ function showUpdates() {
         ["Systems", String(sums.all)],
         ["Up to date", String(sums.up_to_date)],
         ["Updates wait", String(sums.waiting)],
+        ["Kept from updates", String(sums.held_up)],
         ["Need a restart", String(sums.needs_restart)],
         ["Need a rebuild", String(sums.needs_rebuild)],
         ["Not known", String(sums.not_known)],
       ]);
     });
     const showWindow = addWindowOfAll(place, first, mine);
+    const showEmergencies = addEmergencies(place, mine);
     added(place, "p", NOTHING_NAMED, "gone");
     // With the ages, which change while nothing else does.
     const showEach = addArea(place, (area, systems, platforms) => {
@@ -540,13 +710,14 @@ function showUpdates() {
       if (systems.length === 0) added(area, "p", "There is no system that the service made.", "gone");
       for (const one of systems) addSystemOfUpdates(area, one, names);
     });
-    return ([found]) => {
+    return ([found, emergencies]) => {
       showNotices(found.platforms);
       showSums(found.sums);
       showWindow(found);
+      showEmergencies(emergencies, found.systems);
       showEach(found.systems, found.platforms.map(({ id, name }) => [id, name]), found.systems.map(({ checked_at }) => checked_at && ageOf(checked_at)));
     };
   };
   const isBusy = ([{ systems }]) => systems.some(({ job }) => job);
-  return showView("Updates", "#updates", () => askAll("/api/admin/updates"), draw, isBusy);
+  return showView("Updates", "#updates", () => askAll("/api/admin/updates", "/api/admin/emergencies"), draw, isBusy);
 }

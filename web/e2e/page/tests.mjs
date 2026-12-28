@@ -1886,6 +1886,24 @@ const TESTS = {
     check(count(way, "DELETE", path) === 1, "it was sent twice");
   },
 
+  async a_session_that_ends_ends_the_questions_about_emergencies({ open, api }) {
+    const quiet = await open("#backends", true);
+    await sees(quiet, "You have none of your own.");
+    await api("POST", "/api/sign-out");
+    // It finds it out by what it asks: once, or once more if it has just come to the front.
+    let asked = 0;
+    quiet.on("request", (request) => (asked += request.url().endsWith("/api/emergencies") ? 1 : 0));
+    const goesOn = async () => {
+      await quiet.clock.runFor(40_000);
+      await pause(200);
+    };
+    await until("it has asked", async () => (await goesOn(), asked > 0));
+    await goesOn();
+    const first = asked;
+    for (let at = 0; at < 5; at += 1) await goesOn();
+    check(asked === first, `asked ${asked - first} times after the end`);
+  },
+
   async a_session_that_ends_takes_nothing_that_was_typed({ open, way, create, api, context }) {
     const id = await create("box");
     const list = await open("", true);
@@ -1962,9 +1980,12 @@ const TESTS = {
       const ofAgents = asked.filter((one) => one.path === "/api/agents").length;
       const [least, most] = (await page.evaluate(() => document.hidden)) ? [1, 3] : [4, 8];
       check(ofAgents >= least && ofAgents <= most, `${ofAgents} questions about agents in a minute`);
-      const others = asked.filter((one) => one.method !== "GET" || ![...allowed, "/api/agents"].includes(one.path));
+      // Whether there is an emergency, on each page: once, and not if nobody sees it.
+      const ofEmergencies = asked.filter((one) => one.path === "/api/emergencies").length;
+      check(ofEmergencies <= (least === 1 ? 0 : 2), `${ofEmergencies} questions about emergencies in a minute`);
+      const others = asked.filter((one) => one.method !== "GET" || ![...allowed, "/api/agents", "/api/emergencies"].includes(one.path));
       check(others.length === 0, `asked by itself: ${JSON.stringify(others)}`);
-      return asked.length - ofAgents;
+      return asked.length - ofAgents - ofEmergencies;
     };
     const between = (value, least, most, what) =>
       check(value >= least && value <= most, `${what}: ${value} questions in a minute`);
@@ -2772,6 +2793,7 @@ const TESTS = {
       [{ is_up_to_date: false, waiting: 5, security: 0 }, "5 updates can be installed."],
       [{ is_up_to_date: false, waiting: 0, needs_restart: true }, "some programs still run in their old version"],
       [{ is_up_to_date: true, waiting: 0, kept_back: 3, held: 1 }, "Up to date", "3 updates are given out by Ubuntu bit by bit", "1 update is left out"],
+      [{ is_up_to_date: false, is_held_up: true, waiting: 0, kept_back: 3, held: 1 }, "It is not up to date, and an update cannot change that: somebody has set in the system that some packages stay as they are", "Whoever has set that can undo it", "1 update is left out"],
       [{ failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
       // They are gone, though nothing was installed.
       [{ failure: { kind: "not_begun", text: "It did not begin.", at }, terminals_ended: 2 }, "It did not begin.", "2 terminals ended for the last update."],
@@ -3832,6 +3854,7 @@ const TESTS = {
     const part = partOf(page, "When updates are installed");
     await reads(part, "This is what counts for everybody, unless they choose something else.");
     await reads(part, "One that has begun is finished.");
+    await reads(part, "Unlike the settings above, this counts only once you press “Save the time”.");
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });
       await isWithin(page, "the settings");
@@ -3939,6 +3962,14 @@ const TESTS = {
     await reads(part, "Saved.");
     const [{ window, enforced }] = bodies(way, "PUT", "/api/admin/update-windows/everybody");
     check(enforced === true && window.starts === "01:15" && window.days.length === 7, JSON.stringify(window));
+    // Nobody waits at a start because of that.
+    const atStart = () => bodies(way, "PUT", "/api/admin/update-windows/everybody").at(-1).at_start;
+    check(atStart() === false, "systems are updated at a start though nobody has said so");
+    await part.getByText("Update a system that was off before anybody gets in").click();
+    await isRead(page);
+    await button(part, "Save the time").click();
+    await until("it is sent", () => atStart() === true);
+    await reads(part, "Saved.");
     way.session = process.env.SESSION;
     const settings = await open("#settings");
     const mine = partOf(settings, "When updates are installed");
@@ -3948,6 +3979,7 @@ const TESTS = {
     const [{ id }] = await api("GET", "/api/systems");
     const system = await open(settingsOf(id));
     await reads(partOf(system, "Updates"), "An administrator has set when that is.");
+    await reads(partOf(system, "Updates"), "After it was off, it is updated when it starts, before anybody gets in.");
   },
 
   async an_admin_updates_a_system_and_not_by_accident(world) {
@@ -4017,6 +4049,60 @@ const TESTS = {
     check(name === "box" && even_if_updating === true, "it does not say that it knows");
   },
 
+  async an_admin_stops_a_system_during_its_first_updates(world) {
+    const { way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    const path = `/api/admin/systems/${id}`;
+    const page = await openAsAdmin(world, "#all-systems");
+    const which = "box of ann@example.com";
+    await button(page, `Delete ${which}`).click();
+    await reads(dialog(page), "The deletion does not wait for that.");
+    await button(dialog(page), "Cancel").click();
+    await until("the question is gone", async () => (await page.locator("dialog").count()) === 0);
+    await button(page, `Stop ${which}`).click();
+    for (const text of ["in the middle of an update?", "They are its first ones", "is left out then"]) await reads(dialog(page), text);
+    check(count(way, "POST", `${path}/stop`) === 0, "it was sent before anybody said so");
+    await button(dialog(page), "Stop it").click();
+    await isIn(page, "Stopped");
+    check(bodies(way, "POST", `${path}/stop`)[0].even_if_updating === true, "it does not say that it knows");
+  },
+
+  async a_set_up_that_was_left_out_is_said({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const last = { at: new Date().toISOString(), terminal: null, problem: "the system was stopped during its first updates", backend_problem: null, settings_problem: null, was_left_out: true };
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === `/api/systems/${id}` ? (body) => JSON.stringify({ ...JSON.parse(body), setup: { is_starting: false, last } }) : undefined;
+    const part = partOf(await open(settingsOf(id)), "Repositories and set-up");
+    await reads(part, "It was left out on");
+    await reads(part, "because the system was stopped during its first updates. Its repositories were not cloned and its script did not run. Once the system runs, press “Run set-up again”.");
+  },
+
+  async first_updates_keep_nobody_from_deleting({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const page = await open();
+    await reads(page.locator("body"), "Installing the first updates, before its set-up.");
+    check(!(await page.locator("progress").first().isVisible()), "it counts steps that these are not");
+    const hers = await open(settingsOf(id));
+    const remove = button(hers, "Delete this system");
+    await until("it can be deleted", () => remove.isVisible());
+    await remove.focus();
+    await hers.keyboard.press("Enter");
+    await reads(dialog(hers), "It is getting its first updates just now. The deletion does not wait for them");
+    for (const colorScheme of ["light", "dark"]) {
+      await hers.emulateMedia({ colorScheme });
+      await isWithin(hers, "the question", "dialog");
+      await isRead(hers);
+    }
+    await hers.setViewportSize({ width: 320, height: 900 });
+    await fitsIn(hers, 320);
+    check(count(way, "DELETE", `/api/systems/${id}`) === 0, "it was sent before anybody said so");
+    await dialog(hers).getByRole("textbox").fill("box");
+    await button(dialog(hers), "Delete for good").click();
+    await until("it is gone", async () => (await api("GET", "/api/systems")).length === 0);
+    const [{ name, even_if_updating }] = bodies(way, "DELETE", `/api/systems/${id}`);
+    check(name === "box" && even_if_updating === true, "it does not say that it knows");
+  },
+
   async what_waits_on_all_systems_is_said_in_words(world) {
     const { way } = world;
     let more = {};
@@ -4047,7 +4133,8 @@ const TESTS = {
       [{ pause: { until: at, unless_new: false } }, "also no later security updates"],
       [{ pause: { until: at, unless_new: true } }, "it waits for something new"],
       [{ held: 2 }, "2 updates are held back in the system."],
-      [{ failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
+      [{ is_up_to_date: false, is_held_up: true, waiting: 0, held: 2 }, "It is not up to date, and an update cannot change that"],
+      [{ is_held_up: false, failure: { kind: "no_room", text: "There is <b>no</b> room.", at } }, "There is <b>no</b> room."],
       [{ is_connected: false }, "It is not connected, so nothing can be installed now."],
       [{ job: { step: "installing", count: 3, since: at } }, "It is being updated now."],
     ]) {
@@ -4080,6 +4167,259 @@ const TESTS = {
     await button(dialog(page), "Let them go on").click();
     await until("it is gone", async () => (await notice.count()) === 0);
     check(changes(way).filter((one) => one.endsWith("/updates-go-on")).length === 1, String(changes(way)));
+  },
+
+  async an_emergency_is_said_on_every_page({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const { id: terminal } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "work" });
+    let all = [];
+    way.meddle = ({ path }) => (path === "/api/emergencies" ? { status: 200, body: all } : undefined);
+    const one = (states, more = {}) => ({
+      id: "1",
+      reason: "<b>A hole</b> in the kernel",
+      starts_at: new Date(Date.now() + 15 * 60_000).toISOString(),
+      has_begun: false,
+      systems: states.map((state, index) => ({ id, name: `box${index}`, state })),
+      ...more,
+    });
+    const page = await open("");
+    const notice = page.locator("#emergency");
+    await isIn(page, "Running");
+    check((await notice.count()) === 0, "there is a notice without an emergency");
+    // It looks again when somebody comes back.
+    const comesBack = async (at) => {
+      await setHidden(at, true);
+      await setHidden(at, false);
+    };
+    all = [one(["waits", "done", "let_in"])];
+    await comesBack(page);
+    for (const text of ["Urgent updates from", "An administrator writes: <b>A hole</b> in the kernel", "all terminals in them end: box0.", "Save your work before that. This cannot be put off."]) await reads(notice, text);
+    check((await notice.getByRole("link").getAttribute("href")) === `/terminal#system=${id}`, "the link leads elsewhere");
+    check(!(await button(notice, "Close").isVisible()), "it can be closed where it covers nothing");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the list");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    // The same is not read out again, and nobody loses their place.
+    await notice.getByRole("link").focus();
+    await isRead(page);
+    await notice.getByRole("link").evaluate((link) => (link.dataset.isSame = "yes"));
+    await comesBack(page);
+    await pause(300);
+    check((await notice.getByRole("link").getAttribute("data-is-same")) === "yes", "it is said again though nothing has changed");
+    all = [one(["waits", "half_way_back"])];
+    await comesBack(page);
+    await reads(notice, "all terminals in them end: box0.");
+    await reads(notice, "Going back to a snapshot was cut off here, so there can be no update. Once an administrator has looked at it, go back again in the settings: box1.");
+    all = [one(["half_way_back"], { has_begun: true })];
+    await comesBack(page);
+    await reads(notice, "go back again in the settings: box0.");
+    check(!(await notice.textContent()).includes("by themselves"), "it promises an update that does not come");
+    all = [one(["locked", "off", "not_connected"], { has_begun: true })];
+    await comesBack(page);
+    await reads(notice, "you get in again once that is done: box0, box2.");
+    await reads(notice, "updated once you start them: box1.");
+    all = [one(["done"], { has_begun: true })];
+    await comesBack(page);
+    await until("it is gone", async () => !(await notice.isVisible()));
+
+    // Above a terminal it covers the first lines, so it can be closed, until it says something else.
+    all = [one(["waits"])];
+    const at = await open(`#terminal=${id}/${terminal}`);
+    await isAttached(at);
+    const above = at.locator("#emergency");
+    await reads(above, "Urgent updates from");
+    await at.setViewportSize({ width: 320, height: 700 });
+    await fitsIn(at, 320);
+    await button(above, "Close").focus();
+    await at.keyboard.press("Enter");
+    await until("it is closed", async () => !(await above.isVisible()));
+    check(await at.evaluate(() => document.getElementById("terminal").contains(document.activeElement)), "the terminal has not the focus");
+    await comesBack(at);
+    await pause(300);
+    check(!(await above.isVisible()), "it comes back though nothing has changed");
+    all = [one(["locked"], { has_begun: true })];
+    await comesBack(at);
+    await reads(above, "some of your systems are closed");
+  },
+
+  async a_system_that_is_closed_for_updates_says_so({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    let shut = "start";
+    way.meddle = ({ method, path }) => {
+      if (method !== "GET" || !["/api/systems", `/api/systems/${id}`].includes(path)) return undefined;
+      return (body) => {
+        const found = JSON.parse(body);
+        for (const system of [found].flat()) system.shut = shut;
+        return JSON.stringify(found);
+      };
+    };
+    const page = await open("");
+    for (const [why, text] of [
+      ["start", "If installing has not begun after 5 minutes, you get in without them."],
+      ["update", "Updates are being installed, and you get in once that is finished."],
+      ["emergency", "An administrator has declared updates urgent."],
+    ]) {
+      shut = why;
+      await button(page, "Refresh").click();
+      await isIn(page, "Closed for updates");
+      await reads(page.locator(".system"), text);
+      check(!(await button(page, "New terminal").isVisible()), `${why}: a terminal can be opened`);
+      check(await button(page, "Stop").isVisible(), `${why}: it cannot be stopped`);
+    }
+    await page.setViewportSize({ width: 320, height: 900 });
+    await fitsIn(page, 320);
+    // Only for a moment, while the service looks it up.
+    shut = "unknown";
+    await button(page, "Refresh").click();
+    await isIn(page, "Running");
+    shut = null;
+    await button(page, "Refresh").click();
+    await button(page, "New terminal").waitFor();
+  },
+
+  async an_admin_declares_an_emergency_and_ends_it(world) {
+    const { open, way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    const path = "/api/admin/emergencies";
+    const page = await openAsAdmin(world, "#updates");
+    const part = partOf(page, "Emergencies");
+    await reads(part, "There is no emergency.");
+    await part.getByText("Declare an emergency").focus();
+    await page.keyboard.press("Enter");
+    const reason = field(part, "What people read");
+    const send = button(part, "Declare it");
+    await reason.fill("A hole in the kernel");
+    await part.getByText("Only these").click();
+    await isRead(page);
+    await send.click();
+    await reads(part, "Choose at least one system.");
+    await part.getByRole("checkbox", { name: "box of ann@example.com" }).check();
+    // A look in between takes nothing away.
+    await button(page, "Refresh").click();
+    await settled(page);
+    check(await part.getByRole("checkbox", { name: "box of ann@example.com" }).isChecked(), "what was chosen is gone");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the updates");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    await isRead(page);
+    await send.click();
+    for (const text of ["Declare an emergency for 1 system?", "In 15 minutes all terminals in it end, also where somebody works", "Nobody who uses a system can put this off."]) await reads(dialog(page), text);
+    await isWithin(page, "the question", "dialog");
+    check(count(way, "POST", path) === 0, "it was declared before anybody said so");
+    await isRead(page);
+    await button(dialog(page), "Declare it").click();
+    const card = part.locator(".attention");
+    await reads(card, "A hole in the kernel");
+    await reads(card, "for 1 chosen system. Declared by");
+    await reads(card, "Systems: 1 waiting for the beginning.");
+    const [sent] = bodies(way, "POST", path);
+    check(JSON.stringify(sent) === JSON.stringify({ reason: "A hole in the kernel", systems: [id], notice_minutes: 15 }), JSON.stringify(sent));
+    check((await reason.inputValue()) === "", "it could be declared a second time by accident");
+
+    // Ann reads it, wherever she is.
+    const admin = way.session;
+    way.session = process.env.SESSION;
+    const hers = await open(settingsOf(id));
+    await reads(hers.locator("#emergency"), "An administrator writes: A hole in the kernel");
+    way.session = admin;
+
+    await until("the question is gone", async () => (await page.locator("dialog").count()) === 0);
+    await button(part, "End the emergency: A hole in the kernel").focus();
+    await page.keyboard.press("Enter");
+    await reads(dialog(page), "also into those that are not updated");
+    await isRead(page);
+    await button(dialog(page), "End it").click();
+    await reads(part, "There is no emergency.");
+    await part.getByText("The last ones that are over").click();
+    await reads(part, "before it began.");
+    way.session = process.env.SESSION;
+    // Also if the page still says that she is signed out when she comes back to it.
+    const isSignedOut = (is) => hers.evaluate((value) => (document.getElementById("sign-in").hidden = !value), is);
+    await isSignedOut(true);
+    await setHidden(hers, true);
+    await setHidden(hers, false);
+    await isSignedOut(false);
+    await until("she reads it no more", async () => !(await hers.locator("#emergency").isVisible()));
+  },
+
+  async a_page_shows_and_changes_updates_only_for_the_account_it_was_opened_in(world) {
+    const { open, way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    const hers = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const window = { days: [1, 2, 3, 4, 5, 6, 7], starts: "03:00", minutes: 120, zone: "UTC" };
+    await api("PUT", "/api/admin/update-windows/everybody", { window, enforced: false, at_start: false });
+    await api("POST", "/api/admin/emergencies", { reason: "A hole in the kernel", systems: [id], notice_minutes: 15 });
+    const his = await open("#settings");
+    const part = partOf(his, "When updates are installed");
+    await field(part, "Begins at").fill("22:30");
+    const looks = () => way.asked.filter(({ path, status }) => path === "/api/emergencies" && status).map(({ status }) => status);
+    await until("it has asked", () => looks().length === 1);
+
+    // Ann signs in in another tab, and somebody comes back to this one.
+    way.session = hers;
+    await setHidden(his, true);
+    await setHidden(his, false);
+    await until("it has asked again", () => looks().length === 2);
+    await pause(300);
+    check((await his.locator("#emergency").count()) === 0, "it shows the emergencies of somebody else");
+    check(looks()[1] === 401, `it was answered with ${looks()[1]}`);
+    const save = button(part, "Save the time");
+    await save.focus();
+    await isRead(his);
+    await save.click();
+    await reads(part, "somebody else is signed in now");
+    check((await field(part, "Begins at").inputValue()) === "22:30", "what was entered is gone");
+    check((await api("GET", "/api/update-window")).from === "everybody", "it was saved for Ann");
+  },
+
+  async what_becomes_of_an_emergency_is_said_in_words(world) {
+    const { way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    const at = new Date(Date.now() - 3600_000).toISOString();
+    const system = (index, state, failure = null) => ({ id: index === 0 ? id : `${index}`, name: `<b>box${index}</b>`, owner: { id: "1", label: "ann@example.com" }, state, failure });
+    const systems = [system(0, "locked", "There is no room."), system(1, "not_connected"), system(2, "off"), system(3, "updating"), system(4, "let_in"), system(5, "done"), system(6, "being_made"), system(8, "half_way_back")];
+    systems.push({ ...system(7, "locked"), is_held_up: true });
+    const counts = { ...Object.fromEntries(systems.map(({ state }) => [state, 1])), locked: 2 };
+    const one = { id: "e", reason: "<i>Now</i>", for_all: true, by: "admin@example.com", created_at: at, starts_at: at, has_begun: true, ended_at: null, systems, counts };
+    way.meddle = ({ method, path }) => {
+      if (method === "GET" && path === "/api/admin/emergencies") return { status: 200, body: { open: [one], over: [] } };
+      return method === "POST" && path.endsWith("/let-in") ? { status: 204 } : undefined;
+    };
+    const page = await openAsAdmin(world, "#updates");
+    const card = partOf(page, "Emergencies").locator(".attention");
+    for (const text of [
+      "<i>Now</i>",
+      "for all systems. Declared by admin@example.com.",
+      "Systems: 2 closed, not updated yet, 1 half way back to a snapshot, 1 not connected, 1 being updated, 1 being made or taken back, updated right after that, 1 off, updated when they start, 1 open without the updates, 1 done.",
+      "<b>box0</b> of ann@example.com: closed, not updated yet. Its last update failed: There is no room.",
+      "<b>box2</b> of ann@example.com: off, updated when it starts.",
+      "<b>box7</b> of ann@example.com: closed, not updated yet. It is not up to date, and an update cannot change that: somebody has set in the system that some packages stay as they are",
+      "<b>box8</b> of ann@example.com: half way back to a snapshot. It cannot be updated like that. Look at it in Proxmox first, as the README says under “A system between two moments”. Then its owner goes back again, or deletes it. You can also delete it under All systems, or end the emergency.",
+      "It ends by itself once all of these systems are done, also those that are being made.",
+    ]) await reads(card, text);
+    check(!(await card.textContent()).includes("box5"), "it names those that are done");
+    // Not of one that is being updated, or where people get in already.
+    check((await card.getByRole("button", { name: /^Let people into / }).count()) === 4, "it offers it for others");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await isWithin(page, "the updates");
+      await page.setViewportSize({ width: 320, height: 900 });
+      await fitsIn(page, 320);
+    }
+    await button(card, "Let people into <b>box0</b> of ann@example.com").focus();
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await reads(dialog(page), "They get in without the updates");
+    await isRead(page);
+    await button(dialog(page), "Let people in").click();
+    await until("it is sent", () => count(way, "POST", `/api/admin/emergencies/e/systems/${id}/let-in`) === 1);
   },
 
   async the_name_of_a_snapshot_is_only_text({ open, api }) {
@@ -4921,7 +5261,12 @@ const TESTS = {
     const asks = async (page, times) => {
       const from = way.asked.length;
       await pass(page, times);
-      return way.asked.slice(from);
+      const asked = way.asked.slice(from);
+      // That one is no use of the session, and comes once a minute.
+      const isOfEmergencies = ({ path }) => path === "/api/emergencies";
+      const most = Math.ceil((times * 5) / 60) + 1;
+      check(asked.filter(isOfEmergencies).length <= most, "it asks too often whether there is an emergency");
+      return asked.filter((one) => !isOfEmergencies(one));
     };
     // Each question counts as use of the session, which has to end some time.
     for (const part of ["", "#limits", "#limits-group=qa", "#backends", "#new-backend=everybody", "#backend-rules", "#backend-rule=everybody", "#all-systems", "#updates"]) {

@@ -24,7 +24,7 @@ use crate::machines::{self, update};
 use crate::systems::{self, SystemId};
 use crate::updates::due::{self, Pause};
 use crate::updates::window::Rule;
-use crate::updates::{self, in_use, rules, Known, Why, MOST_LOST_OF_ONE};
+use crate::updates::{self, emergency, in_use, rules, Known, Why, MOST_LOST_OF_ONE};
 use crate::AppState;
 
 /// For how long it is told that a system had no turn: a window is often each night.
@@ -65,7 +65,8 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT m.system_id AS system, m.platform_id AS platform, m.image <> p.image AS is_image_old,
                 m.template_vmid <> p.template_vmid AS is_template_old, u.no_turn_at,
-                u.facts, u.checked_at, u.updated_at, u.failure, u.failed_at, u.terminals_ended,
+                u.facts, u.checked_at, u.updated_at, u.failure, u.failed_at, u.paused_by,
+                u.paused_at, u.terminals_ended,
                 u.put_off_since, u.last_turn_from, u.last_turn_until, u.lost_at IS NOT NULL AS is_lost
          FROM machines m JOIN platforms p ON p.id = m.platform_id
              LEFT JOIN system_updates u ON u.system_id = m.system_id",
@@ -120,6 +121,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             ),
             ("platform", json!(row.platform)),
             ("is_connected", json!(state.hub.is_connected(id))),
+            ("shut", json!(state.hub.shut(id))),
             ("is_image_old", json!(row.is_image_old)),
             ("is_template_old", json!(row.is_template_old)),
             ("put_off_since", json!(time(row.known.put_off_since))),
@@ -153,7 +155,8 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let platforms: Vec<Value> = platforms.collect();
     Ok(Json(json!({
         "window": everybody.as_ref().map(|all| update_window::shown(&all.window)),
-        "enforced": everybody.is_some_and(|all| all.enforced),
+        "enforced": everybody.as_ref().is_some_and(|all| all.enforced),
+        "at_start": everybody.is_some_and(|all| all.at_start),
         "platforms": platforms,
         "sums": sums(&shown),
         "systems": shown,
@@ -167,6 +170,7 @@ fn sums(systems: &[Value]) -> Value {
         "all": systems.len(),
         "up_to_date": count(|one| one["is_up_to_date"] == true),
         "waiting": count(|one| one["waiting"].as_u64() > Some(0)),
+        "held_up": count(|one| one["is_held_up"] == true),
         "needs_restart": count(|one| one["needs_restart"] == true),
         "needs_rebuild": count(|one| one["is_image_old"] == true || one["is_template_old"] == true),
         "not_known": count(|one| one["is_up_to_date"].is_null()),
@@ -203,7 +207,8 @@ pub struct Now {
     even_if_in_use: bool,
 }
 
-/// Acts like a window. Whether somebody works is asked first, and by the job again.
+/// Acts like a window. Whether somebody works is asked first, and by the job again, but not in
+/// an emergency that has begun.
 pub async fn update_any(
     State(state): State<AppState>,
     admin: CurrentUser,
@@ -215,7 +220,8 @@ pub async fn update_any(
     state.activity_limit.change(admin.id, Instant::now())?;
     // One that is not connected or is not ours is refused below, or by its job.
     let is_ours = machines::find(&state.pool, id).await?.is_some();
-    if !even_if_in_use && is_ours && state.hub.is_connected(id) {
+    let may_wait = !even_if_in_use && !emergency::is_locked(&state.pool, id).await?;
+    if may_wait && is_ours && state.hub.is_connected(id) {
         let work = in_use::look(&state, id).await?;
         let is_in_use = !work.is_empty();
         state.at_work.note(id, work);

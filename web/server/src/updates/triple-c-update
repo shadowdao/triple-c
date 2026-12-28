@@ -72,7 +72,7 @@ DOCKER = ("docker", "-H", "unix:///var/run/docker.sock")
 DOCKER_PACKAGES = ("docker.io", "docker-ce", "containerd", "containerd.io", "runc")
 
 LISTS_SECONDS = 20 * 3600
-NEEDED_LISTS_SECONDS = 3600
+NEEDED_LISTS_SECONDS = 300
 PREPARE_SECONDS = 600
 LOCK_SECONDS = 600
 WORKSPACE_LOCK_SECONDS = 120

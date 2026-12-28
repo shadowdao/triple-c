@@ -253,8 +253,8 @@ async fn the_admins_list_names_no_package() {
     let (all, one) = list(&site).await;
     assert_eq!(one["is_up_to_date"], Value::Null);
     let sums = json!({
-        "all": 1, "up_to_date": 0, "waiting": 0, "needs_restart": 0, "needs_rebuild": 0,
-        "not_known": 1,
+        "all": 1, "up_to_date": 0, "waiting": 0, "held_up": 0, "needs_restart": 0,
+        "needs_rebuild": 0, "not_known": 1,
     });
     assert_eq!(all["sums"], sums);
 
@@ -280,7 +280,7 @@ async fn the_admins_list_names_no_package() {
     assert_eq!((&one["waiting"], &one["security"]), (&json!(1), &json!(1)));
     assert_eq!(one["was_in_use"], true);
     let sums = json!({
-        "all": 1, "up_to_date": 0, "waiting": 1, "needs_restart": 1, "needs_rebuild": 0,
+        "all": 1, "up_to_date": 0, "waiting": 1, "held_up": 0, "needs_restart": 1, "needs_rebuild": 0,
         "not_known": 0,
     });
     assert_eq!(all["sums"], sums);

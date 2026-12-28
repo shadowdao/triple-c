@@ -113,7 +113,8 @@ survive a restart. When the service is stopped, running requests get 10 seconds 
 
 **The first version with [updates of systems](#updates-of-systems) restarts no system by itself.** It asks each one once a day what is
 waiting, and downloads that. Installing begins only when somebody presses *Update now*, or once an admin has set a time under
-**Admin > Updates**. Tell people before you do: terminals and what runs in the background end then.
+**Admin > Updates**. Tell people before you do: terminals and what runs in the background end then. The same is true of the
+version with [updates at a start](#at-a-start) and [emergencies](#emergencies): both wait for an admin.
 
 **Behind a reverse proxy, check that `TCW_TRUSTED_PROXIES` names it** before you update from a version
 that worked without. All requests through a proxy that is not named count as those of one client, which
@@ -674,7 +675,8 @@ left or after a pause in typing. The field says "Saved.", or why not. A new term
 what is being saved on the page, and is not created if that does not work. If somebody else signs in in another tab
 of the same browser, nothing that was entered in a page from before goes to their account. Of two windows that change different settings
 neither undoes the other, and if both change the same one, the later one is asked. **Admin** > **Settings** keeps
-its button, because a slip there would change everybody's terminals. Each value says where it comes from, and what
+its button, because a slip there would change everybody's terminals. So does the time for
+[updates](#updates-of-systems), also that of one person: its parts belong together, and with half of a change it could be now. Each value says where it comes from, and what
 is enforced is shown and cannot be changed. "New terminal" asks for the permission mode of that terminal.
 
 In the API, `PUT` takes all settings, with `null` for those that are not
@@ -1556,7 +1558,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. No version without the box knows
-what came after it, as [the editor](#the-editor), [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
+what came after it, as [emergencies](#backups), [the editor](#the-editor), [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
 "To go back to an older version" in [Backups](#backups).
 
 ### Dictation
@@ -1764,7 +1766,8 @@ In AWS the instance needs a security group that lets only the service in, no rol
 
 **To change a secret**, change it on both sides and run `docker compose up -d` on each. In between the devices read.
 
-**Going back to a version without this server's own voice**, as long as no later version has changed the database: stop the service, and in the database run
+**Going back to a version without this server's own voice**, as long as no later version has changed the database, or what it changed is taken back, first
+[emergencies and then the editor](#backups): stop the service, and in the database run
 `ALTER TABLE voice_rules DROP COLUMN own_voice; UPDATE preferences SET speak = speak - 'on_device'; UPDATE preferences SET speak = jsonb_set(speak, '{service}', 'null') WHERE speak->'service'->>'service' = '00000000-0000-0000-0000-000000000001'; DELETE FROM _sqlx_migrations WHERE description = 'own voice';`.
 Take `TCW_SPEECH_URL` and the service `tts` out of `compose.voice.yml` too. Who had chosen this voice hears one of their device.
 
@@ -1827,7 +1830,8 @@ The service has to reach `sts.REGION.amazonaws.com` and `polly.REGION.amazonaws.
 
 If Polly does not work, **Test** says what is wrong at AWS, and the log has what AWS said.
 
-**Going back to a version without Polly**, as long as no later version has changed the database: stop the service, and in the database run
+**Going back to a version without Polly**, as long as no later version has changed the database, or what it changed is taken back, first
+[emergencies, the editor](#backups) and [this server's own voice](#this-servers-own-voice): stop the service, and in the database run
 `DELETE FROM voice_services WHERE kind = 'polly'; ALTER TABLE voice_services DROP CONSTRAINT voice_services_way, DROP CONSTRAINT voice_services_kind_check, DROP COLUMN role_arn; ALTER TABLE voice_services ALTER COLUMN sealed SET NOT NULL; ALTER TABLE voice_services ADD CONSTRAINT voice_services_kind_check CHECK (kind IN ('elevenlabs')); DELETE FROM _sqlx_migrations WHERE description = 'polly';`.
 Voice services of ElevenLabs stay as they are; those of Polly are lost with their keys.
 
@@ -2163,6 +2167,8 @@ in snapshots, which are larger by it: by about 0.6 GB, or 1 GB with the extensio
   here. "Stop editor" ends it at once.
 - **If a tab has lost its connection because you are signed out, do not reload it**: what you typed is only there. Sign in here in
   another tab and press "Open editor": the old tab goes on by itself, and saves.
+- **While a system is closed for [updates](#updates-of-systems)**, its editor cannot be opened, and tabs that are open lose their connection.
+  Updates in their time wait for it; those at a start and in an emergency do not.
 - Working in the editor does not count as use of Triple-C, so after 12 hours without any you sign in again.
 - **It needs memory**: 0.4 GB for a tab, 1 GB with TypeScript and Claude's extension, and a Claude that works needs more. Give the system 4 GB
   at least, better 8. If less than 1 GB is free, the page says so before it starts the editor.
@@ -2297,12 +2303,61 @@ What users chose is kept then, and counts again later, also if it was off meanwh
 - **What has failed is tried again after 7 days**, or the terminals would end each night for nothing: single packages, which are
   also tried once something new has come; the workspace; an update that failed as a whole; a restart that did not happen; and
   a system that did not come back. **Security updates that come in these 7 days wait too**, except after single packages. The page and
-  the list for admins say so, and name the time. *Update now* does not wait. A download that failed is tried again the next time.
+  the list for admins say so, and name the time. *Update now* does not wait, and neither does an update [at a start](#at-a-start) or in an [emergency](#emergencies). A download that failed is tried again the next time.
+  Only an update that works, a look that finds nothing left to install, a rebuild, or going back to a snapshot ends these days earlier.
 - **If systems do not come back, it stops.** After 3 of one person on a platform nothing more is installed by itself in theirs
   there, until *Update now* has worked in one of them, also if there was nothing left to install. The page for admins names them. After systems of 3 different people, with none
   that came back in between, it stops for everybody on the platform. Look what happened, and then press *Let updates go on*.
   What somebody has asked for themselves never counts, so nobody can stop it for others. If fewer than 3 people have systems
   there, it stops for each of them after 3.
+
+### At a start
+
+**An admin can also have a system that was off updated before anybody gets in**: under **Admin > Updates**, *Update a system that was
+off before anybody gets in*. It is off until somebody ticks it, also after an update of this service.
+
+- It is done after each start, also of a system that is new, rebuilt, or went back to a snapshot, unless its last update is less than a
+  day old. The page says that it is being updated, and terminals, [the editor](#the-editor), ports and API tokens wait.
+- **People wait at most 5 minutes until installing begins.** If it has not begun by then, or fails, they get in as before, and the page
+  says that the system is not up to date. All is downloaded again each hour then, so that the next update is short. **Once
+  installing has begun, it is finished first**, however long that takes.
+- A new or rebuilt system is updated before its repositories are cloned and its script runs. If that fails, it is ready all the same.
+  Its owner need not wait to delete it: the page asks first, and with `tcw` it takes `"even_if_updating": true` next to the name.
+- Switched off and on within a minute, outside this service, it is not noticed that it was off.
+
+### Emergencies
+
+If something must be closed today, an admin declares an emergency under **Admin > Updates**: a text for people to read, for all systems
+or for some, and in how many minutes it begins, from 5 to 1440. **Nothing else ever begins one**, and it does not need a time for updates.
+
+- **Until it begins**, whoever has such a system reads the text and the time on every page. The updates are downloaded meanwhile,
+  and whoever presses *Update now* is done. Nobody can put it off.
+- **Then nobody gets into these systems before they are updated, and all terminals end, whoever works.** Open tabs of [the editor](#the-editor)
+  and of web ports are cut off too. They do not show the text beforehand, only the pages of Triple-C do, so tell whoever works in the editor to save. Up to 8 systems of a platform are
+  updated at once, and people get into each one as soon as it is done.
+- One that is off is not started. It is updated when somebody starts it, before anybody gets in, however long that takes.
+- **One that fails or does not answer stays closed**, and is tried again after 10 minutes, and then each hour, also if it has just
+  failed at a start. Whoever starts it anew or presses *Update now* need not wait for that. The page for admins says why. *Let people in* there opens a single system as it is, for this emergency only, and is in the activity log.
+- **One where somebody has set that some packages stay as they are** (`apt-mark hold`), while others are kept back, is not done:
+  they may be waiting for each other. Nothing fails then, so its page and the page for admins say that this is the reason. Let people
+  in, so that whoever has set it can undo it.
+- **One that is half way back to a snapshot**, because going back was cut off, is never updated, and keeps the emergency open. Both pages say so.
+  Do what is said under [A system between two moments](#a-system-between-two-moments), or delete it, or end the emergency.
+- It ends by itself once every system has asked Ubuntu for updates since it was declared, or up to 5 minutes before, and has
+  installed all. While a system that it concerns is being made, rebuilt or taken back to a snapshot, it goes on, and what was done
+  before does not count for the new disk. That it has ended is in the activity log. Or an admin ends it, and then all are open again. What is being installed is finished first.
+- Systems that were made or rebuilt meanwhile are concerned too, if it is for all. Those of blocked people, and those that somebody
+  enrolled by hand, are not.
+
+**It closes the way through this service, and nothing in the machine.** What runs there goes on until it is updated.
+
+With `tcw`, from [above](#block-a-user), for all systems; `"systems"` can also be a list of IDs:
+
+```sh
+tcw -X POST "$TCW_URL/api/admin/emergencies" -H 'content-type: application/json' \
+  -d '{"reason": "A hole in the kernel is being used", "systems": null, "notice_minutes": 15}'
+tcw "$TCW_URL/api/admin/emergencies"
+```
 
 ### If an update does not end
 
@@ -2313,7 +2368,8 @@ help either, it is switched off and stays off: its owner can start it again, or 
 is no longer in Proxmox, the update ends at once, and the system can be deleted.
 
 An admin need not wait. *Stop* and *Delete* under **Admin > All systems** ask first and then go through, and so does
-[blocking its owner](#block-a-user), **which asks nothing**. What is being installed is cut off then. Mostly the system repairs
+[blocking its owner](#block-a-user), **which asks nothing**. That is also so of the first updates of a new or rebuilt system; its
+repositories are not cloned then and its script does not run. Its settings say so, and once it runs, *Run set-up again* there does it. What is being installed is cut off then. Mostly the system repairs
 itself when it starts. If it does not start, only a rebuild helps, which keeps its files. With `tcw`, a stop says that you
 know:
 
@@ -3174,13 +3230,13 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**If you go back by more than one of the ways in this file**, take the newest first: the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.
 
-**To go back to the version from before the editor**, no backup is needed, as long as no later version has
-changed the database. Stop the service (`docker compose stop web`), and in the database run
+**To go back to the version from before [the editor](#the-editor)**, no backup is needed, as long as no later version has
+changed the database, or what it changed is taken back: first emergencies, with the steps below. Stop the service (`docker compose stop web`), and in the database run
 `DROP TABLE editor_rules; DELETE FROM ports WHERE kind = 'editor'; DROP INDEX ports_one_editor; ALTER TABLE ports DROP COLUMN kind; DELETE FROM _sqlx_migrations WHERE description = 'editor';`.
 Then get the older source and run `docker compose up -d --build`. The addresses of editors are lost, and who may not use them.
 What was installed for them on systems stays there, in `~/.local/share/triple-c/editor`, and does no harm.
@@ -3193,13 +3249,13 @@ Then get the older source and run `docker compose up -d --build`. All rules are 
 a login of their own.
 
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first the editor, [this server's own voice](#this-servers-own-voice) and [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+database, or what it changed is taken back: first emergencies, with the steps below, then [the editor](#the-editor), [this server's own voice](#this-servers-own-voice) and [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
 BEGIN;
 DO $$ BEGIN
-    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version = 23)
+    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version IN (23, 30))
     THEN RAISE EXCEPTION 'take back that of updates first, with before-updates.sql';
     END IF;
 END $$;
@@ -3222,7 +3278,7 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back. If the editor, [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
+changed the database, or what it changed is taken back. If emergencies, [the editor](#the-editor), [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
 first, in this order, up to the start of the version from before Bedrock. Then delete all
 snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
@@ -3230,7 +3286,7 @@ save this as `before-snapshots.sql`:
 ```sql
 BEGIN;
 DO $$ BEGIN
-    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version IN (22, 23))
+    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version IN (22, 23, 30))
     THEN RAISE EXCEPTION 'first before-updates.sql and then before-bedrock.sql, if they are there';
     END IF;
     IF EXISTS (SELECT FROM snapshots)
@@ -3260,13 +3316,42 @@ If a snapshot, a system that did not come back whole, or unfinished work is ther
 nothing. After it, get the older source and run `docker compose up -d --build`. The right `VM.Snapshot` may
 stay. How many snapshots were allowed is forgotten.
 
-**To go back to the version from before updates of systems**, no backup is needed either, as long as no later
-version has changed the database. If the editor, [this server's own voice](#this-servers-own-voice) or [Amazon Polly](#amazon-polly) is there, take that back first. If you want to go back further, do this before the rest. Wait until no system is being
-updated, stop the service, and save this as `before-updates.sql`:
+**To go back to the version from before [emergencies](#emergencies)** and updates at a start, no backup is needed either, as
+long as no later version has changed the database. If you want to go back further, do this first. Wait until no system is being
+updated, made or rebuilt, stop the service, and save this as `before-emergencies.sql`:
 
 ```sql
 BEGIN;
 DO $$ BEGIN
+    IF EXISTS (SELECT FROM jobs WHERE state = 'waiting' AND kind IN ('update', 'create', 'rebuild'))
+    THEN RAISE EXCEPTION 'a system is being updated, made or rebuilt: wait until that is finished';
+    END IF;
+END $$;
+DROP VIEW open_emergencies;
+DROP TABLE emergency_systems, emergencies;
+ALTER TABLE system_updates DROP COLUMN waits_since, DROP COLUMN paused_by, DROP COLUMN paused_at;
+ALTER TABLE update_windows ALTER COLUMN at_start SET DEFAULT true;
+DELETE FROM _sqlx_migrations WHERE version = 30;
+COMMIT;
+```
+
+```sh
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-emergencies.sql
+```
+
+After it, get the older source and run `docker compose up -d --build`. People get into all systems then, also into those that
+were not done with an emergency. The time for updates stays.
+
+**To go back to the version from before updates of systems**, no backup is needed either, as long as no later
+version has changed the database, or what it changed is taken back with the steps above. If [the editor](#the-editor),
+[this server's own voice](#this-servers-own-voice) or [Amazon Polly](#amazon-polly) is there, take that back after emergencies and before this. If you want to go back further, do this before the rest. Wait until no system is being updated, stop the service, and save this as `before-updates.sql`:
+
+```sql
+BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM _sqlx_migrations WHERE version = 30)
+    THEN RAISE EXCEPTION 'first before-emergencies.sql';
+    END IF;
     IF EXISTS (SELECT FROM jobs WHERE state = 'waiting' AND kind = 'update')
     THEN RAISE EXCEPTION 'a system is being updated: wait until that is finished';
     END IF;

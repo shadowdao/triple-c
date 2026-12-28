@@ -710,7 +710,8 @@ const TESTS = {
     way.asked.length = 0;
     await page.evaluate(() => void setTimeout(() => history.back()));
     await sees(page, "It was asked for /wanted");
-    const [first] = way.asked;
+    // Whether there is an emergency is asked on each return.
+    const first = way.asked.find(({ path }) => path !== "/api/emergencies");
     check(first.path.startsWith("/api/ports/"), `it was loaded anew, so this shows nothing: ${first.path}`);
     site.stop();
   },
@@ -1385,6 +1386,20 @@ const TESTS = {
     await sees(tab, "You are not signed in to Triple-C.");
     await shootAll(tab, "editor-signed-out");
     await signInAgain(tab).click();
+    await isIn(tab);
+  },
+
+  async an_editor_of_a_closed_system_says_why({ context, create }) {
+    await program(EDITOR, app);
+    const box = await create("box");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
+    const error = "updates are being installed in the system, and nobody gets in until that is finished; try again in a few minutes";
+    const at = `**/api/systems/${box}/editor`;
+    await context.route(at, (route) => route.fulfill({ status: 503, json: { error, code: "shut" } }));
+    const tab = await open(context, `${SERVICE}/editor#${box}`);
+    await sees(tab, "The editor cannot be opened now: updates are being installed in the system, and nobody gets in until that is finished");
+    await context.unroute(at);
+    await press(tab, "Try again");
     await isIn(tab);
   },
 

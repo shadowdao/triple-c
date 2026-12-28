@@ -1087,7 +1087,7 @@ fn kept(messages: Option<bool>, reading: Option<bool>) -> Option<look::Kept> {
 /// What it brought, and how long the system took for that: not the database, which
 /// would make all of them slow at once.
 async fn look_at(state: AppState, one: Connected) -> (Result<(Look, bool), AgentError>, Duration) {
-    let Ok(agent) = state.hub.agent(one.system) else {
+    let Ok(agent) = state.hub.agent_behind(one.system) else {
         return (Err(AgentError::NotConnected), Duration::ZERO);
     };
     let showing = async || {

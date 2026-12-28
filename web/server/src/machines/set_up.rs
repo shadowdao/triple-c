@@ -195,6 +195,9 @@ pub struct Last {
     /// What it goes without of the settings.
     #[serde(default)]
     pub settings_problem: Option<String>,
+    /// It was never tried, because of `problem`.
+    #[serde(default)]
+    pub was_left_out: bool,
 }
 
 impl Last {
@@ -235,6 +238,39 @@ pub(crate) async fn go_ahead(tx: &mut Transaction<'_, Postgres>, system: SystemI
         Some(job) => jobs::end_early(tx, &job, GAVE_WAY).await,
         None => Ok(()),
     }
+}
+
+/// The system has another machine. What ran on the one before says nothing about it.
+pub(super) async fn forget_last(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<()> {
+    sqlx::query("UPDATE systems SET setup_last = NULL WHERE id = $1")
+        .bind(system)
+        .execute(&mut **tx)
+        .await
+        .context("cannot forget what became of a set-up")?;
+    Ok(())
+}
+
+/// Its set-up does not run by itself any more, so the owner has to be told, if there is one.
+pub(super) async fn was_left_out(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+) -> Result<()> {
+    let found = SetUp::find(&mut **tx, system).await?;
+    if found.is_none_or(|(_, set_up)| set_up.is_empty()) {
+        return Ok(());
+    }
+    let last = Last {
+        at: Utc::now(),
+        terminal: None,
+        problem: Some("the system was stopped during its first updates".into()),
+        backend_problem: None,
+        settings_problem: None,
+        was_left_out: true,
+    };
+    last.save(tx, system).await
 }
 
 /// Why there is no set-up terminal yet.
@@ -357,6 +393,7 @@ impl MachineWork {
             problem,
             backend_problem,
             settings_problem,
+            was_left_out: false,
         };
         let mut tx = self.begin().await?;
         last.save(&mut tx, system.id).await.map_err(internal)?;
@@ -378,7 +415,7 @@ impl MachineWork {
     ) -> Result<Started, NotYet> {
         let state = self.state();
         let _turn = state.terminals.turn(system.id).await;
-        let agent = state.hub.agent(system.id).map_err(NotYet::unsent)?;
+        let agent = state.hub.agent_behind(system.id).map_err(NotYet::unsent)?;
         let there = terminals::list(&agent).await.map_err(NotYet::unsent)?;
         let earlier: Option<Uuid> = noted(job, TERMINAL);
         if let Some(earlier) = earlier.map(TerminalId) {

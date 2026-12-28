@@ -140,6 +140,9 @@ pub struct AppState {
     pub wake_stops: Arc<Notify>,
     /// The same for what rebuilds have left, once one has ended.
     pub wake_leftovers: Arc<Notify>,
+    /// The same for the doors of systems, once something has changed for them: see
+    /// [`updates::door`].
+    pub wake_doors: Arc<Notify>,
     /// What [`reconcile`] saw last.
     pub seen: Arc<reconcile::Results>,
     /// How the agents in the terminals are doing. Never in the database.
@@ -222,6 +225,7 @@ impl AppState {
             wake_reconcile: Arc::default(),
             wake_stops: Arc::default(),
             wake_leftovers: Arc::default(),
+            wake_doors: Arc::default(),
             seen: Arc::default(),
             reports: Arc::default(),
             sts,

@@ -6,10 +6,12 @@ use triple_c_web::editor::on_system::{command, Do, How};
 use triple_c_web::editor::pinned::RELEASES;
 use triple_c_web::hub::Registration;
 use triple_c_web::settings::Values;
+use triple_c_web::updates::door::{Leaf, Shut};
 use url::Url;
 
 mod common;
 
+use common::machine::soon;
 use common::ports::World;
 use common::terminals::Fake;
 use common::{add_user, Client, Reply};
@@ -361,5 +363,59 @@ async fn a_system_that_is_still_being_made_has_no_editor() {
         .await
         .unwrap();
     assert_eq!(opens().await.status, StatusCode::ACCEPTED);
+    editor.world.finish().await;
+}
+
+/// It is not that the system does not answer, and nothing is done there or kept of it.
+#[tokio::test]
+async fn while_the_system_is_closed_nobody_opens_its_editor() {
+    let editor = Editor::new().await;
+    editor.prints("state running\nversion 4.151.0\n");
+    let hub = &editor.world.state.hub;
+    for why in [Shut::Start, Shut::Update, Shut::Emergency] {
+        for leaf in [Leaf::Barred(why), Leaf::Closed(why)] {
+            hub.move_door(editor.world.system, leaf);
+            for method in [Method::GET, OPEN, STOP] {
+                let body = (method == OPEN).then(|| json!({}));
+                let reply = editor.does(method, body).await;
+                assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(reply.json()["code"], "shut");
+                assert_eq!(reply.json()["error"], why.sentence());
+            }
+        }
+    }
+    // Who may not have it is told that, and no more.
+    editor.world.editor_is(None, false).await;
+    assert_eq!(
+        editor.shows().await["reason"],
+        "the editor is turned off by an admin"
+    );
+    editor.world.editor_is(None, true).await;
+    assert_eq!(editor.asked(), [""; 0]);
+    assert_eq!(editor.activity().await, []);
+    let ports = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ports");
+    assert_eq!(ports.fetch_one(&editor.world.pool).await.unwrap(), 0);
+
+    hub.move_door(editor.world.system, Leaf::Open);
+    let reply = editor.does(OPEN, Some(json!({}))).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    editor.world.finish().await;
+}
+
+#[tokio::test]
+async fn one_that_is_just_being_opened_is_cut_off_with_the_reason() {
+    let editor = Editor::new().await;
+    let (reached, go_on) = editor.fake.hold();
+    let closes = async {
+        reached.await.unwrap();
+        let hub = &editor.world.state.hub;
+        hub.move_door(editor.world.system, Leaf::Closed(Shut::Emergency));
+    };
+    let opens = editor.does(OPEN, Some(json!({})));
+    let (reply, ()) = soon(async { tokio::join!(opens, closes) }).await;
+    drop(go_on);
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["error"], Shut::Emergency.sentence());
+    assert_eq!(editor.asked(), [""; 0]);
     editor.world.finish().await;
 }

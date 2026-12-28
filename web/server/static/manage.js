@@ -868,6 +868,9 @@ function describeLast({ is_starting, last }) {
   if (is_starting) return "Its set-up terminal is being started.";
   if (!last) return "It has not run yet.";
   const when = moment(last.at);
+  if (last.was_left_out) {
+    return `It was left out on ${when}, because ${last.problem}. Its repositories were not cloned and its script did not run. Once the system runs, press “Run set-up again”.`;
+  }
   if (!last.terminal) return `It could not be started on ${when}: ${last.problem ?? "nobody knows why"}.`;
   const without = last.problem ? ` It went without your git secrets: ${last.problem}.` : "";
   const instead = last.backend_problem
@@ -1214,6 +1217,7 @@ function addWays(place, path, parts, mine) {
       title: `Delete ${parts.system.name}?`,
       texts: [
         parts.system.is_lost && LOST,
+        getsFirstUpdates(parts.system) && "It is getting its first updates just now. The deletion does not wait for them: they are cut off. If you only want to use the system, wait: they mostly take some minutes.",
         isOurs
           ? "All its data is destroyed for good, also your files in /workspace. Nobody can bring it back. What you want to keep has to be pushed or copied elsewhere first."
           : "It is removed from this service, and its terminals close. Its machine is not touched: it goes on running, and keeps its files.",
@@ -1224,7 +1228,8 @@ function addWays(place, path, parts, mine) {
       isDanger: true,
       name: parts.system.name,
       run: async (name) => {
-        const answer = await change("DELETE", path, { name });
+        const body = getsFirstUpdates(parts.system) ? { name, even_if_updating: true } : { name };
+        const answer = await change("DELETE", path, body);
         if (answer && listing === mine) goToList();
         return answer;
       },
@@ -1245,9 +1250,10 @@ function addWays(place, path, parts, mine) {
     const isPassing = ["creating", "rebuilding", "deleting"].includes(state);
     setText(back, is_shut_out && !isPassing && wasReady ? `It is shut out. ${wayBack(parts.system)}` : "");
     cut.hidden = is_shut_out || state === "deleting";
-    remove.hidden = why !== "";
+    const canGo = why === "" || getsFirstUpdates(parts.system);
+    remove.hidden = !canGo;
     setText(lost, is_lost && state !== "deleting" ? LOST : "");
-    setText(later, why);
+    setText(later, canGo ? "" : why);
     // What was hidden would lose it.
     if (place.contains(focused) && focused.closest("[hidden]")) element("title").focus();
   };

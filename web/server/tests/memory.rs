@@ -96,6 +96,7 @@ fn machine_of(owner: Uuid) -> Caller {
 fn register(hub: &Hub, caller: Caller, opener: Opener) -> Option<(AgentClient, Registration)> {
     let token = AgentToken::new(AGENT_TOKEN).unwrap();
     let registration = hub.register(caller, opener, token).ok()?;
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
     Some((hub.agent(caller.system).unwrap(), registration))
 }
 

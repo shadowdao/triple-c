@@ -167,7 +167,11 @@ impl World {
             state: Credential::Active,
         };
         let token = AgentToken::new(super::machine::AGENT_TOKEN).unwrap();
-        self.state.hub.register(caller, opener, token).unwrap()
+        let live = self.state.hub.register(caller, opener, token).unwrap();
+        self.state
+            .hub
+            .move_door(self.system, triple_c_web::updates::door::Leaf::Open);
+        live
     }
 
     /// Serves all of it as the program does, on every address of this machine, with `change`

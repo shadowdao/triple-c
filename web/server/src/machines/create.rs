@@ -515,13 +515,8 @@ impl MachineWork {
         .await
         .context("cannot save that a machine is ready")
         .map_err(internal)?;
-        let (hub, system) = (self.state().hub.clone(), job.system);
-        Ok(Next {
-            // It is ready, whatever comes of the rest.
-            to: To::StepForGood(SET_UP),
-            tx: Some(tx),
-            after: Some(Box::new(move || hub.activate(system, credential))),
-        })
+        // It is ready, whatever comes of the rest.
+        self.goes_on_ready(job, tx, credential).await
     }
 
     // Going back.
