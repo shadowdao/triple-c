@@ -1,6 +1,6 @@
 // Chromium with the extension. Its question for a permission is a window of the
 // browser's own, which nothing here can answer: the copy that is tested has the
-// permission for `service.example` from the start.
+// permission for one service from the start.
 
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -8,12 +8,12 @@ import { NAMES } from "./servers.mjs";
 
 const require = createRequire(new URL("../../e2e/page/", import.meta.url));
 
-export async function startChromium({ extension, directory, options = {} }) {
+export async function startChromium({ extension, directory, options = {}, allowed = "service.example" }) {
   const { chromium } = require("playwright-core");
   const copy = `${directory}/chromium-extension`;
   fs.cpSync(extension, copy, { recursive: true });
   const manifest = JSON.parse(fs.readFileSync(`${copy}/manifest.json`));
-  manifest.host_permissions.push("https://service.example/*");
+  manifest.host_permissions.push(`https://${allowed}/*`);
   fs.writeFileSync(`${copy}/manifest.json`, JSON.stringify(manifest));
 
   let context;

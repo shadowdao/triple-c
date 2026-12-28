@@ -3418,12 +3418,12 @@ const TESTS = {
     for (const one of [page, there]) {
       check(!(await one.content()).includes("s3cret") && !one.url().includes("s3cret"), "the code is left somewhere");
     }
-    // Nothing is left to press.
-    await until("the offer goes by itself", async () => (await offer.count()) === 0, 20_000);
-    // An address is for one time.
+    // An address is for one time, also while the offer still says so.
     await there.goto(`${way.origin}/finish?#${address}`);
     await button(there, "Finish it on box, port 8250").waitFor();
     check(sent(way).length === 1, "it was sent again");
+    // Nothing is left to press.
+    await until("the offer goes by itself", async () => (await offer.count()) === 0, 20_000);
   },
 
   async only_the_sign_in_that_was_opened_goes_without_a_press(world) {
@@ -3565,7 +3565,9 @@ const TESTS = {
       const opened = context.waitForEvent("page");
       await button(offer, "Open").click();
       // More presses open no more.
-      await button(offer, "Open").click({ isAtOnce: true, timeout: 1000 }).catch(() => {});
+      await page.evaluate(() => {
+        for (const one of document.querySelectorAll("#pages button")) if (one.textContent === "Open") one.click();
+      });
       await (await opened).close();
       check((await page.evaluate(() => openedWith)) === "_blank noopener,noreferrer", "it is opened in another way");
       await reads(offer, "It was opened in a new tab.");

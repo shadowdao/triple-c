@@ -308,6 +308,14 @@ const TESTS = {
     await windows(first + 2);
     await terminal.evaluate(() => new Promise((resolve) => setTimeout(resolve, 2000)));
     check((await windowsOf(own)).length === first + 2, "it closed another window too");
+    // Nor one like all that somebody has opened meanwhile, and gone on in.
+    await expects(terminal, address, STATE);
+    await own.evaluate((url) => chrome.windows.create({ url }), address);
+    await windows(first + 3);
+    await idle(own);
+    await closes();
+    await terminal.evaluate(() => new Promise((resolve) => setTimeout(resolve, 2000)));
+    check((await windowsOf(own)).length === first + 3, "it closed a window that is no popup");
     // In a tab beside others nothing is closed.
     await expects(terminal, address, STATE);
     const tab = await browser.open();
