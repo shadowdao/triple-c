@@ -4,7 +4,7 @@
 
 import { rmSync, writeFileSync } from "node:fs";
 import { button, elsewhere, focused, pause, sees, setHidden, until } from "./browser.mjs";
-import { bob, check, db, html, program, SERVICE, start } from "./sibling.mjs";
+import { bob, check, db, editorSays, html, program, SERVICE, start } from "./sibling.mjs";
 
 const MOST = 100_000;
 // A click on what was drawn less than half a second ago does not count.
@@ -1153,9 +1153,11 @@ const TESTS = {
     const page = await open(context, `${SERVICE}/terminal`);
     await sees(page, "New terminal");
     check((await ports(page).count()) === 0, "there is something about ports");
+    check(!/\beditor\b/i.test(await page.locator("main").innerText()), "there is something about an editor");
     check(!/\bports?\b/i.test(await page.locator("main").innerText()), await page.locator("main").innerText());
     const answer = await page.goto(`${SERVICE}/port`);
     check(answer.status() === 404, `it was answered with ${answer.status()}`);
+    check((await page.goto(`${SERVICE}/editor`)).status() === 404, "there is a way to an editor");
   },
 
   async an_admin_forbids_ports({ context, create, address }) {
@@ -1195,6 +1197,163 @@ const TESTS = {
     await press(page, "Remove address, port 3000");
     await sees(page, "Port 3000 has no address any more.");
     check((await count("ports")) === 0, "it is still open");
+  },
+
+  async the_editor_is_installed_after_a_click_and_opens({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state none\nmemory 3000\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    const tab = await openEditor(context, page);
+    await sees(tab, "It is not installed there yet: that takes a download of 224 MB");
+    await fits(tab, 1280);
+    await shootAll(tab, "editor-install");
+    await tab.setViewportSize({ width: 320, height: 700 });
+    await fits(tab, 320);
+    check(!(await tab.getByRole("checkbox").isChecked()), "the extension is chosen already");
+    check((await editorSays()).every((asked) => asked === "look"), "it was opened without a click");
+
+    await tab.getByRole("checkbox", { name: /^Install Claude's extension too/ }).check();
+    await editorSays("state installing\nbytes 111974376\nmemory 3000\n");
+    await press(tab, "Install the editor");
+    await sees(tab, "Installing the editor. This is done once.");
+    const progress = tab.getByRole("progressbar", { name: "Download of the editor" });
+    await progress.waitFor();
+    await until("half of it is there", async () => (await progress.evaluate(({ value, max }) => value / max)) === 0.5);
+    await shootAll(tab, "editor-installing");
+    await editorSays("state extension\ninstalled\nmemory 3000\n");
+    await sees(tab, "Installing Claude's extension for the editor.");
+    check(await progress.isHidden(), "the download goes on");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 2000\n");
+    await isIn(tab);
+    check(/^https:\/\/[a-z0-9]{26}\.example\.com\/$/.test(tab.url()), tab.url());
+    check((await editorSays()).filter((asked) => asked.startsWith("open")).join() === "open Anthropic.claude-code", "asked otherwise");
+
+    // It is looked for again once somebody comes back to the list.
+    check((await page.getByText("The editor runs.").count()) === 0, "it was asked again and again");
+    await setHidden(page, true);
+    await setHidden(page, false);
+    await sees(page, "It ends an hour after its last tab is closed, with the programs in its terminals.");
+    await shootAll(page, "editor-runs", 700);
+    await fits(page, 1280);
+    await editorSays("state none\ninstalled\nmemory 3000\n");
+    await press(page, "Stop editor of box");
+    await sees(page, "What was typed and not saved is in its open tabs only");
+    await press(page, "Stop it");
+    await until("it is over", async () => (await page.getByText("The editor runs.").count()) === 0);
+    check((await editorSays()).includes("stop"), "it was not stopped");
+    check(await page.getByRole("button", { name: "Stop editor of box" }).isHidden(), "it can be stopped again");
+  },
+
+  async an_editor_that_is_there_opens_by_itself({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state none\ninstalled\nmemory 700\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    let tab = await openEditor(context, page);
+    await sees(tab, "This system has only 700 MB of memory left");
+    await shootAll(tab, "editor-memory");
+    check((await editorSays()).every((asked) => asked === "look"), "it was started all the same");
+    await editorSays("state starting\ninstalled\nmemory 700\n");
+    await press(tab, "Start the editor");
+    await sees(tab, "Starting the editor.");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 700\n");
+    await isIn(tab);
+    await tab.close();
+
+    // Little memory is no matter for one that runs.
+    tab = await openEditor(context, page);
+    await isIn(tab);
+    await tab.close();
+    await editorSays("state none\ninstalled\nmemory 3000\n");
+    tab = await openEditor(context, page);
+    await sees(tab, "The editor cannot be opened now: it has ended.");
+    check((await editorSays()).filter((asked) => asked === "open").length === 2, "it was not started by itself once");
+  },
+
+  async what_goes_wrong_with_an_editor_is_said_in_its_tab({ context, another, create }) {
+    await program(EDITOR, app);
+    const box = await create("box");
+    await editorSays("state none\nmemory 3000\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    const tab = await openEditor(context, page);
+    await sees(tab, "It is not installed there yet");
+    await editorSays("state failed space\nmemory 3000\n");
+    await press(tab, "Install the editor");
+    await sees(tab, "The home folder of the system has too little room: the editor needs 1.5 GB free to be installed.");
+    await shootAll(tab, "editor-failed");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nno-extension\nmemory 3000\n");
+    await tab.getByRole("checkbox").check();
+    await press(tab, "Try again");
+    await sees(tab, "Claude's extension could not be installed.");
+    await press(tab, "Go on to the editor");
+    await isIn(tab);
+
+    for (const [at, words] of [
+      ["", "There is no editor to open here."],
+      [`#${crypto.randomUUID()}`, "There is no such system, or it is not yours."],
+      ["#%3Cimg%3E", "There is no such system, or it is not yours."],
+      ["#%", "There is no editor to open here."],
+    ]) {
+      const other = await open(context, `${SERVICE}/editor${at}`);
+      await sees(other, words);
+      await other.close();
+    }
+    // Somebody else's is one that is not there.
+    const asked = (await editorSays()).length;
+    const theirs = await another(process.env.BOB_SESSION);
+    const other = await open(theirs, `${SERVICE}/editor#${box}`);
+    await sees(other, "There is no such system, or it is not yours.");
+    check((await editorSays()).length === asked, "the system was asked for Bob");
+    await theirs.close();
+  },
+
+  async an_editor_opens_after_signing_in_again({ context, create }) {
+    await program(EDITOR, app);
+    const box = await create("box");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
+    await context.clearCookies();
+    const tab = await open(context, `${SERVICE}/editor#${box}`);
+    await sees(tab, "You are not signed in to Triple-C.");
+    await shootAll(tab, "editor-signed-out");
+    await signInAgain(tab).click();
+    await isIn(tab);
+  },
+
+  async an_admin_says_who_may_use_the_editor({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
+    await db("UPDATE users SET is_admin = true WHERE email <> 'bob@example.com'");
+    const list = await open(context, `${SERVICE}/terminal`);
+    await sees(list, "The editor runs.");
+    const page = await open(context, `${SERVICE}/admin#settings`);
+    await sees(page, "Everybody may use it, except where a group may not.");
+    await press(page, "Forbid the editor for everybody");
+    await sees(page, "Nobody may use it, except where a group may.");
+
+    await setHidden(list, true);
+    await setHidden(list, false);
+    await sees(list, "The editor is turned off by an admin.");
+    check((await list.getByRole("link", { name: "Open editor of box" }).count()) === 0, "it is offered");
+    await shootAll(list, "editor-forbidden", 700);
+    const [{ id }] = await db("SELECT id FROM systems");
+    const tab = await open(context, `${SERVICE}/editor#${id}`);
+    await sees(tab, "The editor is turned off by an admin.");
+
+    await page.getByRole("combobox", { name: "Group" }).selectOption({ value: "group:staff" });
+    await page.getByRole("combobox", { name: "Its members" }).selectOption("yes");
+    await press(page, "Add this rule");
+    await sees(page, "Its members may use the editor.");
+    await shootAll(page, "editor-rules", 1600);
+    await page.setViewportSize({ width: 320, height: 700 });
+    await fits(page, 320);
+    await tab.reload();
+    await isIn(tab);
+    await press(page, "Forbid the editor for staff");
+    await sees(page, "Its members may not use the editor.");
+    await press(page, "Remove the rule for the editor of staff");
+    await until("the rule is gone", async () => (await count("editor_rules")) === 1);
   },
 
   async a_program_in_the_editors_place_leaves_no_worker({ way, context, create, address }) {
@@ -1286,6 +1445,13 @@ const editorOf = async (system) => {
   await db(`INSERT INTO ports (id, name, system_id, owner_id, port, kind)
     SELECT gen_random_uuid(), '${name}', id, owner_id, ${EDITOR}, 'editor' FROM systems WHERE id = '${system}'`);
   return `https://${name}.example.com`;
+};
+// A click on the link, and the tab that it opens.
+const openEditor = async (context, page) => {
+  await page.bringToFront();
+  const opened = context.waitForEvent("page");
+  await page.getByRole("link", { name: "Open editor of box" }).click();
+  return opened;
 };
 // Has a page there register a worker, and waits until that has the say.
 const register = (page, script, scope) =>

@@ -51,7 +51,12 @@ pub async fn show(
         None if !editor::is_allowed(&state.pool, user.id).await? => Some(FORBIDDEN),
         reason => reason,
     };
-    let mut answer = json!({ "set_up": is_set_up, "allowed": reason.is_none(), "reason": reason });
+    let mut answer = json!({
+        "system": system.name,
+        "set_up": is_set_up,
+        "allowed": reason.is_none(),
+        "reason": reason,
+    });
     if reason.is_some() {
         return Ok(Json(answer));
     }

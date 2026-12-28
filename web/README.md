@@ -1554,7 +1554,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. No version without the box knows
-what came after it, as [the editor](#backups), [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
+what came after it, as [the editor](#the-editor), [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
 "To go back to an older version" in [Backups](#backups).
 
 ### Dictation
@@ -2114,15 +2114,46 @@ In the API, with a session and never with an API token: `GET /api/systems/{id}/p
 why. `POST` there with `{"port": 3000}` gives one, and
 `DELETE /api/systems/{id}/ports/3000` takes it away.
 
-`GET /api/systems/{id}/editor` says how the editor of a system is, `POST` with `{"extension": false}` installs it if need be and
-starts it, and `DELETE` ends it. `GET` has `set_up`, `allowed` and a `reason`; and if it is allowed the `address`, once there is one,
-and under `editor` its `state` (`none`, `installing`, `extension`, `starting`, `running` or `failed`, with a `problem`).
-
 **Going back to a version without web ports** needs the [backup](#backups) from before the update. To keep the
 rest, stop the service, and in the database run
 `DROP TABLE port_sessions, port_codes, ports; DELETE FROM _sqlx_migrations WHERE version = 20;`. Then all
 addresses are lost, and nothing else. That works only while no later migration was applied: take back
 all that came after it first, in the order under "To go back to an older version" in [Backups](#backups).
+
+### The editor
+
+Where [web ports](#web-ports) are set up, every system that runs has "Open editor": VS Code in a tab of your browser
+(code-server), for the files on that system, with a file tree, search, Git and terminals. It has no sign-in of its own: only you can
+open it, as with a port.
+
+**The first time** it is installed on your system: a download of 224 MB, and 600 MB of your home folder, which has to have 1.5 GB
+free for that. The page says so before, and offers Claude's extension too (340 MB more). It is not one of the terminals here: the Claude
+in it is not in the overview and sends no notifications. What an admin has enforced for Claude holds for it too, and what is only a default does not. Whatever you set and install stays with your home folder, also
+in snapshots, which are larger by it: by about 0.6 GB, or 1 GB with the extension.
+
+- **It ends an hour after its last tab is closed, with the programs in its terminals.** What has to go on belongs in a terminal
+  here. "Stop editor" ends it at once.
+- **If a tab has lost its connection because you are signed out, do not reload it**: what you typed is only there. Sign in here in
+  another tab and press "Open editor": the old tab goes on by itself, and saves.
+- Working in the editor does not count as use of Triple-C, so after 12 hours without any you sign in again.
+- **It needs memory**: 0.4 GB for a tab, 1 GB with TypeScript and Claude's extension, and a Claude that works needs more. Give the system 4 GB
+  at least, better 8. If less than 1 GB is free, the page says so before it starts the editor.
+- Each tab takes two of the 12 connections that you have for [ports](#web-ports), so the seventh tells you that there are too many.
+- Extensions come from Open VSX and not from Microsoft's shop. **An extension is a program of yours**: it can read your files, the
+  secrets on the system and the sign-in of Claude. Install only what you trust.
+- The editor and what runs in it get the variables that a new terminal gets, as they were when it was started. `GITHUB_TOKEN` and `PASSWORD` are taken by
+  code-server itself, so they are missing in its terminals; Git gets its logins all the same.
+- Copilot and VS Code's own AI are switched off, and it is light or dark as your computer is. You can change both in its settings.
+
+**A new version** comes with an update of this service: the next time that you open the editor and it does not run any more, its page offers
+to install it. Your settings and extensions stay, and the old one goes once the new one runs. As long as one runs, it stays as it is.
+
+An admin says under **Admin > Settings** who may use it: everybody, except for some groups, or only some. Without `TCW_PORTS_DOMAIN`
+nobody has it. In the activity log are `open_editor` and `stop_editor`, and `set_editor` for who may use it.
+
+`GET /api/systems/{id}/editor` says how the editor of a system is, `POST` with `{"extension": false}` installs it if need be and
+starts it, and `DELETE` ends it. `GET` has `set_up`, `allowed` and a `reason`; and if it is allowed the `address`, once there is one,
+and under `editor` its `state` (`none`, `installing`, `extension`, `starting`, `running` or `failed`, with a `problem`).
 
 ## Rebuild a system
 
@@ -3114,7 +3145,7 @@ and run `docker compose up -d --build`, also where a way does not say so.
 changed the database. Stop the service (`docker compose stop web`), and in the database run
 `DROP TABLE editor_rules; DELETE FROM ports WHERE kind = 'editor'; DROP INDEX ports_one_editor; ALTER TABLE ports DROP COLUMN kind; DELETE FROM _sqlx_migrations WHERE description = 'editor';`.
 Then get the older source and run `docker compose up -d --build`. The addresses of editors are lost, and who may not use them.
-What was installed for them on systems stays there, and does no harm.
+What was installed for them on systems stays there, in `~/.local/share/triple-c/editor`, and does no harm.
 
 **To go back to the version from before "only these backends"**, no backup is needed, as long as no later version has
 changed the database. Stop the service (`docker compose stop web`), and in the database run

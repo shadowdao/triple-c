@@ -1802,6 +1802,10 @@ ul.rows {
   user-select: all;
 }
 
+.editor .none {
+  margin-top: var(--space-2);
+}
+
 /* What a program on a system says, and not this page. */
 .said {
   max-height: 14rem;

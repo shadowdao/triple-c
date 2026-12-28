@@ -341,6 +341,30 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/editor.js",
+            Access::Public,
+            get(page::editor_script),
+        ),
+        route(
+            Method::GET,
+            "/editor",
+            Access::Public,
+            get(page::open_editor),
+        ),
+        route(
+            Method::GET,
+            "/open-editor.js",
+            Access::Public,
+            get(page::open_editor_script),
+        ),
+        route(
+            Method::GET,
+            "/editor-admin.js",
+            Access::Public,
+            get(page::editor_admin_script),
+        ),
+        route(
+            Method::GET,
             "/extension/privacy",
             Access::Public,
             get(page::extension_privacy),
