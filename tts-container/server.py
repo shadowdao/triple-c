@@ -31,8 +31,9 @@ MODEL = "kokoro-v1.0.int8"
 FOLDER = pathlib.Path(os.environ.get("TTS_MODEL_FOLDER", "/model"))
 # How often it is looked at whether somebody still listens, in seconds.
 LOOK = 0.25
-# How long somebody waits for others, and how many do at once.
-WAIT = 10
+# How long somebody waits for others, and how many do at once. The web service gives a piece 45
+# seconds in all: what is left is enough for one that needs a second for each of speech.
+WAIT = 20
 MOST_WAITING = 8
 # How long one text may be worked on. The web service gives up before that.
 LONGEST = 60

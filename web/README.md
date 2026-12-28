@@ -1695,7 +1695,7 @@ That is decided by the ordinary words of the answer, without code, paths and nam
 
 | Processors | One person | Two at once | Four at once | Memory at most |
 |---|---|---|---|---|
-| 2, on a small server (11th generation Core i5) | 0.46 | | | 1.1 GB |
+| 2, on a small server (11th generation Core i5) | 0.41 | | | 1.1 GB |
 | 1, on a fast machine | 0.29 | | | 0.75 GB |
 | 2 | 0.19 | 0.38 | 0.73 | 0.75 GB |
 | 4 | 0.14 | | | 0.75 GB |
@@ -1703,9 +1703,9 @@ That is decided by the ordinary words of the answer, without code, paths and nam
 | 8, `TTS_AT_ONCE: 2` | | 0.20 | 0.37 | 1.3 GB |
 
 - So a small server reads to one person at a time, mostly without gaps. Numbers are long to say, so pieces with many are shorter; there can still be a pause of a second or two before one that has more of them than the piece before.
-- **If more listen at once there are pauses**, or the page says that the voice is busy and offers to go on with the device. Up to 4 pieces are asked for at once, one for each person, and up to 8 wait for 10 seconds. A piece may take 45 seconds in all. One that takes longer is given up for that listener alone: only if the container cannot be reached at all do the devices read for a minute, without asking it again.
+- **If more listen at once there are pauses**, or the page says that the voice is busy and offers to go on with the device. Up to 4 pieces are asked for at once, one for each person, and up to 8 wait for 20 seconds. A piece may take 45 seconds in all. One that takes longer is given up for that listener alone: only if the container cannot be reached at all do the devices read for a minute, without asking it again.
 - `TTS_AT_ONCE` in its environment is how many it works on at once, and `TTS_THREADS` how many processors each has: all that it may use and at most 8, if that is not set. Leave both as they are below 8 processors. From there `TTS_AT_ONCE: 2` with `mem_limit: 2g` is better.
-- **Together with dictation**, on 2 processors of the fast machine and with one person who dictates all the time: dictation takes as long as alone, since it comes first. The voice needs 0.34 instead of 0.18 for a second of speech, and 0.68 for two people at once. On the small server that would be about 0.9 for one person, which is calculated and not measured: with some pauses at the beginning, until the pieces have their full length, and only while somebody dictates.
+- **Together with dictation**, on 2 processors of the fast machine and with one person who dictates all the time: dictation takes as long as alone, since it comes first. The voice needs 0.34 instead of 0.18 for a second of speech, and 0.68 for two people at once. On the small server it needs 0.72 for one person, while a recording of 10 seconds is written down in 2.5 seconds instead of 1.5: with short pauses at the beginning at most, until the pieces have their full length, and only while somebody dictates.
 
 **It has no way to the internet** in the example, as dictation has none, and onnxruntime's messages to Microsoft are switched off in the image. Neither texts nor sound are written to a file or a log. When somebody stops, the work for them ends within a moment.
 
