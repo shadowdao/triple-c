@@ -653,6 +653,39 @@ async fn another_account_in_the_same_browser_ends_what_the_first_had_open() {
     world.finish().await;
 }
 
+/// An older instance of the service, which still runs while this one starts, knows nothing of
+/// the editor and can give its port to a program.
+#[tokio::test]
+async fn whatever_has_the_editors_place_makes_room_for_it() {
+    let world = World::new().await;
+    let program = world.open(3000).await;
+    for (port, kind) in [(EDITOR_PORT, "program"), (27902, "editor")] {
+        sqlx::query("DELETE FROM ports WHERE kind = 'editor'")
+            .execute(&world.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO ports (id, name, system_id, owner_id, port, kind)
+             VALUES (gen_random_uuid(), repeat('b', 26), $1, $2, $3, $4)",
+        )
+        .bind(world.system)
+        .bind(world.ann)
+        .bind(i32::from(port))
+        .bind(kind)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+        let reply = world.try_open_editor().await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.json()["port"], EDITOR_PORT);
+        assert_eq!(reply.json()["is_new"], true);
+        // Never that name again, which was for something else.
+        assert_ne!(reply.json()["name"], "b".repeat(26));
+    }
+    world.let_in(&program).await;
+    world.finish().await;
+}
+
 /// VS Code itself would only say that it cannot connect.
 #[tokio::test]
 async fn one_tab_too_many_is_told_so() {

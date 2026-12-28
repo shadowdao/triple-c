@@ -202,6 +202,17 @@ async fn open_as(
     if let Some(open) = there.iter().find(|open| open.port == port) {
         return Ok((open.clone(), false));
     }
+    if kind == Kind::Editor {
+        // What an older instance of this service gave there while both ran, or an editor at
+        // another number.
+        let others = "DELETE FROM ports WHERE system_id = $1 AND (port = $2 OR kind = 'editor')";
+        sqlx::query(others)
+            .bind(system)
+            .bind(i32::from(port))
+            .execute(&mut **tx)
+            .await
+            .context("cannot make room for the address of an editor")?;
+    }
     if there.len() as i64 >= MOST_PER_SYSTEM {
         return Err(ApiError::Conflict(format!(
             "{MOST_PER_SYSTEM} ports of this system have an address already; remove one of them first"
