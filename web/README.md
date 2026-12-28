@@ -3598,13 +3598,13 @@ internet, and the key is in the backup: it would start, stop and end the same ma
   since are on the page again, and go from there with the next thing that is done with them.
 - **Systems that went back to a snapshot since the backup** are as they are in Proxmox. One that was
   [between two moments](#a-system-between-two-moments) at the time of the backup is taken for that still: go back again.
+  One that has been so only since then the database **does not know** about. So look in Proxmox for VMs with the
+  lock `rollback`. Before you unlock one, set the mark that keeps it from being started, with the command from there
+  and `restore_unfinished = true`.
 - **Systems at AWS that were made since the backup** are missing too. Their machines run on **and cost money**. The page for platforms shows them as
   machines that no system has; the service never ends them. Look whether somebody needs what is on them, and end them in the AWS console.
 - **A system at AWS that was being made at the time of the backup** goes on being made. If its machine has enrolled since, the restored database does not know
   it, and **going back ends that machine, with all that was done on it since**. If it may be in use, stop the service, and save its files first.
-  One that has been so only since then the database **does not know** about. So look in Proxmox for VMs with the
-  lock `rollback`. Before you unlock one, set the mark that keeps it from being started, with the command from there
-  and `restore_unfinished = true`.
 - Blocks, limits, secrets and platforms are as they were then. Set again what has changed.
 - Devices for [notifications](#an-app-and-notifications) that were removed since the backup are back. Most of
   those browsers have given up their address, and the push service refuses it. To be sure, run

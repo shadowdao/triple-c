@@ -568,7 +568,7 @@ function addSizes(place, sizes, allowance, left) {
 
 function noSizes({ limits }) {
   return limits.sizes === null
-    ? "No system can be created yet. An administrator has to set up a platform and a size first."
+    ? "No system can be created yet. An administrator has to set up a platform and a size first, or check the platform again."
     : "None of the sizes there are is open to you. An administrator can change that.";
 }
 
