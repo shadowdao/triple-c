@@ -666,8 +666,13 @@ What instructions say is never in it.
 
 **Where it is set.** Admins do it under **Admin** > **Settings**, where each setting is a default or enforced.
 Everybody else finds **Settings** in the menu of their account for all their systems, and **Claude Code** in
-the settings of one system. Each value says where it comes from, and what is enforced is shown and cannot be
-changed. "New terminal" asks for the permission mode of that terminal.
+the settings of one system. These two have no button: a choice is saved at once, and text when its field is
+left or after a pause in typing. The field says "Saved.", or why not. A new terminal waits up to 3 seconds for
+what is being saved on the page, and is not created if that does not work. If somebody else signs in in another tab
+of the same browser, nothing that was entered in a page from before goes to their account. Of two windows that change different settings
+neither undoes the other, and if both change the same one, the later one is asked. **Admin** > **Settings** keeps
+its button, because a slip there would change everybody's terminals. Each value says where it comes from, and what
+is enforced is shown and cannot be changed. "New terminal" asks for the permission mode of that terminal.
 
 In the API, `PUT` takes all settings, with `null` for those that are not
 set, and the `version` of what the change was made from: with an older one it answers 409 and does nothing.

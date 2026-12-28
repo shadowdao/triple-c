@@ -82,7 +82,7 @@ function whatIsInFront() {
 // Nothing but this may be asked by itself here: it is no use of the session.
 async function lookAtAgents() {
   const signal = AbortSignal.timeout(LONGEST_LOOK);
-  const response = await fetch("/api/agents", { cache: "no-store", signal, headers: whatIsInFront() }).catch(() => {
+  const response = await fetch("/api/agents", { cache: "no-store", signal, headers: { ...whatIsInFront(), ...asMyself() } }).catch(() => {
     throw new Error("the service cannot be reached");
   });
   checkVersion(response);

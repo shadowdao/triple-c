@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use anyhow::anyhow;
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -99,6 +99,10 @@ impl<S: Sync> FromRequestParts<S> for CurrentUser {
     }
 }
 
+/// Whose a page is. All tabs of a browser have the same session, so somebody else can sign
+/// in while a page is open, and what was typed there must not go to them.
+const ACCOUNT: &str = "x-account";
+
 /// What [`guard`] enforces for one route.
 #[derive(Clone)]
 pub(crate) struct Rule {
@@ -128,6 +132,9 @@ impl Rule {
 /// request's extensions, or the [`CurrentToken`], or on an [`Access::Connector`]
 /// route what [`crate::systems::authenticate`] found, or on an [`Access::Terminal`] one
 /// the [`CurrentTerminal`], or on an [`Access::AwsCredentials`] one the [`TerminalOnAws`].
+///
+/// A request with a session may name the account that it is for, in [`ACCOUNT`], and is
+/// refused if another is signed in. Its answer says whose it is.
 ///
 /// Except on those three, a request with an `Authorization` header comes with a token or
 /// is refused, on public routes too.
@@ -174,6 +181,7 @@ pub(crate) async fn guard(
         Access::AwsCredentials => Some(Opens::Aws),
         _ => None,
     };
+    let mut account = None;
     if let Some(opens) = opens {
         match terminal::admit(&rule.state, request.headers(), address, opens).await? {
             Admitted::Memory(terminal) => {
@@ -213,14 +221,24 @@ pub(crate) async fn guard(
             false => session::peek(pool, &token, max_age, now).await?,
         };
         let mut user = user.ok_or(ApiError::Unauthenticated)?;
+        let id = user.id.to_string();
+        let wanted = request.headers().get(ACCOUNT);
+        if wanted.is_some_and(|wanted| wanted.as_bytes() != id.as_bytes()) {
+            return Err(ApiError::OtherAccount);
+        }
         if rule.access == Access::Admin && !user.is_admin {
             return Err(ApiError::Forbidden);
         }
         user.address = address;
         request.extensions_mut().insert::<SessionToken>(token);
         request.extensions_mut().insert::<CurrentUser>(user);
+        account = HeaderValue::from_str(&id).ok();
     }
-    Ok(next.run(request).await)
+    let mut response = next.run(request).await;
+    if let Some(account) = account {
+        response.headers_mut().insert(ACCOUNT, account);
+    }
+    Ok(response)
 }
 
 /// The session that a request to a public route comes with, and its user unless it

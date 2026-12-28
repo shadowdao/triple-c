@@ -35,6 +35,11 @@ function gigabytes(mib) {
   return `${Number((mib / 1024).toFixed(1))} GB`;
 }
 
+// Of something that is saved as soon as it is changed.
+function whyNotSaved(why) {
+  return `This was not saved: ${why}${/[.!?]$/.test(why) ? "" : "."}`;
+}
+
 function sentence(text) {
   const whole = text.charAt(0).toUpperCase() + text.slice(1);
   return /[.!?]$/.test(whole) ? whole : `${whole}.`;
@@ -180,9 +185,58 @@ function addKeyed(place, text, className, key, onClick) {
   return button;
 }
 
-// Goes on to something else, once the user agrees to lose what they have typed.
-function mayLeave(go) {
+// How long what is saved by itself may take before somebody is asked.
+const LONGEST_SENDING = 3000;
+let leaving = null;
+// Goes on to something else, once what can be saved by itself is, or the user agrees to
+// lose what they have typed. `stay` is called before that question, and if something else is
+// asked by then: what is shown stays.
+function mayLeave(go, stay = () => globalThis.stayHere?.()) {
   if (!hasDraft()) return go();
+  const sent = sendDrafts();
+  const askFirst = () => {
+    stay();
+    askToLeave(go);
+    return document.querySelector("dialog[open]");
+  };
+  if (!sent) return void askFirst();
+  // The last way that somebody wanted to go is the one.
+  const [mine, was] = [(leaving = {}), listing];
+  return Promise.race([sent, sendingIsLate()]).then(async () => {
+    if (leaving !== mine || listing !== was) return;
+    if (document.querySelector("dialog[open]")) return stay();
+    if (!hasDraft()) return go();
+    const question = askFirst();
+    // It may be saved after all. Then there is nothing left to ask.
+    await sent;
+    if (!question?.open || hasDraft()) return;
+    question.close();
+    go();
+  });
+}
+
+const sendingIsLate = () => new Promise((resolve) => setTimeout(resolve, LONGEST_SENDING));
+
+// Saves what is saved by itself, for something that depends on it. Returns why that cannot be
+// done now, or "".
+async function whyNotAllIsSaved() {
+  const all = drafts.filter((isTyped) => isTyped.follow).map(({ follow }) => follow());
+  await Promise.race([sendDrafts(), sendingIsLate()]);
+  const how = all.map((look) => look());
+  if (how.includes("late")) return "a setting on this page is still being saved. Try again in a moment.";
+  if (!how.includes("failed")) return "";
+  return "a setting on this page could not be saved. Look what is said there. If you create the terminal again, it goes without that change.";
+}
+
+// Sends what is saved by itself and is not yet. Null if there is nothing like it.
+function sendDrafts() {
+  const some = drafts.filter((isTyped) => isTyped.send && isTyped());
+  return some.length > 0 ? Promise.all(some.map(({ send }) => send())) : null;
+}
+// Somebody who leaves the page like this may not come back: a phone can end it.
+document.addEventListener("visibilitychange", () => document.hidden && sendDrafts());
+
+function askToLeave(go) {
   confirmFirst({
     title: "Leave without saving?",
     texts: ["What you have entered on this page is not saved, and is lost if you leave."],
@@ -800,8 +854,13 @@ function addChosenSecrets(place, path, mine, first) {
   const loadOther = async () => (await load())?.save.focus();
   added(part, "p", "Loading.", "none");
   load();
-  // Not if something was chosen that is not saved.
-  return { loadAgain: () => hasChanges || load() };
+  const loadAgain = () => {
+    // Not if something was chosen that is not saved, nor while somebody is there.
+    if (hasChanges) return undefined;
+    if (!part.contains(document.activeElement)) return load();
+    return part.addEventListener("focusout", () => setTimeout(loadAgain), { once: true });
+  };
+  return { loadAgain };
 }
 
 // What became of the last set-up, for its owner.

@@ -677,23 +677,38 @@ element("list").addEventListener("click", () =>
     showList();
   }),
 );
+// The address of what is shown, while it is being left: `listing` says what that is.
+let left = null;
+// The address may be that of what was to come. It goes with what is shown, but only once
+// that stays: it would be one more step on the way back.
+function stayHere() {
+  if (left?.listing === listing) history.pushState(null, "", left.url);
+  left = null;
+}
 window.addEventListener("hashchange", ({ oldURL, newURL }) => {
+  let isHere = false;
   const go = () => {
+    if (isHere) history.pushState(null, "", newURL);
     showPart();
     element("title").focus();
   };
   if (!hasDraft()) return go();
-  // The address has changed already. It goes with what is shown.
-  history.pushState(null, "", oldURL);
+  if (left?.listing !== listing) left = { listing, url: oldURL };
+  // Somebody has come back before it was left.
+  if (left.url === newURL) return (leaving = left = null);
+  const stay = () => {
+    isHere = true;
+    stayHere();
+  };
   // It is being asked already, or something else is.
-  if (document.querySelector("dialog[open]")) return;
-  mayLeave(() => {
-    history.pushState(null, "", newURL);
-    go();
-  });
+  if (document.querySelector("dialog[open]")) return stay();
+  mayLeave(go, stay);
 });
 window.addEventListener("beforeunload", (event) => {
-  if (hasDraft()) event.preventDefault();
+  if (!hasDraft()) return;
+  // Nobody would hear that it was not saved, so the browser asks all the same.
+  sendDrafts();
+  event.preventDefault();
 });
 // The provider brings one back to the page without the part of the address that
 // says what was shown. Only this tab keeps it, and only until then.
