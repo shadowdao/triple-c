@@ -34,13 +34,14 @@ n=0; while [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
 
 /// Takes the next line of `$HOME/web`: `whole`, `cut`, or a code to end with.
 const CURL: &str = r#"#!/bin/bash
-out= last=
+out= last= goes_on=
 while [ $# -gt 0 ]; do
-  case $1 in -o) out=$2; shift ;; --proto) proto=$2; shift ;; esac
+  case $1 in -o) out=$2; shift ;; --proto) proto=$2; shift ;; -C) goes_on=$2 ;; esac
   last=$1; shift
 done
 case $last in */healthz) [ -e "$HOME/answers" ]; exit ;; esac
 echo "$proto $last" >> "$HOME/curl-calls"
+[ "$goes_on" = - ] || : > "$out"
 what=$(head -n 1 "$HOME/web"); sed -i 1d "$HOME/web"
 have=$(stat -c %s "$out" 2> /dev/null || echo 0)
 echo "$have" >> "$HOME/curl-from"
@@ -216,6 +217,8 @@ fn it_is_installed_once_and_started() {
     let call = system.text("editor-calls");
     for part in [
         "--auth none",
+        // Not what the user has for one of their own.
+        &format!("--config {}", system.editor("config.yaml").display()),
         &format!("--bind-addr 127.0.0.1:{}", system.port),
         "--disable-telemetry --disable-update-check --disable-proxy",
         &format!(

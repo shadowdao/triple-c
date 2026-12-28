@@ -792,6 +792,7 @@ class Test(unittest.TestCase):
         for case, processes, works in (
             ("a scheduled task", [dict(name="claude", arguments=["-p", "x"])], True),
             ("in a terminal of tmux", [TMUX, dict(name="bash", tty=34817, parent=10), dict(name="claude", tty=34817, parent=11)], False),
+            ("beside a command of tmux's", [TMUX, dict(name="sh", parent=10), dict(name="claude")], True),
             ("in place of its shell", [TMUX, dict(name="claude", tty=34817, parent=10)], False),
             ("started by one in a terminal", [TMUX, dict(name="claude", tty=34817, parent=10), dict(name="bash", parent=11), dict(name="claude", parent=12)], False),
             ("in a terminal of the editor", [TMUX, dict(name="bash", tty=34817, parent=10), dict(name="node"), dict(name="bash", tty=34818, parent=12), dict(name="claude", tty=34818, parent=13)], True),
