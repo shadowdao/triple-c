@@ -668,7 +668,8 @@ left or after a pause in typing. The field says "Saved.", or why not. A new term
 what is being saved on the page, and is not created if that does not work. If somebody else signs in in another tab
 of the same browser, nothing that was entered in a page from before goes to their account. Of two windows that change different settings
 neither undoes the other, and if both change the same one, the later one is asked. **Admin** > **Settings** keeps
-its button, because a slip there would change everybody's terminals. Each value says where it comes from, and what
+its button, because a slip there would change everybody's terminals. So does the time for
+[updates](#updates-of-systems), also that of one person: its parts belong together, and with half of a change it could be now. Each value says where it comes from, and what
 is enforced is shown and cannot be changed. "New terminal" asks for the permission mode of that terminal.
 
 In the API, `PUT` takes all settings, with `null` for those that are not

@@ -336,6 +336,8 @@ async function addMyWindow(place, mine) {
     added(fields, "p", `${from === "own" ? "You have chosen this." : "This is what counts for everybody, unless they choose something else."}${said}`, "seen");
     const form = added(fields, "form", "", "fields");
     const value = addWindowFields(form, window);
+    // All of it belongs together: with half of a change the time could be now.
+    added(form, "p", "Unlike the settings above, this counts only once you press “Save the time”.", "hint");
     const problem = addProblem(form);
     const done = added(form, "p", "", "done");
     done.role = "status";

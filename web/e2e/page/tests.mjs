@@ -3378,6 +3378,7 @@ const TESTS = {
     const part = partOf(page, "When updates are installed");
     await reads(part, "This is what counts for everybody, unless they choose something else.");
     await reads(part, "One that has begun is finished.");
+    await reads(part, "Unlike the settings above, this counts only once you press “Save the time”.");
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });
       await isWithin(page, "the settings");
@@ -3861,9 +3862,41 @@ const TESTS = {
     await reads(part, "There is no emergency.");
     await part.getByText("The last ones that are over").click();
     await reads(part, "before it began.");
+    way.session = process.env.SESSION;
     await setHidden(hers, true);
     await setHidden(hers, false);
     await until("she reads it no more", async () => !(await hers.locator("#emergency").isVisible()));
+  },
+
+  async a_page_shows_and_changes_updates_only_for_the_account_it_was_opened_in(world) {
+    const { open, way, api } = world;
+    const [{ id }] = await api("GET", "/api/systems");
+    const hers = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const window = { days: [1, 2, 3, 4, 5, 6, 7], starts: "03:00", minutes: 120, zone: "UTC" };
+    await api("PUT", "/api/admin/update-windows/everybody", { window, enforced: false, at_start: false });
+    await api("POST", "/api/admin/emergencies", { reason: "A hole in the kernel", systems: [id], notice_minutes: 15 });
+    const his = await open("#settings");
+    const part = partOf(his, "When updates are installed");
+    await field(part, "Begins at").fill("22:30");
+    const looks = () => way.asked.filter(({ path, status }) => path === "/api/emergencies" && status).map(({ status }) => status);
+    await until("it has asked", () => looks().length === 1);
+
+    // Ann signs in in another tab, and somebody comes back to this one.
+    way.session = hers;
+    await setHidden(his, true);
+    await setHidden(his, false);
+    await until("it has asked again", () => looks().length === 2);
+    await pause(300);
+    check((await his.locator("#emergency").count()) === 0, "it shows the emergencies of somebody else");
+    check(looks()[1] === 401, `it was answered with ${looks()[1]}`);
+    const save = button(part, "Save the time");
+    await save.focus();
+    await isRead(his);
+    await save.click();
+    await reads(part, "somebody else is signed in now");
+    check((await field(part, "Begins at").inputValue()) === "22:30", "what was entered is gone");
+    check((await api("GET", "/api/update-window")).from === "everybody", "it was saved for Ann");
   },
 
   async what_becomes_of_an_emergency_is_said_in_words(world) {

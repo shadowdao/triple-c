@@ -78,6 +78,7 @@
       // The page itself says so.
       if (response.status === 401) return;
       if (!response.ok) throw new Error(`/api/me answered ${response.status}`);
+      whose ??= response.headers.get("x-account");
       const me = await response.json();
       document.getElementById("who").textContent = me.label;
       if (me.is_admin) addAdminLink();
@@ -239,6 +240,9 @@
   let noticeSays = "[]";
   let nextLook = 0;
   let isLooking = false;
+  // Whose this page is, by the first answer that says so. Somebody else can sign in in another
+  // tab, and their emergencies are not for this page. Not every page has `asMyself`.
+  let whose = null;
 
   function atTime(time) {
     const at = new Date(time);
@@ -333,10 +337,12 @@
     }
     isLooking = true;
     try {
-      const response = await fetch("/api/emergencies", { cache: "no-store", signal: AbortSignal.timeout(LOOK_EVERY) });
+      const headers = whose ? { "x-account": whose } : {};
+      const response = await fetch("/api/emergencies", { cache: "no-store", headers, signal: AbortSignal.timeout(LOOK_EVERY) });
       // Until somebody comes back to the page.
       if (response.status === 401) wait = null;
       if (response.ok) {
+        whose ??= response.headers.get("x-account");
         const all = await response.json();
         showEmergencies(all);
         // What it says is another thing from then on.

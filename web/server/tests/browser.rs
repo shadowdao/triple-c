@@ -759,6 +759,7 @@ with_a_system_in_a_browser! {
     an_emergency_is_said_on_every_page
     a_system_that_is_closed_for_updates_says_so
     an_admin_declares_an_emergency_and_ends_it
+    a_page_shows_and_changes_updates_only_for_the_account_it_was_opened_in
     what_becomes_of_an_emergency_is_said_in_words
 }
 
