@@ -710,6 +710,10 @@ fn body_for(method: &Method, path: &str) -> Value {
             "network": { "addressing": "dhcp" }, "image": "image", "max_running_cores": 1,
             "max_running_memory_mib": 1, "max_data_gib": null,
         }),
+        // Of a platform that is not there, so that AWS is not asked.
+        ("POST", "/api/platforms/aws/offers") => {
+            json!({ "region": "us-west-2", "platform": Uuid::new_v4() })
+        }
         ("POST", "/api/platforms/{id}/sizes") => {
             json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
         }

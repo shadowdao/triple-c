@@ -937,8 +937,7 @@ themselves. What is not in a token's areas is refused with status 403 and
 - `platforms` reaches people's own things. Its `image` is what runs in new **and in rebuilt** systems, with
   the owner's files, their own secrets and the shared ones. Its `connect_url` says where systems connect
   to, and they send the token there that lets them in. It also decides what systems can reach. Whoever has
-  it to change can also have this service sign in to AWS with a key that they bring, or with the role that it has there, and see
-  what `web/aws` has made in that account.
+  it to change can also have this service sign in to AWS with a key that they bring, or with the role that it has there.
 - `activity` shows people's email and IP addresses, the groups of teams, and the addresses of backends,
   also of users' own.
 - `users` shows everybody's email address and groups. A token cannot block or sign out an admin,
@@ -1424,7 +1423,8 @@ Through the API, `POST /api/platforms` takes this. `"key": null` is the role of 
 ```
 
 A size has `name`, `instance_type` and `data_gib`; its cores and memory follow from the type. `GET /api/platforms/aws` gives the ID of
-the installation and the types, and `POST /api/platforms/aws/offers` with `region` and `key` what there is to choose from. With
+the installation and the types, and `POST /api/platforms/aws/offers` with `region` and `key` what there is to choose from; both are only for a
+session, not for a token. With
 [Terraform](terraform/README.md) platforms can only be read, and of one at AWS it gives the name and sizes, not the kind.
 
 ### What is kept, and what is lost

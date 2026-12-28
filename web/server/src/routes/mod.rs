@@ -1528,17 +1528,14 @@ pub fn table() -> Vec<Route> {
                 post(platforms::create),
             )
         },
+        // Both are for the form of the page: no program needs them, so no token has them.
+        route(
+            Method::GET,
+            "/api/platforms/aws",
+            Access::Admin,
+            get(platforms::aws::about),
+        ),
         Route {
-            area: Some(Area::Platforms),
-            ..route(
-                Method::GET,
-                "/api/platforms/aws",
-                Access::Admin,
-                get(platforms::aws::about),
-            )
-        },
-        Route {
-            area: Some(Area::Platforms),
             body_limit: JSON_BODY,
             ..route(
                 Method::POST,
