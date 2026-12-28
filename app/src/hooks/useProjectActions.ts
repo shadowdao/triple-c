@@ -223,18 +223,27 @@ Reset again, or remove ${resetLeftoverPronoun(outcome)} manually once stopped.`,
       });
       if (!hostPath) return;
       setBackingUp(true);
-      const bytes = await commands.downloadContainerBackup(project.id, hostPath);
+      const { bytes, skipped, unsanitized } = await commands.downloadContainerBackup(project.id, hostPath);
       // `binary` matches what the host's file browser will say about the
       // tarball this just wrote. The unit is part of the formatted string, so
       // there is no separate " MB" to append — and unlike the inline
       // `toFixed(1)` this replaced, a multi-gigabyte backup no longer reports
       // itself as a five-digit number of megabytes.
       const size = formatBytes(bytes, { binary: true });
+      const missing = [
+        skipped > 0 &&
+          `${skipped} ${skipped === 1 ? "file or folder" : "files or folders"} could not be read, or vanished during the copy.`,
+        unsanitized.length > 0 &&
+          `Left out because the keys in it could not be removed: ${unsanitized.join(", ")}. Check that it is valid JSON.`,
+      ].filter(Boolean);
       pushToast({
-        kind: "success",
-        message: `Backup saved (${size}).`,
+        kind: missing.length > 0 ? "warning" : "success",
+        message:
+          missing.length > 0
+            ? `Backup saved (${size}), but not everything is in it. ${missing.join(" ")}`
+            : `Backup saved (${size}).`,
         detail:
-          "Includes Claude config — may contain API keys. Keep the archive private.",
+          "Claude's sign-in and the API keys that Claude Code and Triple-C store are left out, so sign in again after a restore. A key typed into an MCP server's command line or address may still be in it, as may keys in your workspace and conversations: keep the archive private. The folders node_modules and target are not in it.",
       });
     } catch (e) {
       fail("Backup failed", e);

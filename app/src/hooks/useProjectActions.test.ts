@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, renderHook } from "@testing-library/react";
+import { save } from "@tauri-apps/plugin-dialog";
 import { useProjectActions } from "./useProjectActions";
 import { useAppState } from "../store/appState";
 import { awsProject, localProject } from "../test/awsFixtures";
@@ -9,6 +10,7 @@ const start = vi.fn();
 const stop = vi.fn();
 const checkUnsavedWork = vi.fn();
 const awsTaskLog = vi.fn();
+const downloadContainerBackup = vi.fn();
 
 vi.mock("./useProjects", () => ({
   useProjects: () => ({ start, stop, rebuild: vi.fn() }),
@@ -20,7 +22,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
 vi.mock("../lib/tauri-commands", () => ({
   checkUnsavedWork: (id: string) => checkUnsavedWork(id),
   awsTaskLog: (id: string, n: number) => awsTaskLog(id, n),
-  downloadContainerBackup: vi.fn(),
+  downloadContainerBackup: () => downloadContainerBackup(),
 }));
 
 const clean: UnsavedWork = { checked: true, repos: [], error: null };
@@ -146,5 +148,40 @@ describe("useProjectActions start", () => {
       await result.current.handleStart();
     });
     expect(awsTaskLog).not.toHaveBeenCalled();
+  });
+});
+
+describe("useProjectActions backup", () => {
+  it("names what is missing", async () => {
+    vi.mocked(save).mockResolvedValue("/tmp/a.tar.gz");
+    downloadContainerBackup.mockResolvedValue({
+      bytes: 2048,
+      skipped: 3,
+      unsanitized: ["~/.claude/settings.json"],
+    });
+    const { result } = renderHook(() =>
+      useProjectActions(localProject({ status: "running", container_id: "c1" })),
+    );
+    await act(async () => {
+      await result.current.handleBackup();
+    });
+    expect(toasts()[0]).toMatchObject({ kind: "warning" });
+    expect(toasts()[0].message).toMatch(/not everything is in it. 3 files or folders .*~\/\.claude\/settings\.json/);
+  });
+
+  it("says what is not in the archive", async () => {
+    downloadContainerBackup.mockResolvedValue({ bytes: 2048, skipped: 0, unsanitized: [] });
+    vi.mocked(save).mockResolvedValue("/tmp/a.tar.gz");
+    const { result } = renderHook(() =>
+      useProjectActions(localProject({ status: "running", container_id: "c1" })),
+    );
+    await act(async () => {
+      await result.current.handleBackup();
+    });
+    expect(toasts()[0]).toMatchObject({ kind: "success" });
+    expect(toasts()[0].message).toMatch(/^Backup saved \([^)]*\)\.$/);
+    expect(toasts()[0].detail).toMatch(/MCP server's command line or address may still be in it/);
+    expect(toasts()[0].detail).toMatch(/sign-in and the API keys .* are left out/);
+    expect(toasts()[0].detail).toMatch(/keep the archive private/);
   });
 });
