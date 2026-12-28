@@ -25,7 +25,7 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use uuid::Uuid;
 
-use super::{held_back, Code, HeldBack, PortId, PortToken, COOKIE};
+use super::{held_back, may_use, Code, HeldBack, Kind, PortId, PortToken, COOKIE};
 use crate::auth::session::{hash, is_token, read_cookie, MAX_IDLE};
 use crate::error::ApiError;
 use crate::hosts::PortName;
@@ -61,6 +61,7 @@ const BUSY: &str = "the service is busy; try again in a few seconds";
 pub struct Admitted {
     pub port: PortId,
     pub number: u16,
+    pub kind: Kind,
     pub system: SystemId,
     pub owner: Uuid,
     /// What the database knows their session by.
@@ -421,7 +422,7 @@ fn key(name: &PortName, secret: &str) -> CredentialKey {
 /// Whether whoever has `cookie` may see the port now, and what is to be known of it. **This
 /// alone decides that**: they still have the session it was made for, they own the system and
 /// did when the port was opened, it is still open, they are not blocked, and the settings
-/// allow it. `tx` shows all of that as of one moment.
+/// and rules allow it. `tx` shows all of that as of one moment.
 async fn find(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
@@ -432,6 +433,7 @@ async fn find(
     struct Found {
         id: PortId,
         port: i32,
+        kind: Kind,
         system_id: SystemId,
         owner_id: Uuid,
         session_hash: Vec<u8>,
@@ -439,7 +441,7 @@ async fn find(
     }
     let now = Utc::now();
     let found: Option<Found> = sqlx::query_as(
-        "SELECT p.id, p.port, p.system_id, p.owner_id, c.session_hash, c.held_back
+        "SELECT p.id, p.port, p.kind, p.system_id, p.owner_id, c.session_hash, c.held_back
          FROM port_sessions c
              JOIN ports p ON p.id = c.port_id
              JOIN systems s ON s.id = p.system_id AND s.owner_id = p.owner_id
@@ -462,10 +464,14 @@ async fn find(
     if levels.effective().web_ports() == WebPorts::Off {
         return Ok(None);
     }
+    if !may_use(tx, found.owner_id, found.kind).await? {
+        return Ok(None);
+    }
     let number = u16::try_from(found.port);
     Ok(Some(Admitted {
         port: found.id,
         number: number.map_err(|_| anyhow!("a port has a number that is none"))?,
+        kind: found.kind,
         system: found.system_id,
         owner: found.owner_id,
         session: found.session_hash,
@@ -496,6 +502,7 @@ mod tests {
             let admitted = Admitted {
                 port: PortId(Uuid::nil()),
                 number: 3000,
+                kind: Kind::Program,
                 system: SystemId(Uuid::nil()),
                 owner: Uuid::nil(),
                 session: Vec::new(),

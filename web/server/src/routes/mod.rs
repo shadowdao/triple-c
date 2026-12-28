@@ -30,6 +30,7 @@ mod backend_rules;
 mod backends;
 pub(crate) mod connect;
 mod devices;
+mod editor;
 mod extract;
 mod finish;
 mod groups;
@@ -956,6 +957,39 @@ pub fn table() -> Vec<Route> {
                 "/api/admin/voice/groups",
                 Access::Admin,
                 delete(voice::remove_group),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/admin/editor",
+            Access::Admin,
+            get(editor::rules),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/editor/everybody",
+                Access::Admin,
+                put(editor::set_everybody),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/editor/groups",
+                Access::Admin,
+                put(editor::set_group),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/admin/editor/groups",
+                Access::Admin,
+                delete(editor::remove_group),
             )
         },
         Route {

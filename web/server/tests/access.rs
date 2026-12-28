@@ -355,7 +355,12 @@ async fn add_machine(pool: &PgPool, system: SystemId) {
 
 /// `path` with every parameter replaced by a new id.
 fn any_url(path: &str) -> String {
-    if ["/api/limits/groups", "/api/admin/voice/groups"].contains(&path) {
+    let of_groups = [
+        "/api/limits/groups",
+        "/api/admin/voice/groups",
+        "/api/admin/editor/groups",
+    ];
+    if of_groups.contains(&path) {
         return format!("{path}?group=any");
     }
     if path == "/api/backend-rules" {
@@ -682,6 +687,9 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("PUT", "/api/admin/voice/everybody" | "/api/admin/voice/groups") => {
             json!({ "dictation": true })
         }
+        ("PUT", "/api/admin/editor/everybody" | "/api/admin/editor/groups") => {
+            json!({ "allowed": false })
+        }
         ("PUT", "/api/me/settings") => json!({ "settings": settings() }),
         ("PUT", "/api/settings") => {
             json!({ "settings": settings(), "max_permission_mode": null })
@@ -785,6 +793,20 @@ async fn every_change_is_limited() {
                         .await
                         .unwrap();
                         sqlx::query("UPDATE voice_rules SET dictation = false")
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                    }
+                    if route.path.starts_with("/api/admin/editor/") {
+                        body["version"] = json!(null);
+                        sqlx::query(
+                            "INSERT INTO editor_rules VALUES ('any', true) ON CONFLICT (oidc_group)
+                             DO NOTHING",
+                        )
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                        sqlx::query("UPDATE editor_rules SET allowed = true")
                             .execute(&pool)
                             .await
                             .unwrap();

@@ -156,7 +156,7 @@ fn changes(
     team: Uuid,
     (secret, backend): (Uuid, Uuid),
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 33] {
+) -> [(Method, String, &'static str); 36] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -244,6 +244,21 @@ fn changes(
             "/api/admin/voice/groups?group=old".into(),
             "",
         ),
+        (
+            Method::PUT,
+            "/api/admin/editor/everybody".into(),
+            r#"{"allowed": false}"#,
+        ),
+        (
+            Method::PUT,
+            "/api/admin/editor/groups?group=old".into(),
+            r#"{"allowed": false}"#,
+        ),
+        (
+            Method::DELETE,
+            "/api/admin/editor/groups?group=old".into(),
+            "",
+        ),
     ]
 }
 
@@ -327,7 +342,7 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
         let indexes = match (with_token, n) {
             (true, 0) => 0..27,
             (true, _) => 5..6,
-            (false, _) => 0..33,
+            (false, _) => 0..36,
         };
         for index in indexes {
             let pool = common::test_db().await;
@@ -364,6 +379,10 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
             .execute(&pool)
             .await
             .unwrap();
+            sqlx::query("INSERT INTO editor_rules VALUES ('old', true)")
+                .execute(&pool)
+                .await
+                .unwrap();
             sqlx::query("INSERT INTO voice_rules VALUES ('old', false)")
                 .execute(&pool)
                 .await
@@ -417,6 +436,11 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
                 .await
                 .unwrap();
             assert_eq!(dictation, [false; 2], "{what}");
+            let editor: Vec<bool> = sqlx::query_scalar("SELECT allowed FROM editor_rules")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(editor, [true; 2], "{what}");
 
             common::drop_test_db(pool).await;
         }

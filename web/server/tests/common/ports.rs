@@ -85,6 +85,19 @@ impl World {
         reply.json()["name"].as_str().unwrap().into()
     }
 
+    /// Who may use the editor: for everybody, or for a group.
+    pub async fn editor_is(&self, group: Option<&str>, allowed: bool) {
+        sqlx::query(
+            "INSERT INTO editor_rules (oidc_group, allowed) VALUES ($1, $2)
+             ON CONFLICT (oidc_group) DO UPDATE SET allowed = $2",
+        )
+        .bind(group)
+        .bind(allowed)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
     /// Opens the address of the editor, for Ann. The answer has its name, and says whether it
     /// is new.
     pub async fn try_open_editor(&self) -> Reply {

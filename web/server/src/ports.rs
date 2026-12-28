@@ -32,7 +32,7 @@ use uuid::Uuid;
 use crate::agent::AGENT_PORT;
 use crate::auth::session::{self, hash, is_token, random_token};
 use crate::auth::CurrentUser;
-use crate::editor::EDITOR_PORT;
+use crate::editor::{self, EDITOR_PORT};
 use crate::error::ApiError;
 use crate::hosts::PortName;
 use crate::jobs::{self, JobKind};
@@ -114,7 +114,7 @@ pub async fn list(
 }
 
 /// The address of the editor of a system of `user`, if it has one.
-pub async fn editor(
+pub async fn of_editor(
     db: impl PgExecutor<'_>,
     user: &CurrentUser,
     system: SystemId,
@@ -189,7 +189,7 @@ async fn open_as(
     if is_being_deleted(tx, system).await? {
         return Err(ApiError::Conflict("the system is being deleted".into()));
     }
-    check_settings(tx, user.id, system).await?;
+    check_allowed(tx, user.id, system, kind).await?;
     // Those of an owner before count for nothing, and their names are never used again.
     sqlx::query("DELETE FROM ports WHERE system_id = $1 AND owner_id <> $2")
         .bind(system)
@@ -273,16 +273,33 @@ async fn is_being_deleted(
     Ok(job.is_some_and(|job| job.kind == JobKind::Delete))
 }
 
-/// Refuses if the settings of `owner` and `system` say that no port can be opened.
-async fn check_settings(
+/// Refuses if the settings of `owner` and `system` say that no port can be opened, or the
+/// rules that they may not use the editor.
+async fn check_allowed(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     system: SystemId,
+    kind: Kind,
 ) -> Result<(), ApiError> {
     let levels = settings::find(&mut **tx, Some(owner), Some(system)).await?;
-    match why_off(&levels.effective().web_ports) {
-        Some(why) => Err(ApiError::Refused(why.into())),
-        None => Ok(()),
+    if let Some(why) = why_off(&levels.effective().web_ports) {
+        return Err(ApiError::Refused(why.into()));
+    }
+    match may_use(tx, owner, kind).await? {
+        true => Ok(()),
+        false => Err(ApiError::Refused(editor::FORBIDDEN.into())),
+    }
+}
+
+/// Whether the rules let `owner` have an address of this kind, if they may have any.
+async fn may_use(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    kind: Kind,
+) -> Result<bool, ApiError> {
+    match kind {
+        Kind::Program => Ok(true),
+        Kind::Editor => Ok(editor::is_allowed(&mut **tx, owner).await?),
     }
 }
 
@@ -480,13 +497,14 @@ pub async fn hand_out(
     struct Found {
         port_id: PortId,
         port: i32,
+        kind: Kind,
         #[sqlx(flatten)]
         system: System,
     }
     // Until the end nobody closes the port, or shuts the system out: whoever does so
     // afterwards sees the code.
     let found: Option<Found> = sqlx::query_as(
-        "SELECT p.id AS port_id, p.port, s.id, s.owner_id, s.name
+        "SELECT p.id AS port_id, p.port, p.kind, s.id, s.owner_id, s.name
          FROM ports p JOIN systems s ON s.id = p.system_id AND s.owner_id = p.owner_id
          WHERE p.name = $1 AND p.owner_id = $2
          FOR SHARE OF s, p",
@@ -500,7 +518,7 @@ pub async fn hand_out(
     if is_being_deleted(tx, found.system.id).await? {
         return Err(ApiError::NotFound);
     }
-    check_settings(tx, user.id, found.system.id).await?;
+    check_allowed(tx, user.id, found.system.id, found.kind).await?;
     remove_old_codes(&mut **tx, now).await?;
     let code = Code(random_token()?);
     sqlx::query(
