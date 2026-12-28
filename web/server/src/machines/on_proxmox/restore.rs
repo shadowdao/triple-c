@@ -24,11 +24,13 @@ use chrono::{DateTime, Utc};
 use sqlx::{Postgres, Transaction};
 
 use super::snapshot::{asked, Asked, End};
-use super::work::{
-    failed, forget, internal, note, noted, refused, waited, MachineWork, Off, Proven, Tried, Unused,
-};
-use super::{power, rebuild, snapshot, Machine, MachineTiming, Power};
+use super::work::{refused, Proven, Unused};
+use super::{rebuild, snapshot};
 use crate::jobs::{Job, Next, Phase, Running, StepError, To};
+use crate::machines::work::{
+    failed, forget, internal, note, noted, waited, MachineWork, Off, Tried,
+};
+use crate::machines::{power, Machine, MachineTiming, Power};
 use crate::platforms::FOR_SNAPSHOTS;
 use crate::proxmox::{self, Change, Marks, SnapshotName, Snapshots, VmConfig, Why};
 use crate::snapshots;
@@ -79,7 +81,7 @@ const NOT_AS_IT_WAS: &str = "the machine went back, but is not as it was when th
 const NOT_STARTED: &str = "The system went back, but could not be started.";
 const OTHER_PARENT: &str = "an administrator has gone back to another snapshot in Proxmox";
 
-pub(super) fn first(phase: Phase) -> &'static str {
+pub(in crate::machines) fn first(phase: Phase) -> &'static str {
     match phase {
         Phase::Forward => PREPARE,
         Phase::Back => RESTART,
@@ -87,7 +89,7 @@ pub(super) fn first(phase: Phase) -> &'static str {
 }
 
 /// The others end by themselves.
-pub(super) fn limit(job: &Job, timing: &MachineTiming) -> Option<Duration> {
+pub(in crate::machines) fn limit(job: &Job, timing: &MachineTiming) -> Option<Duration> {
     match job.step.as_str() {
         PREPARE => Some(snapshot::prepare_limit(timing)),
         OFF => Some(Duration::from_secs(10 * 60)),
@@ -96,7 +98,7 @@ pub(super) fn limit(job: &Job, timing: &MachineTiming) -> Option<Duration> {
 }
 
 /// Whether the system went back and is being started. One that was stopped is not.
-pub(super) fn is_starting(job: &Job) -> bool {
+pub(in crate::machines) fn is_starting(job: &Job) -> bool {
     job.phase == Phase::Forward && job.step == START && noted(job, WAS_STOPPED) != Some(true)
 }
 
@@ -146,7 +148,7 @@ fn unchanged(reason: &str) -> String {
 }
 
 impl MachineWork {
-    pub(super) async fn restore_snapshot(&self, job: &mut Running) -> Tried {
+    pub(in crate::machines) async fn restore_snapshot(&self, job: &mut Running) -> Tried {
         match job.step.as_str() {
             PREPARE => match self.may_go_back(job).await {
                 Err(StepError::Fail(reason)) => {

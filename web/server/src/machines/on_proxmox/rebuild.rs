@@ -23,15 +23,14 @@ use anyhow::Context;
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 
-use super::set_up::{self, SET_UP};
-use super::work::{
-    internal, is_of, is_unlocked, note, noted, refused, shut_out, unknown_disk, MachineWork, Off,
-    Place, Proven, Tried, Unused, IMAGE,
-};
-use super::{leftover, power, Machine, Needs, Power, Wanted};
+use super::leftover;
+use super::work::{is_of, is_unlocked, refused, unknown_disk, Place, Proven, Unused, IMAGE};
 use crate::activity::Actor;
 use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, StepError, To};
+use crate::machines::set_up::{self, SET_UP};
+use crate::machines::work::{internal, note, noted, shut_out, MachineWork, Off, Tried};
+use crate::machines::{self, power, Machine, Needs, Power, Wanted};
 use crate::platforms;
 use crate::proxmox::{self, Change, Marks, NotOurs, VmConfig, Vmid, VolumeId};
 use crate::snapshots;
@@ -65,14 +64,14 @@ const TEMPLATE: &str = "template";
 /// The credential that was found to be that of a good machine.
 const NEW_CREDENTIAL: &str = "new_credential";
 
-pub(super) fn first(phase: Phase) -> &'static str {
+pub(in crate::machines) fn first(phase: Phase) -> &'static str {
     match phase {
         Phase::Forward => PREPARE,
         Phase::Back => SHUT_OUT,
     }
 }
 
-pub(super) fn limit(job: &Job) -> Option<Duration> {
+pub(in crate::machines) fn limit(job: &Job) -> Option<Duration> {
     let minutes = |minutes: u64| Some(Duration::from_secs(60 * minutes));
     match job.step.as_str() {
         SHUT_OUT | RESTORE | RESTART => None,
@@ -125,7 +124,7 @@ pub async fn ask(
     actor: Actor,
 ) -> Result<Asked, ApiError> {
     let conflict = |text: &str| ApiError::Conflict(text.into());
-    let machine = super::find(&mut **tx, system.id).await?;
+    let machine = machines::find(&mut **tx, system.id).await?;
     let machine = machine.ok_or_else(|| {
         conflict("this system has no machine that this service made, so it cannot rebuild it")
     })?;
@@ -133,7 +132,7 @@ pub async fn ask(
     systems::lock(tx, system.id).await?;
     set_up::go_ahead(tx, system.id).await?;
     // As it is now that nobody else can change it.
-    let machine = super::find(&mut **tx, system.id).await?;
+    let machine = machines::find(&mut **tx, system.id).await?;
     let machine = machine.ok_or(ApiError::NotFound)?;
     if !machine.data_ready {
         return Err(conflict(
@@ -155,7 +154,7 @@ pub async fn ask(
             cores: machine.cores,
             memory_mib: machine.memory_mib,
         };
-        super::admit(tx, platform.id, system.owner_id, needs).await?;
+        machines::admit(tx, platform.id, system.owner_id, needs).await?;
         set_wanted(tx, &machine, Wanted::Running).await?;
     }
     // What an earlier attempt left must not be taken for the new machine.
@@ -209,7 +208,7 @@ fn has_its_data(machine: &Machine, config: &VmConfig) -> bool {
 }
 
 impl MachineWork {
-    pub(super) async fn rebuild(&self, job: &mut Running) -> Tried {
+    pub(in crate::machines) async fn rebuild(&self, job: &mut Running) -> Tried {
         let step = job.step.clone();
         // Not once the machine is active. The old credential is revoked by then, so
         // that it would look as if the system had been shut out; and there is no way

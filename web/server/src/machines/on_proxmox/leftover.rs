@@ -32,10 +32,11 @@ use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-use super::work::{unknown_disk, MachineWork, Place};
-use super::Machine;
+use super::work::{unknown_disk, Place};
 use crate::error::ApiError;
 use crate::jobs::{self, StepError};
+use crate::machines::work::MachineWork;
+use crate::machines::Machine;
 use crate::proxmox::{Change, Marks, NotOurs, Owned, PveError, TaskState, VmConfig, VolumeId};
 use crate::systems::{self, State, SystemId};
 use crate::AppState;
@@ -198,7 +199,10 @@ async fn is_in_doubt(db: impl PgExecutor<'_>, system: SystemId) -> Result<bool> 
 
 /// Whether somebody cleans up the system's VM right now. The caller has locked the
 /// system.
-pub(super) async fn is_under_way(db: impl PgExecutor<'_>, system: SystemId) -> Result<bool> {
+pub(in crate::machines) async fn is_under_way(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+) -> Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM leftovers
              WHERE system_id = $1 AND lease_until > clock_timestamp())",

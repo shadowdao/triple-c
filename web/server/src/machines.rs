@@ -27,16 +27,16 @@ use crate::users;
 
 mod create;
 mod delete;
-pub mod leftover;
+mod on_proxmox;
 pub(crate) mod power;
-pub mod rebuild;
-pub(crate) mod restore;
 pub mod set_up;
-mod snapshot;
 pub(crate) mod update;
 pub mod work;
 
 pub(crate) use delete::may_be_forgotten;
+pub(crate) use on_proxmox::restore;
+use on_proxmox::snapshot;
+pub use on_proxmox::{leftover, rebuild};
 pub use work::MachineWork;
 
 /// How long a machine that was started has to connect.

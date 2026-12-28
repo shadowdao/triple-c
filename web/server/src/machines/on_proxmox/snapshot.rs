@@ -25,12 +25,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 
-use super::work::{
-    forget, internal, is_enough, note, noted, refused, waited, MachineWork, Place, Proven, Tried,
-    STILL_BUSY,
-};
-use super::{rebuild, Machine, MachineTiming};
+use super::rebuild;
+use super::work::{refused, Place, Proven, STILL_BUSY};
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To};
+use crate::machines::work::{forget, internal, is_enough, note, noted, waited, MachineWork, Tried};
+use crate::machines::{Machine, MachineTiming};
 use crate::platforms::FOR_SNAPSHOTS;
 use crate::proxmox::{
     Force, ListedSnapshot, Marks, NotOurs, PveError, TaskState, Unfinished, Upid, Why,
@@ -63,7 +62,7 @@ pub(super) const NOT_GRANTED: &str =
 const CANNOT: &str = "The storage of this system cannot take snapshots.";
 const FULL: &str = "There is too little room left on the platform's storage to take a snapshot. \
                     Ask an administrator.";
-pub(super) const BUSY: &str =
+pub(in crate::machines) const BUSY: &str =
     "Proxmox is busy with the machine, for example with a backup. Try again later.";
 /// For a lock among [`LOCKS`]. Which one, and what to do, is for administrators.
 pub(super) const LEFT: &str =
@@ -82,7 +81,7 @@ const NO_END: &str = "Proxmox was asked several times, and it is not known wheth
 const NOT_DELETED: &str = "It could not be deleted. An administrator has to look at the machine; \
                            then delete it again.";
 
-pub(super) fn first(phase: Phase) -> &'static str {
+pub(in crate::machines) fn first(phase: Phase) -> &'static str {
     match phase {
         Phase::Forward => PREPARE,
         Phase::Back => TIDY,
@@ -91,7 +90,7 @@ pub(super) fn first(phase: Phase) -> &'static str {
 
 /// Only the first step has one. The others know whether a task is still running, however
 /// long that takes, and end by themselves: see [`MachineWork::ends_without_answers`].
-pub(super) fn limit(job: &Job, timing: &MachineTiming) -> Option<Duration> {
+pub(in crate::machines) fn limit(job: &Job, timing: &MachineTiming) -> Option<Duration> {
     (job.step == PREPARE).then(|| prepare_limit(timing))
 }
 
@@ -167,7 +166,7 @@ fn refusal(kind: JobKind, end: End) -> StepError {
 }
 
 impl MachineWork {
-    pub(super) async fn snapshot(&self, job: &mut Running) -> Tried {
+    pub(in crate::machines) async fn snapshot(&self, job: &mut Running) -> Tried {
         match job.step.as_str() {
             PREPARE => self.prepare_snapshot(job).await,
             TAKE => {
@@ -186,7 +185,7 @@ impl MachineWork {
     /// Proxmox may be gone for good, and as long as there is a job the system can be neither
     /// deleted nor forgotten. Only the time without an answer counts, not that in which a
     /// task is known to run. `reason` is what is said then.
-    pub(super) async fn ends_without_answers(
+    pub(in crate::machines) async fn ends_without_answers(
         &self,
         job: &mut Running,
         tried: Tried,
@@ -386,7 +385,7 @@ impl MachineWork {
     }
 
     /// As [`Self::look`], but fails once Proxmox has had the VM locked for too long.
-    pub(super) async fn look_for_long(
+    pub(in crate::machines) async fn look_for_long(
         &self,
         job: &mut Running,
         machine: &Machine,
