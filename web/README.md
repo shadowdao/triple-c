@@ -2167,6 +2167,8 @@ in snapshots, which are larger by it: by about 0.6 GB, or 1 GB with the extensio
   here. "Stop editor" ends it at once.
 - **If a tab has lost its connection because you are signed out, do not reload it**: what you typed is only there. Sign in here in
   another tab and press "Open editor": the old tab goes on by itself, and saves.
+- **While a system is closed for [updates](#updates-of-systems)**, its editor cannot be opened, and tabs that are open lose their connection.
+  Updates in their time wait for it; those at a start and in an emergency do not.
 - Working in the editor does not count as use of Triple-C, so after 12 hours without any you sign in again.
 - **It needs memory**: 0.4 GB for a tab, 1 GB with TypeScript and Claude's extension, and a Claude that works needs more. Give the system 4 GB
   at least, better 8. If less than 1 GB is free, the page says so before it starts the editor.
@@ -2315,7 +2317,7 @@ What users chose is kept then, and counts again later, also if it was off meanwh
 off before anybody gets in*. It is off until somebody ticks it, also after an update of this service.
 
 - It is done after each start, also of a system that is new, rebuilt, or went back to a snapshot, unless its last update is less than a
-  day old. The page says that it is being updated, and terminals, ports and API tokens wait.
+  day old. The page says that it is being updated, and terminals, [the editor](#the-editor), ports and API tokens wait.
 - **People wait at most 5 minutes until installing begins.** If it has not begun by then, or fails, they get in as before, and the page
   says that the system is not up to date. All is downloaded again each hour then, so that the next update is short. **Once
   installing has begun, it is finished first**, however long that takes.
@@ -2330,7 +2332,8 @@ or for some, and in how many minutes it begins, from 5 to 1440. **Nothing else e
 
 - **Until it begins**, whoever has such a system reads the text and the time on every page. The updates are downloaded meanwhile,
   and whoever presses *Update now* is done. Nobody can put it off.
-- **Then nobody gets into these systems before they are updated, and all terminals end, whoever works.** Up to 8 systems of a platform are
+- **Then nobody gets into these systems before they are updated, and all terminals end, whoever works.** Open tabs of [the editor](#the-editor)
+  and of web ports are cut off too. They do not show the text beforehand, only the pages of Triple-C do, so tell whoever works in the editor to save. Up to 8 systems of a platform are
   updated at once, and people get into each one as soon as it is done.
 - One that is off is not started. It is updated when somebody starts it, before anybody gets in, however long that takes.
 - **One that fails or does not answer stays closed**, and is tried again after 10 minutes, and then each hour, also if it has just
