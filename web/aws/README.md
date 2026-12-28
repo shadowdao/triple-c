@@ -1,7 +1,8 @@
 # Setting up AWS
 
 This prepares an AWS account for systems on EC2, and makes the image that they start from. **The service
-cannot make systems on AWS yet**; this comes first.
+cannot make systems on AWS yet**: that comes with its next version. The
+[platform](../README.md#a-platform-at-aws) can be added and checked already.
 
 Two scripts, both for a person who is signed in to AWS as an administrator. The service never gets these
 rights. They run in **AWS CloudShell**, in the region where the systems will be.
@@ -47,8 +48,8 @@ aws/setup.sh network --region us-west-2 --make
 
 It makes one VPC (`10.83.0.0/16`) with an internet gateway, a route table with a route to it, public subnets in
 two zones, and a security group that lets nothing in and everything out. All of that is free of charge. At the
-end it names the two subnets and the group. The platform uses one subnet; the other one is for the day on
-which AWS has no room in the first one's zone.
+end it names the two subnets and the group, which the platform takes. Its first subnet is used; the other one
+is for the day on which AWS has no room in the first one's zone.
 
 AWS adds a default security group, route table and access list to each VPC, which nothing here uses.
 
@@ -87,7 +88,7 @@ platform uses the new one.
 aws/setup.sh access --region us-west-2 --installation ID --from 203.0.113.7
 ```
 
-and again with `--make`. `ID` is the installation's, and `--from` the public address, or several with commas,
+and again with `--make`. `ID` is the installation's, which the page shows under *Admin*, *Platforms*, *Add a platform*, *AWS*, and `--from` the public address, or several with commas,
 from which the service calls AWS. **When that address changes, AWS refuses everything** until you run
 this with the new one. `--from anywhere` does without; then a stolen key works from everywhere.
 
@@ -102,10 +103,14 @@ If the service itself runs in AWS, add `--role NAME` with the name of the role t
 role gets the policy, and there is no user and no key. The service must not call through a VPC endpoint if you
 give `--from`: AWS does not see a public address there.
 
-What the policy allows: looking at the instances, images and networks of this region; starting instances from an
+What the policy allows: looking at the instances, images and networks of this region, and at
+which types its zones have; starting instances from an
 image with our tag, of four small types on shared hosts, with encrypted disks of at most 50 GB and ordinary
 speed (3,000 IOPS, 125 MiB/s), in this network, with new network cards; and starting, stopping and deleting those with this installation's tag. **It cannot limit how many
-there are.**
+there are**: the platform's limit does that, and only for this service.
+
+If you ran this before the types of the zones were part of it, run it again: until then the check of the platform
+warns that it cannot see them.
 
 Disks are encrypted with the region's default key for EBS. If somebody has set that to a key of your own, the
 service also needs rights on that key, or systems do not start. Look with

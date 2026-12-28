@@ -2028,6 +2028,7 @@ const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
   typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
   typeof showAllNumbers === "function" && typeof showUpdates === "function" && typeof showBackendRules === "function" &&
-  typeof showVoice === "function" && typeof addEditorRules === "function" && typeof addGroupChoice === "function";
+  typeof showVoice === "function" && typeof addEditorRules === "function" && typeof addGroupChoice === "function" &&
+  typeof addAwsPlatformFields === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();
