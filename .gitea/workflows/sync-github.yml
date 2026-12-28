@@ -14,6 +14,9 @@ on:
   push:
     branches: [main]
     tags: ["v*", "web-v*", "linux-latest"]
+  # Makes up for a push that GitHub did not take, as the mirror did.
+  schedule:
+    - cron: "17 */4 * * *"
   workflow_dispatch:
 
 concurrency:
