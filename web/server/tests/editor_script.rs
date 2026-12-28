@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -65,6 +66,19 @@ fn write(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// One that nothing listens on, and that no other test here gets: below those that the system
+/// gives to whoever asks for any.
+fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + (std::process::id() % 100) as u16 * 100;
+    loop {
+        let port = first + NEXT.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 impl System {
     fn new() -> System {
         let home = tempfile::tempdir().unwrap();
@@ -91,10 +105,8 @@ impl System {
             sha256,
             size: bytes.len() as u64,
         };
-        // Free a moment ago; nobody else here takes one below those of the system.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap();
         let system = System {
-            port: port.local_addr().unwrap().port(),
+            port: free_port(),
             bin,
             release: Release {
                 version: "4.151.0",
@@ -314,6 +326,21 @@ fn a_full_disk_is_said_before_anything_is_downloaded() {
         "#!/bin/sh\necho 'a b c d'\necho 'disk 9 9 1572864 1% /'\n",
     );
     assert_eq!(system.opens().state, State::Running);
+}
+
+/// It fails between two steps of one look, which has read before that it installs.
+#[test]
+fn a_failure_in_the_middle_of_a_look_is_seen() {
+    let system = System::new();
+    fs::create_dir_all(system.editor("")).unwrap();
+    fs::write(system.editor("state"), "installing\n").unwrap();
+    fs::write(system.editor("worker"), "1 1 4.151.0\n").unwrap();
+    write(
+        &system.bin.join("sed"),
+        "#!/bin/sh\necho 'failed space' > \"$HOME/.local/share/triple-c/editor/state\"\n\
+         exec /usr/bin/sed \"$@\"\n",
+    );
+    assert_eq!(system.look().state, State::Failed);
 }
 
 #[test]

@@ -251,3 +251,35 @@ async fn one_that_did_not_start_is_said_and_recorded() {
     );
     editor.world.finish().await;
 }
+
+/// What is installed on a disk that may still be destroyed would be lost.
+#[tokio::test]
+async fn a_system_that_is_still_being_made_has_no_editor() {
+    let editor = Editor::new().await;
+    sqlx::query(
+        "WITH platform AS (
+             INSERT INTO platforms
+                 (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+                  vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+             VALUES (gen_random_uuid(), 'p', 'https://127.0.0.1:1/', 'x', 'n', 'p', 's', 'b', 1, 2,
+                     3, '{}', 'i', 1, 1, true)
+             RETURNING id)
+         INSERT INTO machines
+             (system_id, platform_id, cores, memory_mib, data_gib, image, data_ready, wanted)
+         SELECT $1, id, 1, 1, 1, 'i', false, 'running' FROM platform",
+    )
+    .bind(editor.world.system)
+    .execute(&editor.world.pool)
+    .await
+    .unwrap();
+    let opens = || editor.does(OPEN, Some(json!({})));
+    assert_eq!(opens().await.status, StatusCode::CONFLICT);
+    assert_eq!(editor.asked(), [""; 0]);
+
+    sqlx::query("UPDATE machines SET data_ready = true")
+        .execute(&editor.world.pool)
+        .await
+        .unwrap();
+    assert_eq!(opens().await.status, StatusCode::ACCEPTED);
+    editor.world.finish().await;
+}

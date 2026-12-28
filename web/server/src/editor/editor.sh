@@ -54,11 +54,10 @@ end() {
   kill -s KILL -- "-$ed_pid" 2> /dev/null
 }
 
-look() {
+how() {
   ed_state=none
   if is_there editor && answers; then
     ed_state=running
-    printf 'version %s\n' "$ed_runs"
   elif [ -r "$ed_home/state" ]; then
     read -r ed_state < "$ed_home/state"
     case $ed_state in
@@ -67,6 +66,12 @@ look() {
       *) ed_state=none ;;
     esac
   fi
+}
+look() {
+  how
+  # The worker can have said how it ended just between two of these steps.
+  [ "$ed_state" != none ] || how
+  [ "$ed_state" != running ] || printf 'version %s\n' "$ed_runs"
   printf 'state %s\n' "$ed_state"
   [ "$ed_state" != installing ] || printf 'bytes %s\n' "$(size_of_part)"
   [ ! -x "$ed_program/bin/code-server" ] || echo 'installed 1'
