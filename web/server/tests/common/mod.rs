@@ -19,11 +19,13 @@ use triple_c_web::AppState;
 use uuid::Uuid;
 
 pub mod aws;
+pub mod aws_signature;
 pub mod browser;
 pub mod by_hand;
 pub mod cases;
 pub mod creation;
 pub mod docker;
+pub mod ec2;
 pub mod elevenlabs;
 pub mod enrol;
 pub mod gate;

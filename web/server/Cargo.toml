@@ -40,6 +40,8 @@ ipnet = "2"
 openidconnect = { version = "4.1", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+# Reads what EC2 answers: see `src/aws/ec2/xml.rs`.
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 # "raw_value": what an agent sends is not made into a tree, which takes many times its
 # size.

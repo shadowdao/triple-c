@@ -38,7 +38,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 /// In seconds. With a role it is also the most for credentials that are made with those of
 /// another role, as the service has in AWS.
 const LASTS: &str = "3600";
-const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
+pub(super) const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
 /// How much of what AWS says is in the log.
 const MOST_SAID: usize = 400;
 
@@ -231,7 +231,7 @@ pub struct Elsewhere {
     pub remembers: Duration,
 }
 
-struct Only(SocketAddr);
+pub(super) struct Only(pub(super) SocketAddr);
 
 impl Resolve for Only {
     fn resolve(&self, _: Name) -> Resolving {
@@ -326,6 +326,17 @@ impl Sts {
             limit,
             own,
         })
+    }
+
+    /// What this service is itself at AWS, for as long as that lasts. Whoever keeps it for later
+    /// may find that it has ended.
+    pub(super) async fn own(&self) -> Result<Arc<Session>, Refusal> {
+        self.own.get().await
+    }
+
+    /// AWS does not take these any more: whoever asks next gets others.
+    pub(super) async fn forget_own(&self, id: &str) {
+        self.own.forget(id).await;
     }
 
     /// Credentials for an hour, which can do no more than `policy` says. It knows nothing of
