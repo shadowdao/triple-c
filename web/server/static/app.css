@@ -493,7 +493,7 @@ button[aria-disabled="true"] {
   --tone: var(--text-secondary);
 }
 
-#notice[data-tone="ok"] {
+#notice:is([data-tone="ok"], [data-tone="news"]) {
   --tone: var(--success);
 }
 
@@ -510,7 +510,7 @@ button[aria-disabled="true"] {
   border-radius: 50%;
 }
 
-#notice[data-tone="ok"] #status::before {
+#notice:is([data-tone="ok"], [data-tone="news"]) #status::before {
   border-radius: 50%;
   background: var(--tone);
 }
@@ -2087,7 +2087,7 @@ main:has(#terminal:not([hidden])) #notice {
   box-shadow: var(--shadow-overlay);
 }
 
-main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) {
+main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"], [data-tone="news"]) {
   top: 0;
   left: auto;
   height: var(--bar-height);
@@ -2397,6 +2397,16 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
     right: var(--space-1);
     gap: 0;
     padding-left: var(--space-2);
+  }
+
+  /* This is read, so it goes below the bar, as what does not go well. */
+  main:has(#terminal:not([hidden])) #notice[data-tone="news"] {
+    top: var(--bar-height);
+    left: 0;
+    height: auto;
+    border-bottom: 1px solid var(--border-color);
+    background: var(--bg-overlay);
+    box-shadow: var(--shadow-overlay);
   }
 
   main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) #status {

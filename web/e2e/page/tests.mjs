@@ -12259,10 +12259,10 @@ const TESTS = {
     await isAttached(page);
     const taken = () => page.evaluate(() => navigator.clipboard.readText());
     const empties = () => page.evaluate(() => navigator.clipboard.writeText("as before"));
-    const says = (text) => until(`it says ${text}`, async () => (await page.locator("#status").textContent()) === text);
+    const says = (text) => until(`it says ${text}`, async () => (await page.locator("#status").textContent()).startsWith(text));
     const sends = (where, text) => showsAll(page, `\x1b]52;${where};${Buffer.from(text).toString("base64")}\x07`);
-    const isActive = (is) =>
-      page.evaluate((is) => Object.defineProperty(navigator, "userActivation", { configurable: true, value: { isActive: is } }), is);
+    // Seconds ago, or never.
+    const isActive = (is) => page.evaluate((is) => void (lastPress = is ? performance.now() : -Infinity), is);
     // What was sent before it is then drawn.
     const isDrawn = async (mark) => {
       await showsAll(page, mark);
@@ -12276,9 +12276,16 @@ const TESTS = {
     await sends("c", "Sch\u00f6n \u{1f600}\n  two");
     await says("Copied 13 characters.");
     check((await taken()) === "Sch\u00f6n \u{1f600}\n  two", `in the clipboard: ${JSON.stringify(await taken())}`);
-    await sends("c", "ls\x1b[201~\r\n\u009b1mx\t");
+    await sends("c", "ls\x1b[201~\r\n\u009b1mx\t\u202e");
     await says("Copied 13 characters.");
     await until("no key is in it", async () => (await taken()) === "ls[201~\r\n1mx\t");
+    // It is read also where there is no room for it in the bar.
+    await page.setViewportSize({ width: 400, height: 700 });
+    await sends("c", "narrow");
+    await says("Copied 6 characters.");
+    const isWhole = () => page.locator("#status").evaluate((one) => one.clientWidth > 100 && one.scrollWidth <= one.clientWidth);
+    check(await isWhole(), "it is cut off");
+    await page.setViewportSize({ width: 1280, height: 720 });
     // It goes by itself.
     await says("Attached.");
 
@@ -12325,14 +12332,35 @@ const TESTS = {
       await page.keyboard.press(keys);
       await until(`${keys} copies`, async () => (await taken()) === selected);
     }
+    // The C of a Cyrillic keyboard.
+    await empties();
+    await page.locator(".xterm-helper-textarea").dispatchEvent("keydown", { key: "\u0421", code: "KeyC", ctrlKey: true, shiftKey: true });
+    await says("Nothing is selected here.");
     check((await typed()) === before, `typed: ${JSON.stringify(await typed())}`);
+
+    // The program copies when the button is let go, however long that takes.
+    await says("Attached.");
+    await empties();
+    const screen = await page.locator(".xterm-screen").boundingBox();
+    await page.mouse.move(screen.x + 1, screen.y + 30);
+    await page.mouse.down();
+    await isActive(false);
+    await page.mouse.up();
+    await sends("c", "after a long way");
+    await until("it is copied", async () => (await taken()) === "after a long way");
     check(String(await page.evaluate(() => prevented.slice(0, 2))) === "true,true", "the browser opens its tools");
 
     // A browser that does not let the page copy.
     await isActive(true);
     await page.evaluate(() => (navigator.clipboard.writeText = () => Promise.reject(new Error("no"))));
     await sends("c", "again");
-    await says("The browser did not let this page copy. Hold Shift while you drag, then press Ctrl+C.");
+    await says("The browser did not let this page copy. Press Ctrl+Shift+C to copy it.");
+    await page.evaluate(() => (navigator.clipboard.writeText = async (text) => (globalThis.asked = text)));
+    await page.evaluate(() => shown.term.clearSelection());
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.press("Control+Shift+C");
+    await says("Copied 5 characters.");
+    check((await page.evaluate(() => asked)) === "again", "another text was copied");
   },
 
   async enter_makes_a_line_and_only_ctrl_enter_sends({ way, open, create, api }) {
