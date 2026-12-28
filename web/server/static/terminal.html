@@ -25,6 +25,7 @@
 <script src="/variables.js" defer></script>
 <script src="/memory.js" defer></script>
 <script src="/sign-in.js" defer></script>
+<script src="/open-page.js" defer></script>
 <script src="/ports.js" defer></script>
 <script src="/agents.js" defer></script>
 <script src="/device.js" defer></script>
@@ -66,9 +67,13 @@
 <a id="sign-in" class="button primary" href="/auth/sign-in?return_to=/terminal" hidden>Sign in</a>
 <div id="wait" aria-hidden="true"></div>
 </div>
+<div id="over">
 <div id="soon" hidden>
 <p id="soon-text" role="status"></p>
 <button id="soon-seen" type="button">Close</button>
+</div>
+<p id="pages-said" class="unheard" role="status"></p>
+<section id="pages" aria-label="Pages that programs want to open" hidden></section>
 </div>
 <div id="old" role="status" hidden>
 <p>Triple-C was updated, and this page is still the one from before. Reload it when you have finished what you are entering: that would be lost.</p>
