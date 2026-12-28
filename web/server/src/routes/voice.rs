@@ -513,15 +513,16 @@ pub async fn remove_group(
     set(&state, &admin, Some(group(query)?), None, seen).await
 }
 
-/// The rule that this makes of `old`.
-fn with(old: Option<&Rule>, new: Fields) -> Result<Rule, ApiError> {
+/// The rule that this makes of `old`. If there was none, `everybody` is what was set for all: a
+/// new rule of a group does not allow a voice again that is forbidden, unless it says so.
+fn with(old: Option<&Rule>, everybody: Option<&Rule>, new: Fields) -> Result<Rule, ApiError> {
     let at_first = Rule {
         dictation: false,
         reading: true,
         service_voices: false,
         services: None,
         speak_characters: voice::CHARACTERS,
-        own_voice: true,
+        own_voice: everybody.is_none_or(|rule| rule.own_voice),
     };
     let old = old.unwrap_or(&at_first).clone();
     let rule = Rule {
@@ -561,7 +562,12 @@ async fn set(
     if let Some(seen) = seen {
         check_version(&seen, &version(&old))?;
     }
-    let new = new.map(|new| with(old.as_ref(), new)).transpose()?;
+    let everybody = match old {
+        Some(_) => None,
+        None => voice::find_for_update(&mut tx, None).await?,
+    };
+    let new = new.map(|new| with(old.as_ref(), everybody.as_ref(), new));
+    let new = new.transpose()?;
     if old == new {
         return Ok(StatusCode::NO_CONTENT);
     }

@@ -2,7 +2,7 @@
 //! choosing anything, what happens without it, and what admins see of its container.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::http::{Method, Response, StatusCode};
 use serde_json::{json, Value};
@@ -54,8 +54,12 @@ impl World {
     }
 
     async fn of(tts: Tts, own: Own) -> World {
+        World::timed(tts, own, patient()).await
+    }
+
+    async fn timed(tts: Tts, own: Own, timing: SpeakTiming) -> World {
         let sts = common::aws::to_nobody().into();
-        let clients = Clients::new(SpeakTiming::default(), sts, None).unwrap();
+        let clients = Clients::new(timing, sts, None).unwrap();
         World::by(tts, clients.with_own(Some(own))).await
     }
 
@@ -137,6 +141,14 @@ impl World {
 
     async fn finish(self) {
         self.setup.finish().await;
+    }
+}
+
+/// A slow machine may take its time for the list of voices.
+fn patient() -> SpeakTiming {
+    SpeakTiming {
+        wait: Duration::from_secs(20),
+        ..SpeakTiming::default()
     }
 }
 
@@ -256,6 +268,125 @@ async fn when_it_does_not_speak_the_device_does_and_says_why() {
     world.finish().await;
 }
 
+/// It has one piece after the other made, so one that takes long says nothing of the next.
+#[tokio::test]
+async fn a_slow_piece_takes_it_from_nobody_else() {
+    let tts = Tts::start().await;
+    let own = tts.own(None);
+    let timing = SpeakTiming {
+        first: Duration::from_millis(300),
+        first_own: Duration::from_secs(3),
+        ..patient()
+    };
+    let world = World::timed(tts, own, timing).await;
+    let read = world.reads(ENGLISH).await;
+    // Longer than another service may take.
+    world.tts.answers(false);
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        world.tts.answers(true);
+    };
+    let (piece, ()) = tokio::join!(world.piece(&read, 0), later);
+    assert_eq!(piece.status, StatusCode::OK, "{}", piece.text());
+    // Too long.
+    world.tts.answers(false);
+    let piece = world.piece(&read, 1).await;
+    assert_eq!(trouble(&piece), (504, "slow".into()));
+    let read = world.reads(ENGLISH).await;
+    assert!(read["id"].is_string(), "{read}");
+    world.tts.answers(true);
+    assert_eq!(world.piece(&read, 0).await.status, StatusCode::OK);
+    world.finish().await;
+}
+
+/// The page gives up later than the service does, or it would not say why.
+#[test]
+fn a_page_waits_for_as_long_as_a_piece_may_take() {
+    let timing = SpeakTiming::default();
+    assert!(timing.queue + timing.first_own < Duration::from_secs(70));
+    let page = include_str!("../static/aloud.js");
+    assert!(page.contains("const LONGEST_SOUND = 75 * 1000;"));
+}
+
+/// Only what cannot be reached at all is left alone for a while.
+#[tokio::test]
+async fn it_is_asked_again_at_once_unless_it_cannot_be_reached() {
+    let world = World::new().await;
+    world.tts.asks_for(Some(TOKEN));
+    assert_eq!(world.reads(ENGLISH).await["instead"], "key_refused");
+    world.tts.asks_for(None);
+    assert_eq!(world.hears(ENGLISH).await, own::VOICE);
+    world.finish().await;
+
+    let tts = Tts::start().await;
+    let nowhere = Url::parse("http://127.0.0.1:1").unwrap();
+    let own = Own::new(&nowhere, None, None).unwrap();
+    let world = World::of(tts, own).await;
+    for _ in 0..2 {
+        assert_eq!(world.reads(ENGLISH).await["instead"], "not_reached");
+    }
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn it_stands_in_for_a_device_without_voices() {
+    let world = World::new().await;
+    let voiceless = json!({ "no_voices": true });
+    let samantha = json!({ "voice": { "name": "Samantha", "language": "en-US" } });
+    for speak in [samantha, json!({ "on_device": true })] {
+        world.chooses(speak).await;
+        let read = world.reads_as(ENGLISH, voiceless.clone()).await;
+        assert_eq!(read["instead"], "no_voices", "{read}");
+        assert_eq!(read["service"], own::NAME);
+        let spoken = world.piece(&read, 0).await;
+        assert_eq!(spoken.status, StatusCode::OK, "{}", spoken.text());
+    }
+    let device = json!({ "on_device": true, "no_voices": true });
+    assert!(world.reads_as(ENGLISH, device).await["id"].is_string());
+    // What was chosen is there: nothing stands in for it.
+    world
+        .chooses(json!({ "service": of_own("af_alloy") }))
+        .await;
+    let read = world.reads_as(ENGLISH, voiceless.clone()).await;
+    assert_eq!(read.get("instead"), None, "{read}");
+    // One that is gone, and another that nobody has.
+    world.rule(json!({ "own_voice": false })).await;
+    let texts = json!([ENGLISH]);
+    for speak in [json!({ "on_device": true }), json!({})] {
+        world.chooses(speak).await;
+        assert_eq!(
+            world.reads_as(ENGLISH, voiceless.clone()).await["texts"],
+            texts
+        );
+    }
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_new_rule_of_a_group_takes_over_what_is_set_for_everybody() {
+    let world = World::new().await;
+    sqlx::query("UPDATE users SET groups = '{a}' WHERE id = $1")
+        .bind(world.setup.ann)
+        .execute(&world.setup.pool)
+        .await
+        .unwrap();
+    let has_it = async || !world.ann.get(MINE).await.json()["own"].is_null();
+    let set = async |body: Value| {
+        let path = "/api/admin/voice/groups?group=a";
+        let set = world.admin.send(Method::PUT, path, Some(body)).await;
+        assert_eq!(set.status, StatusCode::NO_CONTENT, "{}", set.text());
+    };
+    world.rule(json!({ "own_voice": false })).await;
+    set(json!({ "dictation": true, "reading": true })).await;
+    assert!(!has_it().await);
+    set(json!({ "dictation": true, "own_voice": true })).await;
+    assert!(has_it().await);
+    // From then on it stays as it is.
+    set(json!({ "dictation": false })).await;
+    assert!(has_it().await);
+    world.finish().await;
+}
+
 #[tokio::test]
 async fn a_shared_secret_lets_this_service_in() {
     let world = World::with(Some(TOKEN)).await;
@@ -337,13 +468,16 @@ async fn one_of_several_groups_is_enough_to_forbid_it() {
 #[tokio::test]
 async fn beside_a_voice_service_each_is_for_itself() {
     let (tts, aws) = (Tts::start().await, Aws::with_polly().await);
-    let clients = Arc::into_inner(aws.voices(SpeakTiming::default(), None)).unwrap();
+    let clients = Arc::into_inner(aws.voices(patient(), None)).unwrap();
     let own = tts.own(None);
     let world = World::by(tts, clients.with_own(Some(own))).await;
-    let cloud = json!({ "kind": "polly", "name": "Cloud", "region": "us-west-2", "model": "neural",
+    let cloud_service = json!({ "kind": "polly", "name": "Cloud", "region": "us-west-2", "model": "neural",
                         "no_logging": false, "key": format!("{}:{}", aws::ID, aws::SECRET) });
     let path = "/api/admin/voice/services";
-    let made = world.admin.send(Method::POST, path, Some(cloud)).await;
+    let made = world
+        .admin
+        .send(Method::POST, path, Some(cloud_service.clone()))
+        .await;
     assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
     let cloud = made.json()["id"].clone();
     world.rule(json!({ "service_voices": true })).await;
@@ -390,10 +524,36 @@ async fn beside_a_voice_service_each_is_for_itself() {
     // Forbidding one leaves the other.
     world.rule(json!({ "own_voice": false })).await;
     assert!(world.reads(ENGLISH).await["id"].is_string());
+    world.rule(json!({ "own_voice": true })).await;
+
+    // On a device without voices this server reads for it, and says why.
+    let voiceless = json!({ "no_voices": true });
+    let mut other = cloud_service.clone();
+    other["model"] = "generative".into();
+    // The same key, so that nobody has to be told again.
+    other.as_object_mut().unwrap().remove("key");
+    let path = format!("{path}/{}", cloud.as_str().unwrap());
+    let changed = world.admin.send(Method::PUT, &path, Some(other)).await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.text());
+    aws.refuses(Some((403, "AccessDeniedException")));
+    let read = world.reads_as(ENGLISH, voiceless.clone()).await;
+    assert_eq!(read["instead"], "no_access", "{read}");
+    assert_eq!(read["instead_of"], "Cloud");
+    assert_eq!(read["service"], own::NAME);
+    assert_eq!(world.piece(&read, 0).await.status, StatusCode::OK);
+    aws.refuses(None);
+
     world
         .rule(json!({ "own_voice": true, "service_voices": false }))
         .await;
-    assert_eq!(world.reads(ENGLISH).await["instead"], "gone");
+    let gone = world.reads(ENGLISH).await;
+    assert_eq!(
+        (&gone["instead"], &gone["id"]),
+        (&json!("gone"), &Value::Null)
+    );
+    let gone = world.reads_as(ENGLISH, voiceless).await;
+    assert_eq!(gone["instead"], "gone");
+    assert!(gone["id"].is_string(), "{gone}");
     world.chooses(json!({})).await;
     assert_eq!(world.hears(ENGLISH).await, own::VOICE);
     world.finish().await;

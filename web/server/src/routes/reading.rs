@@ -66,22 +66,53 @@ enum Mouth {
     /// And since a voice service, which has this name, does not even give its list.
     Trouble(Trouble, String),
     Service(ServiceVoice, String),
+    /// That of our own server, for a device without voices: with why it would have been the
+    /// device, and the name of the voice service that is in trouble, if that is why.
+    Stands(ServiceVoice, &'static str, Option<String>),
     /// They have to be told first where their text goes.
     Untold(Telling),
 }
 
 /// The person is asked nothing for this, and nothing is counted yet. It takes two seconds at
-/// most: the device can read, and somebody waits for that.
-async fn mouth(state: &AppState, user: Uuid, on_device: bool) -> Result<Mouth, ApiError> {
-    if on_device {
-        return Ok(Mouth::Device);
-    }
-    let speak = voice::speak(&state.pool, user).await?;
+/// most: the device can read, and somebody waits for that. If it has no voices, that of our own
+/// server reads instead, if there is one that they may use.
+async fn mouth(
+    state: &AppState,
+    user: Uuid,
+    on_device: bool,
+    no_voices: bool,
+) -> Result<Mouth, ApiError> {
     let rule = rule_here(state, user).await?;
+    let mouth = match on_device {
+        true => Mouth::Device,
+        false => chosen_mouth(state, user, &rule).await?,
+    };
+    if !no_voices || !rule.own_voice {
+        return Ok(mouth);
+    }
+    let (why, service) = match mouth {
+        Mouth::Device => ("no_voices", None),
+        Mouth::Gone => ("gone", None),
+        Mouth::Trouble(trouble, name) if name != own::NAME => (trouble.as_str(), Some(name)),
+        other => return Ok(other),
+    };
+    let own = ServiceVoice::own();
+    let list = state
+        .voices
+        .voices_soon(&Open::own(), &state.sealer)
+        .await?;
+    Ok(match list {
+        Ok(_) => Mouth::Stands(own, why, service),
+        Err(trouble) => Mouth::Trouble(trouble, own::NAME.into()),
+    })
+}
+
+async fn chosen_mouth(state: &AppState, user: Uuid, rule: &Rule) -> Result<Mouth, ApiError> {
+    let speak = voice::speak(&state.pool, user).await?;
     let Some((chosen, is_chosen)) = speak.by_service(rule.own_voice) else {
         return Ok(Mouth::Device);
     };
-    let open = counts::usable(&state.pool, &rule, chosen.service).await?;
+    let open = counts::usable(&state.pool, rule, chosen.service).await?;
     let Some(open) = open else {
         return Ok(Mouth::Gone);
     };
@@ -129,6 +160,15 @@ fn in_its_place(texts: &[String], instead: &str, service: &str) -> Json<Value> {
     Json(json!({ "texts": texts, "why": null, "instead": instead, "service": service }))
 }
 
+/// The same with why our own voice reads it: see [`Mouth::Stands`].
+fn standing_in(mut read: Json<Value>, why: &str, service: Option<&str>) -> Json<Value> {
+    read["instead"] = why.into();
+    if let Some(service) = service {
+        read["instead_of"] = service.into();
+    }
+    read
+}
+
 /// How a page wants to have something read.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +176,9 @@ pub struct How {
     /// By the device, whatever is chosen: nothing leaves the installation then.
     #[serde(default)]
     on_device: bool,
+    /// The device has no voices, so that the one of our server is to read instead, if it may.
+    #[serde(default)]
+    no_voices: bool,
 }
 
 /// What Claude answered last in a terminal, as it is spoken.
@@ -155,7 +198,7 @@ pub async fn answer(
     if !shows().await?.contains(&system) {
         return Ok(reading(&[], Some("off")));
     }
-    let mouth = mouth(&state, user.id, how.on_device).await?;
+    let mouth = mouth(&state, user.id, how.on_device, how.no_voices).await?;
     if let Mouth::Untold(telling) = &mouth {
         return Ok(not_told(telling));
     }
@@ -175,13 +218,21 @@ pub async fn answer(
     if texts.is_empty() {
         return Ok(reading(&[], Some("code")));
     }
+    let (mouth, stands) = match mouth {
+        Mouth::Stands(voice, why, service) => (
+            Mouth::Service(voice, own::NAME.into()),
+            Some((why, service)),
+        ),
+        other => (other, None),
+    };
     Ok(match mouth {
         Mouth::Service(voice, name) if voice.service == own::ID => {
             let what = What::Answer(Some(system));
             let voices = &state.voices;
             let list = voices.voices_soon(&Open::own(), &state.sealer).await?;
             let fits = match list {
-                Ok(list) => own::voice_for(&list, &voice.voice, &texts).ok_or("language"),
+                Ok(list) => own::voice_for(&list, &voice.voice, &speech::plain_words(&answer))
+                    .ok_or("language"),
                 Err(trouble) => Err(trouble.as_str()),
             };
             match fits {
@@ -191,7 +242,11 @@ pub async fn answer(
                         ..voice
                     };
                     let pieces = speech::shorter(&texts);
-                    of_service(&state, user.id, what, voice, &name, &pieces)
+                    let read = of_service(&state, user.id, what, voice, &name, &pieces);
+                    match stands {
+                        Some((why, service)) => standing_in(read, why, service.as_deref()),
+                        None => read,
+                    }
                 }
                 Err(why) => in_its_place(&texts, why, &name),
             }
@@ -214,6 +269,8 @@ pub struct News {
     /// As in [`How`].
     #[serde(default)]
     on_device: bool,
+    #[serde(default)]
+    no_voices: bool,
 }
 
 /// A state of a terminal that the page has seen begin.
@@ -281,7 +338,16 @@ pub async fn announce(
     };
     // Nobody is asked anything by an announcement: until they have confirmed a voice
     // service, the device says it.
-    Ok(match mouth(&state, user.id, news.on_device).await? {
+    let no_voices = news.no_voices;
+    let mouth = match mouth(&state, user.id, news.on_device, no_voices).await? {
+        Mouth::Untold(_) if no_voices => mouth(&state, user.id, true, no_voices).await?,
+        other => other,
+    };
+    Ok(match mouth {
+        Mouth::Stands(voice, why, service) => {
+            let read = of_service(&state, user.id, What::News, voice, own::NAME, &texts);
+            standing_in(read, why, service.as_deref())
+        }
         Mouth::Service(voice, name) => {
             of_service(&state, user.id, What::News, voice, &name, &texts)
         }

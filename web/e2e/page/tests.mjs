@@ -11851,7 +11851,7 @@ const TESTS = {
     world.way.meddle = ({ method, path }) => (method === "PUT" && path === "/api/me/voice" ? { status: 500, body: { error: "it is broken" } } : undefined);
     await select.selectOption("American English: Samantha");
     await reads(part, "This was not saved: it is broken.");
-    check((await chosenIn(select)) === "The browser's own choice", await chosenIn(select));
+    check((await chosenIn(select)) === "Petra, not on this device", await chosenIn(select));
   },
 
   async without_voices_the_page_says_so(world) {
@@ -12280,6 +12280,54 @@ const TESTS = {
     check((await optionsOf(listOf(about, "Voice"))).length === 3, "there are other voices");
   },
 
+  async a_chosen_voice_that_is_not_on_this_device_is_shown_as_that(world) {
+    const { open, api } = world;
+    await withVoices(world.context, { voices: [["Anna", "de-DE"]] });
+    await withSound(world.context);
+    const speak = { states: ["done"], voice: { name: "Samantha", language: "en-US" } };
+    await api("PUT", "/api/me/voice", { speak });
+    const page = await open("#aloud");
+    const part = partOf(page, "Voice");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    check((await chosenIn(select)) === "Samantha, not on this device", await chosenIn(select));
+    await reads(part, "“Samantha” is not on this device. “Anna” reads instead.");
+    // The first of the others is a choice too.
+    await select.selectOption("American English: Alloy");
+    await reads(part, "Saved.");
+    check((await api("GET", "/api/me/voice")).speak.service.voice === "af_alloy", "it is not saved");
+    await select.selectOption("Samantha, not on this device");
+    await reads(part, "“Anna” reads instead.");
+    await until("it is saved", async () => (await api("GET", "/api/me/voice")).speak.voice?.name === "Samantha");
+    await isWithin(page, "the voices");
+    await inPictures(page, "not-here");
+  },
+
+  async without_voices_on_the_device_this_server_reads(world) {
+    const { open, api } = world;
+    const speak = { states: ["done"], voice: { name: "Samantha", language: "en-US" } };
+    await api("PUT", "/api/me/voice", { speak });
+    const { page: terminal } = await atAnAnswer(world, { voices: [] });
+    const words = "This device has no voices of its own, so this server's voice reads.";
+    await button(terminal, "Read the last answer").click();
+    await saidAloud(terminal, words);
+    await hasPlayed(terminal, 2);
+    const page = await open("#aloud");
+    const part = partOf(page, "Voice");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    check((await chosenIn(select)) === "Samantha, not on this device", await chosenIn(select));
+    await reads(part, words);
+    await button(page, "Try it").click();
+    await hasPlayed(page, 1);
+    // Where it is forbidden nothing can read, and the page says what to do.
+    const rule = { dictation: false, own_voice: false };
+    await asAnAdmin(world, "PUT", "/api/admin/voice/everybody", rule);
+    await page.reload();
+    await reads(part, "This browser has no voices of its own.");
+    check(!(await part.innerText()).includes("this server's voice reads"), "it promises what is forbidden");
+  },
+
   async the_own_voice_stands_beside_those_of_services(world) {
     const { open, api } = world;
     await withVoices(world.context);
@@ -12396,6 +12444,22 @@ const TESTS = {
     await reads(groups, "They may use this server's voice.");
     await button(page, "Forbid this server's voice for developers").click();
     await reads(groups, "They may not use this server's voice.");
+    // A new rule allows nothing that is forbidden for everybody, unless somebody says so.
+    await button(page, "Remove the rule of developers").click();
+    await reads(groups, "No group has a rule.");
+    await button(page, "Forbid this server's voice for everybody").click();
+    await reads(everybody, "Nobody may use this server's voice");
+    const own = listOf(groups, "This server's voice");
+    check((await chosenIn(own)) === "is not allowed", "it would allow what is forbidden");
+    await chooseGroup(page, "developers");
+    await button(page, "Add this rule").click();
+    await reads(groups, "They may not use this server's voice.");
+    await button(page, "Remove the rule of developers").click();
+    await reads(groups, "No group has a rule.");
+    await own.selectOption("is allowed");
+    await chooseGroup(page, "developers");
+    await button(page, "Add this rule").click();
+    await reads(groups, "They may use this server's voice.");
     await isWithin(page, "the page about voice");
     await inPictures(page, "own-voice-admin");
   },
@@ -12410,7 +12474,8 @@ const TESTS = {
     await saidAloud(page, "The voice that you have chosen is not there any more. A voice of this device reads.");
     const about = await open("#aloud");
     await reads(partOf(about, "Voice"), "The voice that you have chosen is not there now.");
-    check((await optionsOf(listOf(about, "Voice"))).length === 3, "there are other voices");
+    check((await optionsOf(listOf(about, "Voice"))).length === 4, "there are other voices");
+    check((await chosenIn(listOf(about, "Voice"))) === "Your choice, not there now", await chosenIn(listOf(about, "Voice")));
   },
 
   async a_voice_service_that_gives_no_list_is_replaced_by_the_device(world) {

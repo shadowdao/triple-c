@@ -522,6 +522,17 @@ function showVoice() {
     const readers = addField(added(pair, "div", ""), "Reading aloud", "select");
     added(readers, "option", "is allowed").value = "yes";
     added(readers, "option", "is not allowed").value = "no";
+    // Asked only if there is one. Until somebody chooses it is as for everybody.
+    const ofOwn = added(pair, "div", "");
+    const hearers = addField(ofOwn, "This server's voice", "select");
+    added(hearers, "option", "is allowed").value = "yes";
+    added(hearers, "option", "is not allowed").value = "no";
+    let isAsked = false;
+    hearers.addEventListener("change", () => (isAsked = true));
+    const showHearers = ({ own, everybody }) => {
+      ofOwn.hidden = !own.is_set_up;
+      if (!isAsked) hearers.value = everybody.own_voice ? "yes" : "no";
+    };
     addWhoseGroups(form);
     const notAdded = addProblem(form);
     const add = added(form, "button", "Add this rule");
@@ -529,9 +540,12 @@ function showVoice() {
       event.preventDefault();
       if (isTooSoon(add)) return;
       const [dictation, reading] = [members, readers].map(({ value }) => value === "yes");
-      const body = { dictation, reading, version: current.found.version_of_none };
+      // Left out, the service takes what is so for everybody.
+      const own = ofOwn.hidden ? {} : { own_voice: hearers.value === "yes" };
+      const body = { dictation, reading, ...own, version: current.found.version_of_none };
       if (!(await changeVoice(add, "Adding", notAdded, "This rule was not added", "PUT", voiceOf(group.value()), body))) return;
       group.choose("");
+      isAsked = false;
       lookAgain();
     });
     // Closing the page would lose it.
@@ -547,6 +561,7 @@ function showVoice() {
       showGroups(found.groups, found.services, found.own.is_set_up);
       showUse(found.use, found.services);
       group.show(found.known);
+      showHearers(found);
     };
   };
   // A container that has just been started may answer in a moment.

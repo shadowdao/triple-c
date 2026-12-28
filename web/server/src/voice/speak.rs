@@ -50,6 +50,9 @@ pub struct SpeakTiming {
     pub queue: Duration,
     /// How long it may take until sound begins, or a list is there.
     pub first: Duration,
+    /// The same for a piece by our own server, whose container has one after the other made: with
+    /// the wait there. A page waits longer than this and `queue`.
+    pub first_own: Duration,
     /// How long a piece of sound may take in all, also to a browser that reads slowly.
     pub whole: Duration,
     /// How long a list of voices is good. An older one is used until there is a new one.
@@ -65,6 +68,7 @@ impl Default for SpeakTiming {
         SpeakTiming {
             queue: Duration::from_secs(10),
             first: Duration::from_secs(15),
+            first_own: Duration::from_secs(45),
             whole: Duration::from_secs(60),
             list: Duration::from_secs(60 * 60),
             wait: Duration::from_secs(2),
@@ -106,10 +110,16 @@ pub enum Trouble {
 }
 
 impl Trouble {
-    /// Whether somebody waited for it in vain, as the next one would. All else is said at
-    /// once, and may be for one text or voice alone.
-    fn is_silence(self) -> bool {
-        matches!(self, Trouble::NotReached | Trouble::TooSlow)
+    /// Whether somebody waited for a service in vain, as the next one would. All else is said
+    /// at once, and may be for one text or voice alone.
+    fn is_silence(self, is_own: bool) -> bool {
+        self.holds(is_own) && matches!(self, Trouble::NotReached | Trouble::TooSlow)
+    }
+
+    /// Whether it is a reason to leave a service alone for a while. Our own has one piece after
+    /// the other made: if it is slow with one or busy, it works.
+    fn holds(self, is_own: bool) -> bool {
+        !is_own || self == Trouble::NotReached
     }
 
     /// Whether it was asked nothing, or said clearly that it does not do it. Of all else
@@ -308,7 +318,7 @@ impl Clients {
         let sound = self.sound_of(open, means, voice, text).await;
         let silent = match &sound {
             Ok(_) => None,
-            Err(trouble) if trouble.is_silence() => Some((Instant::now(), *trouble)),
+            Err(trouble) if trouble.is_silence(open.is_own()) => Some((Instant::now(), *trouble)),
             Err(_) => return sound,
         };
         let mut lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
@@ -328,7 +338,11 @@ impl Clients {
         text: &str,
     ) -> Result<Sound, Trouble> {
         let now = Instant::now();
-        let end = now + self.timing.first;
+        let first = match open.is_own() {
+            true => self.timing.first_own,
+            false => self.timing.first,
+        };
+        let end = now + first;
         if !is_voice(voice) {
             return Err(Trouble::Broken);
         }
@@ -496,19 +510,30 @@ impl Clients {
         sealer: &Sealer,
     ) -> Result<Result<Arc<List>, Trouble>> {
         let timing = self.timing;
-        let end = Instant::now() + timing.wait;
+        let began = Instant::now();
+        let end = began + timing.wait;
         let is_recent = |(at, _): &(Instant, Trouble)| at.elapsed() < timing.pause;
-        let recent = |known: &Known| known.failed.filter(is_recent);
+        let holds = |(at, trouble): &(Instant, Trouble)| {
+            is_recent(&(*at, *trouble)) && trouble.holds(open.is_own())
+        };
+        let recent = |known: &Known| known.failed.filter(holds);
         if let Some((_, trouble)) = self.known(open, |known| known.silent.filter(is_recent)) {
             return Ok(Err(trouble));
         }
         let any = |known: &Known| match &known.list {
             Some((_, list)) => Some(Ok(list.clone())),
-            None => recent(known).map(|(_, trouble)| Err(trouble)),
+            None => {
+                let failed = known.failed.filter(|one| one.0 >= began || holds(one));
+                failed.map(|(_, trouble)| Err(trouble))
+            }
         };
         let found = self.wait_for(open, sealer, end, any).await?;
         let is_old = self.known(open, |known| {
-            if found == Err(Trouble::TooSlow) && known.list.is_none() && recent(known).is_none() {
+            if found == Err(Trouble::TooSlow)
+                && !open.is_own()
+                && known.list.is_none()
+                && recent(known).is_none()
+            {
                 known.failed = Some((Instant::now(), Trouble::TooSlow));
             }
             let is_old = |(at, _): &(Instant, _)| at.elapsed() >= timing.list;
