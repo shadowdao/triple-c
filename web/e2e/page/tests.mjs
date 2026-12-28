@@ -9465,6 +9465,8 @@ const TESTS = {
     await until("it is back", async () => (await api("GET", path)).text === "It needs the second tray.");
     version += 1;
     await until("nothing is said any more", async () => !(await page.locator(".changed").isVisible()));
+    // Or the page may ask only after the next change, and knows of it then.
+    await reads(page.locator(".note-text").first(), "It needs the second tray.");
 
     // Delete.
     await say("The fourth.");
