@@ -5,13 +5,75 @@ use triple_c_web::jobs::JobKind;
 
 mod common;
 
-/// All that can be taken back without a backup. The next one changes what emergencies have
-/// made, so it comes after them in each order, and nothing goes back behind it.
+/// All that came before systems at AWS. That one changes what emergencies have made, so it comes
+/// after them in each order, and is taken back first.
 fn before_aws_systems() -> sqlx::migrate::Migrator {
     let mut all = sqlx::migrate!();
     let older = all.migrations.iter().filter(|one| one.version < 34);
     all.migrations = older.cloned().collect::<Vec<_>>().into();
     all
+}
+
+/// The commands are those of the README. They leave the version before as it was, and are refused
+/// while a machine at AWS would be left that it does not know.
+#[tokio::test]
+async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    before_aws_systems().run(&pool).await.unwrap();
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    sqlx::query(
+        "INSERT INTO platforms (id, name, kind, region, image_id, subnets, security_group, max_systems,
+                 admins_only, image, sealed, max_running_cores, max_running_memory_mib, enabled)
+             VALUES (gen_random_uuid(), 'Cloud', 'aws', 'us-west-2', 'ami-1', '{subnet-1}', 'sg-1', 1,
+                 false, 'i', 'x', 9, 9, true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let there = async || -> (String, i64) {
+        sqlx::query_as(
+            "SELECT pg_get_viewdef('open_emergencies'::regclass),
+                 (SELECT count(*) FROM information_schema.columns
+                  WHERE table_schema = current_schema() AND table_name = 'machines')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let run = async |sql: String| {
+        // On one connection, which may be left in a transaction that has failed.
+        let mut connection = pool.acquire().await.unwrap().detach();
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql));
+        done.execute(&mut connection).await.map(drop)
+    };
+    let before = there().await;
+    sqlx::migrate!().run(&pool).await.unwrap();
+    assert_ne!(there().await, before);
+    let system = common::enrol::add_system(&pool, user, "box").await;
+    sqlx::query(
+        "INSERT INTO machines (system_id, platform_id, cores, memory_mib, data_gib, image, wanted, launch_job)
+             SELECT $1, id, 2, 4096, 30, 'i', 'running', gen_random_uuid() FROM platforms",
+    )
+    .bind(system)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = run(common::before_aws_systems()).await.unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("delete all systems at AWS first"), "{error}");
+    sqlx::query("DELETE FROM systems")
+        .execute(&pool)
+        .await
+        .unwrap();
+    run(common::before_aws_systems()).await.unwrap();
+    assert_eq!(there().await, before);
+    let open = sqlx::query_scalar::<_, bool>("SELECT enabled FROM platforms");
+    assert!(!open.fetch_one(&pool).await.unwrap());
+    // The version before starts, and the newer one again.
+    before_aws_systems().run(&pool).await.unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
 }
 
 #[tokio::test]

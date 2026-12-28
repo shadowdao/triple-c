@@ -133,6 +133,11 @@ pub fn before_emergencies() -> String {
     from_the_readme("before-emergencies")
 }
 
+/// The one that takes back migration 34.
+pub fn before_aws_systems() -> String {
+    from_the_readme("before-aws-systems")
+}
+
 /// The one that takes back migration 23.
 pub fn before_updates() -> String {
     from_the_readme("before-updates")

@@ -1442,8 +1442,11 @@ the bill. `setup.sh budget` has AWS send mails.
 **What is not there.** No rebuild, so a system that is broken can only be repaired from inside; a system that was
 shut out with *Emergency disconnect* can only be deleted. No snapshots. No updates: the windows, the updates at a start and
 [emergencies](#emergencies) leave these systems out, and the page for updates says how many. **An emergency does not close their door
-either**, since it would open again only after an update that never comes: stop one that must not be used. Its owner updates
-it with `sudo apt-get update && sudo apt-get upgrade`.
+either**, since it would open again only after an update that never comes: stop one that must not be used. Who keeps what up to date:
+
+- **The workspace**, where the terminals are: its owner, with `sudo apt-get update && sudo apt-get upgrade`.
+- **The Ubuntu under it** installs its security updates by itself. It uses a new kernel only after the system was stopped and started.
+- **Docker under it** stays as the image had it. A newer one comes only with a newer image, and so only with a new system.
 
 **What a machine is told when it is made** is in its *user data*: the ID of its system, the address of this service, the name of the
 workspace image, and a token with which it enrols. **Everybody on the machine can read that, and everybody who may look at instances in the
@@ -1459,7 +1462,8 @@ If AWS has no room in a subnet's zone, the creation fails and says so, and the n
 | What it says | What to do |
 |---|---|
 | No system here has a machine that has this service's tags | It costs money, and the service ends nothing that it does not know. It is left of a system that was forgotten, or of a database from a backup. Find out whose it is, then end it in the AWS console |
-| ... but it was made for a system whose creation was given up | Delete that system: that ends the machine too |
+| ... but it was made for a system whose creation was given up | Delete the system that it names: that ends the machine too |
+| ... but it carries the tags of a system that does not know it | Deleting that system does not end it. Find out whose it is, then end it in the AWS console |
 | A machine is not shown by AWS | It may be gone. After several looks, for 10 minutes or more, the system says that its machine is gone; it can then only be deleted |
 | A machine does not have all of its tags | Nothing is done to it, not even a deletion, until they are back |
 | AWS has not answered as it should | **Check** says why. Nothing is taken for gone meanwhile |
@@ -1468,7 +1472,14 @@ A machine that somebody stops or starts in the AWS console is shown as it is the
 
 **If a deletion fails**, the system stays, with the reason: its machine runs and costs money until it is deleted for good. If somebody has
 switched on its *termination protection*, switch that off in the console and delete the system again. If AWS refuses it, run
-`setup.sh access` again. **Forget** is only for what cannot be deleted at all: it changes nothing at AWS, and says which machine to look for.
+`setup.sh access` again. If the platform's own network is not there any more, or its key is one of another account, a machine that
+AWS does not show proves nothing: the deletion fails after some 20 minutes. Enter a subnet that is there in the platform's settings, or the right
+key, and delete the system again; or look at AWS that the machine is gone, and use **Forget**.
+
+**Disks.** A machine takes its two disks with it when it ends. A disk for which somebody has switched off *Delete on termination* in the console,
+or that somebody has attached by hand, **stays and costs money**, and this service does not say so: look under *Volumes*.
+
+**Forget** is only for what cannot be deleted at all: it changes nothing at AWS, and says which machine to look for.
 
 ### What is kept, and what is lost
 
@@ -3337,9 +3348,46 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**To go back to the version from before platforms at AWS, or from before systems there**, only a backup from before the update helps, also if there is
-none at AWS: that version does not start on the newer database, and there is no way to take the change back. The same is
-so for every version before it: the ways below begin only once a database is restored that does not have the change.
+**To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
+database. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+`triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
+service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
+
+```sql
+BEGIN;
+DO $$ BEGIN
+    IF EXISTS (SELECT FROM machines m JOIN platforms p ON p.id = m.platform_id WHERE p.kind = 'aws')
+    THEN RAISE EXCEPTION 'delete all systems at AWS first';
+    END IF;
+END $$;
+CREATE OR REPLACE VIEW open_emergencies AS
+    SELECT e.id AS emergency_id, s.id AS system_id, e.created_at, e.starts_at, x.let_in_at,
+           CASE WHEN NOT (b.is_being_made OR m.restore_unfinished) THEN x.done_at END AS done_at,
+           (x.done_at IS NULL OR m.restore_unfinished) AND x.let_in_at IS NULL AS is_to_do,
+           b.is_being_made
+    FROM emergencies e CROSS JOIN systems s
+        JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id
+        LEFT JOIN emergency_systems x ON x.emergency_id = e.id AND x.system_id = s.id
+        CROSS JOIN LATERAL (SELECT EXISTS (
+            SELECT FROM jobs j WHERE j.system_id = s.id AND j.state = 'waiting'
+                AND (j.kind IN ('create', 'rebuild') AND NOT j.for_good
+                     OR j.kind = 'restore' AND NOT j.data ? 'went_back')) AS is_being_made) b
+    WHERE e.ended_at IS NULL AND (e.for_all OR x.system_id IS NOT NULL) AND NOT o.blocked
+        AND (b.is_being_made OR m.data_ready AND m.failure IS NULL);
+ALTER TABLE machines DROP COLUMN instance_type, DROP COLUMN launch_job;
+UPDATE platforms SET enabled = false WHERE kind = 'aws';
+DELETE FROM _sqlx_migrations WHERE description = 'aws systems';
+COMMIT;
+```
+
+Run it with `docker compose exec -T db psql -U tcw -d tcw -v ON_ERROR_STOP=1 < before-aws-systems.sql`, get the older source and run
+`docker compose up -d --build`. Platforms at AWS stay, closed.
+
+**To go back to the version from before platforms at AWS**, only a backup from before the update helps, also if there is
+none at AWS: that version does not start on the newer database, and there is no way to take the change back. **Here too delete all systems at
+AWS first**, and look in the console: a restored database does not know them. The same is
+so for every version before it: the ways below begin only once a database is restored that does not have the change. An update from a version
+before platforms at AWS brings both changes at once, and then only the backup leads back.
 
 **If you go back by more than one of the ways in this file**, take the newest first: emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
@@ -3529,9 +3577,10 @@ The updater does nothing more. `docker compose logs --tail 100 web` in the servi
 **Never run a second service on a copy of the database**, such as to try out a backup while the first
 one runs. Both would believe that the same VMs are theirs: each starts, stops and deletes them, and both
 give the same VMIDs and addresses to new ones. To look into a backup, restore it into a database without
-a service, or run the service where it cannot reach Proxmox.
+a service, or run the service where it can reach **neither Proxmox nor AWS**. AWS it reaches from every place with
+internet, and the key is in the backup: it would start, stop and end the same machines there.
 
-**After restoring an older backup, look at the systems.** The database is as it was, and Proxmox is not:
+**After restoring an older backup, look at the systems.** The database is as it was, and Proxmox and AWS are not:
 
 - **Systems made since the backup are missing**, and their VMs are still there. They run on, but nobody
   can use them. `/api/platforms` shows them as `unknown_guests`, with `"marked": true`. The service never
@@ -3548,6 +3597,10 @@ a service, or run the service where it cannot reach Proxmox.
   since are on the page again, and go from there with the next thing that is done with them.
 - **Systems that went back to a snapshot since the backup** are as they are in Proxmox. One that was
   [between two moments](#a-system-between-two-moments) at the time of the backup is taken for that still: go back again.
+- **Systems at AWS that were made since the backup** are missing too. Their machines run on **and cost money**. The page for platforms shows them as
+  machines that no system has; the service never ends them. Look whether somebody needs what is on them, and end them in the AWS console.
+- **A system at AWS that was being made at the time of the backup** goes on being made. If its machine has enrolled since, the restored database does not know
+  it, and **going back ends that machine, with all that was done on it since**. If it may be in use, stop the service, and save its files first.
   One that has been so only since then the database **does not know** about. So look in Proxmox for VMs with the
   lock `rollback`. Before you unlock one, set the mark that keeps it from being started, with the command from there
   and `restore_unfinished = true`.
