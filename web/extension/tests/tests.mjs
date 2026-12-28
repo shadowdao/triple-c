@@ -74,6 +74,8 @@ async function wait(browser) {
   await until("the button is there", async () => (await popup.text()).includes("Wait for a sign-in"));
   await popup.click("Wait for a sign-in");
   await until("it waits", async () => (await stateOf(popup)).badge === "ON");
+  // The popup says it a moment later than the icon.
+  await until("the button to stop is there", async () => (await popup.text()).includes("Stop waiting"));
   return popup;
 }
 
