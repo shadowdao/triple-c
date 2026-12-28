@@ -213,7 +213,7 @@ impl MachineWork {
     /// Changes nothing at Proxmox, and asks for all that would be in the way.
     async fn prepare_snapshot(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
-        let pool = self.platform(&machine).await?.pool;
+        let pool = self.platform(&machine).await?.pool.clone();
         let proven = self.look_for_long(job, &machine).await?;
         let proxmox = &proven.proxmox;
         match proxmox.permissions_on(&format!("/pool/{pool}")).await {

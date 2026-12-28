@@ -341,7 +341,7 @@ impl MachineWork {
             note(job, ASKED, &true);
             note(job, TEMPLATE, &platform.template_vmid.as_i32());
             let copy = Change::OsFromTemplate {
-                storage: platform.storage,
+                storage: platform.storage.clone(),
                 template,
             };
             self.adjust(job, &proven, copy).await?;

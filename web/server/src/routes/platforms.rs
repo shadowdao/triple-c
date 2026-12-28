@@ -27,7 +27,9 @@ use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::limits;
 use crate::machines::{self, By};
-use crate::platforms::{self, Network, NetworkFields, Platform, SealedToken, Size};
+use crate::platforms::{
+    self, Network, NetworkFields, Place, Platform, ProxmoxPlace, SealedToken, Size,
+};
 use crate::proxmox::{ApiToken, Malformed, Proxmox, Vmid};
 use crate::AppState;
 
@@ -139,17 +141,19 @@ impl Fields {
         let platform = Platform {
             id,
             name: name(&self.name)?,
-            url,
-            ca: self.ca,
-            token,
-            node: self.node.try_into().map_err(field("node"))?,
-            pool: self.pool,
-            storage: self.storage.try_into().map_err(field("storage"))?,
-            bridge: self.bridge.try_into().map_err(field("bridge"))?,
-            template_vmid: Vmid::new(self.template_vmid).map_err(field("template_vmid"))?,
-            vmid_first: Vmid::new(self.vmid_first).map_err(field("vmid_first"))?,
-            vmid_last: Vmid::new(self.vmid_last).map_err(field("vmid_last"))?,
-            network: Network::new(self.network).map_err(invalid)?,
+            place: Place::Proxmox(ProxmoxPlace {
+                url,
+                ca: self.ca,
+                token,
+                node: self.node.try_into().map_err(field("node"))?,
+                pool: self.pool,
+                storage: self.storage.try_into().map_err(field("storage"))?,
+                bridge: self.bridge.try_into().map_err(field("bridge"))?,
+                template_vmid: Vmid::new(self.template_vmid).map_err(field("template_vmid"))?,
+                vmid_first: Vmid::new(self.vmid_first).map_err(field("vmid_first"))?,
+                vmid_last: Vmid::new(self.vmid_last).map_err(field("vmid_last"))?,
+                network: Network::new(self.network).map_err(invalid)?,
+            }),
             image: self.image,
             connect_url: self.connect_url.as_deref().map(connect_url).transpose()?,
             connect_ca: self.connect_ca,
@@ -536,7 +540,7 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
 /// Names the settings, with the token as it is stored: nobody is shown that, but
 /// another one is another state.
 fn version_of(platform: &Platform) -> String {
-    let Platform { ca, connect_ca, .. } = platform;
+    let (ca, connect_ca) = (&platform.ca, &platform.connect_ca);
     version(&(values(platform), ca, connect_ca, platform.token.sealed()))
 }
 

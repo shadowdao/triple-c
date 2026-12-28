@@ -1,5 +1,5 @@
 //! Platforms: the places where systems can run, and the sizes offered there.
-//! Each is one node of a Proxmox cluster, which an admin has set up.
+//! Each is of a [`Kind`]: what it needs besides what all have is its [`Place`].
 //!
 //! Whatever changes a platform, or what is on it, locks its row: after the
 //! user's, and before a system's.
@@ -15,7 +15,6 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::machines;
-use crate::proxmox::{BridgeName, NodeName, StorageId, Vmid};
 use crate::systems::SystemId;
 use crate::AppState;
 
@@ -25,29 +24,57 @@ pub use proxmox::check::{
     check, FOR_SNAPSHOTS, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE,
 };
 pub use proxmox::network::{Addressing, Network, NetworkFields, StaticRange};
-pub use proxmox::{client, neighbours, shares_addresses, SealedToken};
+pub use proxmox::{client, neighbours, shares_addresses, ProxmoxPlace, SealedToken};
 
 /// The most sizes a platform may have.
 pub const MAX_SIZES: i64 = 50;
+
+/// What a platform is made of. Whatever is done there exists once for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Proxmox,
+}
+
+/// What people can ask of a system there, besides creating, starting, stopping and
+/// deleting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Can {
+    pub rebuild: bool,
+    pub snapshots: bool,
+    pub updates: bool,
+}
+
+impl Kind {
+    pub const fn can(self) -> Can {
+        match self {
+            Kind::Proxmox => Can {
+                rebuild: true,
+                snapshots: true,
+                updates: true,
+            },
+        }
+    }
+}
+
+/// Where the systems of a platform are, and how to get there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Proxmox(ProxmoxPlace),
+}
+
+impl Place {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Place::Proxmox(_) => Kind::Proxmox,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Platform {
     pub id: Uuid,
     pub name: String,
-    pub url: Url,
-    /// The only certificates trusted for `url`, if it is given.
-    pub ca: Option<String>,
-    pub token: SealedToken,
-    pub node: NodeName,
-    /// Holds this service's guests and its template, and should hold no more.
-    pub pool: String,
-    pub storage: StorageId,
-    pub bridge: BridgeName,
-    pub template_vmid: Vmid,
-    /// Guests get VMIDs from this to `vmid_last`.
-    pub vmid_first: Vmid,
-    pub vmid_last: Vmid,
-    pub network: Network,
+    pub place: Place,
     /// The workspace image that new and rebuilt systems run.
     pub image: String,
     /// See [`connect_url`].
@@ -77,24 +104,13 @@ impl<'r> FromRow<'r, PgRow> for Platform {
             result.map_err(|error| sqlx::Error::Decode(Box::new(error)))
         }
         let text = |column| row.try_get::<String, _>(column);
-        let vmid = |column| checked(Vmid::new(row.try_get::<i32, _>(column)?.into()));
-        let Json(network) = row.try_get::<Json<NetworkFields>, _>("network")?;
         let Json(findings) = row.try_get("findings")?;
         let connect_url: Option<String> = row.try_get("connect_url")?;
         Ok(Platform {
             id: row.try_get("id")?,
             name: text("name")?,
-            url: checked(Url::parse(&text("url")?))?,
-            ca: row.try_get("ca")?,
-            token: SealedToken(row.try_get("sealed")?),
-            node: checked(NodeName::new(text("node")?))?,
-            pool: text("pool")?,
-            storage: checked(StorageId::new(text("storage")?))?,
-            bridge: checked(BridgeName::new(text("bridge")?))?,
-            template_vmid: vmid("template_vmid")?,
-            vmid_first: vmid("vmid_first")?,
-            vmid_last: vmid("vmid_last")?,
-            network: Network::new(network).map_err(|error| sqlx::Error::Decode(error.into()))?,
+            // There is no other kind yet.
+            place: Place::Proxmox(ProxmoxPlace::from_row(row)?),
             image: text("image")?,
             connect_url: checked(connect_url.map(|url| Url::parse(&url)).transpose())?,
             connect_ca: row.try_get("connect_ca")?,
@@ -208,6 +224,20 @@ pub async fn of_system(pool: &PgPool, system: SystemId) -> Result<Option<Platfor
     }
 }
 
+/// What the platform of a system's machine is made of. `None` if it has no machine.
+pub async fn kind_of(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<Kind>> {
+    let found: Option<Uuid> = sqlx::query_scalar(
+        "SELECT p.id FROM machines m JOIN platforms p ON p.id = m.platform_id
+         WHERE m.system_id = $1",
+    )
+    .bind(system)
+    .fetch_optional(db)
+    .await
+    .context("cannot look up what a system's platform is")?;
+    // There is no other kind yet.
+    Ok(found.map(|_| Kind::Proxmox))
+}
+
 /// As [`find`]. The row stays locked until `tx` ends.
 pub async fn find_for_update(
     tx: &mut Transaction<'_, Postgres>,
@@ -257,7 +287,7 @@ pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Re
     .bind(&platform.name)
     .bind(platform.url.as_str())
     .bind(&platform.ca)
-    .bind(&platform.token.0)
+    .bind(platform.token.sealed())
     .bind(platform.node.as_str())
     .bind(&platform.pool)
     .bind(platform.storage.as_str())

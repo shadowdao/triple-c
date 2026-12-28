@@ -411,7 +411,7 @@ impl MachineWork {
             let platform = self.platform(&machine).await?;
             note(job, DATA_ASKED, &true);
             let disk = Change::NewDataDisk {
-                storage: platform.storage,
+                storage: platform.storage.clone(),
                 gib: machine.data_gib as u32,
             };
             self.change(job, &proven, &[disk]).await?;
