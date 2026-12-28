@@ -485,8 +485,8 @@ async fn a_task_that_takes_longer_than_the_engine_waits() {
         let mut id = None;
         for step in ["take", "drop"] {
             let before = site.proxmox.calls().len();
-            // For each part of it, of which there are at least four.
-            site.proxmox.tasks_take(most);
+            // Until it was seen: on a slow machine, one that ends by itself can have ended before.
+            site.proxmox.hold_next_task();
             match id {
                 None => id = Some(asks_to_take(&site, system).await),
                 Some(id) => common::snapshots::asks_to_drop(&site, system, id).await,
@@ -496,9 +496,11 @@ async fn a_task_that_takes_longer_than_the_engine_waits() {
             assert!(busy.contains("still running at Proxmox"), "{busy}");
             if is_restarted {
                 worker.kill().await;
+                site.proxmox.let_task_go();
                 common::jobs::expire_leases(site.pool()).await;
                 assert_eq!(to_the_end(&site, system).await, done());
             } else {
+                site.proxmox.let_task_go();
                 assert_eq!(ended(site.pool(), system).await, done());
                 worker.stop().await;
             }
