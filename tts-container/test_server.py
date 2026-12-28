@@ -174,12 +174,15 @@ class Serves(Server):
 
     def test_what_is_no_text_is_refused(self):
         wrong = [b"", b"{", b"[]", b"3", b'{"text": "a"}', b'{"text": 3, "voice": "am_fenrir"}', b'{"text": "a", "voice": []}']
+        # So deep that Python gives up.
+        wrong.append(b"[" * 16_000)
         for body in wrong:
-            self.assertEqual(Asked(self.port, "POST", "/speech", body).answer()[0], 422, body)
+            self.assertEqual(Asked(self.port, "POST", "/speech", body).answer()[0], 422, body[:20])
         self.assertEqual(self.says("a" * 1001).answer()[0], 413)
         long = b" " * 20_000 + b'{"text": "a", "voice": "am_fenrir"}'
         self.assertEqual(Asked(self.port, "POST", "/speech", long).answer()[0], 413)
         self.assertEqual(self.model.spoken, [])
+        self.assertEqual(self.lines.all, [])
 
     def test_health_answers_while_it_works(self):
         asked = self.says()
@@ -305,6 +308,12 @@ class Settings(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "TTS_TOKEN") as refused:
                 server.secret()
         self.assertNotIn("too-short", str(refused.exception))
+
+    def test_on_a_large_machine_it_takes_only_some_processors(self):
+        # Nobody has set it, so nothing is wrong. More would hardly make it faster.
+        with unittest.mock.patch.object(server, "processors", lambda: 96):
+            with unittest.mock.patch.object(server, "load", lambda threads: Model()):
+                self.assertEqual(server.Speaks().threads, 8)
 
     def test_docker_can_give_it_only_some_processors(self):
         with unittest.mock.patch.object(os, "sched_getaffinity", lambda _: range(8)):

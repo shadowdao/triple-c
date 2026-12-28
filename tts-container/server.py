@@ -37,6 +37,8 @@ MOST_WAITING = 8
 # How long one text may be worked on. The web service gives up before that.
 LONGEST = 60
 MOST_CHARACTERS = 1000
+# With more processors for one text it is hardly faster.
+MOST_THREADS = 8
 # More than such a text takes as JSON, whatever its characters are.
 MOST_BYTES = 16 * 1024
 
@@ -118,7 +120,7 @@ class Speaks:
 
     def __init__(self):
         self.token = secret()
-        self.threads = number("TTS_THREADS", processors())
+        self.threads = number("TTS_THREADS", min(processors(), MOST_THREADS))
         self.at_once = number("TTS_AT_ONCE", 1)
         self.places = asyncio.Semaphore(self.at_once)
         self.waiting = 0
@@ -175,7 +177,7 @@ async def asked(request, speaks):
         text, voice = asked["text"], asked["voice"]
         if not isinstance(text, str) or not isinstance(voice, str):
             raise TypeError
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise Refused(422, "text and voice are needed") from None
     if len(text) > MOST_CHARACTERS:
         raise Refused(413, "the text is too long")

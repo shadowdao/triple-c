@@ -6,6 +6,9 @@
 #
 # Whoever wants only one of them takes out `stt` or `tts`, and its address in `web`. Nobody can
 # dictate until an admin allows it on the page. The voice reads to everybody from the start.
+#
+# Both together need a machine with 6 GB. With 4 GB take one of them out, or put it on another
+# machine: see "Memory" and "On another machine" in README.md.
 
 services:
   web:
@@ -44,6 +47,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     # 3g for turbo.
     mem_limit: 2g
+    # If the machine has no memory left, this ends before the service and its database.
+    oom_score_adj: 500
     # A whole number, not more than the machine has: Docker would not start it. While
     # others want the processors, they come first.
     cpus: ${TCW_DICTATION_CPUS:-1}
@@ -72,6 +77,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 1500m
+    oom_score_adj: 500
     # It takes all processors that nobody else wants. The service and its database come first,
     # and then dictation: somebody waits for that with nothing to hear.
     cpu_shares: 64
