@@ -5099,6 +5099,12 @@ const TESTS = {
     await sees(page, "At AWS.");
     await shots(page, "aws-new");
     await nameField(page).fill("box");
+    // It costs money, so it is not chosen by itself, also if there is nothing else.
+    const size = page.getByRole("radio", { name: /^Small/ });
+    await button(page, "Create system").click();
+    await until("the size has to be chosen", () => size.evaluate((one) => !one.checked && one.validity.valueMissing));
+    check(count(way, "POST", "/api/systems") === 0, "it was sent without a size");
+    await size.check();
     await button(page, "Create system").click();
     await isAt(page, "Systems");
     // It may be over before anybody has seen this.
@@ -5118,7 +5124,8 @@ const TESTS = {
     await page.getByRole("link", { name: "Settings of box" }).click();
     await isAt(page, "box");
     await sees(page, "A system at AWS has no snapshots, and cannot be rebuilt");
-    await sees(page, "This service does not update it.");
+    await sees(page, "This service does not update it. Update its workspace");
+    await sees(page, "The Ubuntu under it installs security updates by itself");
     for (const name of ["Rebuild", "Snapshots", "Updates"]) {
       check(!(await page.getByRole("heading", { name, exact: true }).isVisible()), `${name} is offered`);
     }
@@ -5150,6 +5157,19 @@ const TESTS = {
     await button(page, "Start").click();
     await isIn(page, "Running");
     await sees(page, isOn);
+
+    // Its machine was ended in the console.
+    way.meddle = ({ method, path }) =>
+      method === "GET" && /^\/api\/systems\/[^/]+$/.test(path)
+        ? (body) => JSON.stringify({ ...JSON.parse(body), state: "failed", connected: false, is_gone: true, is_lost: false, error: "its machine has ended" })
+        : undefined;
+    await page.reload();
+    await sees(page, "Its files cannot be brought back. All that can be done with it is to delete it.");
+    check(!(await page.getByText("your files may still be recoverable").isVisible()), "it gives hope");
+    check(!(await page.getByText(isOn).isVisible()), "it is said to cost money");
+    way.meddle = () => undefined;
+    await page.reload();
+    await sees(page, isOn);
     await button(page, "Delete this system").click();
     await dialog(page).getByRole("textbox").fill("box");
     await button(dialog(page), "Delete for good").click();
@@ -5168,18 +5188,50 @@ const TESTS = {
     await sees(page, "It costs money until somebody ends it, and the service does not.");
     check(!(await page.locator("main").innerText()).includes("Proxmox"), "it speaks of Proxmox");
     await shots(page, "aws-unknown");
+    // Where it is known whose it is, that is said, and nothing that does not fit.
+    const [mine] = await api("GET", "/api/admin/systems");
+    const reason = "was made for a system whose creation was given up: delete that system, which ends this machine too";
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/platforms"
+        ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, unknown_instances: one.unknown_instances.map((it) => ({ ...it, system: mine.id, reason, ends_with_it: true })) })))
+        : undefined;
+    await button(page, "Refresh").click();
+    await sees(page, /which ends this machine too\. That system is box \(ann@example\.com\)\./);
+    await sees(page, "It costs money until then.");
+    check(!(await page.getByText("the service does not. ").isVisible()), "it says two things that do not fit");
+    way.meddle = () => undefined;
 
     const goTo = (part) => page.evaluate((hash) => (location.hash = hash), part);
     await goTo("#updates");
     await sees(page, "1 system at AWS is not among these: this service does not update it, and its owner has to.");
     await sees(page, "An emergency does not reach the 1 system at AWS: it is neither updated nor closed.");
     await shots(page, "aws-updates");
+    // Whoever declares one for all is told once more.
+    const part = partOf(page, "Emergencies");
+    await part.getByText("Declare an emergency").click();
+    await field(part, "What people read").fill("A hole");
+    await button(part, "Declare it").click();
+    await reads(dialog(page), "An emergency does not reach the 1 system at AWS: it is neither updated nor closed.");
+    await button(dialog(page), "Cancel").click();
+    // The page asks before it forgets what is written.
+    await field(part, "What people read").fill("");
 
     await goTo("#all-systems");
     await isIn(page, "Running");
     const [{ id, instance_id }] = await api("GET", "/api/admin/systems");
     await sees(page, instance_id);
     await sees(page, "It costs money for every hour that it is on.");
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/admin/systems" ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, state: "failed", error: "its machine has ended", is_gone: true, instance_id: null, launch: "11111111-2222-4333-8444-555555555555" }))) : undefined;
+    await button(page, "Refresh").click();
+    await until("it costs nothing any more", async () => !(await page.getByText("It costs money for every hour").isVisible()));
+    // Without an ID its tag is what it is found by.
+    await button(page, "Forget box of ann@example.com").click();
+    await sees(dialog(page), "with the tag triple-c-job of 11111111-2222-4333-8444-555555555555");
+    await button(dialog(page), "Cancel").click();
+    way.meddle = () => undefined;
+    await button(page, "Refresh").click();
+    await isIn(page, "Running");
     check(!(await page.getByText("VMID").isVisible()), "it has a VMID");
     await shots(page, "aws-all-systems");
     const which = "box of ann@example.com";
@@ -5214,6 +5266,56 @@ const TESTS = {
   },
 
   // With the role of this service, without a mouse, on a small screen.
+  async beside_a_proxmox_nobody_pays_by_accident(world) {
+    const { way, api, open } = world;
+    const own = way.session;
+    way.session = process.env.ADMIN_SESSION;
+    const settings = {
+      kind: "aws",
+      name: "A cloud",
+      region: "us-west-2",
+      image_id: "ami-1234567890abcdef0",
+      subnets: ["subnet-1234567890abcdef0"],
+      security_group: "sg-1234567890abcdef0",
+      max_systems: 3,
+      admins_only: true,
+      image: "registry.example.com/workspace:2",
+      connect_url: "wss://192.0.2.10/connect",
+      max_data_gib: null,
+    };
+    const { id } = await api("POST", "/api/platforms", { ...settings, key: Object.values(AWS_KEY).join(":"), enabled: false });
+    const path = `/api/platforms/${id}`;
+    await api("POST", `${path}/sizes`, { name: "A rented one", instance_type: "t3.medium", data_gib: 30 });
+    await api("POST", `${path}/check`);
+    await api("PUT", path, { ...settings, enabled: true });
+
+    // Opening it to all is more than any other change of a platform that is open.
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(page, "A cloud");
+    const form = formWith(page, "Save settings");
+    await form.getByRole("checkbox", { name: /^Only for admins/ }).uncheck();
+    const before = count(way, "PUT", path);
+    await button(page, "Save settings").click();
+    await sees(dialog(page), "Open A cloud to all users?");
+    await sees(dialog(page), "Users can then create systems on it, and are root in them. Each one costs money while it is on");
+    check(!(await dialog(page).innerText()).includes("It is for admins only"), "it says for whom it was");
+    check(count(way, "PUT", path) === before, "it was saved before anybody said so");
+    await isRead(page);
+    await pause(1000);
+    await button(dialog(page), "Save and open it to all").click();
+    await sees(page, "Saved.");
+    check(bodies(way, "PUT", path).at(-1).admins_only === false, "it is still for admins only");
+    // Before that nobody is offered its sizes.
+    await sees(page, "A cloud was checked: no errors.");
+
+    way.session = own;
+    const hers = await open("#new");
+    const [rented, free] = [/^A rented one/, /^Small/].map((name) => hers.getByRole("radio", { name }));
+    await until("both are offered", async () => (await rented.isVisible()) && (await free.isVisible()));
+    check((await rented.isEnabled()) && !(await rented.isChecked()), "what costs money is chosen by itself");
+    check(await free.isChecked(), "what costs nothing is not chosen");
+  },
+
   async a_platform_at_aws_needs_no_key_where_this_service_has_a_role(world) {
     const { way, api } = world;
     const page = await openAsAdmin(world, "#platform=new");

@@ -555,11 +555,11 @@ const IN_EMERGENCY = new Map([
   ["done", "done"],
 ]);
 
-function addOpenEmergency(place, { id, reason, for_all, by, starts_at, has_begun, systems, counts }) {
+function addOpenEmergency(place, { id, reason, for_all, by, starts_at, has_begun, systems, counts }, left_out) {
   const path = `/api/admin/emergencies/${encodeURIComponent(id)}`;
   const notice = added(place, "section", "", "attention");
   added(notice, "h3", reason);
-  added(notice, "p", `${has_begun ? "Began" : "Begins"} on ${moment(starts_at)}, for ${for_all ? "all systems" : count(systems.length, "chosen system")}. Declared by ${by}.`);
+  added(notice, "p", `${has_begun ? "Began" : "Begins"} on ${moment(starts_at)}, for ${for_all ? `all systems${left_out ? " but those at AWS" : ""}` : count(systems.length, "chosen system")}. Declared by ${by}.`);
   const sums = [...IN_EMERGENCY].filter(([state]) => counts[state]).map(([state, words]) => `${counts[state]} ${words}`);
   added(notice, "p", sums.length > 0 ? `Systems: ${sums.join(", ")}.` : "It concerns no system at present.", "title");
   const order = [...IN_EMERGENCY.keys()];
@@ -609,6 +609,7 @@ function addEmergencyForm(place, mine) {
   all.checked = true;
   const chosen = new Set();
   const area = added(form, "div", "", "fields");
+  let leftOut = 0;
   const value = () => ({ reason: reason.value.trim(), systems: some.checked ? [...chosen].sort() : null, notice_minutes: Number(minutes.value) });
   const show = addArea(area, (list, systems) => {
     // One that is gone cannot be named.
@@ -642,8 +643,9 @@ function addEmergencyForm(place, mine) {
       texts: [
         `“${asked.reason}”`,
         `In ${asked.notice_minutes} minutes all terminals in ${asked.systems?.length === 1 ? "it" : "them"} end, also where somebody works, and nobody gets in before the updates are installed.`,
+        !asked.systems && leftOut > 0 && notReached(leftOut),
         "Nobody who uses a system can put this off. You can end it at any time.",
-      ],
+      ].filter(Boolean),
       action: "Declare it",
       doing: "Saving",
       isDanger: true,
@@ -660,8 +662,14 @@ function addEmergencyForm(place, mine) {
       },
     });
   });
-  return (systems) => show(systems.map(({ id, name, owner }) => ({ id, which: `${name} of ${owner.label}` })));
+  return (systems, left_out) => {
+    leftOut = left_out;
+    show(systems.map(({ id, name, owner }) => ({ id, which: `${name} of ${owner.label}` })));
+  };
 }
+
+const notReached = (number) =>
+  `An emergency does not reach ${number === 1 ? "the 1 system" : `the ${number} systems`} at AWS: ${number === 1 ? "it is" : "they are"} neither updated nor closed. To close one, stop it under All systems.`;
 
 function addEmergencies(place, mine) {
   const fields = addPart(place, "Emergencies", [
@@ -669,11 +677,11 @@ function addEmergencies(place, mine) {
     "It closes the way through this service, and nothing in the machine. Nothing but an admin ever begins one.",
   ]);
   const showLeftOut = addArea(fields, (area, left_out) => {
-    if (left_out) added(area, "p", `An emergency does not reach ${left_out === 1 ? "the 1 system" : `the ${left_out} systems`} at AWS: ${left_out === 1 ? "it is" : "they are"} neither updated nor closed. To close one, stop it under All systems.`, "why");
+    if (left_out) added(area, "p", notReached(left_out), "why");
   });
-  const showOpen = addArea(fields, (area, open) => {
+  const showOpen = addArea(fields, (area, open, left_out) => {
     if (open.length === 0) added(area, "p", "There is no emergency.", "title");
-    for (const one of open) addOpenEmergency(area, one);
+    for (const one of open) addOpenEmergency(area, one, left_out);
   });
   const showForm = addEmergencyForm(fields, mine);
   const showOver = addArea(fields, (area, over) => {
@@ -684,8 +692,8 @@ function addEmergencies(place, mine) {
   });
   return ({ open, over, left_out = 0 }, systems) => {
     showLeftOut(left_out);
-    showOpen(open);
-    showForm(systems);
+    showOpen(open, left_out);
+    showForm(systems, left_out);
     showOver(over);
   };
 }

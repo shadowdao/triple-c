@@ -134,6 +134,8 @@ async fn describe(
         if let Some(machine) = machine {
             if machine.kind == Kind::Aws {
                 shown["is_billed"] = true.into();
+                // Of one that was never ready nothing is lost.
+                shown["is_gone"] = (machine.data_ready && is_gone(machine)).into();
             }
             // Where all of it can be done, nothing is said.
             let can = machine.kind.can();
@@ -179,10 +181,19 @@ fn is_lost(state: &AppState, machine: &Machine) -> bool {
         machines.any(|seen| seen.system == machine.system.0)
             || at_aws.any(|seen| seen.system == machine.system.0)
     };
+    if is_gone(machine) {
+        return false;
+    }
     // Of a machine that was ready once, only a deletion that failed says that it
     // has failed.
     let is_gone = machine.power == Some(Power::Missing) || machine.failure.is_some();
     machine.data_ready && (is_gone || is_out_of_sight())
+}
+
+/// Whether its machine has ended at AWS, with its disks. At Proxmox a backup can bring back
+/// one that is missing.
+fn is_gone(machine: &Machine) -> bool {
+    machine.kind == Kind::Aws && machine.power == Some(Power::Missing)
 }
 
 fn does(
@@ -1116,6 +1127,9 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             shown["instance_id"] = json!(machine.instance.as_ref().map(|one| one.as_str()));
             // It has none, but may have a machine all the same.
             shown["is_made"] = machine.is_made().into();
+            shown["is_gone"] = is_gone(machine).into();
+            // By this it is found at AWS if its ID was never learnt.
+            shown["launch"] = json!(machine.launch_job);
         }
         shown
     });

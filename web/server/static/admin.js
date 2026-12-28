@@ -450,7 +450,7 @@ function attentionOf(platform, systems) {
       isAtAws(platform) ? "A check says what is wrong. What else is said here may be old, and systems there cost money meanwhile." : "Look whether it runs. A check says what is wrong. What else is said here may be old.",
     ]);
   }
-  if (isAtAws(platform)) found.push(...unknownAtAws(platform), ...ofSystemsAtAws(platform, named));
+  if (isAtAws(platform)) found.push(...unknownAtAws(platform, named), ...ofSystemsAtAws(platform, named));
   for (const { vmid, name, marked, reason } of unknown_guests) {
     const what = `No system has the VM ${vmid}${name ? ` (${name})` : ""}`;
     const why = marked ? (reason ? `: ${reason}` : ", though it has this service's tags") : ", and it does not have this service's tags";
@@ -911,14 +911,19 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
     }
     const isUnblocked = isUnblocking();
     const isChange = enabled.checked !== (from?.enabled ?? false);
-    if (!isChange && !isUnblocked) return submit();
+    const { admins_only } = settings();
+    const isForMore = !isChange && enabled.checked && from.admins_only === true && !admins_only;
+    if (!isChange && !isUnblocked && !isForMore) return submit();
     const called = from?.name ?? "the platform";
-    const [title, texts, action] = !isChange
-      ? ["Block nothing?", [], "Save it"]
-      : enabled.checked
-        ? // As it is now: the form may be from before a check.
-          [`Open ${called} to users?`, openingOf(current?.found.platform ?? {}), "Save and open it"]
-        : [`Close ${called}?`, [closingOf(from)], "Save and close it"];
+    // As it is now, since the form may be from before a check, but for whom the form says.
+    const opening = () => openingOf({ ...current?.found.platform, admins_only });
+    const [title, texts, action] = isForMore
+      ? [`Open ${called} to all users?`, ["Until now it was for admins only.", ...opening()], "Save and open it to all"]
+      : !isChange
+        ? ["Block nothing?", [], "Save it"]
+        : enabled.checked
+          ? [`Open ${called} to users?`, opening(), "Save and open it"]
+          : [`Close ${called}?`, [closingOf(from)], "Save and close it"];
     confirmFirst({
       title,
       texts: [...texts, isUnblocked && BLOCKING_NOTHING, platform && "What else you have changed is saved with this."].filter(Boolean),
@@ -1649,7 +1654,7 @@ function addAnySystem(place, system) {
     isOnAws(system) ? ["Machine at AWS", system.instance_id ?? (system.is_made ? "Not known yet" : "None")] : ["VMID", vmid === null ? "None" : String(vmid)],
     ["Address", address ?? (size && !isOnAws(system) ? "From DHCP" : "Not known")],
   ]);
-  if (isOnAws(system) && system.is_made) added(side, "p", state === "stopped" ? "It is off, and its disks cost a little." : "It costs money for every hour that it is on.", "seen");
+  if (isOnAws(system) && system.is_made && !system.is_gone) added(side, "p", state === "stopped" ? "It is off, and its disks cost a little." : "It costs money for every hour that it is on.", "seen");
   if (error) added(side, "p", sentence(error), "problem");
   if (snapshots.length > 0) added(side, "h3", `It has ${count(snapshots.length, "snapshot")}`);
   const rows = added(side, "ul", "", "rows");

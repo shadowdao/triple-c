@@ -196,9 +196,10 @@ async function changeAndLook(method, path, body) {
 }
 
 // What an owner can do about the state, or has to know.
-function advice({ state, size, is_shut_out, is_lost, is_between, doing, shut, can }, isInList) {
+function advice({ state, size, is_shut_out, is_lost, is_gone, is_between, doing, shut, can }, isInList) {
   const inSettings = isInList ? " in its settings" : " below";
   const isStill = ["stopped", "unreachable", "failed"].includes(state);
+  if (is_gone && isStill) return GONE;
   if (is_lost && isStill) return LOST;
   if (is_shut_out && isStill && state !== "failed") {
     const start = state === "stopped" ? " Starting it does not change that." : "";
@@ -238,8 +239,8 @@ function advice({ state, size, is_shut_out, is_lost, is_between, doing, shut, ca
 }
 
 // Of one at AWS. While it is not known whether it is on, it may be.
-function whatItCosts({ state, is_lost }) {
-  if (state === "deleting" || state === "failed" || is_lost) return "";
+function whatItCosts({ state, is_lost, is_gone }) {
+  if (state === "deleting" || state === "failed" || is_lost || is_gone) return "";
   return state === "stopped" ? COSTS_WHILE_OFF : COSTS_WHILE_ON;
 }
 
@@ -390,7 +391,7 @@ function addSystem(place, first, heading = null, asked = null) {
     const focused = [start, stop, finish].find((button) => button === document.activeElement);
     // Refused until that is done.
     const isBusy = isAtSnapshot(system) || isUpdating(system);
-    start.hidden = isBusy || !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
+    start.hidden = isBusy || !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost || system.is_gone;
     stop.hidden =
       isBusy || !system.size || !(["running", "shut", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
     finish.hidden = !system.connected || !isRunning;
@@ -598,7 +599,7 @@ function attentionOf(platforms, systems) {
       const what = unreachable_node ? `Its node ${unreachable_node}` : isAws ? "AWS" : "Proxmox";
       found.push(`${name}: ${what} has not answered as it should since ${moment(unreachable_since)}.`);
     }
-    if (isAws) found.push(...unknownAtAws(more).map(([what, advice]) => `${name}: ${what} ${advice}`));
+    if (isAws) found.push(...unknownAtAws(more, named).map(([what, advice]) => `${name}: ${what} ${advice}`));
     if (isAws) found.push(...ofSystemsAtAws(more, named).map(([what, advice]) => `${name}: ${what} ${advice}`));
     for (const guest of unknown_guests ?? []) {
       const what = guest.name ? `${guest.vmid} (${guest.name})` : guest.vmid;

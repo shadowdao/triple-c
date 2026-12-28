@@ -276,6 +276,7 @@ at_aws! {
     a_platform_at_aws_is_added_from_what_is_there
     a_platform_at_aws_keeps_what_an_admin_does_not_change
     a_platform_at_aws_needs_no_key_where_this_service_has_a_role
+    beside_a_proxmox_nobody_pays_by_accident
 }
 
 /// A platform at AWS that is open, and whether something is there that no system has. What a

@@ -679,6 +679,16 @@ pub async fn sizes(
             };
             let mut sizes = platforms::sizes(&state.pool, chooses).await?;
             sizes.retain(|size| limits.allows(size.id));
+            // Whoever chose one of these would only be told to ask an admin.
+            if sizes.iter().any(|size| size.instance_type.is_some()) {
+                let platforms = platforms::list(&state.pool).await?;
+                let not_yet = platforms.iter().filter(|platform| {
+                    let platform = platform.on_aws();
+                    platform.is_ok_and(|platform| !platforms::aws::is_in_order(&platform))
+                });
+                let not_yet: Vec<Uuid> = not_yet.map(|one| one.id).collect();
+                sizes.retain(|size| !not_yet.contains(&size.platform_id));
+            }
             sizes
         }
         Principal::Token(_) => platforms::sizes(&state.pool, Chooses::Everything).await?,

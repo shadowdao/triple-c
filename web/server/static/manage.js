@@ -14,6 +14,8 @@ const SCOPES = new Map([
   ["team", "from your team"],
   ["global", "for everybody"],
 ]);
+// Of a system at AWS whose machine has ended: see `is_gone` in the API.
+const GONE = "Its files cannot be brought back. All that can be done with it is to delete it.";
 // Of a system that was ready once: see `is_lost` in the API.
 const LOST =
   "Its machine cannot be found or recognised for sure. Ask an administrator before you delete it: your files may still be recoverable.";
@@ -544,6 +546,7 @@ function addSizes(place, sizes, allowance, left) {
   added(choices, "legend", "Size", "title");
   const hasSeveral = new Set(sizes.map((size) => size.platform)).size > 1;
   let first = null;
+  let isAnyPossible = false;
   for (const size of sizes) {
     const why = whyNot(size, allowance, left);
     // Their names are not for everybody.
@@ -554,10 +557,13 @@ function addSizes(place, sizes, allowance, left) {
     input.value = size.id;
     input.required = true;
     input.disabled = why !== "";
-    if (!why) first ??= input;
+    if (why) continue;
+    isAnyPossible = true;
+    // One that costs money for every hour is only ever chosen by whoever wants it.
+    if (!size.instance_type) first ??= input;
   }
   if (first) first.checked = true;
-  return first !== null;
+  return isAnyPossible;
 }
 
 function noSizes({ limits }) {
@@ -1157,11 +1163,17 @@ function aboutLock(lock, vmid) {
 
 // What runs or is off in an account at AWS and that no system has: it costs money all the
 // same. For the page of admins too, as is the next one: what to say, and what to do.
-function unknownAtAws({ unknown_instances = [] }) {
-  return unknown_instances.map(({ instance, name, is_running, reason }) => [
-    `No system here has the machine ${instance}${name ? ` (${name})` : ""} at AWS, which has this service's tags and is ${is_running ? "on" : "off"}${reason ? `: it ${reason}` : ""}.`,
-    `It costs money until somebody ends it, and the service does not. ${reason ? "" : "It may be left of a system that was forgotten, or of a database from a backup. "}Find out whose it is first.`,
-  ]);
+function unknownAtAws({ unknown_instances = [] }, named) {
+  return unknown_instances.map(({ instance, name, is_running, reason, system, ends_with_it }) => {
+    const its = system ? ` That system is ${named.get(system) ?? system}.` : "";
+    const advice = ends_with_it
+      ? "It costs money until then."
+      : `It costs money until somebody ends it, and the service does not. ${reason ? "" : "It may be left of a system that was forgotten, or of a database from a backup. "}Find out whose it is first.`;
+    return [
+      `No system here has the machine ${instance}${name ? ` (${name})` : ""} at AWS, which has this service's tags and is ${is_running ? "on" : "off"}${reason ? `: it ${reason}` : ""}.${its}`,
+      advice,
+    ];
+  });
 }
 
 function ofSystemsAtAws({ unseen_instances = [], untagged_instances = [] }, named) {
@@ -1205,7 +1217,7 @@ function addWays(place, path, parts, mine) {
   const { can } = parts.system;
   if (can) {
     const none = addPart(place, "What there is not", "A system at AWS has no snapshots, and cannot be rebuilt: if something in it breaks, it can only be repaired from inside, or deleted. Push or copy elsewhere what you want to keep.");
-    if (!can.updates) added(none, "p", "This service does not update it. Do that yourself in a terminal: sudo apt-get update && sudo apt-get upgrade.");
+    if (!can.updates) added(none, "p", "This service does not update it. Update its workspace, where its terminals are, yourself: sudo apt-get update && sudo apt-get upgrade. The Ubuntu under it installs security updates by itself, but uses a new kernel only after you stop the system and start it again. Docker in it stays as it is: a newer one comes only with a new system.");
   }
 
   const disconnect = addPart(place, "Emergency disconnect", [
@@ -1270,11 +1282,11 @@ function addWays(place, path, parts, mine) {
     }),
   );
   return () => {
-    const { rebuild_warning, state, is_shut_out, is_lost, is_between } = parts.system;
+    const { rebuild_warning, state, is_shut_out, is_lost, is_gone, is_between } = parts.system;
     const why = whyNotNow(parts.system);
     const focused = document.activeElement;
     // Of one that was never ready there is nothing to rebuild.
-    const wasReady = state !== "failed" || is_lost;
+    const wasReady = state !== "failed" || is_lost || is_gone;
     rebuild.parentElement.hidden = !rebuild_warning || !wasReady || is_between || why !== "";
     const { length } = snapshotsOf(parts.system);
     const [many, them] = length === 1 ? ["1 snapshot, which belongs", "it"] : [`${length} snapshots, which belong`, "them"];
