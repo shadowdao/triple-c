@@ -1878,6 +1878,8 @@ of your browser, or in a small window if it is a sign-in that [the browser exten
   that asks, or one that started it, listens itself where the sign-in ends. For all others the offer says that this is not
   known, and `/finish` asks. The same goes for a program that has its browser started in the background and lets go of it,
   or as another user, and for a system on which no terminal was opened since this was added.
+  What is left: if Claude runs under a program that listens itself, such as the terminal of an editor, whoever wrote a link
+  that you Ctrl+click and then "Open" can have one request sent to that program's port. They do not see the answer.
 - It works in the terminals of this service, not in a tmux or a container that you start inside one. There the
   address is printed.
 
