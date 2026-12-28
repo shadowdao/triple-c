@@ -307,12 +307,16 @@ impl FakeEc2 {
     /// A key of a user in this account.
     pub fn key_in(&self, account: &str) -> AccessKey {
         let id = format!("AKIAFAKE{account}");
+        self.knows_key(&id, SECRET, account);
+        AccessKey::parse(&format!("{id}:{SECRET}")).unwrap()
+    }
+
+    pub fn knows_key(&self, id: &str, secret: &str, account: &str) {
         let known = Known {
-            secret: SECRET.into(),
+            secret: secret.into(),
             account: account.into(),
         };
-        self.lock().keys.insert(id.clone(), known);
-        AccessKey::parse(&format!("{id}:{SECRET}")).unwrap()
+        self.lock().keys.insert(id.into(), known);
     }
 
     // What it is asked for.

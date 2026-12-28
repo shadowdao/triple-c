@@ -2,7 +2,7 @@
 //! service's, and what is made of an answer. The EC2 of these tests is in this process, and
 //! checks each signature; its own rules are tested in `fake_ec2.rs`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::Response;
@@ -942,12 +942,15 @@ async fn without_a_role_nothing_is_sent() {
     // Nobody says who it is, at once or in the time for the whole call.
     for (metadata, limit) in [
         (Metadata::NotFound, LONG),
-        (Metadata::Never, Duration::from_millis(500)),
+        (Metadata::Never, Duration::from_millis(100)),
     ] {
         aws.set_metadata(metadata, TimeDelta::hours(6));
         let ec2 = fake.client_with_role(&aws, ACCOUNT, limit);
+        let asked = Instant::now();
         let error = ec2.run(&launch, &data()).await.unwrap_err();
         assert_eq!(error, Ec2Error::NoIdentity, "{metadata:?}");
+        // The question for the credentials would take two seconds.
+        assert!(asked.elapsed() < Duration::from_millis(1900));
         assert!(error.has_done_nothing());
         assert_eq!(
             ec2.instances_of(INSTALLATION).await,

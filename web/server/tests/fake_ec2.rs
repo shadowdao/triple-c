@@ -417,4 +417,14 @@ async fn a_session_token_has_to_be_the_one_of_its_credentials() {
         };
         assert_eq!(said, expected, "{token:?}");
     }
+
+    // Nor does one belong to the key of a user.
+    let ec2 = fake.client_with_role(&aws, ACCOUNT, LONG);
+    assert_eq!(ec2.instances_of(INSTALLATION).await, Ok(Vec::new()));
+    let id = fake.calls().last().unwrap().signed_by.clone();
+    let (secret, ..) = aws.known(&id).unwrap();
+    aws.unlearn(&id);
+    fake.knows_key(&id, &secret, ACCOUNT);
+    let said = ec2.instances_of(INSTALLATION).await;
+    assert_eq!(said, Err(Ec2Error::Unauthorized));
 }
