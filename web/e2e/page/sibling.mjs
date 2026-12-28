@@ -15,17 +15,20 @@ const { SOCKETS, CERTIFICATE, KEY } = process.env;
 const UPSTREAM = { host: "127.0.0.1", port: Number(process.env.SERVICE_PORT) };
 
 // The rows of a SELECT, or null for whatever else is done in the database.
-export const db = (sql) =>
+export const db = (sql) => tell("/", sql);
+// Has the editor's script print this from now on, and gives what it was asked to do.
+export const editorSays = (prints = "") => tell("/editor", prints);
+const tell = (path, text) =>
   new Promise((resolve, reject) => {
-    const request = http.request({ socketPath: `${SOCKETS}/database`, method: "POST" }, async (answer) => {
+    const request = http.request({ socketPath: `${SOCKETS}/database`, path, method: "POST" }, async (answer) => {
       const parts = [];
       for await (const part of answer) parts.push(part);
-      const text = Buffer.concat(parts).toString();
-      if (answer.statusCode === 200) resolve(JSON.parse(text));
-      else reject(new Error(`${sql}: ${answer.statusCode} ${text}`));
+      const said = Buffer.concat(parts).toString();
+      if (answer.statusCode === 200) resolve(JSON.parse(said));
+      else reject(new Error(`${text}: ${answer.statusCode} ${said}`));
     });
     request.on("error", reject);
-    request.end(sql);
+    request.end(text);
   });
 
 // Has `answer` answer what the port is asked, and returns all that it was asked.

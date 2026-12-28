@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{Method, StatusCode};
-use axum::Router;
+use axum::routing::post;
+use axum::{Json, Router};
 use rcgen::{CertificateParams, KeyPair};
 use serde_json::json;
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::io::copy_bidirectional;
 use tokio::net::{UnixListener, UnixStream};
+use triple_c_web::editor::{pinned::RELEASES, EDITOR_PORT};
 use triple_c_web::{reconcile, reports};
 
 use super::add_user;
@@ -76,12 +78,13 @@ async fn in_browser_with(site: &Site, script: &str, arguments: &[&str], more: &[
 }
 
 /// The ports on which programs of the script's own listen.
-const PORTS: [u16; 2] = [3000, 3001];
+const PORTS: [u16; 3] = [3000, 3001, EDITOR_PORT];
 
 /// Does what is called `name` in `ports.mjs`, on a service where ports have addresses, or not.
 /// The browser calls all of them by their real names, over TLS. What asks a program on one of
 /// [`PORTS`] is led to a socket of the script's, and another socket answers what is in the
-/// database. No agent listens while the script has a file `absent` beside them.
+/// database, and at `/editor` takes what the script for the editor prints from then on, and says
+/// what that was asked to do. No agent listens while the script has a file `absent` beside them.
 pub async fn at_ports(name: &str, has_ports: bool) {
     let provider = Provider::authentik().await;
     let mut settings = vec![
@@ -122,7 +125,16 @@ pub async fn at_ports(name: &str, has_ports: bool) {
     }
     fake.tmux().absent = Some(sockets.path().join("absent"));
     let database = UnixListener::bind(sockets.path().join("database")).unwrap();
-    let answers = Router::new().fallback(query).with_state(pool);
+    let of_editor = fake.clone();
+    let editor = move |prints: String| async move {
+        let mut tmux = of_editor.tmux();
+        if !prints.is_empty() {
+            tmux.editor.0 = prints;
+        }
+        Json(tmux.editor.2.clone())
+    };
+    let answers = Router::new().route("/editor", post(editor));
+    let answers = answers.fallback(query).with_state(pool);
     let database = tokio::spawn(async move { axum::serve(database, answers).await });
 
     let names = ["tcw.example.com".into(), "*.example.com".into()];
@@ -134,6 +146,7 @@ pub async fn at_ports(name: &str, has_ports: bool) {
         ("BOB_SESSION", bob.token.unwrap()),
         ("CERTIFICATE", certificate.pem()),
         ("KEY", key.serialize_pem()),
+        ("EDITOR_COMMIT", RELEASES[0].commit.to_owned()),
     ];
     in_browser_with(&site, "e2e/page/ports.mjs", &[name], &more).await;
     database.abort();

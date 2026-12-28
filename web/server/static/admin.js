@@ -1509,8 +1509,19 @@ function showBackend(which) {
 }
 
 function showSharedSettings() {
-  const load = () => askAdmin("/api/settings");
-  const draw = (place, found, mine) => addSharedSettings(place, found, mine, load, changeAsAdmin);
+  const loadSettings = () => askAdmin("/api/settings");
+  const load = async () => {
+    const [settings, rules, known] = (await askAll("/api/settings", EDITOR_RULES, KNOWN_GROUPS)) ?? [];
+    return settings && { settings, rules, known };
+  };
+  const draw = (place, found, mine) => {
+    const showSettings = addSharedSettings(place, found.settings, mine, loadSettings, changeAsAdmin);
+    const showEditor = addEditorRules(place);
+    return (now) => {
+      showSettings(now.settings);
+      showEditor(now);
+    };
+  };
   return showView("Settings", "#settings", load, draw);
 }
 
@@ -1945,6 +1956,6 @@ const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
   typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
   typeof showAllNumbers === "function" && typeof showUpdates === "function" && typeof showBackendRules === "function" &&
-  typeof showVoice === "function" && typeof addGroupChoice === "function";
+  typeof showVoice === "function" && typeof addEditorRules === "function" && typeof addGroupChoice === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

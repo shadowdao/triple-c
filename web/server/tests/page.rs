@@ -65,6 +65,8 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/finish.js", "text/javascript; charset=utf-8"),
         ("/ports.js", "text/javascript; charset=utf-8"),
         ("/open-page.js", "text/javascript; charset=utf-8"),
+        ("/editor.js", "text/javascript; charset=utf-8"),
+        ("/editor-admin.js", "text/javascript; charset=utf-8"),
         ("/extension/privacy", "text/html; charset=utf-8"),
         ("/admin", "text/html; charset=utf-8"),
         ("/admin.js", "text/javascript; charset=utf-8"),
@@ -193,7 +195,11 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/ports.js",
         "/open-page.js",
         "/port",
+        "/editor",
         "/port.js",
+        "/editor.js",
+        "/open-editor.js",
+        "/editor-admin.js",
         "/extension/privacy",
         "/admin",
         "/backend-rules.js",
@@ -243,6 +249,9 @@ async fn the_scripts_make_no_html() {
         "/ports.js",
         "/open-page.js",
         "/port.js",
+        "/editor.js",
+        "/open-editor.js",
+        "/editor-admin.js",
         "/backend-rules.js",
         "/teams.js",
         "/admin.js",
@@ -463,7 +472,11 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/ports.js",
         "/open-page.js",
         "/port",
+        "/editor",
         "/port.js",
+        "/editor.js",
+        "/open-editor.js",
+        "/editor-admin.js",
         "/extension/privacy",
         "/admin",
         "/backend-rules.js",
@@ -510,6 +523,7 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/updates.js",
         "/sign-in.js",
         "/ports.js",
+        "/editor.js",
         "/open-page.js",
         "/backends.js",
         "/settings.js",
@@ -577,11 +591,24 @@ async fn the_page_that_leads_to_a_port_takes_what_it_got_first() {
 
 #[tokio::test]
 async fn without_addresses_for_ports_no_page_leads_to_one() {
-    for path in ["/port", "/port.js"] {
+    for path in ["/port", "/port.js", "/editor", "/open-editor.js"] {
         let request = Request::get(path).body(Body::empty()).unwrap();
         let reply = ask_with(&[], request).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(reply.json()["error"], "not found", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_page_that_leads_to_an_editor_has_its_scripts_and_nothing_inline() {
+    let page = get("/editor").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let page = page.text();
+    assert!(has_nothing_inline(page));
+    assert_eq!(page.matches("<script").count(), 2);
+    for script in ["/shell.js", "/open-editor.js"] {
+        let tag = format!(r#"<script src="{script}" defer></script>"#);
+        assert!(page.contains(&tag), "{script}");
     }
 }
 
@@ -646,6 +673,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/backend-rules.js",
         "/teams.js",
         "/voice-admin.js",
+        "/editor-admin.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());

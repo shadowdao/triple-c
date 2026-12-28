@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{header, Method, Request, StatusCode};
-use axum::Router;
+use axum::routing::post;
+use axum::{Json, Router};
 use chrono::Utc;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
@@ -19,11 +21,14 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use triple_c_mux::Opener;
 use triple_c_web::agent::AgentToken;
-use triple_c_web::auth::session;
+use triple_c_web::auth::{session, Access, CurrentUser};
+use triple_c_web::error::ApiError;
 use triple_c_web::hosts::PortName;
 use triple_c_web::hub::Registration;
+use triple_c_web::ports;
+use triple_c_web::routes::{router_from, table, Route};
 use triple_c_web::serve::{serve, Limits, Peer};
-use triple_c_web::systems::{Caller, CredentialId, State, SystemId};
+use triple_c_web::systems::{Caller, CredentialId, State as Credential, SystemId};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -80,6 +85,57 @@ impl World {
         reply.json()["name"].as_str().unwrap().into()
     }
 
+    /// Who may use the editor: for everybody, or for a group.
+    pub async fn editor_is(&self, group: Option<&str>, allowed: bool) {
+        sqlx::query(
+            "INSERT INTO editor_rules (oidc_group, allowed) VALUES ($1, $2)
+             ON CONFLICT (oidc_group) DO UPDATE SET allowed = $2",
+        )
+        .bind(group)
+        .bind(allowed)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Opens the address of the editor, for Ann. The answer has its name, and says whether it
+    /// is new.
+    pub async fn try_open_editor(&self) -> Reply {
+        let mut routes = table();
+        let opens = async |state: AppState, user: CurrentUser, system| {
+            let mut tx = state.pool.begin().await.unwrap();
+            let (open, is_new) = ports::open_editor(&mut tx, &user, system).await?;
+            tx.commit().await.unwrap();
+            let name = open.name.as_str();
+            Ok::<_, ApiError>(Json(
+                json!({ "name": name, "port": open.port, "is_new": is_new }),
+            ))
+        };
+        let system = self.system;
+        routes.push(Route {
+            method: Method::POST,
+            path: "/test/editor",
+            access: Access::SignedIn,
+            area: None,
+            object: false,
+            body_limit: 0,
+            is_streamed: false,
+            sign_in_limit: false,
+            is_use: true,
+            handler: post(async move |State(state), user| opens(state, user, system).await),
+        });
+        let router = router_from(self.state.clone(), routes);
+        let client = Client::signed_in(&router, &self.pool, self.ann).await;
+        client.send(Method::POST, "/test/editor", None).await
+    }
+
+    /// The name of the editor's address.
+    pub async fn open_editor(&self) -> String {
+        let reply = self.try_open_editor().await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()["name"].as_str().unwrap().into()
+    }
+
     pub async fn close(&self, port: u16) {
         let path = format!("{}/{port}", self.path());
         let reply = self.client.send(Method::DELETE, &path, None).await;
@@ -108,7 +164,7 @@ impl World {
             owner: self.ann,
             system: self.system,
             credential: CredentialId(Uuid::new_v4()),
-            state: State::Active,
+            state: Credential::Active,
         };
         let token = AgentToken::new(super::machine::AGENT_TOKEN).unwrap();
         self.state.hub.register(caller, opener, token).unwrap()

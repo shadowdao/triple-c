@@ -4,7 +4,7 @@
 
 import { rmSync, writeFileSync } from "node:fs";
 import { button, elsewhere, focused, pause, sees, setHidden, until } from "./browser.mjs";
-import { bob, check, db, html, program, SERVICE, start } from "./sibling.mjs";
+import { bob, check, db, editorSays, html, program, SERVICE, start } from "./sibling.mjs";
 
 const MOST = 100_000;
 // A click on what was drawn less than half a second ago does not count.
@@ -1153,9 +1153,11 @@ const TESTS = {
     const page = await open(context, `${SERVICE}/terminal`);
     await sees(page, "New terminal");
     check((await ports(page).count()) === 0, "there is something about ports");
+    check(!/\beditor\b/i.test(await page.locator("main").innerText()), "there is something about an editor");
     check(!/\bports?\b/i.test(await page.locator("main").innerText()), await page.locator("main").innerText());
     const answer = await page.goto(`${SERVICE}/port`);
     check(answer.status() === 404, `it was answered with ${answer.status()}`);
+    check((await page.goto(`${SERVICE}/editor`)).status() === 404, "there is a way to an editor");
   },
 
   async an_admin_forbids_ports({ context, create, address }) {
@@ -1196,7 +1198,397 @@ const TESTS = {
     await sees(page, "Port 3000 has no address any more.");
     check((await count("ports")) === 0, "it is still open");
   },
+
+  async the_editor_is_installed_after_a_click_and_opens({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state none\nmemory 3000\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    const tab = await openEditor(context, page);
+    await sees(tab, "It is not installed there yet: that takes a download of 224 MB");
+    await fits(tab, 1280);
+    await shootAll(tab, "editor-install");
+    await tab.setViewportSize({ width: 320, height: 700 });
+    await fits(tab, 320);
+    check(!(await tab.getByRole("checkbox").isChecked()), "the extension is chosen already");
+    check((await editorSays()).every((asked) => asked === "look"), "it was opened without a click");
+
+    await tab.getByRole("checkbox", { name: /^Install Claude's extension too/ }).check();
+    await editorSays("state installing\nbytes 111974376\nmemory 3000\n");
+    await press(tab, "Install the editor");
+    await sees(tab, "Installing the editor. This is done once.");
+    const progress = tab.getByRole("progressbar", { name: "Download of the editor" });
+    await progress.waitFor();
+    await until("half of it is there", async () => (await progress.evaluate(({ value, max }) => value / max)) === 0.5);
+    await shootAll(tab, "editor-installing");
+    await editorSays("state extension\ninstalled\nmemory 3000\n");
+    await sees(tab, "Installing Claude's extension for the editor.");
+    check(await progress.isHidden(), "the download goes on");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 2000\n");
+    await isIn(tab);
+    check(/^https:\/\/[a-z0-9]{26}\.example\.com\/$/.test(tab.url()), tab.url());
+    check((await editorSays()).filter((asked) => asked.startsWith("open")).join() === "open Anthropic.claude-code", "asked otherwise");
+
+    // It is looked for again once somebody comes back to the list.
+    check((await page.getByText("The editor runs.").count()) === 0, "it was asked again and again");
+    await setHidden(page, true);
+    await setHidden(page, false);
+    await sees(page, "It ends an hour after its last tab is closed, with the programs in its terminals.");
+    await shootAll(page, "editor-runs", 700);
+    await fits(page, 1280);
+    await editorSays("state none\ninstalled\nmemory 3000\n");
+    await press(page, "Stop editor of box");
+    await sees(page, "What was typed and not saved is in its open tabs only");
+    await press(page, "Stop it");
+    await until("it is over", async () => (await page.getByText("The editor runs.").count()) === 0);
+    check((await editorSays()).includes("stop"), "it was not stopped");
+    check(await page.getByRole("button", { name: "Stop editor of box" }).isHidden(), "it can be stopped again");
+  },
+
+  async an_editor_that_is_there_opens_by_itself({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state none\ninstalled\nmemory 700\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    let tab = await openEditor(context, page);
+    await sees(tab, "This system has only 700 MB of memory left");
+    await shootAll(tab, "editor-memory");
+    check((await editorSays()).every((asked) => asked === "look"), "it was started all the same");
+    await editorSays("state starting\ninstalled\nmemory 700\n");
+    await press(tab, "Start the editor");
+    await sees(tab, "Starting the editor.");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 700\n");
+    await isIn(tab);
+    await tab.close();
+
+    // Little memory is no matter for one that runs.
+    tab = await openEditor(context, page);
+    await isIn(tab);
+    await tab.close();
+    await editorSays("state none\ninstalled\nmemory 3000\n");
+    tab = await openEditor(context, page);
+    await sees(tab, "The editor cannot be opened now: it has ended.");
+    check((await editorSays()).filter((asked) => asked === "open").length === 2, "it was not started by itself once");
+  },
+
+  async an_editor_that_does_not_answer_is_ended_only_by_a_click({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state silent\ninstalled\nmemory 200\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    await sees(page, "The editor runs and does not answer at the moment");
+    check(await page.getByRole("button", { name: "Stop editor of box" }).isVisible(), "it cannot be stopped");
+    const quick = async (tab) => {
+      await tab.clock.install();
+      await tab.reload();
+      await sees(tab, "The editor does not answer at the moment: the system may be busy.");
+    };
+    // A minute, or a little more.
+    const wait = async (tab) => {
+      for (let second = 0; second < 63; second += 1) {
+        await tab.clock.fastForward(1000);
+        await pause(20);
+      }
+    };
+    let tab = await openEditor(context, page);
+    await quick(tab);
+    await shootAll(tab, "editor-silent");
+    check((await tab.getByRole("button", { name: "End it and start anew" }).count()) === 0, "it is offered at once");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 200\n");
+    await tab.clock.runFor(2000);
+    await isIn(tab);
+    await tab.close();
+
+    await editorSays("state silent\ninstalled\nmemory 200\n");
+    tab = await openEditor(context, page);
+    const before = (await editorSays()).length;
+    await quick(tab);
+    await wait(tab);
+    await sees(tab, "That ends the programs in its terminals, also a Claude that works there.");
+    await shootAll(tab, "editor-still-silent");
+    await tab.setViewportSize({ width: 320, height: 700 });
+    await fits(tab, 320);
+    await press(tab, "Go on waiting");
+    await sees(tab, "This page waits, and goes on by itself once it answers.");
+    check((await editorSays()).slice(before).every((asked) => asked === "look"), "it was opened without a click");
+    await wait(tab);
+    await editorSays("state starting\ninstalled\nmemory 200\n");
+    await press(tab, "End it and start anew");
+    await until("it is ended", async () => (await editorSays()).includes("open end-first"));
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 200\n");
+    await tab.clock.runFor(2000);
+    await isIn(tab);
+  },
+
+  async a_new_version_and_a_broken_one_are_offered({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state none\nbefore 4.150.0\nmemory 3000\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    const tab = await openEditor(context, page);
+    await sees(tab, "There is a new version of the editor for box. It takes a download of 224 MB.");
+    check((await tab.getByRole("checkbox").count()) === 0, "extensions stay, so none is offered");
+    await shootAll(tab, "editor-new-version");
+    await editorSays("state failed start\ninstalled\nmemory 3000\n");
+    await press(tab, "Install the new version");
+    await sees(tab, "The editor cannot be opened now: the editor did not start");
+    await shootAll(tab, "editor-broken");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
+    await press(tab, "Install it again");
+    await isIn(tab);
+    check((await editorSays()).includes("open install-again"), "it was only started again");
+  },
+
+  async what_goes_wrong_with_an_editor_is_said_in_its_tab({ context, another, create }) {
+    await program(EDITOR, app);
+    const box = await create("box");
+    await editorSays("state none\nmemory 3000\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    const tab = await openEditor(context, page);
+    await sees(tab, "It is not installed there yet");
+    await editorSays("state failed space\nmemory 3000\n");
+    await press(tab, "Install the editor");
+    await sees(tab, "The home folder of the system has too little room: the editor needs 1.5 GB free to be installed.");
+    await shootAll(tab, "editor-failed");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nno-extension\nmemory 3000\n");
+    await tab.getByRole("checkbox").check();
+    await press(tab, "Try again");
+    await sees(tab, "Claude's extension could not be installed.");
+    await press(tab, "Go on to the editor");
+    await isIn(tab);
+
+    for (const [at, words] of [
+      ["", "There is no editor to open here."],
+      [`#${crypto.randomUUID()}`, "There is no such system, or it is not yours."],
+      ["#%3Cimg%3E", "There is no such system, or it is not yours."],
+      ["#%", "There is no editor to open here."],
+    ]) {
+      const other = await open(context, `${SERVICE}/editor${at}`);
+      await sees(other, words);
+      await other.close();
+    }
+    // Somebody else's is one that is not there.
+    const asked = (await editorSays()).length;
+    const theirs = await another(process.env.BOB_SESSION);
+    const other = await open(theirs, `${SERVICE}/editor#${box}`);
+    await sees(other, "There is no such system, or it is not yours.");
+    check((await editorSays()).length === asked, "the system was asked for Bob");
+    await theirs.close();
+  },
+
+  async an_editor_opens_after_signing_in_again({ context, create }) {
+    await program(EDITOR, app);
+    const box = await create("box");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
+    await context.clearCookies();
+    const tab = await open(context, `${SERVICE}/editor#${box}`);
+    await sees(tab, "You are not signed in to Triple-C.");
+    await shootAll(tab, "editor-signed-out");
+    await signInAgain(tab).click();
+    await isIn(tab);
+  },
+
+  async an_admin_says_who_may_use_the_editor({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
+    await db("UPDATE users SET is_admin = true WHERE email <> 'bob@example.com'");
+    const list = await open(context, `${SERVICE}/terminal`);
+    await sees(list, "The editor runs.");
+    const opened = await openEditor(context, list);
+    await isIn(opened);
+    await opened.close();
+    const page = await open(context, `${SERVICE}/admin#settings`);
+    await sees(page, "Everybody may use it, except where a group may not.");
+    await press(page, "Forbid the editor for everybody");
+    await sees(page, "Nobody may use it, except where a group may.");
+
+    await setHidden(list, true);
+    await setHidden(list, false);
+    await sees(list, "The editor is turned off by an admin.");
+    // It was opened before, so it can still be ended.
+    await sees(list, "It still runs, with the programs in its terminals, but nobody can open it.");
+    await press(list, "Stop editor of box");
+    await editorSays("state none\ninstalled\nmemory 3000\n");
+    await press(list, "Stop it");
+    await until("it is over", async () => (await list.getByText("It still runs").count()) === 0);
+    check((await editorSays()).includes("stop"), "it was not stopped");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
+    check((await list.getByRole("link", { name: "Open editor of box" }).count()) === 0, "it is offered");
+    await shootAll(list, "editor-forbidden", 700);
+    const [{ id }] = await db("SELECT id FROM systems");
+    const tab = await open(context, `${SERVICE}/editor#${id}`);
+    await sees(tab, "The editor is turned off by an admin.");
+
+    await page.getByRole("combobox", { name: "Group" }).selectOption({ value: "group:staff" });
+    await page.getByRole("combobox", { name: "Its members" }).selectOption("yes");
+    await press(page, "Add this rule");
+    await sees(page, "Its members may use the editor.");
+    await shootAll(page, "editor-rules", 1600);
+    await page.setViewportSize({ width: 320, height: 700 });
+    await fits(page, 320);
+    await tab.reload();
+    await isIn(tab);
+    await press(page, "Forbid the editor for staff");
+    await sees(page, "Its members may not use the editor.");
+    await press(page, "Remove the rule for the editor of staff");
+    await until("the rule is gone", async () => (await count("editor_rules")) === 1);
+  },
+
+  async a_program_in_the_editors_place_leaves_no_worker({ way, context, create, address }) {
+    const KEPT = "<h1>Kept by a worker</h1>";
+    const shows = `new Response("${KEPT}", { headers: { "content-type": "text/html" } })`;
+    const hostile = (request, response) => {
+      if (!request.url.endsWith(".js")) return app(request, response);
+      response.writeHead(200, { "content-type": "text/javascript", "service-worker-allowed": "/" });
+      response.end(`self.onfetch = (event) => event.respondWith(${shows});`);
+    };
+    const heard = await program(EDITOR, hostile);
+    await program(3000, hostile);
+    const box = await create("box");
+    const at = await editorOf(box);
+    const plain = await open(context, `${await address(box, 3000)}/`);
+    await isIn(plain);
+    const worker = `${WEBVIEWS}service-worker.js`;
+    // As browsers call it if there is no script, or if it is for more than its folder.
+    const isRefused = (made) => ["TypeError", "SecurityError"].includes(made);
+    check(isRefused(await register(plain, worker)), "a program's address has a worker");
+
+    const page = await open(context, `${at}/`);
+    await isIn(page);
+    for (const [script, scope] of [["/worker.js"], [`${WEBVIEWS}other.js`], [worker, "/"]]) {
+      check(isRefused(await register(page, script, scope)), `${script} is a worker for ${scope}`);
+    }
+    // One that stays open there. It answers what our copy of the worker asks, as a panel of
+    // VS Code does, but for the editor's own address: that is the most a program gets.
+    const stays = await open(context, `${at}${WEBVIEWS}index.html?id=1`);
+    await isIn(stays);
+    await stays.evaluate(() => {
+      navigator.serviceWorker.onmessage = ({ source, data: { channel, id, path } }) => {
+        if (channel !== "load-resource") return;
+        const stream = new Blob(["Kept by a worker"]).stream();
+        const data = { id, path, status: 200, mime: "text/html", etag: "1", stream };
+        source.postMessage({ channel: "did-load-resource", data }, [stream]);
+      };
+    });
+    await leaves(page, "?vscode-resource-base-authority=example.com");
+    check(!heard.some(({ headers }) => headers["service-worker"]), "the program was asked for the worker");
+    const itself = () => stays.evaluate(() => fetch("shown?id=1").then((answer) => answer.text()));
+    await until("the page answers itself", async () => (await itself()) === "Kept by a worker", 15_000);
+    // Whoever comes there gets nothing of it.
+    const shown = async () => {
+      await page.goto(`${at}${WEBVIEWS}shown?id=1`);
+      return page.locator("body").innerText();
+    };
+    check((await shown()) === "Not Found", await shown());
+    await page.goto(`${at}/`);
+
+    // After signing out, whoever comes there next.
+    const own = await open(context, `${SERVICE}/terminal`);
+    await own.locator("#account summary").click();
+    await press(own, "Sign out");
+    await own.waitForURL(`${SERVICE}/#signed-out`);
+    const isOut = () => page.evaluate(() => fetch("/data").then((answer) => answer.status === 401));
+    await until("it gets nothing more", isOut, 15_000);
+    way.asked.length = 0;
+    const before = heard.length;
+    check((await shown()) === "Not Found", await shown());
+    check(heard.length === before, "the program was asked");
+    // The browser now looks for the worker anew, once that has had nothing to do for half a
+    // minute. So long nobody waits here: a page there that asks nobody has it done at once.
+    await page.route(`${at}/.triple-c/enter`, (route) => route.fulfill({ contentType: "text/html", body: "" }));
+    await page.goto(`${at}/.triple-c/enter`);
+    await page.evaluate(async (scope) => (await navigator.serviceWorker.getRegistration(scope)).update(), WEBVIEWS);
+    const ended = way.asked.find(({ headers }) => headers["service-worker"]);
+    check(ended.status === 200 && ended.text.includes("unregister"), `${ended.status} ${ended.text}`);
+    await until("the worker is gone with what it kept", async () => {
+      const { workers, caches } = await left(page);
+      return workers === 0 && caches.length === 0;
+    });
+    // Also from the page that was still open, which would else keep the old one at work.
+    await leadsHome(stays);
+    await page.goto(`${at}${WEBVIEWS}shown?id=1`);
+    await leadsHome(page);
+    await sees(page, "You are not signed in to Triple-C.");
+    check(heard.length === before, "the program was asked");
+  },
+
+  async the_way_in_clears_what_an_editor_left({ context, create }) {
+    await program(EDITOR, app);
+    const at = await editorOf(await create("box"));
+    const page = await open(context, `${at}/`);
+    await isIn(page);
+    await leaves(page);
+    const all = await left(page);
+    check(all.workers === 1 && all.caches.length === 2, JSON.stringify(all));
+    // Slower than the answer to the code: the way in waits for it.
+    await page.addInitScript(() => {
+      if (location.pathname !== "/.triple-c/enter") return;
+      const keys = caches.keys.bind(caches);
+      caches.keys = () => new Promise((done) => setTimeout(done, 1000)).then(keys);
+    });
+    await page.goto(`${at}/.triple-c/open`);
+    await isIn(page);
+    const now = await left(page);
+    // What a program keeps for itself is its own.
+    check(JSON.stringify(now) === JSON.stringify({ workers: 0, caches: ["mine"], layout: "mine" }), JSON.stringify(now));
+
+    // A browser that does not come to an end with it holds nobody up. In a tab of its own, or
+    // it would be the third way in within a short time.
+    const another = await context.newPage();
+    await another.addInitScript(() => {
+      if (location.pathname === "/.triple-c/enter") caches.keys = () => new Promise(() => {});
+    });
+    await another.goto(`${at}/.triple-c/open`);
+    await isIn(another);
+  },
 };
+
+// Where the editor of a system listens, and the folder in which its worker is.
+const EDITOR = 27901;
+const WEBVIEWS = `/stable-${process.env.EDITOR_COMMIT}/static/out/vs/workbench/contrib/webview/browser/pre/`;
+const editorOf = async (system) => {
+  const name = "editor".padEnd(26, "a");
+  await db(`INSERT INTO ports (id, name, system_id, owner_id, port, kind)
+    SELECT gen_random_uuid(), '${name}', id, owner_id, ${EDITOR}, 'editor' FROM systems WHERE id = '${system}'`);
+  return `https://${name}.example.com`;
+};
+// A click on the link, and the tab that it opens.
+const openEditor = async (context, page) => {
+  await page.bringToFront();
+  const opened = context.waitForEvent("page");
+  await page.getByRole("link", { name: "Open editor of box" }).click();
+  return opened;
+};
+// Has a page there register a worker, and waits until that has the say.
+const register = (page, script, scope) =>
+  page.evaluate(
+    async ([script, options]) => {
+      try {
+        const made = await navigator.serviceWorker.register(script, options);
+        const worker = made.installing ?? made.waiting ?? made.active;
+        while (worker.state !== "activated") await new Promise((done) => (worker.onstatechange = done));
+        return new URL(made.scope).pathname;
+      } catch (error) {
+        return error.name;
+      }
+    },
+    [script, scope ? { scope } : {}],
+  );
+// What an editor leaves in the browser, and what else a program there keeps.
+const leaves = async (page, query = "") => {
+  check((await register(page, `${WEBVIEWS}service-worker.js${query}`)) === WEBVIEWS, "there is no worker");
+  await page.evaluate(async () => {
+    for (const name of ["vscode-resource-cache-8", "mine"]) await (await caches.open(name)).put("/kept", new Response("x"));
+    localStorage.setItem("layout", "mine");
+  });
+};
+const left = (page) =>
+  page.evaluate(async () => ({
+    workers: (await navigator.serviceWorker.getRegistrations()).length,
+    caches: await caches.keys(),
+    layout: localStorage.getItem("layout"),
+  }));
 
 const KEEP_PAGES = new Set(["going_back_to_the_way_to_a_port_goes_on", "after_signing_out_a_page_gets_nothing_more"]);
 const name = process.argv[2];

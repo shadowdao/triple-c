@@ -166,7 +166,8 @@ pub fn is_websocket(method: &Method, headers: &HeaderMap) -> bool {
 }
 
 /// Whether the browser asks for a script that would stay there and see all requests of the
-/// address, also the code of the next one who is let in.
+/// address, also the code of the next one who is let in. There is one that it gets: see
+/// [`super::worker`].
 pub fn is_service_worker(headers: &HeaderMap) -> bool {
     let mut kinds = headers.get_all(KIND).iter();
     headers.contains_key("service-worker") || kinds.any(|kind| kind == "serviceworker")

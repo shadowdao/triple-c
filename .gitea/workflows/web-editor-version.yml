@@ -1,0 +1,26 @@
+name: Web Editor Version
+
+# The web service puts one pinned version of code-server on systems, and holes in
+# it are closed only by another one in a release of the service. So this fails
+# once there is a newer one, and says what has to be written where. It is no part
+# of the checks of a pull request, which have nothing to do with that.
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Look for a newer version
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --retry 5 --retry-all-errors -fsS -o "$RUNNER_TEMP/release.json" \
+            https://api.github.com/repos/coder/code-server/releases/latest
+          web/ci/editor-version.sh < "$RUNNER_TEMP/release.json"

@@ -17,6 +17,8 @@ use crate::backends::is_private;
 use crate::hosts::PortsDomain;
 use crate::push::hosts;
 
+/// Where the makers of the editor have it.
+const EDITOR_URL: &str = "https://github.com/coder/code-server/releases/download";
 const REDACTED: &str = "<redacted>";
 /// How long a session lasts unless `TCW_SESSION_MAX_HOURS` says otherwise.
 const SESSION_HOURS: u32 = 24;
@@ -43,6 +45,8 @@ pub struct Config {
     pub push_hosts: Vec<String>,
     /// The name below which ports of systems have theirs. `None`: they have none.
     pub ports_domain: Option<PortsDomain>,
+    /// Where systems get the editor from: below it is all as at GitHub.
+    pub editor_url: Url,
     /// Where the speech container is. `None`: nobody can dictate.
     pub dictation_url: Option<Url>,
     /// What it asks for, if it is not only within reach of this service.
@@ -91,6 +95,7 @@ impl fmt::Debug for Config {
             )
             .field("push_hosts", &self.push_hosts)
             .field("ports_domain", &self.ports_domain)
+            .field("editor_url", &self.editor_url.as_str())
             .field(
                 "dictation_url",
                 &self.dictation_url.as_ref().map(Url::as_str),
@@ -265,6 +270,7 @@ impl Config {
             extension_firefox_url: vars.link("TCW_EXTENSION_FIREFOX_URL")?,
             push_hosts: push_hosts(vars.optional("TCW_PUSH_HOSTS")?)?,
             ports_domain,
+            editor_url: vars.editor_url()?,
             dictation_url: vars.container("TCW_DICTATION_URL", "http://stt:9876")?,
             dictation_token: vars.shared_secret("TCW_DICTATION_TOKEN")?,
             speech_url: vars.container("TCW_SPEECH_URL", "http://tts:9877")?,
@@ -374,6 +380,16 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
         ))
     }
 
+    /// Everybody on a system can read it there, so it has no secret in it.
+    fn editor_url(&self) -> Result<Url, String> {
+        let given = self.link("TCW_EDITOR_URL")?;
+        let given = given.map_or_else(|| Url::parse(EDITOR_URL).map_err(|e| e.to_string()), Ok)?;
+        match given.query().is_none() && given.fragment().is_none() {
+            true => Ok(given),
+            false => Err("TCW_EDITOR_URL must have nothing behind its path".into()),
+        }
+    }
+
     /// An address that the page leads people to.
     fn link(&self, name: &str) -> Result<Option<Url>, String> {
         let Some(value) = self.optional(name)? else {
@@ -479,6 +495,25 @@ mod tests {
 
     fn error(vars: &HashMap<String, String>) -> String {
         load(vars).expect_err("configuration should be refused")
+    }
+
+    #[test]
+    fn the_editor_comes_from_its_makers_or_from_a_mirror() {
+        let url = |vars: &HashMap<String, String>| load(vars).map(|c| c.editor_url.to_string());
+        let makers = "https://github.com/coder/code-server/releases/download";
+        assert_eq!(url(&vars()).as_deref(), Ok(makers));
+        let mirror = "https://mirror.example.com/editor";
+        assert_eq!(url(&with("TCW_EDITOR_URL", mirror)).as_deref(), Ok(mirror));
+        for bad in [
+            "http://mirror.example.com",
+            "https://me:s3cret@mirror.example.com",
+            "https://mirror.example.com/?token=s3cret",
+            "https://mirror.example.com/#s3cret",
+        ] {
+            let error = error(&with("TCW_EDITOR_URL", bad));
+            assert!(error.contains("TCW_EDITOR_URL"), "{error}");
+            assert!(!error.contains("s3cret"), "{error}");
+        }
     }
 
     #[test]

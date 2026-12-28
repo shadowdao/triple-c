@@ -275,6 +275,12 @@ impl PortRooms {
         })))
     }
 
+    /// Why `owner` cannot have `count` more lasting streams now, if so.
+    pub fn no_lasting(&self, owner: Uuid, count: usize) -> Option<NoPlace> {
+        let why = self.0.lasting.of(owner).lacks(count)?;
+        Some(self.refuse(why, "lasting streams"))
+    }
+
     fn refuse(&self, why: NoPlace, what: &str) -> NoPlace {
         if why == NoPlace::AtAll {
             self.0.full.note(what);

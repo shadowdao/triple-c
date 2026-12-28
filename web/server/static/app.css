@@ -733,6 +733,7 @@ main:has(#terminal:not([hidden])) #old {
 
 .why {
   color: var(--warning);
+  overflow-wrap: anywhere;
 }
 
 .problem {
@@ -1800,6 +1801,10 @@ ul.rows {
 .ports .value {
   max-width: 100%;
   user-select: all;
+}
+
+.editor .none {
+  margin-top: var(--space-2);
 }
 
 /* What a program on a system says, and not this page. */

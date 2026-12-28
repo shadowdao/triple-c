@@ -17,7 +17,8 @@ use super::extract::parameters;
 use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::oidc::{Denied, Groups, Person, Refusal, Started};
 use crate::auth::policy::{self, Decision};
-use crate::auth::{session, token};
+use crate::auth::session::{self, SessionToken};
+use crate::auth::token;
 use crate::client_address::ClientAddress;
 use crate::error::ApiError;
 use crate::{users, AppState};
@@ -101,7 +102,10 @@ pub async fn finish(
         .finish(&state.config, code, attempt.nonce, attempt.pkce_verifier)
         .await;
     match person {
-        Ok(person) => admit(&state, person, address, &attempt.return_to).await,
+        Ok(person) => {
+            let there = session::from_headers(&headers, &state.config.public_url);
+            admit(&state, person, address, there, &attempt.return_to).await
+        }
         Err(Denied::WithToken(refusal)) => {
             let unknown = Actor {
                 id: None,
@@ -121,11 +125,12 @@ pub async fn finish(
 }
 
 /// Signs `person` in if the policy lets them. If not, they also lose what an
-/// earlier sign-in gave them.
+/// earlier sign-in gave them. `there` is the session that the browser has already.
 async fn admit(
     state: &AppState,
     person: Person,
     address: Option<IpAddr>,
+    there: Option<SessionToken>,
     return_to: &str,
 ) -> Result<Response, ApiError> {
     let Person {
@@ -204,6 +209,26 @@ async fn admit(
             return Ok(page(&refusal));
         }
     };
+
+    // Its cookie is replaced, so whoever had it could not sign out here any more, while what
+    // they have open at ports stayed open to the next person.
+    if let Some(there) = there {
+        if let Some(other) = session::end_of_another(&mut tx, &there, user_id).await? {
+            let entry = Entry {
+                actor: Actor {
+                    id: Some(other),
+                    label: users::label_of(&mut tx, other).await?,
+                    address,
+                    token_of: None,
+                },
+                action: "sign_out",
+                target: None,
+                result: Outcome::Ok,
+                detail: json!({ "because": "somebody else signed in in the same browser" }),
+            };
+            activity::record(&mut tx, entry).await?;
+        }
+    }
 
     actor.id = Some(user_id);
     let token = session::create(&mut *tx, user_id, Utc::now()).await?;

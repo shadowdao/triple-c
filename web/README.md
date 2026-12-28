@@ -157,6 +157,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
 | `TCW_PORTS_DOMAIN` | empty | The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). It needs a DNS name, a certificate, a rule in the proxy and more memory: see [Set up web ports](#set-up-web-ports) first. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
+| `TCW_EDITOR_URL` | `https://github.com/coder/code-server/releases/download` | Where systems download the editor from, for systems that do not reach GitHub: an `https` address with nothing secret in it, below which the files are as there, such as `v4.151.0/code-server-4.151.0-linux-amd64.tar.gz`. Whatever is there, a system unpacks only what has the SHA-256 that this service knows. If the mirror cannot go on with a file that broke off (byte ranges), it is asked for all of it again. |
 | `TCW_DICTATION_URL` | empty | Where the container is that writes down what people say, such as `http://stt:9876`: see [Dictation](#dictation). `http` only for an address of a private network. Without it nobody can dictate. |
 | `TCW_DICTATION_TOKEN` | empty | The secret that this container asks for, if it asks for one, `STT_TOKEN` in its environment: at least 16 letters, digits or signs, such as from `openssl rand -hex 32`. |
 | `TCW_SPEECH_URL` | empty | Where the container is that reads aloud with [this server's own voice](#this-servers-own-voice), such as `http://tts:9877`. `http` only for an address of a private network. Without it the devices of people read, or voice services. |
@@ -264,7 +265,9 @@ server log (`sign-in refused: ... ("<subject>")`).
 `TCW_SESSION_MAX_HOURS`, a day by default. A shorter setting also applies to the sessions that are
 open when the service restarts. Groups are read at sign-in, so a change at the provider takes
 effect at the person's next sign-in. *Sign out* on the page ends the session here, not the one at
-the provider, which may sign the person in again without asking.
+the provider, which may sign the person in again without asking. If somebody else signs in with
+the same browser meanwhile, the first person's session there ends too, with what they had open at
+[ports](#web-ports).
 
 **Removing somebody's access.** Block the user in Triple-C, or end their sessions, **besides**
 removing them at the provider. The provider alone is not enough: it may refuse the person itself
@@ -1553,7 +1556,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. No version without the box knows
-what came after it, as [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
+what came after it, as [the editor](#the-editor), [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
 "To go back to an older version" in [Backups](#backups).
 
 ### Dictation
@@ -2115,7 +2118,8 @@ one, give them no cookies for all of it, or use a domain of its own. What differ
 
 - Cookies that the program sets are for its address alone, whatever `Domain` says.
 - Pages are not kept in any cache, and other files are checked for changes each time. Service workers do not
-  work. Headers that give orders to a proxy or for the whole domain are left out.
+  work, except for the one of [the editor](#the-editor), which the service hands out itself. Headers that give orders
+  to a proxy or for the whole domain are left out.
 - Pages elsewhere, also at the address of another port, can only link to it. They cannot embed it, load files
   from it or send forms to it.
 - The browser has to say where a request comes from (`Sec-Fetch-Site`), as those from 2023 and later do. A reverse
@@ -2143,6 +2147,50 @@ rest, stop the service, and in the database run
 `DROP TABLE port_sessions, port_codes, ports; DELETE FROM _sqlx_migrations WHERE version = 20;`. Then all
 addresses are lost, and nothing else. That works only while no later migration was applied: take back
 all that came after it first, in the order under "To go back to an older version" in [Backups](#backups).
+
+### The editor
+
+Where [web ports](#web-ports) are set up, every system that runs has "Open editor": VS Code in a tab of your browser
+(code-server), for the files on that system, with a file tree, search, Git and terminals. It has no sign-in of its own: only you can
+open it, as with a port.
+
+**The first time** it is installed on your system: a download of 224 MB, and 600 MB of your home folder, which has to have 1.5 GB
+free for that. The page says so before, and offers Claude's extension too (340 MB more). It is not one of the terminals here: the Claude
+in it is not in the overview and sends no notifications. What an admin has enforced for Claude holds for it too, and what is only a default does not. Whatever you set and install stays with your home folder, also
+in snapshots, which are larger by it: by about 0.6 GB, or 1 GB with the extension.
+
+- **It ends an hour after its last tab is closed, with the programs in its terminals.** What has to go on belongs in a terminal
+  here. "Stop editor" ends it at once.
+- **If a tab has lost its connection because you are signed out, do not reload it**: what you typed is only there. Sign in here in
+  another tab and press "Open editor": the old tab goes on by itself, and saves.
+- Working in the editor does not count as use of Triple-C, so after 12 hours without any you sign in again.
+- **It needs memory**: 0.4 GB for a tab, 1 GB with TypeScript and Claude's extension, and a Claude that works needs more. Give the system 4 GB
+  at least, better 8. If less than 1 GB is free, the page says so before it starts the editor.
+- **Six tabs for one person, 18 for all people together**: each tab takes two of the lasting connections to [ports](#web-ports), of which
+  one person has 12 and the whole service 36. Tabs of other ports that hold a connection count too. The page of one more says which of the two
+  it is: close tabs then, or ask an admin. The numbers follow from the memory that the service may take, so they cannot be set.
+- **If the editor is there and does not answer**, the system may be busy. "Open editor" then waits for a minute, and goes on by itself. After that
+  you can go on waiting, or end it and start it anew, **which ends the programs in its terminals, also a Claude that works there**. Opening
+  never ends an editor without that click.
+- **If it does not start**, "Install it again" puts its files there anew. Your settings and extensions are elsewhere and stay. What you have put
+  at its place yourself, `~/.local/share/triple-c/editor/VERSION`, is not removed but gets a name with `aside`.
+- Extensions come from Open VSX and not from Microsoft's shop. **An extension is a program of yours**: it can read your files, the
+  secrets on the system and the sign-in of Claude. Install only what you trust.
+- The editor and what runs in it get the variables that a new terminal gets, as they were when it was started. `GITHUB_TOKEN` and `PASSWORD` are taken by
+  code-server itself, so they are missing in its terminals; Git gets its logins all the same.
+- Copilot and VS Code's own AI are switched off, and it is light or dark as your computer is. You can change both in its settings.
+
+**A new version** comes with an update of this service: the next time that you open the editor and it does not run any more, its page offers
+to install it. Your settings and extensions stay, and the old one goes once the new one runs. As long as one runs, it stays as it is.
+
+An admin says under **Admin > Settings** who may use it: everybody, except for some groups, or only some. Without `TCW_PORTS_DOMAIN`
+nobody has it. An editor that runs when you turn it off goes on, but nobody gets to it; its owner can still end it. In the activity log are `open_editor` and `stop_editor`, and `set_editor` for who may use it.
+
+`GET /api/systems/{id}/editor` says how the editor of a system is, `POST` with `{"extension": false}` installs it if need be and
+starts it, and `DELETE` ends it. `POST` leaves one that is there alone, also if it does not answer. With `"end_first": true` one that does not answer is ended
+first, and with `"install_again": true` one that does not run is installed anew. `GET` has `set_up`, `allowed` and a `reason`; and if it is allowed the `address`, once there is one,
+and under `editor` its `state` (`none`, `installing`, `extension`, `starting`, `running`, `silent` if it does not answer, or `failed`, with a `problem`), `before` with an older version that is there,
+and `is_broken` if the one that is there did not start.
 
 ## Rebuild a system
 
@@ -2238,7 +2286,8 @@ What users chose is kept then, and counts again later, also if it was off meanwh
 
 - **Somebody who works is not interrupted.** These count: Claude Code that works, waits for an answer or does not say how
   it is doing, also without a terminal; a terminal in which something happened in the last 30 minutes, or with another
-  program in front; and a [web port](#web-ports) that was used in the last 30 minutes. **What runs in the background of a
+  program in front; a [web port](#web-ports) that was used in the last 30 minutes; and [the editor](#the-editor) while a tab of it is
+  open and for an hour after that, or longer if Claude Code runs in one of its terminals. **What runs in the background of a
   shell, or in a container, is not seen, and ends.**
 - **That goes on for at most 7 days.** After that it is done at the last of the times within these days, whatever runs. The
   page says when that is, and in the last 24 hours it also stands above the terminals. Whoever was not told of it a day before,
@@ -3125,10 +3174,16 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**If you go back by more than one of the ways in this file**, take the newest first: this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.
+
+**To go back to the version from before the editor**, no backup is needed, as long as no later version has
+changed the database. Stop the service (`docker compose stop web`), and in the database run
+`DROP TABLE editor_rules; DELETE FROM ports WHERE kind = 'editor'; DROP INDEX ports_one_editor; ALTER TABLE ports DROP COLUMN kind; DELETE FROM _sqlx_migrations WHERE description = 'editor';`.
+Then get the older source and run `docker compose up -d --build`. The addresses of editors are lost, and who may not use them.
+What was installed for them on systems stays there, in `~/.local/share/triple-c/editor`, and does no harm.
 
 **To go back to the version from before "only these backends"**, no backup is needed, as long as no later version has
 changed the database. Stop the service (`docker compose stop web`), and in the database run
@@ -3138,7 +3193,7 @@ Then get the older source and run `docker compose up -d --build`. All rules are 
 a login of their own.
 
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first [this server's own voice](#this-servers-own-voice) and [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+database, or what it changed is taken back: first the editor, [this server's own voice](#this-servers-own-voice) and [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
@@ -3167,7 +3222,7 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back. If [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
+changed the database, or what it changed is taken back. If the editor, [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
 first, in this order, up to the start of the version from before Bedrock. Then delete all
 snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
@@ -3206,7 +3261,7 @@ nothing. After it, get the older source and run `docker compose up -d --build`. 
 stay. How many snapshots were allowed is forgotten.
 
 **To go back to the version from before updates of systems**, no backup is needed either, as long as no later
-version has changed the database. If [Amazon Polly](#amazon-polly) is there, take that back first. If you want to go back further, do this before the rest. Wait until no system is being
+version has changed the database. If the editor, [this server's own voice](#this-servers-own-voice) or [Amazon Polly](#amazon-polly) is there, take that back first. If you want to go back further, do this before the rest. Wait until no system is being
 updated, stop the service, and save this as `before-updates.sql`:
 
 ```sql
