@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::{launch, IMAGE, NETWORK, SYSTEM_GIB, TAG, TYPES};
 use crate::aws::ec2::{
-    AccountId, AsWhom, DryRun, Ec2, Ec2Error, Image, InstanceType, RootDevice, Subnet, SubnetId,
-    Tagged,
+    AccountId, AsWhom, DryRun, Ec2, Ec2Error, Image, InstanceType, Launch, RootDevice, Subnet,
+    SubnetId, Tagged,
 };
 use crate::aws::{For, Identity, Refusal, Region, Sts};
 use crate::platforms::proxmox::check::{lookup, Findings};
@@ -26,6 +26,9 @@ pub(super) const TEMPLATE_VERSION: &str = "Triple-C template version 1";
 /// What is tried out as long as the platform has no size.
 const DATA_GIB: u32 = 20;
 const AGAIN: &str = "run setup.sh access again";
+/// AWS takes five launches at once and then two in a second, from everybody in the account and
+/// also if they are only tried out. So often a check waits for a second, all in all.
+const PAUSES: usize = 10;
 
 /// How AWS is asked.
 pub struct Asks<'a> {
@@ -530,12 +533,11 @@ async fn try_out(
             ));
         }
     }
-    let answers = launches
-        .iter()
-        .map(|one| asks.ec2.dry_run(one, Tagged::Yes));
-    let answers = join_all(answers).await;
+    let mut pauses = PAUSES;
     let mut is_allowed = true;
-    for (launch, answer) in launches.iter().zip(answers) {
+    // One by one, or a real launch might be refused because of this.
+    for launch in &launches {
+        let answer = dry_run(asks.ec2, launch, Tagged::Yes, &mut pauses).await;
         let what = format!(
             "a system of {} with {} GB in {}",
             launch.instance_type, launch.data_gib, launch.subnet
@@ -547,25 +549,37 @@ async fn try_out(
                  this region. It allows the subnets and the group of setup.sh network"
             ),
             Err(Ec2Error::NotOnThisPlan) => format!(
-                "the account is on the free plan, which has no {what}. Upgrade the plan in AWS, \
-                 under Billing, or take a size of m7i-flex.large or c7i-flex.large"
+                "the account is on the free plan, which does not have {}. Upgrade the plan in \
+                 AWS, under Billing, or take a size of m7i-flex.large or c7i-flex.large",
+                launch.instance_type
             ),
             Err(Ec2Error::Quota) => format!(
                 "the account may not have {what}: one of its quotas is reached. Ask for more in \
                  AWS, under Service Quotas"
             ),
+            // That says nothing about the systems.
+            Err(error @ Ec2Error::Throttled) => {
+                findings.warning(format!(
+                    "it is not known whether AWS would make all these systems: {error}. Check \
+                     again in a minute"
+                ));
+                return;
+            }
             Err(error) => format!("AWS would not make {what}: {error}"),
         };
         is_allowed = false;
         findings.error(why);
     }
     if is_allowed {
-        findings.ok("AWS would make systems of these sizes; that was only tried out");
+        findings.ok(
+            "the policy allows systems of these sizes. Whether the quotas of the account and AWS \
+             itself have room for one shows only when it is made",
+        );
     }
     let Some(first) = launches.first() else {
         return;
     };
-    match asks.ec2.dry_run(first, Tagged::No).await {
+    match dry_run(asks.ec2, first, Tagged::No, &mut pauses).await {
         Ok(DryRun::Denied) => {
             findings.ok("machines without the tags of this service are refused, as they should be");
         }
@@ -577,6 +591,24 @@ async fn try_out(
         Err(error) => findings.warning(format!(
             "it is not known whether machines without our tags are refused: {error}"
         )),
+    }
+}
+
+/// Asks again after a pause if AWS gets too many requests, as long as there are `pauses` left.
+async fn dry_run(
+    ec2: &Ec2,
+    launch: &Launch,
+    tagged: Tagged,
+    pauses: &mut usize,
+) -> Result<DryRun, Ec2Error> {
+    loop {
+        match ec2.dry_run(launch, tagged).await {
+            Err(Ec2Error::Throttled) if *pauses > 0 => {
+                *pauses -= 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            answer => return answer,
+        }
     }
 }
 

@@ -557,6 +557,33 @@ async fn a_size_has_to_be_offered_in_a_zone_and_allowed() {
     setup.finish().await;
 }
 
+/// AWS takes few launches at once, and those that are tried out count.
+#[tokio::test]
+async fn a_check_of_many_sizes_is_not_too_much_for_aws() {
+    let setup = Setup::new().await;
+    setup.ec2.add_subnet();
+    let id = setup
+        .create(with(fields(), "subnets", json!([SUBNET, OTHER_SUBNET])))
+        .await;
+    for kind in ["m7i-flex.large", "c7i-flex.large", "t3.large", "t3.medium"] {
+        let size = json!({ "name": kind, "instance_type": kind, "data_gib": 30 });
+        setup.add_size(id, size).await;
+    }
+    setup.ec2.takes_launches(5.0, 2.0);
+    let findings = setup.check(id).await;
+    assert!(problems(&findings).is_empty(), "{findings:#?}");
+    let has = |wanted: &str| findings.iter().any(|text| text.contains(wanted));
+    assert!(has("the policy allows systems of these sizes"));
+    assert!(has("without the tags of this service are refused"));
+
+    // Others in the account use it up.
+    setup.ec2.takes_launches(3.0, 0.0);
+    let findings = setup.check(id).await;
+    only(&findings, "it is not known whether AWS would make all");
+    assert!(problems(&findings)[0].starts_with("warning: "));
+    setup.finish().await;
+}
+
 #[tokio::test]
 async fn an_older_or_a_wider_policy_is_a_warning() {
     let setup = Setup::new().await;

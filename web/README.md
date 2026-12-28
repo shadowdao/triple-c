@@ -1386,9 +1386,10 @@ service. `setup.sh access` asks for the ID of this installation, which the form 
 2. **Look up what is there** lists the image, the security group and the subnets that have the tag of the scripts, and fills in
    what is still empty. They can also be typed.
 3. Say how many systems may run at once, 4 at first, and whether only admins may use them, as it is at first.
-4. The service asks AWS at once whether systems could start there, makes nothing, and says what is wrong and what to
+4. The service asks AWS at once whether it may make systems there, makes nothing, and says what is wrong and what to
    do. It is a dry run of what the next version will send, for each size and subnet, so check again after you have added
-   sizes.
+   sizes. A dry run looks at the permissions: whether the quotas of the account and AWS itself have room for a system
+   shows only when one is made.
 5. Add **sizes**: one of the four machines that the policy allows, `m7i-flex.large`, `c7i-flex.large`, `t3.large` and `t3.medium`, with a disk of 1
    to 50 GB. An account on the free plan of AWS can only have the first two.
 

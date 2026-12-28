@@ -157,6 +157,9 @@ struct State {
     calls: Vec<Call>,
     failures: BTreeMap<usize, How>,
     fail_each: Vec<(&'static str, How)>,
+    /// How many launches it takes now, how many at most, how many more each second, and when
+    /// that was so.
+    launches: Option<(f64, f64, f64, Instant)>,
     away_until: Option<Instant>,
     hook: Option<Hook>,
     answer: Option<Answer>,
@@ -273,6 +276,7 @@ impl FakeEc2 {
                 calls: Vec::new(),
                 failures: BTreeMap::new(),
                 fail_each: Vec::new(),
+                launches: None,
                 away_until: None,
                 hook: None,
                 answer: None,
@@ -398,11 +402,18 @@ impl FakeEc2 {
         self.lock().fail_each.push((action, how));
     }
 
+    /// It takes no more launches than so many at once and so many more each second, tried out
+    /// or not. AWS says of itself that it is 5 and 2.
+    pub fn takes_launches(&self, at_once: f64, each_second: f64) {
+        self.lock().launches = Some((at_once, at_once, each_second, Instant::now()));
+    }
+
     /// Nothing goes wrong any more, and whatever was held is answered.
     pub fn recover(&self) {
         let mut state = self.lock();
         state.failures.clear();
         state.fail_each.clear();
+        state.launches = None;
         state.away_until = None;
         state.answer = None;
         drop(state);
@@ -889,7 +900,17 @@ impl State {
                 self.describe(action, account, asked)
                     .map(|text| (text, None))
             }
-            "RunInstances" => self.run(account, asked),
+            "RunInstances" => {
+                if let Some((left, most, each_second, at)) = &mut self.launches {
+                    let more = at.elapsed().as_secs_f64() * *each_second;
+                    (*left, *at) = ((*left + more).min(*most), Instant::now());
+                    if *left < 1.0 {
+                        return no("RequestLimitExceeded", "Request limit exceeded.");
+                    }
+                    *left -= 1.0;
+                }
+                self.run(account, asked)
+            }
             action @ ("StartInstances" | "StopInstances" | "TerminateInstances") => {
                 self.change(action, account, asked)
             }
