@@ -278,6 +278,31 @@ pub async fn end(tx: &mut Transaction<'_, Postgres>, token: &SessionToken) -> Re
     Ok(done.rows_affected() > 0)
 }
 
+/// Ends this session if it is of somebody other than `user_id`, and says of whom. Then the
+/// browser that had it is theirs no more.
+pub(crate) async fn end_of_another(
+    tx: &mut Transaction<'_, Postgres>,
+    token: &SessionToken,
+    user_id: Uuid,
+) -> Result<Option<Uuid>> {
+    let ended: Option<Uuid> = sqlx::query_scalar(
+        "DELETE FROM sessions WHERE token_hash = $1 AND user_id <> $2 RETURNING user_id",
+    )
+    .bind(token.hash())
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot end the session of another user")?;
+    // Also of a session that is over by itself, as in `end`.
+    sqlx::query("DELETE FROM devices WHERE session_hash = $1 AND user_id <> $2")
+        .bind(token.hash())
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .context("cannot remove the device of another user")?;
+    Ok(ended)
+}
+
 /// Ends every session of a user, and says how many there were. None of their
 /// devices is told anything any more.
 pub async fn end_all(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<u64> {
@@ -319,7 +344,7 @@ pub(crate) fn cookie_name(name: &str, public_url: &Url) -> String {
 }
 
 /// The session cookie of a request.
-pub(super) fn from_headers(headers: &HeaderMap, public_url: &Url) -> Option<SessionToken> {
+pub(crate) fn from_headers(headers: &HeaderMap, public_url: &Url) -> Option<SessionToken> {
     read_cookie(COOKIE, headers, public_url).map(SessionToken)
 }
 

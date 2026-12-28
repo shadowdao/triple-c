@@ -13,8 +13,10 @@ use triple_c_web::updates::in_use::{self, Work};
 mod common;
 
 use common::ports::*;
+use common::provider::Provider;
+use common::sign_in::{service, Browser as SignsIn};
 use common::terminals::Fake;
-use common::Reply;
+use common::{Reply, COOKIE};
 
 /// What somebody who was let in gets while no machine is connected.
 const IN: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -563,6 +565,70 @@ async fn an_open_editor_is_in_use_by_a_name_of_its_own() {
     for work in [Work::Editor, Work::MaybeEditor] {
         assert!(work.sentence().contains("editor"), "{}", work.sentence());
     }
+    world.finish().await;
+}
+
+/// Two people at one browser, without signing out in between. An editor is a shell with the
+/// secrets of whoever opened it.
+#[tokio::test]
+async fn another_account_in_the_same_browser_ends_what_the_first_had_open() {
+    let world = World::new().await;
+    let fake = Fake::default();
+    let _machine = world.connects(&fake);
+    for port in [3000, EDITOR_PORT] {
+        fake.listen(false, port, HOSTILE);
+    }
+    let names = [world.open_editor().await, world.open(3000).await];
+    let mut ports = Vec::new();
+    for name in &names {
+        ports.push((name, world.let_in(name).await));
+    }
+    let provider = Provider::authentik().await;
+    let service = service(&world.pool, &provider, &[]);
+    let mut browser = SignsIn::new(&service);
+    let ann = world.client.token.clone().unwrap();
+    browser.cookies.insert(COOKIE.into(), ann.clone());
+    let sessions = async || common::sign_in::count(&world.pool, "sessions").await;
+    let before = sessions().await;
+
+    // Whoever is refused ends nothing of somebody else's.
+    provider.claim("groups", json!(["family"]));
+    let reply = browser.sign_in(&provider).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(sessions().await, before);
+    for (name, port) in &ports {
+        assert_eq!(port.file(name).await, StatusCode::OK);
+    }
+
+    provider.claim("groups", json!(["staff"]));
+    let reply = browser.sign_in(&provider).await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
+    assert_ne!(browser.cookies[COOKIE], ann);
+    // One has ended and one has begun.
+    assert_eq!(sessions().await, before);
+    assert_eq!(
+        world.client.get("/api/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    for _ in 0..11 {
+        pass(Duration::from_secs(1)).await;
+    }
+    for (name, port) in &ports {
+        assert_eq!(port.file(name).await, StatusCode::UNAUTHORIZED);
+    }
+    let entries = common::sign_in::entries(&world.pool).await;
+    let out = entries.iter().find(|entry| entry.action == "sign_out");
+    assert_eq!(out.unwrap().actor_id, Some(world.ann));
+
+    // The same person again keeps both, and a cookie that is no session is none.
+    browser.sign_in(&provider).await;
+    assert_eq!(sessions().await, before + 1);
+    for cookie in ["x".to_owned(), "A".repeat(43)] {
+        browser.cookies.insert(COOKIE.into(), cookie);
+        let reply = browser.sign_in(&provider).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
+    }
+    assert_eq!(sessions().await, before + 3);
     world.finish().await;
 }
 

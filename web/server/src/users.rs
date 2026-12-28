@@ -230,6 +230,17 @@ pub fn label(email: Option<String>, display_name: Option<String>, subject: Strin
         .unwrap_or(subject)
 }
 
+/// What the user with this ID is called.
+pub(crate) async fn label_of(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<String> {
+    let (email, display_name, subject) =
+        sqlx::query_as("SELECT email, display_name, subject FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .context("cannot read what a user is called")?;
+    Ok(label(email, display_name, subject))
+}
+
 /// The user's email address, if the provider gave one.
 pub async fn email(pool: &PgPool, id: Uuid) -> Result<Option<String>> {
     let email: Option<Option<String>> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
