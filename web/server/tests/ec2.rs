@@ -622,6 +622,17 @@ async fn tags_are_never_those_of_another_instance() {
     // Nor is it shown for the one that was.
     let other = InstanceId::parse(second).unwrap();
     assert_eq!(ec2.instance(&other).await, Err(Ec2Error::Broken));
+    // Nor is one of several believed, wherever it stands.
+    for ids in [[first, second], [second, first]] {
+        let both = ids.map(|id| one(id, &format!("<tagSet>{marks}</tagSet>")));
+        let text = described(&format!(
+            "<item><ownerId>{ACCOUNT}</ownerId><instancesSet>{}</instancesSet></item>",
+            both.concat()
+        ));
+        fake.answer(move |_| answer(200, text.clone()));
+        let refused = ec2.prove(&expected).await.unwrap_err();
+        assert_eq!(refused, NotOurs::Ec2(Ec2Error::Broken), "{ids:?}");
+    }
 }
 
 /// An empty list means that an instance is not there. Whatever is no list must not.
