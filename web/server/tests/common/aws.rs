@@ -147,6 +147,8 @@ struct Inside {
     lasts: Option<TimeDelta>,
     /// How long what it gives is good, if not as long as asked for.
     gives_for: Option<TimeDelta>,
+    /// Which access keys are of the root user.
+    roots: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -493,6 +495,9 @@ impl Aws {
                  Check your AWS Secret Access Key and signing method.",
             );
         }
+        if parameters["Action"] == "GetCallerIdentity" {
+            return Answer::Text(200, who_is(&id, inside.roots.contains(&id)));
+        }
         inside.given += 1;
         let given = Known {
             secret: format!("{GIVEN_SECRET}{}", inside.given),
@@ -522,7 +527,35 @@ impl Aws {
     }
 }
 
+/// In AWS's own form. A key of [`FakeEc2::key_in`](super::ec2::FakeEc2::key_in) has the account
+/// in its ID, and all others are of one account.
+fn who_is(id: &str, is_root: bool) -> String {
+    let account = id.strip_prefix("AKIAFAKE").filter(|rest| {
+        let mut digits = rest.bytes();
+        rest.len() == 12 && digits.all(|byte| byte.is_ascii_digit())
+    });
+    let account = account.unwrap_or("123456789012");
+    let arn = match id {
+        _ if is_root => format!("arn:aws:iam::{account}:root"),
+        id if id.starts_with("ASIA") => {
+            format!("arn:aws:sts::{account}:assumed-role/fake-service/i-1234567890abcdef0")
+        }
+        _ => format!("arn:aws:iam::{account}:user/triple-c-web"),
+    };
+    format!(
+        "<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\n  \
+         <GetCallerIdentityResult>\n  <Arn>{arn}</Arn>\n    <UserId>AIDAFAKE</UserId>\n    \
+         <Account>{account}</Account>\n  </GetCallerIdentityResult>\n  <ResponseMetadata>\n    \
+         <RequestId>fake</RequestId>\n  </ResponseMetadata>\n</GetCallerIdentityResponse>\n"
+    )
+}
+
 impl Aws {
+    /// This access key is of the root user of its account.
+    pub fn is_root(&self, id: &str) {
+        self.lock().roots.push(id.into());
+    }
+
     /// Who signed a request without a form, and what they may do, or how AWS says no.
     pub fn signer(
         &self,

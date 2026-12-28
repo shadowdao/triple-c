@@ -243,6 +243,7 @@ pub struct Subnet {
     pub zone: String,
     pub is_available: bool,
     pub free_addresses: u32,
+    pub tags: BTreeMap<String, String>,
 }
 
 impl Subnet {
@@ -254,6 +255,7 @@ impl Subnet {
             zone: text("availabilityZone")?,
             is_available: text("state")? == "available",
             free_addresses: of.read("availableIpAddressCount", number)?,
+            tags: tags(of)?,
         };
         Ok((text("subnetId")?, subnet))
     }
@@ -265,6 +267,7 @@ pub struct SecurityGroup {
     pub vpc: String,
     /// Whether any rule lets somebody in.
     pub lets_in: bool,
+    pub tags: BTreeMap<String, String>,
 }
 
 impl SecurityGroup {
@@ -274,6 +277,7 @@ impl SecurityGroup {
             vpc: of.text("vpcId")?.ok_or(Odd)?,
             // It has to be said that there is none.
             lets_in: !of.must("ipPermissions")?.items()?.is_empty(),
+            tags: tags(of)?,
         };
         Ok((of.text("groupId")?.ok_or(Odd)?, group))
     }

@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 pub use own::EcsPath;
 pub use policy::{session_policy, MOST as MOST_POLICY};
 pub use polly::speech_policy;
+pub use sts::identity::Identity;
 pub(crate) use sts::Places;
 pub use sts::{Elsewhere, For, Refusal, Session, Sts, Way, CALL, MOST_CALLS};
 

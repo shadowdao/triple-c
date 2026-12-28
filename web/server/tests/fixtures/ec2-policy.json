@@ -8,7 +8,8 @@
         "ec2:DescribeInstances",
         "ec2:DescribeImages",
         "ec2:DescribeSubnets",
-        "ec2:DescribeSecurityGroups"
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeInstanceTypeOfferings"
       ],
       "Resource": "*",
       "Condition": { "StringEquals": { "aws:RequestedRegion": "us-west-2" } }

@@ -24,6 +24,8 @@ use super::sign::{self, Signer, ToSign};
 use super::{is_made_of, AccessKey, Region, RoleArn};
 use crate::memory::Each;
 
+pub(super) mod identity;
+
 /// How many requests there are at once.
 pub const MOST_CALLS: usize = 4;
 /// How many of them can be for one person, and how many for one backend.
@@ -182,14 +184,14 @@ impl Refusal {
         }
     }
 
-    /// What it means that AWS answered with this.
-    fn of(status: StatusCode, code: &str, message: &str, way: &Way<'_>) -> Refusal {
+    /// What it means that AWS answered with this, if that is the same whatever was asked.
+    fn of_any(status: StatusCode, code: &str, message: &str) -> Option<Refusal> {
         // AWS says so by the code of a wrong signature, and an admin would replace a good key.
         let is_late = |message: &str| {
             message.starts_with("Signature expired")
                 || message.starts_with("Signature not yet current")
         };
-        match code {
+        Some(match code {
             _ if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
                 Refusal::Unreachable
             }
@@ -198,6 +200,14 @@ impl Refusal {
             "SignatureDoesNotMatch" | "InvalidSignatureException" if is_late(message) => {
                 Refusal::Clock
             }
+            "RegionDisabledException" | "RegionDisabled" => Refusal::RegionOff,
+            _ => return None,
+        })
+    }
+
+    /// The same for temporary credentials.
+    fn of(status: StatusCode, code: &str, message: &str, way: &Way<'_>) -> Refusal {
+        Refusal::of_any(status, code, message).unwrap_or(match code {
             "InvalidClientTokenId"
             | "SignatureDoesNotMatch"
             | "InvalidSignatureException"
@@ -209,14 +219,14 @@ impl Refusal {
                 Way::Key(_) => Refusal::NotAllowed,
                 Way::KeyAndRole(..) | Way::OwnAndRole(_) => Refusal::RoleRefused,
             },
-            "RegionDisabledException" | "RegionDisabled" => Refusal::RegionOff,
             "PackedPolicyTooLarge" | "PackedPolicyTooLargeException" => Refusal::PolicyTooLarge,
             _ => Refusal::Other,
-        }
+        })
     }
 }
 
 /// Leads every request to one place, whatever its host is, for how long. Only for tests.
+#[derive(Clone)]
 pub struct Elsewhere {
     pub address: SocketAddr,
     /// The same for whoever says who this service is, without TLS.

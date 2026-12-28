@@ -51,6 +51,12 @@ const ZONE: &str = "us-west-2a";
 const NAMESPACE: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
 const POLICY: &str = include_str!("../fixtures/ec2-policy.json");
 
+/// A second subnet of ours, in another zone. It is there once [`FakeEc2::add_subnet`] was called.
+pub const SUBNET_2: &str = "subnet-2234567890abcdef0";
+const ZONE_2: &str = "us-west-2b";
+/// How `build-image.sh` describes an image.
+const DESCRIPTION: &str = "Triple-C template version 1";
+
 /// What goes wrong with one call.
 #[derive(Debug, Clone, Copy)]
 pub enum How {
@@ -122,6 +128,12 @@ struct State {
     policy: String,
     image: Image,
     group_lets_in: bool,
+    /// Of the subnets and the group.
+    network_tags: Parameters,
+    group_vpc: &'static str,
+    more_subnets: usize,
+    /// Types with the zones that do not have them.
+    not_offered: Vec<(&'static str, &'static str)>,
     machines: BTreeMap<String, Machine>,
     /// With what each `ClientToken` was used, and which instance it made. The place is one
     /// zone, so that a token counts once for each account.
@@ -147,6 +159,10 @@ struct State {
 }
 
 struct Image {
+    state: &'static str,
+    architecture: &'static str,
+    description: &'static str,
+    gib: u32,
     tags: Parameters,
     /// Its disks beside the first: device and `DeleteOnTermination`.
     more: Vec<(&'static str, bool)>,
@@ -220,10 +236,18 @@ impl FakeEc2 {
                 installation: INSTALLATION,
                 policy: POLICY.into(),
                 image: Image {
+                    state: "available",
+                    architecture: "x86_64",
+                    description: DESCRIPTION,
+                    gib: 20,
                     tags: BTreeMap::from([("triple-c".into(), "image".into())]),
                     more: Vec::new(),
                 },
                 group_lets_in: false,
+                network_tags: BTreeMap::from([("triple-c".into(), "network".into())]),
+                group_vpc: VPC,
+                more_subnets: 0,
+                not_offered: Vec::new(),
                 machines: BTreeMap::new(),
                 tokens: BTreeMap::new(),
                 disks: BTreeMap::new(),
@@ -287,9 +311,14 @@ impl FakeEc2 {
 
     /// As a service that runs in AWS, with the role that `aws` tells it of, in this account.
     pub fn client_with_role(&self, aws: &Aws, account: &str, limit: Duration) -> Ec2 {
-        self.lock().role = Some((aws.clone(), account.into()));
+        self.knows_role(aws, account);
         let who = AsWhom::Service(Arc::new(aws.sts(LONG)));
         Ec2::new(&region(REGION), who, Some(self.elsewhere(limit))).unwrap()
+    }
+
+    /// Takes the credentials that `aws` gives to a role in this account.
+    pub fn knows_role(&self, aws: &Aws, account: &str) {
+        self.lock().role = Some((aws.clone(), account.into()));
     }
 
     pub fn elsewhere(&self, limit: Duration) -> Elsewhere {
@@ -412,6 +441,35 @@ impl FakeEc2 {
     /// The image has another disk, which goes with an instance or not.
     pub fn add_image_disk(&self, device: &'static str, goes: bool) {
         self.lock().image.more.push((device, goes));
+    }
+
+    /// Its state, what it is made for, its description and the size of its first disk.
+    pub fn set_image(
+        &self,
+        (state, architecture): (&'static str, &'static str),
+        (description, gib): (&'static str, u32),
+    ) {
+        let image = &mut self.lock().image;
+        (image.state, image.architecture) = (state, architecture);
+        (image.description, image.gib) = (description, gib);
+    }
+
+    /// Of the subnets and the security group.
+    pub fn set_network_tags(&self, tags: &[(&str, &str)]) {
+        self.lock().network_tags = owned(tags);
+    }
+
+    /// The security group is somewhere else than the subnets.
+    pub fn move_group(&self) {
+        self.lock().group_vpc = "vpc-2234567890abcdef0";
+    }
+
+    pub fn add_subnet(&self) {
+        self.lock().more_subnets = 1;
+    }
+
+    pub fn does_not_offer(&self, kind: &'static str, zone: &'static str) {
+        self.lock().not_offered.push((kind, zone));
     }
 
     pub fn let_in(&self, lets_in: bool) {
@@ -633,7 +691,7 @@ fn escaped(text: &str) -> String {
 type Did = (String, Option<(String, String, bool, CancellationToken)>);
 
 /// Every parameter that is taken, with `N` for each number.
-const KNOWN: [&str; 38] = [
+const KNOWN: [&str; 40] = [
     "Action",
     "Version",
     "DryRun",
@@ -643,6 +701,8 @@ const KNOWN: [&str; 38] = [
     "Filter.N.Value.N",
     "InstanceId.N",
     "ImageId.N",
+    "Owner.N",
+    "LocationType",
     "ClientToken",
     "MinCount",
     "MaxCount",
@@ -819,7 +879,12 @@ impl State {
         let policy = self
             .policy
             .replace("INSTALLATION", &self.installation.to_string());
-        let policy = policy.replace("subnet/SUBNET", &format!("subnet/{SUBNET}"));
+        // One is written there, and each that there is may be used.
+        let subnet = match self.more_subnets {
+            1 if resource.ends_with(SUBNET_2) => SUBNET_2,
+            _ => SUBNET,
+        };
+        let policy = policy.replace("subnet/SUBNET", &format!("subnet/{subnet}"));
         let policy = policy.replace("security-group/GROUP", &format!("security-group/{GROUP}"));
         let policy = policy.replace("ACCOUNT", account);
         let mut context = context.clone();
@@ -879,26 +944,36 @@ impl State {
                 ("reservationSet", entries)
             }
             "DescribeSubnets" => {
-                let is_it = account == ACCOUNT && is_only(&filters, "subnet-id", SUBNET)?;
-                let entry = format!(
-                    "<item><subnetId>{SUBNET}</subnetId><state>available</state>\
+                let mut entries = Vec::new();
+                for (id, zone) in self.subnets() {
+                    let tags = &self.network_tags;
+                    if account != ACCOUNT || !is_only(&filters, "subnet-id", id, tags)? {
+                        continue;
+                    }
+                    entries.push(format!(
+                        "<item><subnetId>{id}</subnetId><state>available</state>\
                      <ownerId>{ACCOUNT}</ownerId><vpcId>{VPC}</vpcId>\
                      <cidrBlock>192.0.2.0/24</cidrBlock><ipv6CidrBlockAssociationSet/>\
                      <availableIpAddressCount>251</availableIpAddressCount>\
-                     <availabilityZone>{ZONE}</availabilityZone></item>"
-                );
-                ("subnetSet", is_it.then_some(entry).into_iter().collect())
+                     <availabilityZone>{zone}</availabilityZone>{}</item>",
+                        tag_set(tags)
+                    ));
+                }
+                ("subnetSet", entries)
             }
             "DescribeSecurityGroups" => {
-                let is_it = account == ACCOUNT && is_only(&filters, "group-id", GROUP)?;
+                let is_it =
+                    account == ACCOUNT && is_only(&filters, "group-id", GROUP, &self.network_tags)?;
                 let any = "<item><ipProtocol>-1</ipProtocol><groups/><ipRanges><item>\
                            <cidrIp>0.0.0.0/0</cidrIp></item></ipRanges><prefixListIds/></item>";
                 let entry = format!(
                     "<item><ownerId>{ACCOUNT}</ownerId><groupId>{GROUP}</groupId>\
                      <groupName>fake</groupName><groupDescription>fake</groupDescription>\
-                     <vpcId>{VPC}</vpcId><ipPermissions>{}</ipPermissions>\
-                     <ipPermissionsEgress>{any}</ipPermissionsEgress></item>",
-                    if self.group_lets_in { any } else { "" }
+                     <vpcId>{}</vpcId><ipPermissions>{}</ipPermissions>\
+                     <ipPermissionsEgress>{any}</ipPermissionsEgress>{}</item>",
+                    self.group_vpc,
+                    if self.group_lets_in { any } else { "" },
+                    tag_set(&self.network_tags)
                 );
                 let entry = is_it.then_some(entry);
                 ("securityGroupInfo", entry.into_iter().collect())
@@ -906,11 +981,40 @@ impl State {
             "DescribeImages" => {
                 // Another account does not see a private image.
                 let ids = numbered("ImageId");
+                if ids.is_empty() {
+                    assert_eq!(numbered("Owner"), ["self"], "anybody's images");
+                    let is_it = is_only(&filters, "image-id", IMAGE, &self.image.tags)?;
+                    let entry = (is_it && account == ACCOUNT).then(|| self.image.shown());
+                    return Ok(described(
+                        action,
+                        "imagesSet",
+                        entry.as_deref().unwrap_or(""),
+                    ));
+                }
                 if ids != [IMAGE] || account != ACCOUNT {
                     let message = format!("The image id '{ids:?}' does not exist");
                     return no("InvalidAMIID.NotFound", message);
                 }
                 ("imagesSet", vec![self.image.shown()])
+            }
+            "DescribeInstanceTypeOfferings" => {
+                let [("instance-type", types)] = &filters[..] else {
+                    return no("InvalidParameterValue", "The filter is invalid");
+                };
+                assert_eq!(asked["LocationType"], "availability-zone");
+                let mut entries = Vec::new();
+                for kind in types {
+                    for zone in [ZONE, ZONE_2] {
+                        if !self.not_offered.contains(&(kind.as_str(), zone)) {
+                            entries.push(format!(
+                                "<item><instanceType>{kind}</instanceType>\
+                                 <location>{zone}</location>\
+                                 <locationType>availability-zone</locationType></item>"
+                            ));
+                        }
+                    }
+                }
+                ("instanceTypeOfferingSet", entries)
             }
             _ => return no("InvalidAction", action),
         };
@@ -936,6 +1040,12 @@ impl State {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<{action}Response xmlns=\"{NAMESPACE}\">\
              <requestId>fake</requestId><{set}>{entries}</{set}>{next}</{action}Response>"
         ))
+    }
+
+    /// The subnets that there are, with their zones.
+    fn subnets(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let all = [(SUBNET, ZONE), (SUBNET_2, ZONE_2)];
+        all.into_iter().take(1 + self.more_subnets)
     }
 
     // Making.
@@ -1011,7 +1121,7 @@ impl State {
         }
 
         self.may_run(account, asked, &disks, (subnet, group))?;
-        if subnet != SUBNET {
+        if self.subnets().all(|(id, _)| id != subnet) {
             return no("InvalidSubnetID.NotFound", "The subnet ID does not exist");
         }
         if group != GROUP {
@@ -1241,9 +1351,25 @@ impl State {
     }
 }
 
-/// Whether the only filter is this one, and lets `ours` through.
-fn is_only(filters: &[(&str, Vec<&String>)], name: &str, ours: &str) -> Result<bool, No> {
+/// An answer of one page.
+fn described(action: &str, set: &str, entries: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<{action}Response xmlns=\"{NAMESPACE}\">\
+         <requestId>fake</requestId><{set}>{entries}</{set}></{action}Response>"
+    )
+}
+
+/// Whether the only filter is this one or one by a tag, and lets `ours` through.
+fn is_only(
+    filters: &[(&str, Vec<&String>)],
+    name: &str,
+    ours: &str,
+    tags: &Parameters,
+) -> Result<bool, No> {
     match filters {
+        [(filter, values)] if filter.starts_with("tag:") => Ok(tags
+            .get(&filter[4..])
+            .is_some_and(|has| values.contains(&has))),
         [(filter, values)] if *filter == name => Ok(values.iter().any(|value| *value == ours)),
         _ => no("InvalidParameterValue", "The filter is invalid"),
     }
@@ -1274,10 +1400,11 @@ fn tag_set(tags: &Parameters) -> String {
 
 impl Image {
     fn shown(&self) -> String {
+        let gib = self.gib;
         let disk = |device: &str, goes: bool| {
             format!(
                 "<item><deviceName>{device}</deviceName><ebs><snapshotId>snap-1234567890abcdef0\
-                 </snapshotId><volumeSize>20</volumeSize><deleteOnTermination>{goes}\
+                 </snapshotId><volumeSize>{gib}</volumeSize><deleteOnTermination>{goes}\
                  </deleteOnTermination><volumeType>gp3</volumeType><encrypted>false</encrypted>\
                  </ebs></item>"
             )
@@ -1287,11 +1414,15 @@ impl Image {
         let none = "<item><deviceName>/dev/sdb</deviceName><virtualName>ephemeral0</virtualName>\
                     </item>";
         format!(
-            "<item><imageId>{IMAGE}</imageId><imageState>available</imageState>\
+            "<item><imageId>{IMAGE}</imageId><imageState>{}</imageState>\
              <imageOwnerId>{ACCOUNT}</imageOwnerId><isPublic>false</isPublic>\
-             <architecture>x86_64</architecture><imageType>machine</imageType><name>fake</name>\
+             <architecture>{}</architecture><imageType>machine</imageType><name>fake</name>\
+             <description>{}</description>\
              <rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/sda1</rootDeviceName>\
              <blockDeviceMapping>{}{}{none}</blockDeviceMapping>{}</item>",
+            self.state,
+            self.architecture,
+            escaped(self.description),
             disk("/dev/sda1", true),
             more.collect::<String>(),
             tag_set(&self.tags)

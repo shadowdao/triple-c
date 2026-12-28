@@ -27,11 +27,13 @@ use super::sts::{Only, FORM};
 use super::{is_made_of, AccessKey, Elsewhere, Region, Session, Sts};
 
 mod launch;
+mod ours;
 mod proof;
 mod types;
 mod xml;
 
 pub use launch::{Launch, Tagged, UserData, DATA_DEVICE, MOST_USER_DATA};
+pub use ours::NamedImage;
 pub use proof::{
     marks, ExpectedInstance, NotOurs, OwnedInstance, INSTALLATION_TAG, OF_SYSTEM, PROOF_VALID,
     SERVICE_TAG, SYSTEM_TAG,
@@ -374,11 +376,23 @@ impl Ec2 {
         filter: (&str, &str),
         read: impl Fn(Part<'_>) -> Result<T, Odd>,
     ) -> Result<Vec<T>, Ec2Error> {
-        let mut asked = vec![
+        let asked = vec![
             ("MaxResults".to_owned(), PAGE.to_owned()),
             ("Filter.1.Name".into(), filter.0.into()),
             ("Filter.1.Value.1".into(), filter.1.into()),
         ];
+        self.every(action, set, asked, read).await
+    }
+
+    /// Everything that is there for what is asked, from all pages.
+    async fn every<T>(
+        &self,
+        action: &str,
+        set: &str,
+        mut asked: Vec<(String, String)>,
+        read: impl Fn(Part<'_>) -> Result<T, Odd>,
+    ) -> Result<Vec<T>, Ec2Error> {
+        let first = asked.len();
         let mut all = Vec::new();
         for _ in 0..MOST_PAGES {
             let text = self.ask(action, &asked).await;
@@ -388,7 +402,7 @@ impl Ec2 {
             let Some(next) = next else {
                 return Ok(all);
             };
-            asked.truncate(3);
+            asked.truncate(first);
             asked.push(("NextToken".into(), next));
         }
         // Whatever is on the others would count as gone.
