@@ -19,9 +19,6 @@ DISK_SIZE=20G
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 KEY_FILE=$HERE/ubuntu-cloud-image-key.asc
-UNIT=$HERE/../connector/triple-c-connect.service
-GUEST_FILES=(triple-c-guest triple-c-data.service triple-c-enrol.path triple-c-enrol.service
-  triple-c-workspace.service docker.conf connect.conf tmpfiles.conf apt.conf)
 
 say() { echo "[${SECONDS}s] $*"; }
 die() { echo "build-template.sh: $*" >&2; exit 1; }
@@ -58,21 +55,11 @@ name='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 for tool in qm pvesh pvesm curl gpg gpgconf sha256sum genisoimage python3; do
   command -v "$tool" >/dev/null || die "$tool is missing; is this a Proxmox node?"
 done
-for file in "${GUEST_FILES[@]/#/$HERE/guest/}" "$UNIT" "$KEY_FILE" "$CONNECTOR"; do
-  [ -f "$file" ] || die "$file is missing"
-done
+[ -f "$KEY_FILE" ] || die "$KEY_FILE is missing"
+# shellcheck source=image/files.sh
+. "$HERE/image/files.sh" || die "$HERE/image/files.sh is missing"
+check_files "$CONNECTOR"
 CONNECTOR=$(realpath -- "$CONNECTOR")
-# It is not run here, only looked at: a program for Linux on x86_64 that needs
-# no interpreter, that is, no libraries of the system.
-python3 -I - "$CONNECTOR" <<'PY' || die "$CONNECTOR is not the static connector for x86_64; see README.md"
-import struct, sys
-data = open(sys.argv[1], "rb").read()
-if data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", data, 18)[0] != 62:
-    sys.exit(1)
-start, size, count = *struct.unpack_from("<Q", data, 32), *struct.unpack_from("<HH", data, 54)
-kinds = [struct.unpack_from("<I", data, start + size * i)[0] for i in range(count)]
-sys.exit(3 in kinds)
-PY
 
 # It is taken, or the datacenter's options do not allow it. Proxmox says which.
 SAID=$(pvesh get /cluster/nextid --vmid "$VMID" 2>&1) || die "VMID $VMID cannot be used: $SAID"
@@ -143,10 +130,8 @@ grep -Fx "$(sha256sum "$IMAGE" | cut -d' ' -f1) *$IMAGE" SHA256SUMS >/dev/null \
   || die "the Ubuntu image is not the one that was signed"
 
 say "making the disk with our files"
-mkdir -p seed/files
-for file in "${GUEST_FILES[@]}"; do cp "$HERE/guest/$file" seed/files/; done
-cp "$UNIT" seed/files/triple-c-connect.service
-cp "$CONNECTOR" seed/files/triple-c-connector
+mkdir seed
+copy_files "$CONNECTOR" seed/files
 echo "instance-id: $MARK" >seed/meta-data
 cat >seed/user-data <<'YAML'
 #cloud-config
@@ -157,31 +142,10 @@ runcmd:
   - [systemctl, start, qemu-guest-agent]
 YAML
 
-# Runs in the VM, from that disk.
-cat >seed/install.sh <<'VM'
-#!/bin/bash
-set -euo pipefail
-cd "$(dirname "$0")/files"
-units=/etc/systemd/system
-systemctl disable --now docker.service docker.socket
-install -D -m 0755 triple-c-guest /usr/local/lib/triple-c/triple-c-guest
-install -D -m 0755 triple-c-connector /usr/local/bin/triple-c-connector
-install -m 0644 triple-c-{data,enrol,workspace,connect}.service triple-c-enrol.path "$units"
-install -D -m 0644 docker.conf "$units/docker.service.d/triple-c.conf"
-install -D -m 0644 connect.conf "$units/triple-c-connect.service.d/triple-c.conf"
-install -m 0644 tmpfiles.conf /etc/tmpfiles.d/triple-c.conf
-install -m 0644 apt.conf /etc/apt/apt.conf.d/52triple-c
-/usr/local/bin/triple-c-connector --version
-systemctl daemon-reload
-# Docker is started by triple-c-workspace.service only.
-systemctl enable triple-c-enrol.path triple-c-workspace.service triple-c-connect.service
-systemctl mask ssh.service ssh.socket
-# Nobody signs in here: a field that does not begin with ! or * is a password,
-# or none at all.
-if awk -F: '$2 !~ /^[!*]/ { found = 1 } END { exit !found }' /etc/shadow; then
-  echo "a user has a password"
-  exit 1
-fi
+# Runs in the VM, from that disk. The end is only for Proxmox.
+{
+  cat "$HERE/image/install.sh"
+  cat <<'VM'
 # The initrd of Ubuntu 26.04 calls the network card ens18, and cloud-init cannot
 # rename it to the eth0 of Proxmox's configuration: the start would wait two
 # minutes for a network that never comes. So the kernel's own name is kept.
@@ -189,26 +153,9 @@ echo 'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX net.ifnames=0"' >/etc/default/grub
 update-grub 2>/dev/null
 grep -q net.ifnames=0 /boot/grub/grub.cfg
 VM
-
-# And this at the end. An empty machine-id gets a new one at the next start.
-# Were the file missing, systemd would also enable all units, Docker among them.
-cat >seed/clean.sh <<'VM'
-#!/bin/bash
-set -euo pipefail
-systemctl stop docker.socket docker.service containerd.service
-rm -rf /var/lib/docker /var/lib/containerd
-apt-get -o DPkg::Lock::Timeout=300 -y autoremove --purge >/dev/null
-apt-get clean
-rm -rf /var/lib/apt/lists/*
-rm -f /etc/ssh/ssh_host_* /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys
-rm -f /var/lib/systemd/random-seed /var/lib/systemd/credential.secret
-rm -rf /var/lib/dhcp/* /var/lib/systemd/network/* /var/log/journal/*
-cloud-init clean --logs --machine-id --configs all
-: >/etc/machine-id
-rm -f /var/lib/dbus/machine-id
-sync
-fstrim -a
-VM
+} >seed/install.sh
+# And this when all else is done.
+cp "$HERE/image/clean.sh" seed/
 genisoimage -quiet -V cidata -J -r -o seed.iso seed
 
 say "creating VM $VMID"
