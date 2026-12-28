@@ -4887,7 +4887,7 @@ const TESTS = {
     await page.getByRole("radio", { name: /^AWS/ }).check();
     const form = page.locator("form:visible");
     await sees(form, "AWS charges for each system by the hour");
-    await sees(form, "Systems on AWS come with the next version.");
+    await sees(form, "First save it, give it sizes and check it.");
     check(await field(page, "Node").isHidden(), "the fields of a Proxmox are still there");
     check(await page.getByRole("checkbox", { name: /^Open to users/ }).locator("visible=true").isDisabled(), "it can be opened");
     const { installation } = await api("GET", "/api/platforms/aws");
@@ -4939,7 +4939,6 @@ const TESTS = {
 
     // What it is, and nothing of Proxmox.
     await sees(page, "AWS, us-west-2, account 123456789012.");
-    check((await button(page, "Open Cloud to users").count()) === 0, "it can be opened");
     const words = await page.locator("main").innerText();
     check(!words.includes("Proxmox"), `it speaks of Proxmox: ${words}`);
     await shots(page, "aws-platform");
@@ -4955,6 +4954,30 @@ const TESTS = {
     await sizes.getByLabel("Disk in GB").fill("30");
     await button(sizes, "Add size").click();
     await sees(page, "2 processor cores, 8 GB memory, 30 GB disk, as m7i-flex.large.");
+
+    // Whether that size can start there nobody has looked at yet.
+    const open = async (text) => {
+      await button(page, "Open Cloud to users").click();
+      await sees(dialog(page), text);
+      await sees(dialog(page), "It is for admins only: they can then create systems on it");
+      await sees(dialog(page), "Each one costs money while it is on, and none stops by itself.");
+      await button(dialog(page), "Open it").click();
+    };
+    await until("the size is there", async () => (await cloud()).sizes.length === 1);
+    if ((await cloud()).checked_at === null) {
+      await open("The service opens it only after a check that found no error.");
+      await sees(dialog(page), "a platform at AWS can be opened only when a check");
+      await button(dialog(page), "Cancel").click();
+    }
+    await button(page, "Check Cloud").click();
+    await until("it was checked", async () => (await cloud()).checked_at !== null);
+    await open("It is for admins only");
+    await until("it is open", async () => (await cloud()).enabled);
+    await sees(page, "Open to users");
+    await button(page, "Close Cloud").click();
+    await sees(dialog(page), "Those that are there go on and cost money as before");
+    await button(dialog(page), "Close it").click();
+    await until("it is closed", async () => !(await cloud()).enabled);
     await button(page, "Delete the size Small").click();
     await button(dialog(page), "Delete it").click();
     await sees(page, "No sizes yet.");
@@ -5067,6 +5090,127 @@ const TESTS = {
     await page.getByRole("radio", { name: /^With an access key/ }).check();
     await button(page, "Save settings").click();
     await mustFill(field(form, "Access key ID"));
+  },
+
+  async a_system_at_aws_says_what_it_costs_and_offers_what_there_is(world) {
+    const { open, way, api } = world;
+    const page = await open("#new");
+    await sees(page, "A system at AWS costs money for every hour that it is on, also when nobody uses it, and it does not stop by itself.");
+    await sees(page, "At AWS.");
+    await shots(page, "aws-new");
+    await nameField(page).fill("box");
+    await button(page, "Create system").click();
+    await isAt(page, "Systems");
+    // It may be over before anybody has seen this.
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/systems"
+        ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, state: "creating", step: "launch" })))
+        : undefined;
+    await button(page, "Refresh").click();
+    await sees(page, "Step 2 of 5: Asking AWS for the machine.");
+    way.meddle = () => undefined;
+    await isIn(page, "Running");
+    const isOn = "It costs money for every hour that it is on, also when nobody uses it. It does not stop by itself.";
+    const isOff = "Its disks still cost a little. Only a deletion ends that.";
+    await sees(page, isOn);
+    await shots(page, "aws-running");
+
+    await page.getByRole("link", { name: "Settings of box" }).click();
+    await isAt(page, "box");
+    await sees(page, "A system at AWS has no snapshots, and cannot be rebuilt");
+    await sees(page, "This service does not update it.");
+    for (const name of ["Rebuild", "Snapshots", "Updates"]) {
+      check(!(await page.getByRole("heading", { name, exact: true }).isVisible()), `${name} is offered`);
+    }
+    for (const name of ["Rebuild", "Take a snapshot", "Update now", "Snapshot first"]) {
+      check(!(await button(page, name).isVisible()), `the button ${name} is there`);
+    }
+    await button(page, "Disconnect now").click();
+    await sees(dialog(page), "It cannot be used again then: you can only delete it, and its files with it.");
+    await button(dialog(page), "Cancel").click();
+    await page.setViewportSize({ width: 320, height: 640 });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await fitsIn(page, 320);
+      await isRead(page);
+    }
+    await shots(page, "aws-settings");
+
+    // Without a mouse.
+    await button(page, "Stop").focus();
+    await page.keyboard.press("Enter");
+    await sees(dialog(page), isOff);
+    // A press right after the question is not taken for its answer.
+    await pause(1000);
+    await button(dialog(page), "Stop it").focus();
+    await page.keyboard.press("Enter");
+    await isIn(page, "Stopped");
+    await sees(page, isOff);
+    check(!(await page.getByText(isOn).isVisible()), "it is said to be on");
+    await button(page, "Start").click();
+    await isIn(page, "Running");
+    await sees(page, isOn);
+    await button(page, "Delete this system").click();
+    await dialog(page).getByRole("textbox").fill("box");
+    await button(dialog(page), "Delete for good").click();
+    await sees(page, "You have no systems yet");
+    check((await api("GET", "/api/systems")).length === 0, "it is still there");
+    const asked = way.asked.filter(({ path }) => /rebuild|snapshots|update$/.test(path));
+    check(asked.length === 0, JSON.stringify(asked));
+  },
+
+  async an_admin_sees_what_there_is_at_aws_and_what_is_left_out(world) {
+    const { api, way, create } = world;
+    await create("box");
+    const page = await openAsAdmin(world, "#platforms");
+    const nobodys = /^No system here has the machine i-[0-9a-f]+ at AWS, which has this service's tags and is on\./;
+    await sees(page, nobodys);
+    await sees(page, "It costs money until somebody ends it, and the service does not.");
+    check(!(await page.locator("main").innerText()).includes("Proxmox"), "it speaks of Proxmox");
+    await shots(page, "aws-unknown");
+
+    const goTo = (part) => page.evaluate((hash) => (location.hash = hash), part);
+    await goTo("#updates");
+    await sees(page, "1 system at AWS is not among these: this service does not update it, and its owner has to.");
+    await sees(page, "An emergency does not reach the 1 system at AWS: it is neither updated nor closed.");
+    await shots(page, "aws-updates");
+
+    await goTo("#all-systems");
+    await isIn(page, "Running");
+    const [{ id, instance_id }] = await api("GET", "/api/admin/systems");
+    await sees(page, instance_id);
+    await sees(page, "It costs money for every hour that it is on.");
+    check(!(await page.getByText("VMID").isVisible()), "it has a VMID");
+    await shots(page, "aws-all-systems");
+    const which = "box of ann@example.com";
+    await button(page, `Stop ${which}`).click();
+    await button(dialog(page), "Stop it").click();
+    await isIn(page, "Stopped");
+    await sees(page, "It is off, and its disks cost a little.");
+
+    // AWS did not let the service end it.
+    const refused = "AWS refuses to end its machine";
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/admin/systems" ? (body) => JSON.stringify(JSON.parse(body).map((one) => ({ ...one, error: refused }))) : undefined;
+    await button(page, "Refresh").click();
+    await sees(page, `${refused}.`);
+    await button(page, `Forget ${which}`).click();
+    await sees(dialog(page), "a machine may be left there, and cost money until somebody ends it");
+    await sees(dialog(page), `it is on Cloud, the machine ${instance_id}`);
+    await button(dialog(page), "Cancel").click();
+    way.meddle = () => undefined;
+
+    await button(page, `Delete ${which}`).click();
+    await sees(dialog(page), "Its machine at AWS is ended with both disks, at once and for good");
+    await dialog(page).getByRole("textbox").fill("box");
+    await button(dialog(page), "Delete for good").click();
+    await sees(page, "Nobody has a system.");
+    check(count(way, "DELETE", `/api/admin/systems/${id}`) === 1, "it was not deleted once");
+
+    // The first page says it too.
+    await page.goto(new URL("/terminal", page.url()).href);
+    await sees(page, "For administrators: this needs a look");
+    await sees(page, /^Cloud: No system here has the machine i-/);
   },
 
   // With the role of this service, without a mouse, on a small screen.
@@ -5408,7 +5552,7 @@ const TESTS = {
     // It stays until somebody leaves the page.
     await button(page, "Refresh").click();
     await until("the list is as it is", async () => !(await page.getByText("It has a disk that is not known.").isVisible()));
-    await sees(page, "Forgotten: a VM may be left");
+    await sees(page, "Forgotten: a machine may be left");
 
     await button(page, `Delete ${which}`).click();
     await dialog(page).getByRole("textbox").fill("bo");

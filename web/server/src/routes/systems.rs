@@ -55,9 +55,12 @@ pub async fn show(
     let mut shown = shown.pop().ok_or(ApiError::NotFound)?;
     // So that a page that follows one system needs no second question.
     shown["setup"] = set_up;
-    shown["snapshots"] = super::snapshots::of(&state, &user, system.id).await?;
-    shown["updates"] = super::updates::of(&state, &system).await?;
     let kind = platforms::kind_of(&state.pool, system.id).await?;
+    shown["snapshots"] = match kind.is_none_or(|kind| kind.can().snapshots) {
+        true => super::snapshots::of(&state, &user, system.id).await?,
+        false => Value::Null,
+    };
+    shown["updates"] = super::updates::of(&state, &system).await?;
     // Only one with a machine can be rebuilt.
     if kind.is_some_and(|kind| kind.can().rebuild) {
         shown["rebuild_warning"] = machines::rebuild::WARNING.into();
@@ -129,6 +132,9 @@ async fn describe(
             shown["has_web_ports"] = true.into();
         }
         if let Some(machine) = machine {
+            if machine.kind == Kind::Aws {
+                shown["is_billed"] = true.into();
+            }
             // Where all of it can be done, nothing is said.
             let can = machine.kind.can();
             if !(can.rebuild && can.snapshots && can.updates) {

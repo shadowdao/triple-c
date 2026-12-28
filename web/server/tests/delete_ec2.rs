@@ -107,6 +107,14 @@ async fn a_deletion_waits_for_aws_and_says_so() {
         .as_str()
         .unwrap()
         .contains("goes on by itself"));
+    // While AWS answers, it is not given up.
+    let path = format!("/api/admin/systems/{}/forget", system.0);
+    let name = serde_json::json!({ "name": "box" });
+    let reply = cloud.admin.send(Method::POST, &path, Some(name)).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(reply
+        .text()
+        .contains("if AWS does not answer for 10 minutes"));
     age(cloud.pool(), system, 11 * MINUTE).await;
     let before = cloud.count("TerminateInstances");
     cloud.asked("TerminateInstances", before + 2).await;

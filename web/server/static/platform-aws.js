@@ -4,7 +4,7 @@
 // in admin.js, whose helpers are used here.
 
 // What the API says of one besides its settings, and besides what it says of all.
-const NO_SETTINGS_AT_AWS = new Set(["account", "signs_in_with", "max_running_cores", "max_running_memory_mib", "connect_ca", "not_yet"]);
+const NO_SETTINGS_AT_AWS = new Set(["account", "signs_in_with", "max_running_cores", "max_running_memory_mib", "connect_ca"]);
 const REGION_FIRST_AT_AWS = "us-west-2";
 
 const isAtAws = (platform) => platform?.kind === "aws";
@@ -43,9 +43,9 @@ function addAwsPlatformFields(form, platform, about) {
   const isNew = !platform;
   const basics = addPart(form, "Name", "What it is called here.");
   const name = addInput(basics, "Name", old.name, "", { maxLength: 100 });
-  const enabled = addChoice(basics, "checkbox", "Open to users", sentence(about.not_yet), "Until then you can add the platform, check it and give it sizes.");
+  const enabled = addChoice(basics, "checkbox", "Open to users", isNew ? "First save it, give it sizes and check it." : "Only after a check of what is saved has found no error. What you change here is checked after it is saved.");
   enabled.checked = old.enabled;
-  enabled.disabled = true;
+  enabled.disabled = isNew;
 
   const aws = addPart(form, "AWS", HOW_TO_PREPARE);
   added(aws.previousElementSibling, "p", about.installation, "about id");
@@ -99,7 +99,7 @@ function addAwsPlatformFields(form, platform, about) {
   found.role = "status";
   const image = addInput(there, "Image", old.image_id, "The one that build-image.sh has made: ami- and more.", { pattern: "\\s*ami-[0-9a-f]+\\s*", title: "An ID such as ami-1234567890abcdef0" });
   const group = addInput(there, "Security group", old.security_group, "The one that lets nothing in: sg- and more.", { pattern: "\\s*sg-[0-9a-f]+\\s*", title: "An ID such as sg-1234567890abcdef0" });
-  const subnets = addInput(there, "Subnets", old.subnets?.join(" "), "One or more, with spaces in between. A system is in the first one that has room, and AWS sometimes has none in one zone.", {
+  const subnets = addInput(there, "Subnets", old.subnets?.join(" "), "One or more, with spaces in between. AWS sometimes has no room in one zone. The next system is then made in another.", {
     pattern: "[\\s,]*subnet-[0-9a-f]+([\\s,]+subnet-[0-9a-f]+)*[\\s,]*",
     title: "IDs such as subnet-1234567890abcdef0, with spaces in between",
   });

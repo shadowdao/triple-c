@@ -668,6 +668,9 @@ function addEmergencies(place, mine) {
     "If something must be closed today, all updates can be declared urgent. After a short notice nobody gets into the systems before they are updated, and nobody can put it off.",
     "It closes the way through this service, and nothing in the machine. Nothing but an admin ever begins one.",
   ]);
+  const showLeftOut = addArea(fields, (area, left_out) => {
+    if (left_out) added(area, "p", `An emergency does not reach ${left_out === 1 ? "the 1 system" : `the ${left_out} systems`} at AWS: ${left_out === 1 ? "it is" : "they are"} neither updated nor closed. To close one, stop it under All systems.`, "why");
+  });
   const showOpen = addArea(fields, (area, open) => {
     if (open.length === 0) added(area, "p", "There is no emergency.", "title");
     for (const one of open) addOpenEmergency(area, one);
@@ -679,7 +682,8 @@ function addEmergencies(place, mine) {
     added(more, "summary", "The last ones that are over");
     addFacts(more, over.map(({ reason, by, starts_at, ended_at, has_begun }) => [reason, `Declared by ${by}. ${has_begun ? `From ${moment(starts_at)} to ${moment(ended_at)}.` : `Ended on ${moment(ended_at)}, before it began.`}`]));
   });
-  return ({ open, over }, systems) => {
+  return ({ open, over, left_out = 0 }, systems) => {
+    showLeftOut(left_out);
     showOpen(open);
     showForm(systems);
     showOver(over);
@@ -689,6 +693,9 @@ function addEmergencies(place, mine) {
 function showUpdates() {
   const draw = (place, [first], mine) => {
     const showNotices = addArea(place, (area, platforms) => platforms.forEach((one) => addPlatformOfUpdates(area, one)));
+    const showLeftOut = addArea(place, (area, left_out) => {
+      if (left_out) added(area, "p", `${left_out === 1 ? "1 system at AWS is" : `${left_out} systems at AWS are`} not among these: this service does not update ${left_out === 1 ? "it, and its owner has" : "them, and their owners have"} to.`, "why");
+    });
     const showSums = addArea(place, (area, sums) => {
       const part = addPart(area, "All systems", "A system can count in several of these. Those that somebody enrolled by hand are not here: their owners update them.");
       addFacts(part, [
@@ -712,6 +719,7 @@ function showUpdates() {
     });
     return ([found, emergencies]) => {
       showNotices(found.platforms);
+      showLeftOut(found.left_out ?? 0);
       showSums(found.sums);
       showWindow(found);
       showEmergencies(emergencies, found.systems);

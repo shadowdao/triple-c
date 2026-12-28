@@ -41,6 +41,14 @@ const CREATION = new Map([
   ["enrol", "Waiting for it to connect"],
   ["verify", "Checking that it works"],
 ]);
+// And at AWS, where one call makes all of the machine.
+const CREATION_AT_AWS = new Map([
+  ["reserve", CREATION.get("reserve")],
+  ["launch", "Asking AWS for the machine"],
+  ["start", CREATION.get("start")],
+  ["enrol", CREATION.get("enrol")],
+  ["verify", CREATION.get("verify")],
+]);
 // Those of a rebuild, and of the way back if it does not work.
 const REBUILD = new Map([
   ["prepare", "Checking that it can be rebuilt"],
@@ -79,6 +87,9 @@ const WHY_SHUT = new Map([
   ["emergency", "An administrator has declared updates urgent. They are installed by themselves, and if that fails it is tried again. You get in once they are there. Your files are kept."],
 ]);
 // After this long a creation is slower than usual.
+// Nobody is asked about money by anything else here.
+const COSTS_WHILE_ON = "It costs money for every hour that it is on, also when nobody uses it. It does not stop by itself.";
+const COSTS_WHILE_OFF = "Its disks still cost a little. Only a deletion ends that.";
 const LONG = 5 * 60 * 1000;
 
 function setText(place, text) {
@@ -185,13 +196,13 @@ async function changeAndLook(method, path, body) {
 }
 
 // What an owner can do about the state, or has to know.
-function advice({ state, size, is_shut_out, is_lost, is_between, doing, shut }, isInList) {
+function advice({ state, size, is_shut_out, is_lost, is_between, doing, shut, can }, isInList) {
   const inSettings = isInList ? " in its settings" : " below";
   const isStill = ["stopped", "unreachable", "failed"].includes(state);
   if (is_lost && isStill) return LOST;
   if (is_shut_out && isStill && state !== "failed") {
     const start = state === "stopped" ? " Starting it does not change that." : "";
-    const then = size
+    const then = size && can?.rebuild !== false
       ? `A rebuild lets it back in, with its files kept: see ${isInList ? "its settings" : "below"}.`
       : `What you can do is${inSettings}.`;
     return `It was disconnected, and its machine is shut out.${start} ${then}`;
@@ -224,6 +235,12 @@ function advice({ state, size, is_shut_out, is_lost, is_between, doing, shut }, 
     default:
       return "";
   }
+}
+
+// Of one at AWS. While it is not known whether it is on, it may be.
+function whatItCosts({ state, is_lost }) {
+  if (state === "deleting" || state === "failed" || is_lost) return "";
+  return state === "stopped" ? COSTS_WHILE_OFF : COSTS_WHILE_ON;
 }
 
 function describeError({ state, step, error, error_of, doing }) {
@@ -260,7 +277,8 @@ function describeStep(system) {
 
 function stepsOf(system) {
   if (isGoingBack(system)) return RESTORE;
-  return system.state === "rebuilding" ? REBUILD : CREATION;
+  if (system.state === "rebuilding") return REBUILD;
+  return system.is_billed ? CREATION_AT_AWS : CREATION;
 }
 
 // Counted from one. Nothing if it is none of these.
@@ -292,6 +310,7 @@ function addSystem(place, first, heading = null, asked = null) {
   state.role = "status";
   const size = added(about, "p", "", "seen");
   const seen = added(about, "p", "", "seen");
+  const costs = first.is_billed ? added(about, "p", "", "seen") : null;
   const actions = added(about, "div", "", "actions");
   const problem = addProblem(about);
   let settings = null;
@@ -318,6 +337,7 @@ function addSystem(place, first, heading = null, asked = null) {
         latest.is_shut_out
           ? "Its files are kept. It stays shut out: starting it again does not connect it."
           : "Its files are kept, and you can start it again at any time.",
+        ...(first.is_billed ? [COSTS_WHILE_OFF] : []),
       ],
       action: "Stop it",
       doing: "Stopping",
@@ -344,6 +364,7 @@ function addSystem(place, first, heading = null, asked = null) {
     setText(size, system.size ? `${sizeInWords(system.size)}.` : "");
     const wasSeen = system.last_seen && !system.connected;
     setText(seen, wasSeen ? `Last connected ${moment(system.last_seen)}.` : "");
+    if (costs) setText(costs, whatItCosts(system));
     setText(error, describeError(system));
 
     const isRebuilding = system.state === "rebuilding";
@@ -571,11 +592,14 @@ function openPart(part) {
 function attentionOf(platforms, systems) {
   const named = new Map(systems.map(({ id, name, owner }) => [id, `${name} (${owner.label})`]));
   const found = [];
-  for (const { name, unreachable_since, unreachable_node, unknown_guests, out_of_sight, without_tags } of platforms) {
+  for (const { name, unreachable_since, unreachable_node, unknown_guests, out_of_sight, without_tags, ...more } of platforms) {
+    const isAws = more.kind === "aws";
     if (unreachable_since) {
-      const what = unreachable_node ? `Its node ${unreachable_node}` : "Proxmox";
+      const what = unreachable_node ? `Its node ${unreachable_node}` : isAws ? "AWS" : "Proxmox";
       found.push(`${name}: ${what} has not answered as it should since ${moment(unreachable_since)}.`);
     }
+    if (isAws) found.push(...unknownAtAws(more).map(([what, advice]) => `${name}: ${what} ${advice}`));
+    if (isAws) found.push(...ofSystemsAtAws(more, named).map(([what, advice]) => `${name}: ${what} ${advice}`));
     for (const guest of unknown_guests ?? []) {
       const what = guest.name ? `${guest.vmid} (${guest.name})` : guest.vmid;
       const why = guest.reason ? `: ${guest.reason}` : "";

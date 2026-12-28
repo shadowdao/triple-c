@@ -50,6 +50,9 @@ const NO_SETTINGS = new Set([
   "unknown_guests",
   "out_of_sight",
   "without_tags",
+  "unknown_instances",
+  "unseen_instances",
+  "untagged_instances",
 ]);
 // What a new platform blocks: the same as if the service were not told.
 const BLOCKED = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"];
@@ -441,12 +444,13 @@ function attentionOf(platform, systems) {
   const of = ({ system, vmid }) => `The VM ${vmid} of ${named.get(system) ?? "a system"}`;
   const found = [];
   if (unreachable_since) {
-    const what = unreachable_node ? `Its node ${unreachable_node}` : "Proxmox";
+    const what = unreachable_node ? `Its node ${unreachable_node}` : isAtAws(platform) ? "AWS" : "Proxmox";
     found.push([
       `${what} has not answered as it should since ${moment(unreachable_since)}.`,
-      "Look whether it runs. A check says what is wrong. What else is said here may be old.",
+      isAtAws(platform) ? "A check says what is wrong. What else is said here may be old, and systems there cost money meanwhile." : "Look whether it runs. A check says what is wrong. What else is said here may be old.",
     ]);
   }
+  if (isAtAws(platform)) found.push(...unknownAtAws(platform), ...ofSystemsAtAws(platform, named));
   for (const { vmid, name, marked, reason } of unknown_guests) {
     const what = `No system has the VM ${vmid}${name ? ` (${name})` : ""}`;
     const why = marked ? (reason ? `: ${reason}` : ", though it has this service's tags") : ", and it does not have this service's tags";
@@ -518,23 +522,20 @@ function addFindings(place, platform, state) {
 }
 
 function addPlatform(place, platform, systems, state, isInList) {
-  const { id, name, enabled, sizes, in_use, unreachable_since, not_yet } = platform;
+  const { id, name, enabled, sizes, in_use, unreachable_since } = platform;
   const section = added(place, "section", "", "system");
   const about = added(section, "div", "", "about");
   added(about, "h2", isInList ? name : "State");
   added(about, "p", enabled ? "Open to users" : "Closed", "state").dataset.state = enabled ? "running" : "stopped";
   added(about, "p", placeInWords(platform), "seen");
-  if (not_yet) added(about, "p", sentence(not_yet), "seen");
   const actions = added(about, "div", "", "actions");
   const button = addKeyed(actions, state?.isRunning ? "Checking" : "Check", "", `check:${id}`, () => {
     if (!isTooSoon(button)) check(id, name);
   });
   button.ariaLabel = `${button.textContent} ${name}`;
   if (state?.isRunning) button.ariaDisabled = "true";
-  if (!not_yet) {
-    const change = addKeyed(actions, enabled ? "Close" : "Open to users", "", `open:${id}`, () => setOpen(platform));
-    change.ariaLabel = enabled ? `Close ${name}` : `Open ${name} to users`;
-  }
+  const change = addKeyed(actions, enabled ? "Close" : "Open to users", "", `open:${id}`, () => setOpen(platform));
+  change.ariaLabel = enabled ? `Close ${name}` : `Open ${name} to users`;
   if (isInList) {
     const link = added(actions, "a", "Settings and sizes", "button");
     link.href = `#platform=${encodeURIComponent(id)}`;
@@ -562,25 +563,29 @@ function addPlatform(place, platform, systems, state, isInList) {
   addFacts(side, isAtAws(platform) ? factsAtAws(platform) : facts());
   if (sizes.length === 0) added(side, "p", "It has no sizes, so users cannot create systems on it.", "why");
   else if (isInList) added(side, "p", `Sizes: ${sizes.map((size) => size.name).join(", ")}.`, "seen");
-  if (!unreachable_since && !isAtAws(platform)) added(side, "p", "Proxmox: no trouble is known.", "seen");
+  if (!unreachable_since) added(side, "p", `${isAtAws(platform) ? "AWS" : "Proxmox"}: no trouble is known.`, "seen");
   addAttention(side, "This needs a look", attentionOf(platform, systems));
   addFindings(side, platform, state);
 }
 
-const CLOSING =
-  "Nobody can create systems on it then. Those that are there go on, and their owners can still start, stop and rebuild them.";
+const closingOf = (platform) =>
+  isAtAws(platform)
+    ? "Nobody can create systems on it then. Those that are there go on and cost money as before, and their owners can still start and stop them."
+    : "Nobody can create systems on it then. Those that are there go on, and their owners can still start, stop and rebuild them.";
 const BLOCKING_NOTHING =
   "Systems that are created from then on can reach whatever nothing else keeps from them: your other machines, each other and the login page of Proxmox. For those that are there nothing changes.";
 
 // What to know before users can create systems on `platform`. A new one has
 // nothing yet.
-function openingOf({ sizes = [], checked_at = null, findings = [] }) {
+function openingOf(platform) {
+  const { sizes = [], checked_at = null, findings = [] } = platform;
   const errors = countOf({ findings }, "error");
   return [
     sizes.length === 0 && "It has no sizes yet, so users cannot create systems on it: add some first.",
     !checked_at && "It was not checked since its settings were changed.",
     errors > 0 && `The last check found ${count(errors, "error")}: systems will not work.`,
-    "Users can then create systems on it, and are root in them. Before that, make sure that the firewall of the datacenter is on in Proxmox: while it is off, systems reach everything in their network. The service cannot see that.",
+    isAtAws(platform) && (!checked_at || errors > 0) && "The service opens it only after a check that found no error.",
+    isAtAws(platform) ? `${platform.admins_only ? "It is for admins only: they" : "Users"} can then create systems on it, and are root in them. Each one costs money while it is on, and none stops by itself.` : "Users can then create systems on it, and are root in them. Before that, make sure that the firewall of the datacenter is on in Proxmox: while it is off, systems reach everything in their network. The service cannot see that.",
   ].filter(Boolean);
 }
 
@@ -589,7 +594,7 @@ function setOpen(platform) {
   const { id, name, enabled } = platform;
   confirmFirst({
     title: enabled ? `Close ${name}?` : `Open ${name} to users?`,
-    texts: enabled ? [CLOSING] : openingOf(platform),
+    texts: enabled ? [closingOf(platform)] : openingOf(platform),
     action: enabled ? "Close it" : "Open it",
     doing: "Saving",
     run: async () => {
@@ -913,7 +918,7 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
       : enabled.checked
         ? // As it is now: the form may be from before a check.
           [`Open ${called} to users?`, openingOf(current?.found.platform ?? {}), "Save and open it"]
-        : [`Close ${called}?`, [CLOSING], "Save and close it"];
+        : [`Close ${called}?`, [closingOf(from)], "Save and close it"];
     confirmFirst({
       title,
       texts: [...texts, isUnblocked && BLOCKING_NOTHING, platform && "What else you have changed is saved with this."].filter(Boolean),
@@ -1628,7 +1633,8 @@ function addAnySystem(place, system) {
   const add = (text, className, key, onClick) => {
     addKeyed(actions, text, className, `${key}:${id}`, onClick).ariaLabel = `${text} ${which}`;
   };
-  if (vmid !== null && ["running", "unreachable", "starting", "updating"].includes(state) || (vmid !== null && system.first_updates)) {
+  const hasMachine = vmid !== null || Boolean(system.instance_id);
+  if (hasMachine && (["running", "unreachable", "starting", "updating"].includes(state) || system.first_updates)) {
     add("Stop", "", "stop", () => stopSystem(system, which));
   }
   if (state !== "deleting") add("Delete", "danger", "delete", () => deleteSystem(system, which));
@@ -1640,9 +1646,10 @@ function addAnySystem(place, system) {
   addFacts(side, [
     ["Owner", owner.label],
     ["Platform", platform ?? "None"],
-    ["VMID", vmid === null ? "None" : String(vmid)],
-    ["Address", address ?? (size ? "From DHCP" : "Not known")],
+    isOnAws(system) ? ["Machine at AWS", system.instance_id ?? (system.is_made ? "Not known yet" : "None")] : ["VMID", vmid === null ? "None" : String(vmid)],
+    ["Address", address ?? (size && !isOnAws(system) ? "From DHCP" : "Not known")],
   ]);
+  if (isOnAws(system) && system.is_made) added(side, "p", state === "stopped" ? "It is off, and its disks cost a little." : "It costs money for every hour that it is on.", "seen");
   if (error) added(side, "p", sentence(error), "problem");
   if (snapshots.length > 0) added(side, "h3", `It has ${count(snapshots.length, "snapshot")}`);
   const rows = added(side, "ul", "", "rows");
@@ -1698,9 +1705,11 @@ function deleteSystem(system, which) {
     texts: system.size
       ? [
           isUpdating && "Updates are being installed in it. The deletion does not wait for that.",
-          "Its VM is destroyed with both disks, at once and for good, also the owner's files. Nobody can bring them back, unless Proxmox has a backup.",
+          isOnAws(system)
+            ? "Its machine at AWS is ended with both disks, at once and for good, also the owner's files. Nobody can bring them back."
+            : "Its VM is destroyed with both disks, at once and for good, also the owner's files. Nobody can bring them back, unless Proxmox has a backup.",
           snapshotsAreLost(system.snapshots.length),
-          system.state === "failed" && "If its VM is only missing, bring it back from a backup with the same VMID instead.",
+          system.state === "failed" && !isOnAws(system) && "If its VM is only missing, bring it back from a backup with the same VMID instead.",
         ].filter(Boolean)
       : ["It is removed from this service. The service did not make its machine: that goes on running, and keeps its files."],
     action: "Delete for good",
@@ -1711,7 +1720,15 @@ function deleteSystem(system, which) {
   });
 }
 
-function whereItIs({ platform, vmid, address }) {
+// A system there says which machine it has, also if that is none.
+const isOnAws = ({ instance_id }) => instance_id !== undefined;
+
+function whereItIs({ platform, vmid, address, ...more }) {
+  if (isOnAws(more)) {
+    const known = more.instance_id ? `the machine ${more.instance_id}` : "a machine whose ID is not known";
+    // The tag of the job that made it.
+    return `on ${platform}, ${known}${more.launch ? `, with the tag triple-c-job of ${more.launch}` : ""}`;
+  }
   const words = [vmid === null ? "no VMID is known" : `VMID ${vmid}`, address ? `address ${address}` : "no address is known"];
   return platform ? `on ${platform}, ${words.join(", ")}` : "it has no machine that the service made";
 }
@@ -1719,7 +1736,10 @@ function whereItIs({ platform, vmid, address }) {
 function forgetSystem(system, which) {
   confirmFirst({
     title: `Forget ${which}?`,
-    texts: [
+    texts: isOnAws(system) ? [
+      "Only for a system that cannot be deleted. The service removes what it knows of it and changes nothing at AWS, so a machine may be left there, and cost money until somebody ends it.",
+      `Look first in the AWS console: it is ${whereItIs(system)}.`,
+    ] : [
       "Only for a system that cannot be deleted. The service removes what it knows of it and changes nothing in Proxmox, so a VM may be left there.",
       `Look first whether that VM still runs: ${whereItIs(system)}.${system.address ? " The next system can get the address at once, and two machines would have it." : ""}`,
       "If you do not know whose a guest is, leave it alone: that it has the VMID does not make it this system's.",
@@ -1743,7 +1763,7 @@ function forgetSystem(system, which) {
 function showAllSystems() {
   forgotten = [];
   const draw = (place) => {
-    const showForgotten = addArea(place, (area, found) => addAttention(area, "Forgotten: a VM may be left", found));
+    const showForgotten = addArea(place, (area, found) => addAttention(area, "Forgotten: a machine may be left", found));
     // With the ages, which change while nothing else does.
     const show = addArea(place, (area, systems) => {
       if (systems.length === 0) added(area, "p", "Nobody has a system.", "gone");

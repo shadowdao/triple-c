@@ -75,6 +75,8 @@ async fn a_person_gets_a_system() {
     );
     assert!(shown.get("rebuild_warning").is_none());
     assert_eq!(shown["updates"], Value::Null);
+    assert_eq!(shown["snapshots"], Value::Null);
+    assert_eq!(shown["is_billed"], true);
     let platform = cloud.platform().await;
     assert_eq!(platform["in_use"]["systems"], 1);
     assert_eq!(platform["unknown_instances"], json!([]));
