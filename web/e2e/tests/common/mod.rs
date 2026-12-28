@@ -46,6 +46,8 @@ pub async fn connect(agent_token: &str) -> (AgentClient, Registration) {
     let hub = Hub::default();
     let token = AgentToken::new(agent_token).unwrap();
     let registration = hub.register(caller, wire(connector), token).unwrap();
+    // Nothing here is updated first.
+    hub.move_door(caller.system, triple_c_web::updates::door::Leaf::Open);
     (hub.agent(caller.system).unwrap(), registration)
 }
 
