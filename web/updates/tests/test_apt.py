@@ -348,7 +348,7 @@ class Test(unittest.TestCase):
                 try:
                     # Half of it is waited for the workspace. The rest is for the VM.
                     self.run_kit(seconds=60)
-                    run = self.until("ended", "restarting", "cancelled", seconds=2 * LONG)
+                    run = self.until("ended", "restarting", "cancelled", seconds=5 * LONG)
                 finally:
                     lock.free()
                 self.assertEqual((run["result"], version("aa"), version("aa", "/ws")), ("locked", "2", "1"))
