@@ -265,8 +265,8 @@ server log (`sign-in refused: ... ("<subject>")`).
 `TCW_SESSION_MAX_HOURS`, a day by default. A shorter setting also applies to the sessions that are
 open when the service restarts. Groups are read at sign-in, so a change at the provider takes
 effect at the person's next sign-in. *Sign out* on the page ends the session here, not the one at
-the provider, which may sign the person in again without asking. If somebody else signs in
-in the same browser without that, the first person's session there ends too, with what they had open at
+the provider, which may sign the person in again without asking. If somebody else signs in with
+the same browser meanwhile, the first person's session there ends too, with what they had open at
 [ports](#web-ports).
 
 **Removing somebody's access.** Block the user in Triple-C, or end their sessions, **besides**

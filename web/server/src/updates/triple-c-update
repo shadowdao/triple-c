@@ -440,9 +440,9 @@ def something_old(place):
 
 def works(container):
     """Whether a `claude` runs in the workspace that the service does not see: without a
-    terminal, as scheduled tasks do, or in one that the service did not open, as those of the editor.
-    Nobody can say whether that one waits, so it works. Not one that belongs to one with a
-    terminal, nor what we run there ourselves."""
+    terminal, as scheduled tasks do, or in one that the service did not open, as those of
+    the editor. Nobody can say whether that one waits, so it works. Not one that belongs to
+    one with a terminal, nor what we run there ourselves."""
     found = {}
     for entry, is_workspace in processes(container):
         fields = re.fullmatch(r"\d+ \((.*)\) (.*)\s*", read(f"{PROC}/{entry}/stat") or "", re.S)
