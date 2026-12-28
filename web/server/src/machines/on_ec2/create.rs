@@ -244,6 +244,12 @@ impl OnEc2<'_> {
         // The service was down, or the database is from a backup. The machine could not enrol
         // any more, and would cost money for nothing.
         if is_too_old {
+            // It was sent all the same if the backup is from right before that.
+            match place.ec2.instances_of_job(job.id.0).await {
+                Ok(none) if none.is_empty() => {}
+                Ok(_) => return self.find_made(job, &place).await,
+                Err(error) => return Err(refused(job, error).await),
+            }
             return Err(StepError::Fail(
                 "too much time went by before AWS was asked for the machine".into(),
             ));
@@ -300,14 +306,23 @@ impl OnEc2<'_> {
         so_far: SoFar,
         error: Ec2Error,
     ) -> StepError {
-        let is_full = match &error {
-            Ec2Error::NoCapacity => true,
-            // The zone does not have this type at all, or the subnet no address.
-            Ec2Error::Refused(code) => {
-                ["Unsupported", "InsufficientFreeAddressesInSubnet"].contains(&code.as_str())
-            }
-            _ => false,
+        let no_room = match &error {
+            Ec2Error::Refused(code) if code == "InsufficientFreeAddressesInSubnet" => Some(
+                "the platform's subnet at AWS has no address left, and another size does not help: \
+                 delete this system and create it again a little later, or ask an administrator, \
+                 who can add a subnet to the platform",
+            ),
+            // The zone does not have this type at all.
+            Ec2Error::Refused(code) if code == "Unsupported" => Some(NO_MACHINE_LEFT),
+            Ec2Error::NoCapacity => Some(NO_MACHINE_LEFT),
+            _ => None,
         };
+        if let (SoFar::NothingMade, Some(why)) = (so_far, no_room) {
+            return match had_no_room(job, launch).await {
+                Ok(()) => StepError::Fail(why.into()),
+                Err(error) => error,
+            };
+        }
         match (so_far, error) {
             (_, Ec2Error::EndedSince) => StepError::Fail(error_text(None)),
             (_, Ec2Error::OtherRequest) => {
@@ -319,16 +334,6 @@ impl OnEc2<'_> {
             }
             // An earlier sending may have made one: the same again tells.
             (SoFar::MaybeMade, error) => StepError::Retry(error.to_string()),
-            (SoFar::NothingMade, _) if is_full => {
-                if let Err(error) = had_no_room(job, launch).await {
-                    return error;
-                }
-                StepError::Fail(
-                    "AWS has no machine of this size left there at the moment: delete this system \
-                     and create it again, in another size or a little later"
-                        .into(),
-                )
-            }
             (SoFar::NothingMade, error @ (Ec2Error::Quota | Ec2Error::NotOnThisPlan)) => {
                 StepError::Fail(format!("{error}: ask an administrator"))
             }
@@ -501,6 +506,10 @@ impl OnEc2<'_> {
         }
     }
 }
+
+const NO_MACHINE_LEFT: &str =
+    "AWS has no machine of this size left there at the moment: delete this system and create it \
+     again, in another size or a little later";
 
 /// The next order takes another subnet, for a while.
 async fn had_no_room(job: &mut Running, launch: &Launch) -> Result<(), StepError> {

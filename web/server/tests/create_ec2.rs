@@ -579,7 +579,11 @@ async fn no_room_that_shows_in_another_way_also_leads_to_another_subnet() {
             ),
         }
         let first = cloud.create("first").await;
-        assert_eq!(cloud.run(first).await.0, "failed", "{is_late}");
+        let (state, error) = cloud.run(first).await;
+        assert_eq!(state, "failed", "{is_late}");
+        // Another size has no address there either.
+        let is_told = error.unwrap().contains("another size does not help");
+        assert_eq!(is_told, !is_late);
         cloud.ec2.end_at_once(None);
         cloud.ec2.recover();
         let second = cloud.create("second").await;
@@ -603,9 +607,10 @@ async fn an_order_that_is_too_old_is_not_sent() {
     let old = "UPDATE jobs SET data = jsonb_set(data, '{ordered_at}',
                    to_jsonb(now() - interval '16 minutes')) WHERE system_id = $1";
     let timing = |timing: &mut triple_c_web::machines::MachineTiming| timing.order = 15 * MINUTE;
-    for may_be_made in [false, true] {
+    for (was_sent, is_noted) in [(false, false), (true, true), (true, false)] {
+        let case = format!("{was_sent} {is_noted}");
         let cloud = Cloud::with(|_| {}, timing).await;
-        let system = match may_be_made {
+        let system = match was_sent {
             true => {
                 cloud.ec2.fail_each("RunInstances", How::LoseAnswer);
                 let system = cloud.create("box").await;
@@ -616,24 +621,23 @@ async fn an_order_that_is_too_old_is_not_sent() {
                 cloud.ec2.recover();
                 system
             }
-            false => {
-                let system = about_to_launch(&cloud, "box").await;
-                // As before that try.
-                let before = "UPDATE jobs SET data = data - 'so_far' - 'sent_at'
-                              WHERE system_id = $1";
-                let before = sqlx::query(before).bind(system);
-                before.execute(cloud.pool()).await.unwrap();
-                system
-            }
+            false => about_to_launch(&cloud, "box").await,
         };
+        if !is_noted {
+            // As before that try, also in a backup from then.
+            let before = "UPDATE jobs SET data = data - 'so_far' - 'sent_at'
+                          WHERE system_id = $1";
+            let before = sqlx::query(before).bind(system);
+            before.execute(cloud.pool()).await.unwrap();
+        }
         let old = sqlx::query(old).bind(system).execute(cloud.pool()).await;
         assert_eq!(old.unwrap().rows_affected(), 1);
         let sent = cloud.count("RunInstances");
         let (state, error) = cloud.run(system).await;
-        assert_eq!(cloud.count("RunInstances"), sent, "{may_be_made}");
-        match may_be_made {
+        assert_eq!(cloud.count("RunInstances"), sent, "{case}");
+        match was_sent {
             true => {
-                assert_eq!(state, "done", "{error:?}");
+                assert_eq!(state, "done", "{case}: {error:?}");
                 cloud.assert_whole(system, "").await;
             }
             false => {
