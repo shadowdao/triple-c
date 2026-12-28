@@ -122,11 +122,12 @@ impl Ec2Error {
             | Ec2Error::Quota
             | Ec2Error::NoCapacity
             | Ec2Error::NotOnThisPlan
+            // AWS turns it away for the rate of requests, before anything is done.
+            | Ec2Error::Throttled
             | Ec2Error::Refused(_) => true,
             // The last two did nothing by themselves, but there is or was an instance.
             Ec2Error::Unreachable
             | Ec2Error::TimedOut
-            | Ec2Error::Throttled
             | Ec2Error::Fault
             | Ec2Error::Broken
             | Ec2Error::OtherRequest
@@ -781,8 +782,8 @@ mod tests {
         }
     }
 
-    /// The design's rule: what has a status of the 400 kind made nothing, nor did the one
-    /// server error that says that there is no machine left. Of all others that is not known.
+    /// The design's rule: what has a status of the 400 kind made nothing, nor did the
+    /// server errors that say that there is no machine left, or that there were too many calls. Of all others that is not known.
     #[test]
     fn only_what_is_certain_counts_as_nothing_done() {
         use Ec2Error::*;
@@ -801,10 +802,10 @@ mod tests {
             (500, "VcpuLimitExceeded", "", Fault, false),
             (503, "BandwidthLimitExceeded", "", Fault, false),
             (500, "InvalidParameterCombination", free, Fault, false),
-            (503, "RequestLimitExceeded", "", Throttled, false),
-            (400, "RequestLimitExceeded", "", Throttled, false),
+            (503, "RequestLimitExceeded", "", Throttled, true),
+            (400, "RequestLimitExceeded", "", Throttled, true),
             // As some pages of AWS's documentation have them.
-            (400, "Client.RequestLimitExceeded", "", Throttled, false),
+            (400, "Client.RequestLimitExceeded", "", Throttled, true),
             (403, "Client.UnauthorizedOperation", "", Denied, true),
             (400, "Client.InstanceLimitExceeded", "", Quota, true),
             (400, "Client.Unsupported", "", refused("Unsupported"), true),

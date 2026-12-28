@@ -14,6 +14,8 @@
 //!
 //! [`Ec2::run`]: crate::aws::ec2::Ec2::run
 
+use std::time::Duration;
+
 use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -45,6 +47,8 @@ const LAUNCH: &str = "launch";
 const ORDER: &str = "order";
 /// The user data, sealed. It goes once the machine has enrolled.
 const USER_DATA: &str = "user_data";
+/// When the launch was put together.
+const ORDERED_AT: &str = "ordered_at";
 /// The time of the first sending.
 const SENT_AT: &str = "sent_at";
 /// The [`SoFar`].
@@ -139,6 +143,7 @@ impl OnEc2<'_> {
             account: place.account,
         };
         note(job, ORDER, &order);
+        note(job, ORDERED_AT, &Utc::now());
         note(job, USER_DATA, &STANDARD.encode(sealed));
         Ok(Next {
             tx: Some(tx),
@@ -224,14 +229,24 @@ impl OnEc2<'_> {
                 "the platform is not the one any more that the machine was ordered on".into(),
             ));
         }
+        let ordered_at: Option<DateTime<Utc>> = noted(job, ORDERED_AT);
         let sent_at: Option<DateTime<Utc>> = noted(job, SENT_AT);
         let so_far = noted(job, SO_FAR).unwrap_or(SoFar::NothingMade);
-        let is_late = sent_at.is_some_and(|at| {
-            let age = (Utc::now() - at).to_std().unwrap_or_default();
-            age >= self.state().machine_timing.resend
-        });
+        let timing = self.state().machine_timing;
+        let is_older = |at: Option<DateTime<Utc>>, than: Duration| {
+            at.is_some_and(|at| (Utc::now() - at).to_std().unwrap_or_default() >= than)
+        };
+        let is_too_old = is_older(ordered_at, timing.order);
+        let is_late = is_too_old || is_older(sent_at, timing.resend);
         if so_far == SoFar::MaybeMade && (is_late || noted(job, LOOK_ONLY) == Some(true)) {
             return self.find_made(job, &place).await;
+        }
+        // The service was down, or the database is from a backup. The machine could not enrol
+        // any more, and would cost money for nothing.
+        if is_too_old {
+            return Err(StepError::Fail(
+                "too much time went by before AWS was asked for the machine".into(),
+            ));
         }
         let data = self.user_data(job)?;
         let is_let_in = systems::is_let_in(&self.state().pool, job.system, None).await;
@@ -287,8 +302,10 @@ impl OnEc2<'_> {
     ) -> StepError {
         let is_full = match &error {
             Ec2Error::NoCapacity => true,
-            // The zone does not have this type at all.
-            Ec2Error::Refused(code) => code == "Unsupported",
+            // The zone does not have this type at all, or the subnet no address.
+            Ec2Error::Refused(code) => {
+                ["Unsupported", "InsufficientFreeAddressesInSubnet"].contains(&code.as_str())
+            }
             _ => false,
         };
         match (so_far, error) {
@@ -303,12 +320,7 @@ impl OnEc2<'_> {
             // An earlier sending may have made one: the same again tells.
             (SoFar::MaybeMade, error) => StepError::Retry(error.to_string()),
             (SoFar::NothingMade, _) if is_full => {
-                let no_room = NoRoom {
-                    subnet: launch.subnet.clone(),
-                    instance_type: launch.instance_type.clone(),
-                };
-                note(job, NO_ROOM, &no_room);
-                if let Err(error) = job.save().await {
+                if let Err(error) = had_no_room(job, launch).await {
                     return error;
                 }
                 StepError::Fail(
@@ -370,7 +382,7 @@ impl OnEc2<'_> {
             Seen::Ours(owned) => match owned.instance().state {
                 InstanceState::Running => Ok(To::Step(ENROL).into()),
                 InstanceState::Pending | InstanceState::Unknown => self.0.again(),
-                _ => Err(ended(owned.instance())),
+                _ => Err(ended(job, owned.instance()).await),
             },
             Seen::Unsure(Some(InstanceState::Terminated)) => Err(StepError::Fail(error_text(None))),
             // The step's limit ends this.
@@ -415,7 +427,7 @@ impl OnEc2<'_> {
             .prove(&self.expected(&machine, &place, instance))
             .await
         {
-            Ok(owned) if owned.instance().state.is_off() => Err(ended(owned.instance())),
+            Ok(owned) if owned.instance().state.is_off() => Err(ended(job, owned.instance()).await),
             _ => Ok(()),
         }
     }
@@ -465,15 +477,17 @@ impl OnEc2<'_> {
         match self.end(job, &machine).await? {
             End::Over => self.0.removed(job, Left::Nothing).await,
             End::NotYet => self.0.again(),
-            End::NeverSeen => {
+            // It stays in the row, so that it counts, and is ended with the system.
+            End::NeverSeen | End::NotProven => {
+                let is_made = machine.instance.is_some();
                 tracing::error!(
-                    "platform {:?}: AWS never said whether it made a machine for system {}, and \
-                     shows none. One that appears later is shown on the page for administrators, \
-                     and costs money until somebody ends it",
+                    "platform {:?}: AWS {} a machine for system {}, and does not show it. It costs \
+                     money until it is ended, with the system or by hand",
                     machine.platform_name,
+                    if is_made { "has made" } else { "may have made" },
                     job.system.0
                 );
-                self.0.removed(job, Left::Maybe).await
+                self.0.removed(job, Left::Unseen { is_made }).await
             }
             End::LeftAlone(what) => {
                 tracing::error!(
@@ -488,8 +502,27 @@ impl OnEc2<'_> {
     }
 }
 
-fn ended(instance: &Instance) -> StepError {
-    StepError::Fail(error_text(instance.reason.as_deref()))
+/// The next order takes another subnet, for a while.
+async fn had_no_room(job: &mut Running, launch: &Launch) -> Result<(), StepError> {
+    let no_room = NoRoom {
+        subnet: launch.subnet.clone(),
+        instance_type: launch.instance_type.clone(),
+    };
+    note(job, NO_ROOM, &no_room);
+    job.save().await
+}
+
+/// Of one that AWS has ended by itself. Sometimes it notices only then that there is no room.
+async fn ended(job: &mut Running, instance: &Instance) -> StepError {
+    let reason = instance.reason.as_deref();
+    if reason == Some("Server.InsufficientInstanceCapacity") {
+        if let Some(order) = noted::<Order>(job, ORDER) {
+            if let Err(error) = had_no_room(job, &order.launch).await {
+                return error;
+            }
+        }
+    }
+    StepError::Fail(error_text(reason))
 }
 
 /// What the owner is told of a machine that has ended by itself, with AWS's word for it.

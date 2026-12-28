@@ -12,7 +12,7 @@ mod common;
 use common::cloud::Cloud;
 use common::creation::NEVER;
 use common::ec2::{How, ACCOUNT, OTHER_ACCOUNT};
-use common::jobs::{age, expire_leases, HOUR};
+use common::jobs::{age, ended, expire_leases, HOUR};
 use common::machine::soon;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -205,6 +205,73 @@ async fn set_key(cloud: &Cloud, key: &str) {
     let path = format!("/api/platforms/{}", cloud.platform);
     let reply = cloud.admin.send(Method::PUT, &path, Some(fields)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+}
+
+/// AWS shows it no more, then does not answer for long, and shows nothing right after. That is
+/// when it shows what is old, so whatever was not shown before does not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn looks_from_before_and_after_a_disturbance_prove_nothing() {
+    let cloud = Cloud::with(|_| {}, |timing| timing.unproven = 10 * MINUTE).await;
+    let (system, id) = cloud.created("box").await;
+    cloud.ec2.hide(id.as_str(), 1_000_000_000);
+    cloud.ask_to_delete(system, "box").await;
+    let worker = cloud.worker();
+    let before = cloud.count("DescribeInstances");
+    cloud.asked("DescribeInstances", before + 4).await;
+    cloud.ec2.fail_each("DescribeInstances", How::LoseAnswer);
+    let failed = cloud.count("DescribeInstances");
+    cloud.asked("DescribeInstances", failed + 3).await;
+    age(cloud.pool(), system, 11 * MINUTE).await;
+    cloud.ec2.recover();
+    let after = cloud.count("DescribeInstances");
+    cloud.asked("DescribeInstances", after + 10).await;
+    assert!(cloud.found(system).await.is_some(), "it is written off");
+    cloud.ec2.hide(id.as_str(), 0);
+    ended_without_a_trace(&cloud, system).await;
+    worker.stop().await;
+    assert!(cloud.ec2.costs().0.is_empty());
+    cloud.finish().await;
+}
+
+/// Time alone proves nothing: the service may have been able to ask only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_look_after_a_long_time_is_not_enough() {
+    let cloud = Cloud::with(|_| {}, |timing| timing.unproven = Duration::ZERO).await;
+    let (system, id) = cloud.created("box").await;
+    cloud.ec2.hide(id.as_str(), 2);
+    cloud.ask_to_delete(system, "box").await;
+    assert_eq!(cloud.run(system).await.0, "done");
+    assert_eq!(cloud.count("TerminateInstances"), 1);
+    cloud.finish().await;
+}
+
+/// Somebody has ended the machines and removed the network. Nothing can be proven any more, so
+/// the deletion ends and says what helps, and the system can be forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_the_platforms_network_a_deletion_ends_and_the_system_can_be_forgotten() {
+    let cloud = Cloud::with(|_| {}, |timing| timing.unproven = Duration::ZERO).await;
+    let (system, id) = cloud.created("box").await;
+    cloud.by_hand("TerminateInstances", &id);
+    cloud.ec2.vanish(&id);
+    let other = cloud.ec2.key_in(OTHER_ACCOUNT);
+    set_key(&cloud, &format!("{}:{}", other.id, common::aws::SECRET)).await;
+    cloud.ask_to_delete(system, "box").await;
+    let worker = cloud.worker();
+    let before = cloud.count("DescribeSubnets");
+    cloud.asked("DescribeSubnets", before + 3).await;
+    age(cloud.pool(), system, 11 * MINUTE).await;
+    let (state, _) = ended(cloud.pool(), system).await;
+    worker.stop().await;
+    assert_eq!(state, "failed");
+    let error = cloud.shown(system).await["error"].to_string();
+    assert!(error.contains("Enter a subnet that is there"), "{error}");
+    assert!(cloud.found(system).await.is_some());
+    let path = format!("/api/admin/systems/{}/forget", system.0);
+    let named = json!({ "name": "box" });
+    let reply = cloud.admin.send(Method::POST, &path, Some(named)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    assert!(cloud.found(system).await.is_none());
+    cloud.finish().await;
 }
 
 /// It was proven to be gone before the key became one of another account. There it proves

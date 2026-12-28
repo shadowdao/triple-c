@@ -556,6 +556,13 @@ impl FakeEc2 {
         machine.tags.clear();
     }
 
+    /// The next `descriptions` do not show an instance that is there, and nothing can be done
+    /// with it meanwhile.
+    pub fn hide(&self, id: &str, descriptions: usize) {
+        let mut state = self.lock();
+        state.machines.get_mut(id).unwrap().unseen = descriptions;
+    }
+
     /// And then all of it.
     pub fn vanish(&self, id: &InstanceId) {
         let mut state = self.lock();

@@ -6,13 +6,15 @@
 //! that AWS knows it by. An instance that somebody else has given our tags is neither.
 //!
 //! **When one is over.** When AWS says that it is `terminated`, with our tags or after it has
-//! agreed to end it. If it is not listed at all, only after long, see [`OnEc2::is_gone`].
-
-use std::time::Duration;
+//! agreed to end it. One that is only not listed any more was not seen to end: see
+//! [`OnEc2::is_gone`]. When a creation goes back it stays known, with its ID.
 
 use anyhow::Context;
 
-use super::work::{not_shown, refused, was_ended, Place, Seen, ANOTHER_ACCOUNT, ENDED};
+use super::work::{
+    looks_anew, not_shown, refused, was_ended, was_shown, Gone, Place, Seen, ANOTHER_ACCOUNT,
+    ENDED, STUCK,
+};
 use super::OnEc2;
 use crate::aws::ec2::{Ec2Error, InstanceId, InstanceState};
 use crate::jobs::{Running, StepError, To};
@@ -30,8 +32,6 @@ const FOUND: &str = "instances";
 const UNPROVEN: &str = "unproven";
 /// What [`waited`] is told of a launch that AWS shows nothing of.
 const ANY: &str = "any machine";
-/// From when on somebody has to see to an instance that does not end.
-const STUCK: Duration = Duration::from_secs(10 * 60);
 
 /// What came of ending the instances of a system.
 pub(super) enum End {
@@ -39,8 +39,10 @@ pub(super) enum End {
     Over,
     /// Ask again a little later.
     NotYet,
-    /// AWS may have made one, and has shown none for long.
+    /// AWS has made one, or may have, and has shown none for long. It was not seen to end.
     NeverSeen,
+    /// The same, but AWS shows nothing else of ours either, so that this proves nothing.
+    NotProven,
     /// At least one is not proven to be the system's, for long, and was not touched.
     LeftAlone(String),
 }
@@ -68,12 +70,20 @@ impl OnEc2<'_> {
             End::NotYet => self.0.again(),
             End::NeverSeen => {
                 tracing::warn!(
-                    "system {} is forgotten: AWS never said whether it made a machine for it, and \
-                     has shown none",
+                    "system {} is forgotten: AWS has not shown its machine for long, and nobody \
+                     has seen it end. One that appears later is shown on the page for \
+                     administrators",
                     job.system.0
                 );
                 Ok(To::Step(FORGET).into())
             }
+            // It stays, and can be forgotten.
+            End::NotProven => Err(StepError::Fail(format!(
+                "{ANOTHER_ACCOUNT}. So nobody can say whether the system's machine is gone. Enter \
+                 a subnet that is there in the platform's settings, or the right key, and delete \
+                 the system again; or look at AWS that it has no machine there any more, and have \
+                 the system forgotten"
+            ))),
             End::LeftAlone(what) => {
                 tracing::error!(
                     "platform {:?}: the machine of system {} was not ended: {what}",
@@ -92,23 +102,22 @@ impl OnEc2<'_> {
         let place = self.place(machine).await?;
         let instances = self.all_of(job, machine, &place).await?;
         if instances.is_empty() {
-            return match self.is_gone(job, &place, ANY).await? {
-                true => Ok(End::NeverSeen),
-                false => Err(not_shown()),
-            };
+            return unseen_for_long(self.is_gone(job, &place, ANY).await?);
         }
-        let (mut is_over, mut left_alone) = (true, None);
+        let (mut is_over, mut left_alone, mut unseen) = (true, None, None);
         for instance in &instances {
             match self.end_one(job, machine, &place, instance).await? {
                 End::Over => {}
                 End::LeftAlone(what) => left_alone = Some(what),
-                End::NotYet | End::NeverSeen => is_over = false,
+                End::NotYet => is_over = false,
+                End::NotProven => unseen = Some(End::NotProven),
+                End::NeverSeen => unseen = unseen.or(Some(End::NeverSeen)),
             }
         }
         Ok(match left_alone {
             _ if !is_over => End::NotYet,
             Some(what) => End::LeftAlone(what),
-            None => End::Over,
+            None => unseen.unwrap_or(End::Over),
         })
     }
 
@@ -125,7 +134,10 @@ impl OnEc2<'_> {
         if let Some(launch) = machine.launch_job {
             match place.ec2.instances_of_job(launch).await {
                 Ok(made) => found.extend(made.into_iter().map(|one| one.id)),
-                Err(error) => return Err(refused(job, error).await),
+                Err(error) => {
+                    looks_anew(job).await?;
+                    return Err(refused(job, error).await);
+                }
             }
         }
         for one in found {
@@ -167,16 +179,17 @@ impl OnEc2<'_> {
             Seen::Ours(owned) => owned,
             // The look at the platform has proven it already.
             Seen::Unsure(None) if machine.power == Some(Power::Missing) => {
-                return match self.sees_its_own(job, place).await? {
-                    true => Ok(End::Over),
-                    false => Err(StepError::Retry(ANOTHER_ACCOUNT.into())),
+                return match self.is_proven_gone(job, place).await? {
+                    Gone::Yes => Ok(End::Over),
+                    gone => unseen_for_long(gone),
                 }
             }
             Seen::Unsure(None) => {
                 return match self.is_gone(job, place, &unseen).await? {
-                    true => Ok(End::Over),
-                    false => Err(not_shown()),
-                }
+                    // AWS has agreed to end it.
+                    Gone::Yes if was_ended(job, instance) => Ok(End::Over),
+                    gone => unseen_for_long(gone),
+                };
             }
             Seen::Unsure(Some(InstanceState::Terminated)) if was_ended(job, instance) => {
                 return Ok(End::Over)
@@ -209,7 +222,7 @@ impl OnEc2<'_> {
         };
         // Whatever was missing is counted anew.
         for what in [&unseen, &untagged] {
-            forget(job, &format!("waits for {what}"));
+            was_shown(job, what);
         }
         forget(job, UNPROVEN);
         match owned.instance().state {
@@ -242,6 +255,14 @@ impl OnEc2<'_> {
                 Err(failed(job, why).await)
             }
         }
+    }
+}
+
+fn unseen_for_long(gone: Gone) -> Result<End, StepError> {
+    match gone {
+        Gone::Yes => Ok(End::NeverSeen),
+        Gone::Nobody => Ok(End::NotProven),
+        Gone::NotYet => Err(not_shown()),
     }
 }
 

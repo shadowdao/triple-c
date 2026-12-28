@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::{is_saved, save, Seen, UnknownInstance, Unseen, UnseenInstance};
+use super::{is_saved, save, Seen, UnknownInstance, Unseen, UnseenInstance, Why, LOOKS};
 use crate::aws::ec2::{
     AccountId, Ec2, Ec2Error, ExpectedInstance, Instance, InstanceId, InstanceState, SYSTEM_TAG,
 };
@@ -22,9 +22,6 @@ use crate::machines::{self, Power};
 use crate::platforms::{self, AwsPlatform};
 use crate::systems::SystemId;
 use crate::AppState;
-
-/// How many looks in a row must not find a machine before it counts as gone.
-const LOOKS: u32 = 3;
 
 /// Why a platform could not be looked at.
 enum Failed {
@@ -179,25 +176,38 @@ async fn look_with(
             continue;
         }
         let of = after.system_of(&instance).or(before.system_of(&instance));
-        let mut reason = None;
-        if let Some(of) = of {
+        let mut why = None;
+        if let Some((of, is_launched)) = of {
             // Its job is about to save it, or to end it.
             if jobs::was_busy(pool, of.system, begun).await? {
                 continue;
             }
-            reason = Some(match of.has_instance {
-                true => "carries the tags of a system that has another machine",
-                false => {
-                    "was made for a system whose creation was given up: delete that system, which \
-                     ends this machine too"
-                }
+            why = Some(match (of.has_instance, is_launched) {
+                (true, _) => Why {
+                    system: of.system.0,
+                    ends_with_it: false,
+                    reason: "carries the tags of a system that has another machine",
+                },
+                (false, true) => Why {
+                    system: of.system.0,
+                    ends_with_it: true,
+                    reason: "was made for a system whose creation was given up: delete that \
+                             system, which ends this machine too",
+                },
+                // To delete that system would end nothing.
+                (false, false) => Why {
+                    system: of.system.0,
+                    ends_with_it: false,
+                    reason: "carries the tags of a system that does not know it any more: end it \
+                             in the AWS console, if nobody needs it",
+                },
             });
         }
         seen.unknown_instances.push(UnknownInstance {
             name: instance.tags.get("Name").cloned(),
             is_running: instance.state != InstanceState::Stopped,
             instance: instance.id.to_string(),
-            reason,
+            why,
         });
     }
     Ok(seen)
@@ -272,11 +282,13 @@ impl Known {
         self.instances.contains(instance.as_str())
     }
 
-    /// Whose it is by the launch that has made it, or else by its tag.
-    fn system_of(&self, instance: &Instance) -> Option<Of> {
+    /// Whose it is by the launch that has made it, or else by its tag, and whether by the
+    /// launch: only then is it found when that system is deleted.
+    fn system_of(&self, instance: &Instance) -> Option<(Of, bool)> {
         let launch = instance.client_token.as_ref();
         let launched = launch.and_then(|job| self.launches.get(job));
         let tagged = || self.systems.get(instance.tags.get(SYSTEM_TAG)?);
-        launched.or_else(tagged).copied()
+        let launched = launched.map(|of| (*of, true));
+        launched.or_else(|| tagged().map(|of| (*of, false)))
     }
 }

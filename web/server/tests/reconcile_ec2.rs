@@ -55,7 +55,13 @@ async fn one_that_was_ended_is_said_to_be_gone() {
     assert_eq!(cloud.row(system).await.power, Some(Power::Missing));
     let shown = cloud.shown(system).await;
     assert!(shown["error"].as_str().unwrap().contains("ended at AWS"));
-    assert_eq!(shown["is_lost"], true);
+    // Not one whose files somebody may still find.
+    assert_eq!(
+        (&shown["is_lost"], &shown["is_gone"]),
+        (&json!(false), &json!(true))
+    );
+    let all = cloud.admin.get("/api/admin/systems").await.json();
+    assert_eq!(all[0]["is_gone"], true);
     let platform = cloud.platform().await;
     assert_eq!(platform["unknown_instances"], json!([]));
     assert_eq!(platform["in_use"]["running_cores"], 0);
@@ -238,6 +244,27 @@ async fn an_answer_that_fails_or_is_cut_short_says_nothing() {
     cloud.finish().await;
 }
 
+/// Nothing in the system's row leads to it, so that deleting the system would not end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_is_told_to_delete_a_system_that_does_not_know_the_machine() {
+    let cloud = Cloud::new().await;
+    cloud
+        .ec2
+        .fail_each("RunInstances", How::Refuse("UnauthorizedOperation"));
+    let system = cloud.create("box").await;
+    assert_eq!(cloud.run(system).await.0, "failed");
+    let tags = tags_of(cloud.state().installation, system);
+    let tags: Vec<_> = tags.iter().map(|(key, value)| (*key, &**value)).collect();
+    cloud.ec2.add(ACCOUNT, &tags);
+    look(&cloud).await;
+    let unknown = cloud.platform().await["unknown_instances"][0].clone();
+    assert_eq!(unknown["system"], json!(system.0));
+    assert_eq!(unknown["ends_with_it"], false);
+    let reason = unknown["reason"].as_str().unwrap();
+    assert!(reason.contains("end it in the AWS console"), "{reason}");
+    cloud.finish().await;
+}
+
 /// The tag of this installation, and nothing of a system.
 fn tags(cloud: &Cloud) -> Vec<(&'static str, &'static str)> {
     let system = triple_c_web::systems::SystemId(uuid::Uuid::from_u128(7));
@@ -266,6 +293,7 @@ async fn what_is_in_no_row_is_shown_and_left_alone() {
     assert!(of(stray.as_str()).unwrap().get("reason").is_none());
     let reason = of(copy.as_str()).unwrap()["reason"].as_str().unwrap();
     assert!(reason.contains("another machine"));
+    assert_eq!(of(copy.as_str()).unwrap()["ends_with_it"], false);
     assert!(of(other.as_str()).is_none());
     assert_eq!(cloud.count("TerminateInstances"), 0);
     // One that has ended costs nothing any more.

@@ -101,10 +101,22 @@ pub struct UnknownInstance {
     pub instance: String,
     pub name: Option<String>,
     pub is_running: bool,
-    /// Why, if it is known what it was made for.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
+    /// If it is known what it was made for.
+    #[serde(flatten)]
+    pub why: Option<Why>,
 }
+
+/// Why nobody here has an instance that was made for a system that is here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Why {
+    pub system: Uuid,
+    pub reason: &'static str,
+    /// Whether deleting that system ends it.
+    pub ends_with_it: bool,
+}
+
+/// How many looks in a row must not find a machine at AWS before it counts as gone.
+pub(crate) const LOOKS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnseenInstance {

@@ -591,6 +591,8 @@ pub struct MachineTiming {
     /// How long after the first sending the same launch may be sent again. AWS forgets it
     /// some time later, and would make a second machine.
     pub resend: Duration,
+    /// How long after it was put together a launch may be sent for the first time.
+    pub order: Duration,
 }
 
 impl Default for MachineTiming {
@@ -619,6 +621,8 @@ impl Default for MachineTiming {
             watch: Duration::from_secs(15),
             settles: minutes(1),
             resend: minutes(8),
+            // Less than the token in it is good for.
+            order: minutes(15),
         }
     }
 }

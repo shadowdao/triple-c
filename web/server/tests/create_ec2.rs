@@ -374,7 +374,7 @@ async fn after_another_request_with_its_token_the_instance_is_looked_for() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_after_a_lost_answer_does_not_say_that_there_is_none() {
     for dies in [false, true] {
-        let resend = Duration::from_secs(1);
+        let resend = Duration::from_secs(5);
         let cloud = Cloud::with(|_| {}, |timing| timing.resend = resend).await;
         let number = cloud.ec2.calls().len() + 3;
         let first = match dies {
@@ -505,6 +505,147 @@ async fn user_data_opens_only_as_that_of_its_job() {
     cloud.finish().await;
 }
 
+/// Its ID is known, and AWS does not show it for as long as the start and going back wait. It
+/// is there all the same, so it stays known and counts, and the system's deletion ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_was_made_and_is_not_shown_is_not_written_off() {
+    let cloud = Cloud::new().await;
+    cloud.ec2.unseen_for(1_000_000_000);
+    let system = cloud.create("box").await;
+    let worker = cloud.worker();
+    cloud.in_step(system, "start").await;
+    age(cloud.pool(), system, 11 * MINUTE).await;
+    assert_eq!(ended(cloud.pool(), system).await.0, "failed");
+    worker.stop().await;
+    let row = cloud.row(system).await;
+    let id = row.instance.expect("its ID is forgotten");
+    assert!(row.launch_job.is_some());
+    let error = cloud.shown(system).await["error"].to_string();
+    assert!(error.contains("AWS has made a machine"), "{error}");
+    assert_eq!(cloud.platform().await["in_use"]["running_cores"], 2);
+    let all = cloud.admin.get("/api/admin/systems").await.json();
+    assert_eq!(all[0]["instance_id"], json!(id.as_str()));
+    assert_eq!(all[0]["launch"], json!(row.launch_job));
+
+    cloud.ec2.hide(id.as_str(), 0);
+    triple_c_web::reconcile::once(cloud.state()).await;
+    let platform = cloud.platform().await;
+    assert_eq!(platform["unknown_instances"], json!([]));
+    cloud.ask_to_delete(system, "box").await;
+    assert_eq!(cloud.run(system).await.0, "done");
+    assert_eq!(cloud.count("TerminateInstances"), 1);
+    assert!(cloud.ec2.costs().0.is_empty());
+    cloud.finish().await;
+}
+
+/// AWS turns a sending away for the rate of requests, and did nothing. What it says to the next
+/// one is as certain as if that were the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_too_many_requests_a_refusal_is_still_certain() {
+    let cloud = Cloud::new().await;
+    let number = cloud.ec2.calls().len() + 3;
+    cloud.ec2.fail(number, How::Refuse("RequestLimitExceeded"));
+    cloud
+        .ec2
+        .fail_each("RunInstances", How::Refuse("InsufficientInstanceCapacity"));
+    let system = cloud.create("box").await;
+    let (state, error) = cloud.run(system).await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("no machine of this size left"));
+    assert_eq!(cloud.count("RunInstances"), 2);
+    cloud.assert_nothing(system, "").await;
+    assert_eq!(cloud.platform().await["in_use"]["running_cores"], 0);
+    assert_eq!(cloud.job(system).await.2["no_room"]["subnet"], SUBNET);
+    cloud.finish().await;
+}
+
+/// AWS sometimes notices only after its answer that there is no room, or that the subnet has no
+/// address left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_room_that_shows_in_another_way_also_leads_to_another_subnet() {
+    for is_late in [true, false] {
+        let cloud = Cloud::with(
+            |platform| platform["subnets"] = json!([SUBNET, OTHER_SUBNET]),
+            |_| {},
+        )
+        .await;
+        match is_late {
+            true => cloud
+                .ec2
+                .end_at_once(Some("Server.InsufficientInstanceCapacity")),
+            false => cloud.ec2.fail_each(
+                "RunInstances",
+                How::Refuse("InsufficientFreeAddressesInSubnet"),
+            ),
+        }
+        let first = cloud.create("first").await;
+        assert_eq!(cloud.run(first).await.0, "failed", "{is_late}");
+        cloud.ec2.end_at_once(None);
+        cloud.ec2.recover();
+        let second = cloud.create("second").await;
+        assert_eq!(cloud.run(second).await.0, "done", "{is_late}");
+        let runs = run(&cloud);
+        let subnet = |run: &common::ec2::Call| {
+            let is_subnet = |name: &&String| name.ends_with("SubnetId");
+            let name = run.parameters.keys().find(is_subnet).unwrap();
+            run.parameters[name].clone()
+        };
+        assert_eq!(subnet(&runs[0]), SUBNET, "{is_late}");
+        assert_eq!(subnet(runs.last().unwrap()), OTHER_SUBNET, "{is_late}");
+        cloud.finish().await;
+    }
+}
+
+/// The service was down between the order and its first sending. The machine could not enrol
+/// any more. One that may have been made is looked for all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_that_is_too_old_is_not_sent() {
+    let old = "UPDATE jobs SET data = jsonb_set(data, '{ordered_at}',
+                   to_jsonb(now() - interval '16 minutes')) WHERE system_id = $1";
+    let timing = |timing: &mut triple_c_web::machines::MachineTiming| timing.order = 15 * MINUTE;
+    for may_be_made in [false, true] {
+        let cloud = Cloud::with(|_| {}, timing).await;
+        let system = match may_be_made {
+            true => {
+                cloud.ec2.fail_each("RunInstances", How::LoseAnswer);
+                let system = cloud.create("box").await;
+                let worker = cloud.worker();
+                cloud.asked("RunInstances", 1).await;
+                worker.kill().await;
+                expire_leases(cloud.pool()).await;
+                cloud.ec2.recover();
+                system
+            }
+            false => {
+                let system = about_to_launch(&cloud, "box").await;
+                // As before that try.
+                let before = "UPDATE jobs SET data = data - 'so_far' - 'sent_at'
+                              WHERE system_id = $1";
+                let before = sqlx::query(before).bind(system);
+                before.execute(cloud.pool()).await.unwrap();
+                system
+            }
+        };
+        let old = sqlx::query(old).bind(system).execute(cloud.pool()).await;
+        assert_eq!(old.unwrap().rows_affected(), 1);
+        let sent = cloud.count("RunInstances");
+        let (state, error) = cloud.run(system).await;
+        assert_eq!(cloud.count("RunInstances"), sent, "{may_be_made}");
+        match may_be_made {
+            true => {
+                assert_eq!(state, "done", "{error:?}");
+                cloud.assert_whole(system, "").await;
+            }
+            false => {
+                assert_eq!(state, "failed");
+                assert!(error.unwrap().contains("too much time went by"));
+                cloud.assert_nothing(system, "").await;
+            }
+        }
+        cloud.finish().await;
+    }
+}
+
 /// AWS never says what became of the launch. That has an end, an admin is told, and what
 /// appears later is shown and can be ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -538,6 +679,8 @@ async fn a_launch_that_nobody_knows_of_ends_and_is_told() {
     let platform = cloud.platform().await;
     let unknown = platform["unknown_instances"].as_array().unwrap();
     assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0]["system"], json!(system.0));
+    assert_eq!(unknown[0]["ends_with_it"], true);
     assert!(unknown[0]["reason"]
         .as_str()
         .unwrap()
@@ -712,7 +855,13 @@ async fn a_new_size_can_be_used_only_after_a_check() {
         assert!(reply.text().contains("check it first"), "{}", reply.text());
     }
     assert_eq!(count(cloud.pool(), "jobs").await, 0);
+    // So nobody is offered one, while admins still see what there is.
+    assert_eq!(ann.get("/api/sizes").await.json(), json!([]));
+    let sizes = cloud.platform().await["sizes"].clone();
+    assert_eq!(sizes.as_array().unwrap().len(), 2);
     cloud.check().await;
+    let sizes = ann.get("/api/sizes").await.json();
+    assert_eq!(sizes.as_array().unwrap().len(), 2);
     let reply = cloud.ask(&ann, "box").await;
     assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
     cloud.finish().await;

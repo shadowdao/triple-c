@@ -324,24 +324,27 @@ impl Cloud {
 
     /// Somebody does this in the AWS console.
     pub fn by_hand(&self, action: &str, id: &InstanceId) {
-        self.ec2
-            .set_policy(json!({ "Version": "2012-10-17", "Statement": [
-                { "Effect": "Allow", "Action": "*", "Resource": "*" }
-            ] }));
-        let asked = [
-            ("Action", action),
-            ("Version", "2016-11-15"),
-            ("InstanceId.1", id.as_str()),
-        ];
-        let asked = asked.map(|(name, value)| (name.to_owned(), value.to_owned()));
-        self.ec2.ask(ACCOUNT, &asked.into()).unwrap();
-        self.ec2
-            .set_policy(serde_json::from_str(super::ec2::POLICY).unwrap());
+        by_hand(&self.ec2, action, id);
     }
 
     pub async fn finish(self) {
         self.setup.finish().await;
     }
+}
+
+/// Somebody does this in the AWS console.
+pub fn by_hand(ec2: &FakeEc2, action: &str, id: &InstanceId) {
+    ec2.set_policy(json!({ "Version": "2012-10-17", "Statement": [
+        { "Effect": "Allow", "Action": "*", "Resource": "*" }
+    ] }));
+    let asked = [
+        ("Action", action),
+        ("Version", "2016-11-15"),
+        ("InstanceId.1", id.as_str()),
+    ];
+    let asked = asked.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    ec2.ask(ACCOUNT, &asked.into()).unwrap();
+    ec2.set_policy(serde_json::from_str(super::ec2::POLICY).unwrap());
 }
 
 /// From now on instances that start do what those of the image do.

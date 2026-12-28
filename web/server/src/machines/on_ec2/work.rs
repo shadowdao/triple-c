@@ -6,15 +6,17 @@
 //! and nothing follows from one look.
 
 use std::future::Future;
+use std::time::Duration;
 
 use super::OnEc2;
 use crate::aws::ec2::{
     AccountId, Ec2, Ec2Error, ExpectedInstance, InstanceId, InstanceState, NotOurs, OwnedInstance,
 };
 use crate::jobs::{Running, StepError};
-use crate::machines::work::{failed, internal, noted, waited};
+use crate::machines::work::{failed, forget, internal, note, noted, waited};
 use crate::machines::Machine;
 use crate::platforms::{self, AwsPlatform};
+use crate::reconcile::LOOKS;
 use crate::AppState;
 
 /// The instances that AWS has agreed to end for this job. Each was proven right before.
@@ -25,6 +27,21 @@ pub(super) struct Place {
     pub(super) ec2: Ec2,
     pub(super) platform: AwsPlatform,
     pub(super) account: AccountId,
+}
+
+/// From when on somebody has to see to a machine that does not end.
+pub(super) const STUCK: Duration = Duration::from_secs(10 * 60);
+/// What [`waited`] is told of the platform's own network.
+const NETWORK: &str = "the platform's network";
+
+/// Whether something that AWS does not show is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Gone {
+    NotYet,
+    /// It was not shown for long, though AWS shows what else is ours.
+    Yes,
+    /// AWS shows nothing at all of ours, for long. No look can prove anything.
+    Nobody,
 }
 
 /// What a look at one instance came to.
@@ -91,7 +108,10 @@ impl OnEc2<'_> {
             Err(NotOurs::Untagged(state)) => Ok(Seen::Unsure(Some(state))),
             Err(NotOurs::Foreign(what)) => Ok(Seen::Foreign(what)),
             Err(error @ NotOurs::TooOld) => Err(StepError::Retry(error.to_string())),
-            Err(NotOurs::Ec2(error)) => Err(refused(job, error).await),
+            Err(NotOurs::Ec2(error)) => {
+                looks_anew(job).await?;
+                Err(refused(job, error).await)
+            }
         }
     }
 
@@ -124,9 +144,11 @@ impl OnEc2<'_> {
         }
     }
 
-    /// Whether an instance that AWS does not list is gone: only if that is so for a long time,
-    /// and the platform's own subnet is still there **in the same account**. A key of another
-    /// account does not see any of our machines, and they would all run on unnoticed.
+    /// Whether an instance that AWS does not list is gone: only if that is so for a long time
+    /// and in several answers in a row, and the platform's own subnet is still there **in the
+    /// same account**. A key of another account does not see any of our machines, and they would
+    /// all run on unnoticed. An answer that fails in between begins it anew ([`looks_anew`]):
+    /// after a disturbance AWS may show what is old.
     ///
     /// Until then it is to be asked again: [`not_shown`] makes the pauses grow.
     pub(super) async fn is_gone(
@@ -134,15 +156,32 @@ impl OnEc2<'_> {
         job: &mut Running,
         place: &Place,
         what: &str,
-    ) -> Result<bool, StepError> {
+    ) -> Result<Gone, StepError> {
         let has_waited = waited(job, what) >= self.state().machine_timing.unproven;
+        let looks = 1 + noted::<u32>(job, &looks_for(what)).unwrap_or(0);
+        note(job, &looks_for(what), &looks);
         // An error would forget since when.
         job.save().await?;
-        if !has_waited {
-            return Ok(false);
+        if !has_waited || looks < LOOKS {
+            return Ok(Gone::NotYet);
         }
-        match self.sees_its_own(job, place).await? {
-            true => Ok(true),
+        self.is_proven_gone(job, place).await
+    }
+
+    /// The last question for something that was not shown for long. If the answer stays that this
+    /// is not our account, waiting does not help: somebody has to change something first.
+    pub(super) async fn is_proven_gone(
+        &self,
+        job: &mut Running,
+        place: &Place,
+    ) -> Result<Gone, StepError> {
+        if self.sees_its_own(job, place).await? {
+            return Ok(Gone::Yes);
+        }
+        let is_stuck = waited(job, NETWORK) >= STUCK;
+        job.save().await?;
+        match is_stuck {
+            true => Ok(Gone::Nobody),
             false => Err(StepError::Retry(ANOTHER_ACCOUNT.into())),
         }
     }
@@ -162,6 +201,33 @@ impl OnEc2<'_> {
         }
         Ok(false)
     }
+}
+
+const LOOKS_FOR: &str = "looks for ";
+
+fn looks_for(what: &str) -> String {
+    format!("{LOOKS_FOR}{what}")
+}
+
+/// AWS gave no answer about instances, so whatever it did not show before counts no more.
+pub(super) async fn looks_anew(job: &mut Running) -> Result<(), StepError> {
+    let noted = job.data.as_object().into_iter().flatten();
+    let noted = noted.filter(|(_, value)| !value.is_null());
+    let unseen = noted.filter_map(|(key, _)| key.strip_prefix(LOOKS_FOR));
+    let unseen: Vec<String> = unseen.map(str::to_owned).collect();
+    if unseen.is_empty() {
+        return Ok(());
+    }
+    for what in &unseen {
+        was_shown(job, what);
+    }
+    // The error would forget it.
+    job.save().await
+}
+
+pub(super) fn was_shown(job: &mut Running, what: &str) {
+    forget(job, &looks_for(what));
+    forget(job, &format!("waits for {what}"));
 }
 
 pub(super) const ANOTHER_ACCOUNT: &str =

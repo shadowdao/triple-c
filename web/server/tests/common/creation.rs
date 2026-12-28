@@ -58,6 +58,7 @@ pub fn patient() -> MachineTiming {
         watch: Duration::from_millis(2),
         settles: Duration::ZERO,
         resend: NEVER,
+        order: NEVER,
     }
 }
 

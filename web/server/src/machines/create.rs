@@ -44,9 +44,9 @@ pub(super) enum Left {
     Nothing,
     /// A VM that was not seen to be gone, and whether it was seen to be off.
     Vm { is_off: bool },
-    /// AWS never said whether it has made a machine, and shows none. The row keeps the job
-    /// that has asked for it.
-    Maybe,
+    /// AWS has made a machine, or never said whether it has, and shows none. The row keeps its
+    /// ID and the job that has asked for it.
+    Unseen { is_made: bool },
 }
 
 impl MachineWork {
@@ -97,12 +97,13 @@ impl MachineWork {
                 reason.unwrap_or("the machine could not be made").into(),
                 None,
             ),
-            Left::Maybe => (
+            Left::Unseen { is_made } => (
                 format!(
-                    "{}; AWS may have made a machine all the same, which costs money, and shows \
-                     none so far: an administrator has to look at AWS, or to delete this system, \
-                     which looks for it once more",
-                    reason.unwrap_or("the machine could not be made")
+                    "{}; AWS {} a machine all the same, which costs money, and shows none so far: \
+                     an administrator has to look at AWS, or to delete this system, which looks \
+                     for it once more",
+                    reason.unwrap_or("the machine could not be made"),
+                    if is_made { "has made" } else { "may have made" }
                 ),
                 None,
             ),
