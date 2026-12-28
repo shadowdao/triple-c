@@ -2,6 +2,8 @@
 //! service's, and what is made of an answer. The EC2 of these tests is in this process, and
 //! checks each signature; its own rules are tested in `fake_ec2.rs`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -9,8 +11,9 @@ use axum::http::Response;
 use chrono::TimeDelta;
 use serde_json::json;
 use triple_c_web::aws::ec2::{
-    DryRun, Ec2, Ec2Error, ImageId, Instance, InstanceId, InstanceState, Launch, NotOurs, SubnetId,
-    Tagged, UserData, INSTALLATION_TAG, MOST_USER_DATA, PROOF_VALID, SERVICE_TAG, SYSTEM_TAG,
+    DryRun, Ec2, Ec2Error, ImageId, Instance, InstanceId, InstanceState, Launch, NotMade, NotOurs,
+    SoFar, SubnetId, Tagged, UserData, INSTALLATION_TAG, MOST_USER_DATA, PROOF_VALID, SERVICE_TAG,
+    SYSTEM_TAG,
 };
 use triple_c_web::aws::AccessKey;
 use triple_c_web::systems::SystemId;
@@ -40,7 +43,14 @@ fn user_data(text: &str) -> UserData {
 }
 
 async fn run(fake: &FakeEc2, ec2: &Ec2) -> Instance {
-    ec2.run(&fake.launch(JOB, SYSTEM), &data()).await.unwrap()
+    let launch = fake.launch(JOB, SYSTEM);
+    send(ec2, &launch, &data()).await.unwrap()
+}
+
+/// Whatever is known of it. [`SoFar`] has a test of its own.
+async fn send(ec2: &Ec2, launch: &Launch, data: &UserData) -> Result<Instance, Ec2Error> {
+    let made = ec2.run(launch, data, SoFar::NothingMade).await;
+    made.map_err(|no| no.error)
 }
 
 fn answer(status: u16, text: impl Into<Body>) -> Response<Body> {
@@ -81,6 +91,8 @@ async fn an_instance_is_asked_for_with_all_that_it_needs_and_nothing_else() {
         "MetadataOptions.HttpPutResponseHopLimit": "1",
         "MetadataOptions.HttpEndpoint": "enabled",
         "MetadataOptions.InstanceMetadataTags": "disabled",
+        "Placement.Tenancy": "default",
+        "CapacityReservationSpecification.CapacityReservationPreference": "none",
         "NetworkInterface.1.DeviceIndex": "0",
         "NetworkInterface.1.SubnetId": SUBNET,
         "NetworkInterface.1.SecurityGroupId.1": GROUP,
@@ -94,6 +106,8 @@ async fn an_instance_is_asked_for_with_all_that_it_needs_and_nothing_else() {
         for (name, value) in [
             ("VolumeSize", "20"),
             ("VolumeType", "gp3"),
+            ("Iops", "3000"),
+            ("Throughput", "125"),
             ("Encrypted", "true"),
             ("DeleteOnTermination", "true"),
         ] {
@@ -127,7 +141,7 @@ async fn a_type_with_credits_does_not_cost_extra() {
     let fake = FakeEc2::start().await;
     let mut launch = fake.launch(JOB, SYSTEM);
     launch.instance_type = "t3.medium".to_owned().try_into().unwrap();
-    fake.client().run(&launch, &data()).await.unwrap();
+    send(&fake.client(), &launch, &data()).await.unwrap();
     let asked = &fake.calls()[0].parameters;
     assert_eq!(asked["CreditSpecification.CpuCredits"], "standard");
 }
@@ -136,12 +150,12 @@ async fn a_type_with_credits_does_not_cost_extra() {
 async fn what_was_noted_gives_the_same_request_to_the_letter() {
     let fake = FakeEc2::start().await;
     let launch = fake.launch(JOB, SYSTEM);
-    let first = fake.client().run(&launch, &data()).await.unwrap();
+    let first = send(&fake.client(), &launch, &data()).await.unwrap();
     // As after a restart of the service.
     let noted = serde_json::to_string(&launch).unwrap();
     let launch: Launch = serde_json::from_str(&noted).unwrap();
     let data = user_data(data().expose());
-    let second = fake.client().run(&launch, &data).await.unwrap();
+    let second = send(&fake.client(), &launch, &data).await.unwrap();
     assert_eq!(first.id, second.id);
     let calls = fake.calls();
     assert_eq!(calls[0].body, calls[1].body);
@@ -225,14 +239,13 @@ async fn nothing_that_changes_something_is_sent_twice() {
             let error = match action {
                 "RunInstances" => {
                     let launch = fake.launch(Uuid::new_v4(), SYSTEM);
-                    ec2.run(&launch, &data()).await.unwrap_err().into()
+                    send(&ec2, &launch, &data()).await.unwrap_err().into()
                 }
                 "StopInstances" => ec2.stop(&proof).await.unwrap_err(),
                 "StartInstances" => ec2.start(&proof).await.unwrap_err(),
                 _ => ec2.terminate(&proof).await.unwrap_err(),
             };
             assert_eq!(error, NotOurs::Ec2(says.clone()), "{action} {how:?}");
-            assert!(!says.has_done_nothing());
             // Longer than it is away, so that a second one would be counted.
             tokio::time::sleep(Duration::from_millis(1200)).await;
             let calls = fake.calls().split_off(before);
@@ -248,6 +261,7 @@ async fn after_a_lost_answer_the_same_request_finds_the_instance() {
     let fake = FakeEc2::start().await;
     let (ec2, launch) = (fake.client(), fake.launch(JOB, SYSTEM));
     fake.unseen_for(3);
+    let mut so_far = SoFar::NothingMade;
     for (call, how) in [
         (1, How::LoseRequest),
         (2, How::LoseAnswer),
@@ -255,10 +269,11 @@ async fn after_a_lost_answer_the_same_request_finds_the_instance() {
         (4, How::LoseAnswer),
     ] {
         fake.fail(call, how);
-        let error = ec2.run(&launch, &data()).await.unwrap_err();
-        assert!(!error.has_done_nothing(), "{how:?}");
+        let no = ec2.run(&launch, &data(), so_far).await.unwrap_err();
+        assert_eq!(no.so_far, SoFar::MaybeMade, "{how:?}");
+        so_far = no.so_far;
     }
-    let made = ec2.run(&launch, &data()).await.unwrap();
+    let made = ec2.run(&launch, &data(), so_far).await.unwrap();
     assert_eq!(fake.costs().0, [made.id.to_string()]);
     // It is not seen by its token at first, and then it is.
     for _ in 0..3 {
@@ -274,11 +289,11 @@ async fn a_job_that_was_used_already_is_told_from_a_refusal() {
     let fake = FakeEc2::start().await;
     let (ec2, launch) = (fake.client(), fake.launch(JOB, SYSTEM));
     let made = run(&fake, &ec2).await;
-    let other = ec2.run(&launch, &user_data("another token")).await;
+    let other = send(&ec2, &launch, &user_data("another token")).await;
     assert_eq!(other, Err(Ec2Error::OtherRequest));
     let proof = ec2.prove(&fake.expected(&made.id, SYSTEM)).await.unwrap();
     ec2.terminate(&proof).await.unwrap();
-    let again = ec2.run(&launch, &data()).await;
+    let again = send(&ec2, &launch, &data()).await;
     assert_eq!(again, Err(Ec2Error::EndedSince));
     assert_eq!(fake.states().len(), 1);
 }
@@ -295,13 +310,79 @@ async fn a_refusal_that_is_certain_says_so() {
         ("Unsupported", Ec2Error::Refused("Unsupported".into())),
     ] {
         fake.fail(fake.calls().len() + 1, How::Refuse(code));
-        let said = ec2.run(&launch, &data()).await.unwrap_err();
-        assert_eq!(said, error);
-        assert!(said.has_done_nothing(), "{code}");
+        let said = ec2.run(&launch, &data(), SoFar::NothingMade).await;
+        let so_far = SoFar::NothingMade;
+        assert_eq!(said, Err(NotMade { error, so_far }), "{code}");
         assert!(fake.states().is_empty());
     }
     let refused = Ec2Error::Refused("Unsupported".into());
     assert_eq!(refused.to_string(), "AWS refused this with Unsupported");
+}
+
+/// Whoever forgets the first one because of the second pays for a machine that nobody knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certain_refusal_says_nothing_of_the_sendings_before() {
+    let fake = FakeEc2::start().await;
+    let (ec2, launch) = (fake.client(), fake.launch(JOB, SYSTEM));
+    let mut so_far = SoFar::NothingMade;
+    for (how, error, then) in [
+        (
+            How::Refuse("AuthFailure"),
+            Ec2Error::Unauthorized,
+            SoFar::NothingMade,
+        ),
+        (How::LoseAnswer, Ec2Error::Unreachable, SoFar::MaybeMade),
+        (
+            How::Refuse("AuthFailure"),
+            Ec2Error::Unauthorized,
+            SoFar::MaybeMade,
+        ),
+        (
+            How::Refuse("VcpuLimitExceeded"),
+            Ec2Error::Quota,
+            SoFar::MaybeMade,
+        ),
+    ] {
+        fake.fail(fake.calls().len() + 1, how);
+        let no = ec2.run(&launch, &data(), so_far).await.unwrap_err();
+        assert_eq!((&no.error, no.so_far), (&error, then), "{how:?}");
+        // As a job notes it.
+        let noted = serde_json::to_string(&no.so_far).unwrap();
+        so_far = serde_json::from_str(&noted).unwrap();
+    }
+    assert_eq!(fake.costs().0.len(), 1);
+}
+
+/// AWS takes some launches and ends them at once, for example if there may be no more disks.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_that_ends_at_once_says_why() {
+    let fake = FakeEc2::start().await;
+    let (ec2, launch) = (fake.client(), fake.launch(JOB, SYSTEM));
+    fake.end_at_once(Some("Client.VolumeLimitExceeded"));
+    fake.changes_take(Duration::from_secs(3600));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = starts.clone();
+    fake.on_start(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async {}
+    });
+    let made = run(&fake, &ec2).await;
+    assert_eq!(made.state, InstanceState::Pending);
+    let expected = fake.expected(&made.id, SYSTEM);
+    let proof = ec2.prove(&expected).await.unwrap();
+    assert_eq!(proof.instance().state, InstanceState::Pending);
+    fake.settle();
+    let proof = ec2.prove(&expected).await.unwrap();
+    assert_eq!(proof.instance().state, InstanceState::Terminated);
+    let reason = proof.instance().reason.as_deref();
+    assert_eq!(reason, Some("Client.VolumeLimitExceeded"));
+    assert_eq!(fake.costs(), Default::default());
+    assert!(fake.cards().is_empty());
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "nothing runs on it");
+    // The job is used up by that.
+    let again = ec2.run(&launch, &data(), SoFar::NothingMade).await;
+    let (error, so_far) = (Ec2Error::EndedSince, SoFar::MaybeMade);
+    assert_eq!(again, Err(NotMade { error, so_far }));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -378,22 +459,11 @@ async fn no_proof_is_made_for_what_is_not_ours() {
         tags
     };
     let other = Uuid::from_u128(9).to_string();
+    let database = vec![("Name", "database".to_owned())];
     for (tags, says) in [
-        (Vec::new(), "it does not carry this service's tags"),
-        (
-            with(SERVICE_TAG, None),
-            "it does not carry this service's tags",
-        ),
+        (database, "it does not carry this service's tags"),
         (
             with(SERVICE_TAG, Some("image")),
-            "it does not carry this service's tags",
-        ),
-        (
-            with(INSTALLATION_TAG, None),
-            "it does not carry this service's tags",
-        ),
-        (
-            with(SYSTEM_TAG, None),
             "it does not carry this service's tags",
         ),
         (
@@ -410,6 +480,19 @@ async fn no_proof_is_made_for_what_is_not_ours() {
         let refused = ec2.prove(&fake.expected(&id, SYSTEM)).await.unwrap_err();
         assert_eq!(refused, NotOurs::Foreign(says), "{tags:?}");
     }
+    // Where nothing speaks against it, it is to be looked at again, and is no proof either.
+    for tags in [
+        Vec::new(),
+        with(SERVICE_TAG, None),
+        with(INSTALLATION_TAG, None),
+        with(SYSTEM_TAG, None),
+    ] {
+        let tags: Vec<_> = tags.iter().map(|(key, value)| (*key, &**value)).collect();
+        let id = fake.add(ACCOUNT, &tags);
+        let refused = ec2.prove(&fake.expected(&id, SYSTEM)).await.unwrap_err();
+        let untagged = NotOurs::Untagged(InstanceState::Running);
+        assert_eq!(refused, untagged, "{tags:?}");
+    }
 
     let tags: Vec<_> = ours.iter().map(|(key, value)| (*key, &**value)).collect();
     let id = fake.add(ACCOUNT, &tags);
@@ -420,6 +503,27 @@ async fn no_proof_is_made_for_what_is_not_ours() {
     let refused = ec2.prove(&expected).await.unwrap_err();
     assert_eq!(refused, NotOurs::Foreign("it is in another account"));
     assert!(fake.changes().is_empty());
+}
+
+/// Or a new machine would be left running, and an ended one never be done with.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_without_its_tags_is_not_said_to_be_somebody_elses() {
+    let fake = FakeEc2::start().await;
+    let ec2 = fake.client();
+    fake.untagged_for(2);
+    fake.changes_take(Duration::from_secs(3600));
+    let made = run(&fake, &ec2).await;
+    let expected = fake.expected(&made.id, SYSTEM);
+    for _ in 0..2 {
+        let refused = ec2.prove(&expected).await.unwrap_err();
+        assert_eq!(refused, NotOurs::Untagged(InstanceState::Pending));
+    }
+    let proof = ec2.prove(&expected).await.unwrap();
+    ec2.terminate(&proof).await.unwrap();
+    fake.settle();
+    fake.lose_tags(&made.id);
+    let refused = ec2.prove(&expected).await.unwrap_err();
+    assert_eq!(refused, NotOurs::Untagged(InstanceState::Terminated));
 }
 
 /// Or a wrong key would make every system look deleted.
@@ -453,29 +557,24 @@ async fn a_proof_is_good_for_a_short_time() {
     tokio::time::pause();
     tokio::time::advance(PROOF_VALID + Duration::from_millis(1)).await;
     tokio::time::resume();
-    let too_long = NotOurs::Foreign("it was looked at too long ago");
-    assert_eq!(ec2.start(&proof).await, Err(too_long.clone()));
-    assert_eq!(ec2.stop(&proof).await, Err(too_long.clone()));
-    assert_eq!(ec2.terminate(&proof).await, Err(too_long));
+    assert_eq!(ec2.start(&proof).await, Err(NotOurs::TooOld));
+    assert_eq!(ec2.stop(&proof).await, Err(NotOurs::TooOld));
+    assert_eq!(ec2.terminate(&proof).await, Err(NotOurs::TooOld));
     assert_eq!(fake.calls().len(), before);
 
-    // It counts from before the question: the answer may be older than it seems.
+    // It counts from before the question: the answer may be older than it seems, and then is
+    // no proof from the start.
     fake.fail(before + 1, How::Held);
     let held = {
         let (ec2, expected) = (fake.client_with(&key(), LONG * 3), expected.clone());
-        tokio::spawn(async move { ec2.prove(&expected).await.unwrap() })
+        tokio::spawn(async move { ec2.prove(&expected).await })
     };
     until(|| fake.calls().len() > before).await;
     tokio::time::pause();
     tokio::time::advance(PROOF_VALID + Duration::from_millis(1)).await;
     tokio::time::resume();
     fake.recover();
-    let proof = held.await.unwrap();
-    // Asked by the same client in all but its patience.
-    assert!(matches!(
-        ec2.terminate(&proof).await,
-        Err(NotOurs::Foreign("it was looked at too long ago"))
-    ));
+    assert_eq!(held.await.unwrap().unwrap_err(), NotOurs::TooOld);
     assert!(fake.changes().len() == 1);
 }
 
@@ -577,8 +676,11 @@ async fn tags_are_never_those_of_another_instance() {
              <name>running</name></instanceState><instanceType>t3.large</instanceType>{more}</item>"
         )
     };
-    // The first has the tags. The second has none, but a card that has them, and the third,
-    // of another reservation, has a group that is called like one.
+    let tag =
+        |key: &str, value: &str| format!("<item><key>{key}</key><value>{value}</value></item>");
+    let installation = tag(INSTALLATION_TAG, &INSTALLATION.to_string());
+    // The first has all tags. The second has one, but a card that has them all, and so has the
+    // reservation of the third.
     let text = described(&format!(
         "<item><ownerId>{ACCOUNT}</ownerId><instancesSet>{}{}</instancesSet></item>\
          <item><ownerId>{OTHER_ACCOUNT}</ownerId><instancesSet>{}</instancesSet>\
@@ -588,12 +690,13 @@ async fn tags_are_never_those_of_another_instance() {
             second,
             &format!(
                 "<networkInterfaceSet><item><ownerId>{OTHER_ACCOUNT}</ownerId>\
-                 <tagSet>{marks}</tagSet></item></networkInterfaceSet>"
+                 <tagSet>{marks}</tagSet></item></networkInterfaceSet>\
+                 <tagSet>{installation}</tagSet>"
             )
         ),
         one(
             third,
-            "<tagSet><item><key>Name</key><value>x</value></item></tagSet>"
+            &format!("<tagSet>{installation}{}</tagSet>", tag("Name", "x"))
         ),
     ));
     fake.answer(move |_| answer(200, text.clone()));
@@ -602,9 +705,9 @@ async fn tags_are_never_those_of_another_instance() {
     assert_eq!(ids, [first, second, third]);
     assert_eq!(found[0].tags.len(), 3);
     assert_eq!(found[0].account.as_str(), ACCOUNT);
-    assert!(found[1].tags.is_empty());
+    assert_eq!(found[1].tags.len(), 1);
     assert_eq!(found[1].account.as_str(), ACCOUNT);
-    assert_eq!(found[2].tags.len(), 1);
+    assert_eq!(found[2].tags.len(), 2);
     assert_eq!(found[2].account.as_str(), OTHER_ACCOUNT);
 
     // One that was not asked for is no proof, whatever it carries.
@@ -635,6 +738,44 @@ async fn tags_are_never_those_of_another_instance() {
     }
 }
 
+/// Or this service would save the ID of a machine that is not its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_has_nothing_that_was_not_asked_for() {
+    let fake = FakeEc2::start().await;
+    let ec2 = fake.client();
+    let one = |job: &str, installation: &str| {
+        format!(
+            "<item><ownerId>{ACCOUNT}</ownerId><instancesSet><item>\
+             <instanceId>i-1a2b3c4d</instanceId><instanceState><name>running</name>\
+             </instanceState><instanceType>t3.large</instanceType>\
+             <clientToken>{job}</clientToken><tagSet><item><key>{INSTALLATION_TAG}</key>\
+             <value>{installation}</value></item></tagSet></item></instancesSet></item>"
+        )
+    };
+    let (job, installation) = (JOB.to_string(), INSTALLATION.to_string());
+    let ours = one(&job, &installation);
+    let no_tags = ours.replace(INSTALLATION_TAG, "Name");
+    for (items, is_of_job, is_of_installation) in [
+        (ours.clone(), true, true),
+        (one("another", &installation), false, true),
+        (one("", &installation), false, true),
+        (one(&job, "another"), true, false),
+        (no_tags, true, false),
+        (format!("{ours}{}", one("another", "another")), false, false),
+        (format!("{}{ours}", one("another", "another")), false, false),
+    ] {
+        let text = described(&items);
+        fake.answer(move |_| answer(200, text.clone()));
+        for (said, is_good) in [
+            (ec2.instances_of_job(JOB).await, is_of_job),
+            (ec2.instances_of(INSTALLATION).await, is_of_installation),
+        ] {
+            assert_eq!(said.is_ok(), is_good, "{items}");
+            assert!(is_good || said == Err(Ec2Error::Broken));
+        }
+    }
+}
+
 /// An empty list means that an instance is not there. Whatever is no list must not.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_odd_answer_is_never_an_empty_list() {
@@ -648,6 +789,7 @@ async fn an_odd_answer_is_never_an_empty_list() {
     let state = "<instanceState><name>running</name></instanceState>";
     let good = format!(
         "<item><instanceId>i-1a2b3c4d</instanceId>{state}<instanceType>t3.large</instanceType>\
+         <tagSet><item><key>{INSTALLATION_TAG}</key><value>{INSTALLATION}</value></item></tagSet>\
          </item>"
     );
     let cut = whole(&good);
@@ -671,7 +813,7 @@ async fn an_odd_answer_is_never_an_empty_list() {
         whole(&good.replace("i-1a2b3c4d", "")),
         whole(&good.replace("i-1a2b3c4d", "i-1a2b3c4d&lt;")),
         whole(&good.replace(state, "")),
-        whole(&good.replace("</item>", &format!("<tagSet>{tag}{tag}</tagSet></item>"))),
+        whole(&good.replace("</tagSet>", &format!("{tag}{tag}</tagSet>"))),
         format!("<!DOCTYPE a [<!ENTITY b \"c\">]>{}", described("")),
         described("&a;"),
         cut,
@@ -733,9 +875,9 @@ async fn a_refusal_that_is_not_of_aws_is_not_certain() {
             answer
         });
         let before = fake.calls().len();
-        let error = ec2.run(&launch, &data()).await.unwrap_err();
-        assert_eq!(error, Ec2Error::Broken, "{shown}");
-        assert!(!error.has_done_nothing());
+        let said = ec2.run(&launch, &data(), SoFar::NothingMade).await;
+        let (error, so_far) = (Ec2Error::Broken, SoFar::MaybeMade);
+        assert_eq!(said, Err(NotMade { error, so_far }), "{shown}");
         // It does not go where it is sent either.
         assert_eq!(fake.calls().len(), before + 1);
     }
@@ -765,7 +907,7 @@ async fn an_answer_to_a_launch_has_the_one_instance_that_it_made() {
              </instancesSet></RunInstancesResponse>"
         );
         fake.answer(move |_| answer(200, text.clone()));
-        let made = ec2.run(&launch, &data()).await;
+        let made = send(&ec2, &launch, &data()).await;
         assert_eq!(made.is_ok(), is_good, "{items}");
         assert!(is_good || made == Err(Ec2Error::Broken));
     }
@@ -787,6 +929,16 @@ async fn a_dry_run_shows_whether_the_policy_is_as_it_should_be() {
         assert!(!call.parameters.contains_key("ClientToken"));
         assert!(!call.parameters.contains_key("UserData"));
     }
+
+    // Some pages of AWS's documentation have the codes like this.
+    for (code, says) in [
+        ("Client.DryRunOperation", DryRun::Allowed),
+        ("Client.UnauthorizedOperation", DryRun::Denied),
+    ] {
+        fake.answer(move |_| answer(412, refusal(code, "")));
+        assert_eq!(with(Tagged::Yes).await, Ok(says), "{code}");
+    }
+    fake.recover();
 
     fake.set_policy(json!({ "Version": "2012-10-17", "Statement": [
         { "Effect": "Allow", "Action": "ec2:*", "Resource": "*" },
@@ -868,6 +1020,17 @@ async fn nobody_is_waited_for_longer_than_the_limit() {
     fake.recover();
     fake.fail(2, How::Late(Duration::from_millis(100)));
     assert_eq!(ec2.instances_of(INSTALLATION).await, Ok(Vec::new()));
+
+    // Nor for all pages together: these would take six seconds.
+    let ours = [(INSTALLATION_TAG, &*INSTALLATION.to_string())];
+    let id = fake.add(ACCOUNT, &ours);
+    fake.set_pages(3, 9);
+    fake.fail_each("DescribeInstances", How::Late(Duration::from_millis(600)));
+    assert_eq!(
+        ec2.instances_of(INSTALLATION).await,
+        Err(Ec2Error::TimedOut)
+    );
+    assert_eq!(ec2.instance(&id).await, Err(Ec2Error::TimedOut));
 }
 
 /// What the service is itself at AWS ends after some hours, also between two tries.
@@ -879,9 +1042,9 @@ async fn a_launch_is_the_same_request_after_the_credentials_were_renewed() {
     let ec2 = fake.client_with_role(&aws, ACCOUNT, LONG);
     let launch = fake.launch(JOB, SYSTEM);
     fake.fail(1, How::LoseAnswer);
-    let lost = ec2.run(&launch, &data()).await;
+    let lost = send(&ec2, &launch, &data()).await;
     assert_eq!(lost, Err(Ec2Error::Unreachable));
-    let made = ec2.run(&launch, &data()).await.unwrap();
+    let made = send(&ec2, &launch, &data()).await.unwrap();
     let calls = fake.calls();
     let signed_by: Vec<_> = calls.iter().map(|call| &*call.signed_by).collect();
     assert_eq!(signed_by, ["ASIAFAKEOWN1", "ASIAFAKEOWN2"]);
@@ -947,11 +1110,11 @@ async fn without_a_role_nothing_is_sent() {
         aws.set_metadata(metadata, TimeDelta::hours(6));
         let ec2 = fake.client_with_role(&aws, ACCOUNT, limit);
         let asked = Instant::now();
-        let error = ec2.run(&launch, &data()).await.unwrap_err();
-        assert_eq!(error, Ec2Error::NoIdentity, "{metadata:?}");
+        let said = ec2.run(&launch, &data(), SoFar::NothingMade).await;
+        let (error, so_far) = (Ec2Error::NoIdentity, SoFar::NothingMade);
+        assert_eq!(said, Err(NotMade { error, so_far }), "{metadata:?}");
         // The question for the credentials would take two seconds.
         assert!(asked.elapsed() < Duration::from_millis(1900));
-        assert!(error.has_done_nothing());
         assert_eq!(
             ec2.instances_of(INSTALLATION).await,
             Err(Ec2Error::NoIdentity)

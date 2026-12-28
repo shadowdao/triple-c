@@ -21,7 +21,7 @@ mod common;
 
 use common::aws::{Aws, Metadata, ID, SECRET};
 use common::ec2::{FakeEc2, How, ACCOUNT, GROUP, IMAGE, LONG, OTHER_ACCOUNT, REGION};
-use common::ec2::{SUBNET, SUBNET_2};
+use common::ec2::{OTHER_SUBNET, SUBNET};
 use common::jobs::{actor, ended, quick, Worker};
 use common::sign_in::count;
 use common::{add_user, Client, Reply};
@@ -508,7 +508,7 @@ async fn a_size_has_to_be_offered_in_a_zone_and_allowed() {
     let setup = Setup::new().await;
     setup.ec2.add_subnet();
     let id = setup
-        .create(with(fields(), "subnets", json!([SUBNET, SUBNET_2])))
+        .create(with(fields(), "subnets", json!([SUBNET, OTHER_SUBNET])))
         .await;
     setup.add_size(id, small()).await;
     let findings = setup.check(id).await;
@@ -518,7 +518,7 @@ async fn a_size_has_to_be_offered_in_a_zone_and_allowed() {
     let subnet = "NetworkInterface.1.SubnetId";
     let subnets: Vec<&str> = tried.iter().map(|call| &*call.parameters[subnet]).collect();
     assert_eq!(subnets.len(), 3);
-    assert!(subnets.contains(&SUBNET) && subnets.contains(&SUBNET_2));
+    assert!(subnets.contains(&SUBNET) && subnets.contains(&OTHER_SUBNET));
     for call in &tried {
         assert_eq!(call.parameters["InstanceType"], "t3.medium");
         assert_eq!(call.parameters["ImageId"], IMAGE);

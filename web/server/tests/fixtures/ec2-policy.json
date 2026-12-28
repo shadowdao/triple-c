@@ -12,19 +12,20 @@
         "ec2:DescribeInstanceTypeOfferings"
       ],
       "Resource": "*",
-      "Condition": { "StringEquals": { "aws:RequestedRegion": "us-west-2" } }
+      "Condition": { "StringEquals": { "aws:RequestedRegion": "REGION" } }
     },
     {
       "Sid": "RunOnlyMarkedSmallInstances",
       "Effect": "Allow",
       "Action": "ec2:RunInstances",
-      "Resource": "arn:aws:ec2:us-west-2:ACCOUNT:instance/*",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:instance/*",
       "Condition": {
         "StringEquals": {
           "aws:RequestTag/triple-c": "system",
           "aws:RequestTag/triple-c-installation": "INSTALLATION",
           "ec2:InstanceType": ["m7i-flex.large", "c7i-flex.large", "t3.medium", "t3.large"],
-          "ec2:MetadataHttpTokens": "required"
+          "ec2:MetadataHttpTokens": "required",
+          "ec2:Tenancy": "default"
         },
         "NumericEquals": { "ec2:MetadataHttpPutResponseHopLimit": "1" }
       }
@@ -33,41 +34,54 @@
       "Sid": "RunOnlyWithSmallEncryptedDisks",
       "Effect": "Allow",
       "Action": "ec2:RunInstances",
-      "Resource": "arn:aws:ec2:us-west-2:ACCOUNT:volume/*",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:volume/*",
       "Condition": {
         "StringEquals": {
+          "aws:RequestTag/triple-c": "system",
           "aws:RequestTag/triple-c-installation": "INSTALLATION",
           "ec2:VolumeType": "gp3"
         },
         "Bool": { "ec2:Encrypted": "true" },
-        "NumericLessThanEquals": { "ec2:VolumeSize": "50" }
+        "NumericLessThanEquals": {
+          "ec2:VolumeSize": "50",
+          "ec2:VolumeIops": "3000",
+          "ec2:VolumeThroughput": "125"
+        }
       }
     },
     {
       "Sid": "RunOnlyOurImage",
       "Effect": "Allow",
       "Action": "ec2:RunInstances",
-      "Resource": "arn:aws:ec2:us-west-2::image/*",
+      "Resource": "arn:aws:ec2:REGION::image/*",
       "Condition": { "StringEquals": { "aws:ResourceTag/triple-c": "image" } }
     },
     {
       "Sid": "RunOnlyInOurNetwork",
       "Effect": "Allow",
       "Action": "ec2:RunInstances",
-      "Resource": [
-        "arn:aws:ec2:us-west-2:ACCOUNT:subnet/SUBNET",
-        "arn:aws:ec2:us-west-2:ACCOUNT:security-group/GROUP",
-        "arn:aws:ec2:us-west-2:ACCOUNT:network-interface/*"
-      ]
+      "Resource": ["SUBNETS", "arn:aws:ec2:REGION:ACCOUNT:security-group/GROUP"]
+    },
+    {
+      "Sid": "RunOnlyWithNewNetworkCards",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:network-interface/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/triple-c": "system",
+          "aws:RequestTag/triple-c-installation": "INSTALLATION"
+        }
+      }
     },
     {
       "Sid": "TagOnlyWhatIsBeingMade",
       "Effect": "Allow",
       "Action": "ec2:CreateTags",
       "Resource": [
-        "arn:aws:ec2:us-west-2:ACCOUNT:instance/*",
-        "arn:aws:ec2:us-west-2:ACCOUNT:volume/*",
-        "arn:aws:ec2:us-west-2:ACCOUNT:network-interface/*"
+        "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+        "arn:aws:ec2:REGION:ACCOUNT:volume/*",
+        "arn:aws:ec2:REGION:ACCOUNT:network-interface/*"
       ],
       "Condition": { "StringEquals": { "ec2:CreateAction": "RunInstances" } }
     },
@@ -75,9 +89,12 @@
       "Sid": "ChangeOnlyOurs",
       "Effect": "Allow",
       "Action": ["ec2:StartInstances", "ec2:StopInstances", "ec2:TerminateInstances"],
-      "Resource": "arn:aws:ec2:us-west-2:ACCOUNT:instance/*",
+      "Resource": "arn:aws:ec2:REGION:ACCOUNT:instance/*",
       "Condition": {
-        "StringEquals": { "aws:ResourceTag/triple-c-installation": "INSTALLATION" }
+        "StringEquals": {
+          "aws:ResourceTag/triple-c": "system",
+          "aws:ResourceTag/triple-c-installation": "INSTALLATION"
+        }
       }
     }
   ]

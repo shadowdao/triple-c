@@ -15,12 +15,20 @@ use zeroize::Zeroizing;
 
 use super::proof::marks;
 use super::types::{GroupId, ImageId, InstanceType, RootDevice, SubnetId};
+use super::Ec2Error;
 use crate::systems::SystemId;
 
 /// The most bytes of user data that AWS takes.
 pub const MOST_USER_DATA: usize = 16 * 1024;
 /// Under which name the data disk is attached.
 pub const DATA_DEVICE: &str = "/dev/sdf";
+
+/// What AWS takes anyway for a disk of the type gp3, and has in its price. The policy of the
+/// key wants to see it, or a stolen key could make disks that cost a lot.
+const DISK_IOPS: &str = "3000";
+const DISK_THROUGHPUT: &str = "125";
+/// Not on hardware of our own, which costs far more. The policy wants to see it too.
+const TENANCY: &str = "default";
 
 /// Everything but the user data, which is secret. It has nothing that is.
 ///
@@ -29,7 +37,10 @@ pub const DATA_DEVICE: &str = "/dev/sdf";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {
-    /// By which AWS knows the request again, for one instance at most.
+    /// By which AWS knows the request again. **It counts for the zone of the subnet, and in
+    /// each zone by itself**: the same job with a subnet in another zone makes a second
+    /// instance. So a launch keeps the subnet that it was noted with, and whoever wants to try
+    /// another one makes a new job, once it is certain that this one made nothing.
     pub job: Uuid,
     pub installation: Uuid,
     pub system: Uuid,
@@ -42,6 +53,41 @@ pub struct Launch {
     pub system_gib: u32,
     pub data_gib: u32,
 }
+
+/// What is known of all sendings of one [`Launch`] together. A job notes it: an error speaks of
+/// the last sending alone, and that nothing came of that one says nothing of those before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoFar {
+    /// It was never sent, or AWS has certainly refused it each time.
+    NothingMade,
+    /// There may be an instance. No later refusal changes that.
+    MaybeMade,
+}
+
+impl SoFar {
+    pub(super) fn after(self, error: &Ec2Error) -> SoFar {
+        match self {
+            SoFar::NothingMade if error.is_certain_refusal() => SoFar::NothingMade,
+            _ => SoFar::MaybeMade,
+        }
+    }
+}
+
+/// Why [`Ec2::run`](super::Ec2::run) gave no instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotMade {
+    pub error: Ec2Error,
+    /// With the sendings before. The job may only be given up at [`SoFar::NothingMade`].
+    pub so_far: SoFar,
+}
+
+impl fmt::Display for NotMade {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for NotMade {}
 
 /// What an instance finds when it starts first. It has the enrolment token: whoever notes it
 /// seals it.
@@ -94,6 +140,12 @@ impl Launch {
         add("MetadataOptions.HttpPutResponseHopLimit", "1");
         add("MetadataOptions.HttpEndpoint", "enabled");
         add("MetadataOptions.InstanceMetadataTags", "disabled");
+        add("Placement.Tenancy", TENANCY);
+        // Or it takes a place that another project in this account has reserved and pays for.
+        add(
+            "CapacityReservationSpecification.CapacityReservationPreference",
+            "none",
+        );
         add("NetworkInterface.1.DeviceIndex", "0");
         add("NetworkInterface.1.SubnetId", self.subnet.as_str());
         add("NetworkInterface.1.SecurityGroupId.1", self.group.as_str());
@@ -107,6 +159,8 @@ impl Launch {
             add(&format!("{disk}.DeviceName"), device);
             add(&format!("{disk}.Ebs.VolumeSize"), &gib.to_string());
             add(&format!("{disk}.Ebs.VolumeType"), "gp3");
+            add(&format!("{disk}.Ebs.Iops"), DISK_IOPS);
+            add(&format!("{disk}.Ebs.Throughput"), DISK_THROUGHPUT);
             add(&format!("{disk}.Ebs.Encrypted"), "true");
             // Without it AWS keeps every disk but the first, and it goes on costing money.
             add(&format!("{disk}.Ebs.DeleteOnTermination"), "true");

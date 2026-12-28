@@ -1,9 +1,13 @@
 //! The rules of the EC2 that the other tests use. If it did not keep to them, those tests
 //! would show nothing.
 
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
-use triple_c_web::aws::ec2::{Ec2Error, InstanceId, InstanceState, UserData, INSTALLATION_TAG};
+use triple_c_web::aws::ec2::{
+    Ec2Error, InstanceId, InstanceState, SoFar, UserData, INSTALLATION_TAG, SERVICE_TAG,
+};
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -12,7 +16,8 @@ mod common;
 
 use common::aws::Aws;
 use common::ec2::{
-    FakeEc2, How, Parameters, Started, ACCOUNT, INSTALLATION, LONG, OTHER_ACCOUNT, SUBNET,
+    FakeEc2, How, Parameters, Started, ACCOUNT, INSTALLATION, LONG, OTHER_ACCOUNT, OTHER_SUBNET,
+    POLICY, SUBNET,
 };
 
 const SYSTEM: SystemId = SystemId(Uuid::from_u128(2));
@@ -26,7 +31,11 @@ async fn good(fake: &FakeEc2, job: u128) -> Parameters {
     let launch = fake.launch(Uuid::from_u128(job), SYSTEM);
     let before = fake.calls().len();
     fake.fail(before + 1, How::LoseRequest);
-    assert!(fake.client().run(&launch, &data()).await.is_err());
+    assert!(fake
+        .client()
+        .run(&launch, &data(), SoFar::NothingMade)
+        .await
+        .is_err());
     fake.calls()[before].parameters.clone()
 }
 
@@ -76,6 +85,13 @@ async fn the_same_token_and_request_give_the_same_instance() {
     let other = with(&asked, "ClientToken", Some("another"));
     assert_ne!(id_in(&fake.ask(ACCOUNT, &other).unwrap()), first);
     assert_eq!(fake.states().len(), 2);
+    // And so does the same one in another zone.
+    let other = with(&asked, "NetworkInterface.1.SubnetId", Some(OTHER_SUBNET));
+    let second = id_in(&fake.ask(ACCOUNT, &other).unwrap());
+    assert_ne!(second, first);
+    assert_eq!(id_in(&fake.ask(ACCOUNT, &other).unwrap()), second);
+    assert_eq!(id_in(&fake.ask(ACCOUNT, &asked).unwrap()), first);
+    assert_eq!(fake.states().len(), 3);
 }
 
 #[tokio::test]
@@ -132,7 +148,7 @@ async fn a_terminated_instance_loses_its_tags_and_then_disappears() {
     let fake = FakeEc2::start().await;
     let ec2 = fake.client();
     let launch = fake.launch(Uuid::from_u128(1), SYSTEM);
-    let made = ec2.run(&launch, &data()).await.unwrap();
+    let made = ec2.run(&launch, &data(), SoFar::NothingMade).await.unwrap();
     let proof = ec2.prove(&fake.expected(&made.id, SYSTEM)).await.unwrap();
     ec2.terminate(&proof).await.unwrap();
     let found = ec2.instance(&made.id).await.unwrap().unwrap();
@@ -150,7 +166,7 @@ async fn a_terminated_instance_loses_its_tags_and_then_disappears() {
     assert_eq!(code(&fake, &end), "InvalidInstanceID.NotFound");
 }
 
-/// Everything that section 4.1 of the design says of `RunInstances`.
+/// Everything that the policy says of `RunInstances`.
 #[tokio::test]
 async fn what_the_policy_does_not_allow_is_refused() {
     let fake = FakeEc2::start().await;
@@ -166,7 +182,14 @@ async fn what_the_policy_does_not_allow_is_refused() {
         (tag(1, 2), Some("another")),
         (tag(1, 1), None),
         (tag(1, 2), None),
+        (tag(2, 1), None),
+        (tag(2, 1), Some("image")),
         (tag(2, 2), None),
+        (tag(3, 1), None),
+        (tag(3, 1), Some("image")),
+        (tag(3, 2), None),
+        ("Placement.Tenancy".into(), Some("dedicated")),
+        ("Placement.Tenancy".into(), Some("host")),
         ("TagSpecification.1.ResourceType".into(), None),
         ("InstanceType".into(), Some("m7i.24xlarge")),
         (tokens.into(), Some("optional")),
@@ -192,6 +215,8 @@ async fn what_the_policy_does_not_allow_is_refused() {
             (disk(n, "VolumeType"), None),
             (disk(n, "VolumeSize"), Some("51")),
             (disk(n, "VolumeSize"), None),
+            (disk(n, "Iops"), Some("3001")),
+            (disk(n, "Throughput"), Some("126")),
         ]);
     }
     for (name, value) in wrong {
@@ -225,6 +250,66 @@ async fn what_the_policy_does_not_allow_is_refused() {
     }
 }
 
+/// The policy asks for these also where AWS would take the same by itself.
+#[tokio::test]
+async fn a_launch_says_everything_that_the_policy_asks_for() {
+    let fake = FakeEc2::start().await;
+    let asked = good(&fake, 1).await;
+    let mut needed = vec![
+        ("InstanceType".to_owned(), "m7i-flex.large"),
+        ("Placement.Tenancy".into(), "default"),
+        ("MetadataOptions.HttpTokens".into(), "required"),
+        ("MetadataOptions.HttpPutResponseHopLimit".into(), "1"),
+    ];
+    for n in [1, 2] {
+        needed.extend(
+            [
+                ("VolumeType", "gp3"),
+                ("VolumeSize", "20"),
+                ("Encrypted", "true"),
+                ("Iops", "3000"),
+                ("Throughput", "125"),
+            ]
+            .map(|(name, value)| (format!("BlockDeviceMapping.{n}.Ebs.{name}"), value)),
+        );
+    }
+    let ours = INSTALLATION.to_string();
+    for n in 1..=3 {
+        for (m, value) in [(1, "system"), (2, &*ours)] {
+            needed.push((format!("TagSpecification.{n}.Tag.{m}.Value"), value));
+        }
+    }
+    for (name, value) in &needed {
+        let said = asked.get(name).map(String::as_str);
+        assert_eq!(said, Some(*value), "{name}");
+        let refused = code(&fake, &with(&asked, name, None));
+        assert!(
+            ["UnauthorizedOperation", "MissingParameter"].contains(&refused),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(code(&fake, &asked), "");
+}
+
+/// People give their key `web/aws/policy.json`. If the fake judged by another one, a launch
+/// that AWS refuses would pass all tests.
+#[test]
+fn the_policy_is_the_one_that_people_give_their_key() {
+    let aws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../aws");
+    if !aws.exists() {
+        // Not with a macro, whose words are not shown for a test that passes.
+        let said = "SKIPPED: there is no web/aws, so nothing was compared with its policy.json\n";
+        std::io::stderr().write_all(said.as_bytes()).unwrap();
+        return;
+    }
+    let given = std::fs::read_to_string(aws.join("policy.json"));
+    let given = given.expect("web/aws is there, but its policy.json cannot be read");
+    assert_eq!(
+        given, POLICY,
+        "copy web/aws/policy.json to web/server/tests/fixtures/ec2-policy.json"
+    );
+}
+
 #[tokio::test]
 async fn only_what_has_the_tag_of_the_installation_is_changed() {
     let fake = FakeEc2::start().await;
@@ -241,8 +326,22 @@ async fn only_what_has_the_tag_of_the_installation_is_changed() {
             vec![(INSTALLATION_TAG, &*ours)],
             "InvalidInstanceID.NotFound",
         ),
+        (
+            ACCOUNT,
+            vec![(INSTALLATION_TAG, &*ours)],
+            "UnauthorizedOperation",
+        ),
+        (
+            ACCOUNT,
+            vec![(SERVICE_TAG, "image"), (INSTALLATION_TAG, &*ours)],
+            "UnauthorizedOperation",
+        ),
         // By the policy this is enough. The service looks at more.
-        (ACCOUNT, vec![(INSTALLATION_TAG, &*ours)], ""),
+        (
+            ACCOUNT,
+            vec![(SERVICE_TAG, "system"), (INSTALLATION_TAG, &*ours)],
+            "",
+        ),
     ] {
         let id = fake.add(account, &tags);
         for action in ["StopInstances", "StartInstances", "TerminateInstances"] {
@@ -317,7 +416,11 @@ async fn a_new_instance_is_not_seen_and_a_changed_one_looks_as_before() {
     let ec2 = fake.client();
     fake.unseen_for(2);
     let launch = fake.launch(Uuid::from_u128(1), SYSTEM);
-    let id = ec2.run(&launch, &data()).await.unwrap().id;
+    let id = ec2
+        .run(&launch, &data(), SoFar::NothingMade)
+        .await
+        .unwrap()
+        .id;
     let stop = call("StopInstances", &[("InstanceId.1", id.as_str())]);
     assert_eq!(code(&fake, &stop), "InvalidInstanceID.NotFound");
     for _ in 0..2 {
@@ -372,9 +475,13 @@ async fn who_starts_finds_the_user_data_and_hears_of_the_end() {
     });
     let ec2 = fake.client();
     let launch = fake.launch(Uuid::from_u128(1), SYSTEM);
-    let id = ec2.run(&launch, &data()).await.unwrap().id;
+    let id = ec2
+        .run(&launch, &data(), SoFar::NothingMade)
+        .await
+        .unwrap()
+        .id;
     // The same request again starts nothing.
-    ec2.run(&launch, &data()).await.unwrap();
+    ec2.run(&launch, &data(), SoFar::NothingMade).await.unwrap();
     let mut next = async || {
         tokio::time::timeout(LONG, told.recv())
             .await
@@ -427,4 +534,25 @@ async fn a_session_token_has_to_be_the_one_of_its_credentials() {
     fake.knows_key(&id, &secret, ACCOUNT);
     let said = ec2.instances_of(INSTALLATION).await;
     assert_eq!(said, Err(Ec2Error::Unauthorized));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tags_may_be_shown_later_than_the_instance() {
+    let fake = FakeEc2::start().await;
+    let ec2 = fake.client();
+    fake.unseen_for(1);
+    fake.untagged_for(3);
+    let launch = fake.launch(Uuid::from_u128(1), SYSTEM);
+    let made = ec2.run(&launch, &data(), SoFar::NothingMade).await.unwrap();
+    let look = async || ec2.instance(&made.id).await.unwrap();
+    assert_eq!(look().await, None);
+    assert!(look().await.unwrap().tags.is_empty());
+    // Nor is it found by them, or can be changed.
+    assert_eq!(ec2.instances_of(INSTALLATION).await, Ok(Vec::new()));
+    let end = call("TerminateInstances", &[("InstanceId.1", made.id.as_str())]);
+    assert_eq!(code(&fake, &end), "UnauthorizedOperation");
+    assert!(look().await.unwrap().tags.is_empty());
+    assert_eq!(look().await.unwrap().tags.len(), 4);
+    assert_eq!(ec2.instances_of(INSTALLATION).await.unwrap().len(), 1);
+    assert_eq!(code(&fake, &end), "");
 }
