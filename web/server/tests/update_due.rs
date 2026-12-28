@@ -198,8 +198,8 @@ async fn a_scheduled_task_counts() {
     for (works, sentence) in [
         (
             json!(true),
-            "Claude Code works without a terminal, such as on a scheduled task, or in \
-             one of the editor.",
+            "Claude Code runs where this service cannot see whether it waits: in a \
+             scheduled task or in a terminal of the editor.",
         ),
         (
             Value::Null,

@@ -84,8 +84,8 @@ impl Work {
             Work::Program(name) => format!("A program runs in {}.", named(name)),
             Work::Silent => "A terminal does not say what it is doing.".into(),
             Work::Scheduled => {
-                "Claude Code works without a terminal, such as on a scheduled task, or in one of the \
-                 editor."
+                "Claude Code runs where this service cannot see whether it waits: in a scheduled task \
+                 or in a terminal of the editor."
                     .into()
             }
             Work::Port => "One of the system's ports was used a short time ago.".into(),
