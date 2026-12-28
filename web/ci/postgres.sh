@@ -8,6 +8,7 @@
 # default one is. Nothing of it is kept, so it never waits for the disk. On a runner with a
 # busy one that took longer than the 30 s the service waits for a database.
 set -euo pipefail
+"$(dirname "$0")/leftovers.sh"
 PG_NAME="$1-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
 echo "PG_NAME=$PG_NAME" >> "$GITHUB_ENV"
 NETWORK=$(docker inspect --type container "$(hostname)" --format \
