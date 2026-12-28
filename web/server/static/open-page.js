@@ -22,8 +22,8 @@ const DONE_FOR = 10 * 1000;
 const SIGN_IN_SIZE = [600, 760];
 
 // Those that are shown: `href` and `place`, and `sayEnd` if it is a sign-in. Once that was opened
-// it `isUnderWay`, and `signIn` is what its address is known by, until it has come. Only what a
-// program has asked for has that.
+// it `isUnderWay`, and `signIn` is what its address is known by, until it has come. Only one that
+// a program waits for has that.
 let offers = [];
 let comingOffers = [];
 // Whether some of those that waited were dropped for later ones.
@@ -53,16 +53,19 @@ function isOfSystem({ hostname }) {
 // missing if something was cut off.
 function readPage(data) {
   if (data.length > 6 * LONGEST_PAGE) return null;
-  const found = /^open;([A-Za-z0-9+/]+={0,2});end$/.exec(data);
+  const found = /^(open|waits);([A-Za-z0-9+/]+={0,2});end$/.exec(data);
   if (!found) return null;
   let text;
   try {
-    const bytes = Uint8Array.from(atob(found[1]), (c) => c.charCodeAt(0));
+    const bytes = Uint8Array.from(atob(found[2]), (c) => c.charCodeAt(0));
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
     return null;
   }
-  return readAddress(text);
+  const page = readAddress(text);
+  // Of two ends it is not known which one the stand-in has looked at.
+  const isWaited = found[1] === "waits" && page?.ends === 1;
+  return page && { ...page, isWaited };
 }
 
 function readAddress(text) {
@@ -74,18 +77,23 @@ function readAddress(text) {
   const given = url.searchParams;
   const mode = given.get("response_mode");
   const isInQuery = mode === "query" || (mode === null && !/token/.test(given.get("response_type") ?? ""));
-  const end = given.getAll("redirect_uri").map(parsed).find((one) => one !== null && isOfSystem(one));
+  const ends = given.getAll("redirect_uri");
+  const end = ends.map(parsed).find((one) => one !== null && isOfSystem(one));
   return {
     // As it is opened: all in ASCII, and a name in other letters as `xn--`.
     href: url.href,
     host: url.host,
     isOfSystem: isOfSystem(url),
+    ends: ends.length,
     signIn: end ? { ...signInOf(end, given.getAll("state")), isInQuery } : null,
   };
 }
 
 // For each terminal that is opened here. What it still has to draw when it is left asks for
 // nothing any more: it is disposed of by then, and these with it.
+// "waits" says that the program which asks listens where the sign-in ends, and comes before the
+// same with "open", which then changes nothing. Without it the program may only have opened a link
+// of somebody else's, as Claude Code does. A stand-in from before never says it.
 function listenForPages(mine) {
   mine.term.parser.registerOscHandler(PAGE_SEQUENCE, (data) => {
     hearOfPage(readPage(data));
@@ -162,7 +170,7 @@ function tellIn(about, ...texts) {
   for (const text of texts) added(about, "p", text);
 }
 
-function addOffer(mine, { href, host, isOfSystem, signIn, isLink = false }) {
+function addOffer(mine, { href, host, isOfSystem, signIn, isLink = false, isWaited = false }) {
   const { name, has_web_ports, id } = mine.system;
   const place = added(element("pages"), "div", "", "offer");
   place.role = "group";
@@ -203,11 +211,15 @@ function addOffer(mine, { href, host, isOfSystem, signIn, isLink = false }) {
       offer.sayEnd = () =>
         tellIn(
           about,
-          ...(isLink ? ["No program has asked for it. Go on only if you have just started this sign-in yourself."] : []),
+          ...(isLink
+            ? ["No program has asked for it. Go on only if you have just started this sign-in yourself."]
+            : isWaited
+              ? []
+              : ["It is not known whether a program waits for this sign-in. Go on only if you have just started it yourself."]),
           theExtension.canTake(signIn)
-            ? isLink
-              ? "This sign-in ends at an address that only the system can reach. Then finish it on the page that comes."
-              : "This sign-in ends at an address that only the system can reach. Your browser extension brings it there."
+            ? isWaited
+              ? "This sign-in ends at an address that only the system can reach. Your browser extension brings it there."
+              : "This sign-in ends at an address that only the system can reach. Then finish it on the page that comes."
             : "This sign-in ends at an address that only the system can reach. If you have the browser extension, press “Wait for a sign-in” in it before you open the page.",
         );
       offer.sayEnd();
@@ -232,14 +244,14 @@ function addOffer(mine, { href, host, isOfSystem, signIn, isLink = false }) {
       offersChanged = performance.now();
       offer.sayEnd = null;
       offer.isUnderWay = true;
-      if (!isLink) offer.signIn = signIn;
+      if (isWaited) offer.signIn = signIn;
       const rest = "If it ends at a page that your browser cannot open, copy the whole address of that page and finish it here.";
       if (!isBrought) {
         const canWait = canTake && theExtension.version !== null;
         const hint = "Your browser extension cannot wait for this one by itself: press “Wait for a sign-in” in it before you sign in.";
         tellIn(about, `It was opened in a new tab. ${canWait ? hint : rest}`, ...(canWait ? [rest] : []));
       } else {
-        const next = isLink ? "Then finish it on the page that comes." : `The rest goes to the program on ${name} by itself.`;
+        const next = isWaited ? `The rest goes to the program on ${name} by itself.` : "Then finish it on the page that comes.";
         tellIn(about, `Sign in in the window that has opened. ${next}`, rest);
         // The browser does not say whether it has let the window come up.
         const again = added(about, "p", "Is there no window? Then ");
@@ -281,9 +293,9 @@ window.addEventListener("extension", () => {
 });
 
 // A sign-in that was opened here has come to /finish, which gives its address to this page. It
-// needs no other press: a program on the system has asked for the page, and could call its own
-// port itself, and nobody else knows the `state` but the pages of that sign-in. What is not
-// known here stays there, and is asked about.
+// needs no other press: the program that has asked for the page listens at that port itself, so
+// nobody else has chosen where the sign-in ends. One that lies could call the port itself. What
+// is not known here stays there, and is asked about.
 const signIns = new BroadcastChannel(SIGN_INS);
 const isMine = (brought) => !isSignedOut() && offers.find(({ signIn }) => signIn && isSameSignIn(signIn, brought));
 signIns.onmessage = ({ data }) => {

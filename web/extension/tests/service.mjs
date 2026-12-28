@@ -113,7 +113,8 @@ try {
   const state = "made-up-0123456789.~abc";
   const end = "http://localhost:8250/callback";
   const page = `${provider.origin}/authorize?redirect_uri=${encodeURIComponent(end)}&state=${encodeURIComponent(state)}`;
-  writer.type(`\x1b]7777;open;${Buffer.from(page).toString("base64")};end\x07`);
+  // As the stand-in for a browser says it if the program waits there itself.
+  writer.type(["waits", "open"].map((kind) => `\x1b]7777;${kind};${Buffer.from(page).toString("base64")};end\x07`).join(""));
   await has(terminal, "Your browser extension brings it there.");
   await until("it is opened", async () => {
     if ((await terminal.text()).includes("Sign in in the window")) return true;

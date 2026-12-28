@@ -80,7 +80,7 @@ How it works:
 What it does not do:
 - It takes nothing unless you have opened a sign-in in your service or pressed its button. It waits for ten minutes at most, or five after the button.
 - After Open it takes only that sign-in. After the button it takes the next page on localhost, whichever program it is for, also one on your own computer.
-- On your disk it stores the address of your service and nothing else. In memory, while it waits, it has where the sign-in ends and which windows were open.
+- On your disk it stores the address of your service and nothing else. In memory, while it waits, it has where the sign-in ends, its state value, and for a minute more which windows were open.
 - It does not read pages, and sends nothing to whoever made it.
 
 The address that it hands over contains the code of that sign-in. Only enter a service that you trust.

@@ -1873,6 +1873,11 @@ of your browser, or in a small window if it is a sign-in that [the browser exten
 - If something that is printed has a sign-in that ends on the system as a link, your click on it brings up an offer too. It
   says that no program has asked for it: whoever wrote the text chose where it ends. So `/finish` always asks before it
   sends such a one. An address that is printed as plain text is not a link.
+- A program can also open a link for you that somebody else wrote: Claude Code does if you press Ctrl and click one in its
+  fullscreen view. Then it is the program that asks. So a sign-in goes back without a click on `/finish` only if the program
+  that asks, or one that started it, listens itself where the sign-in ends. For all others the offer says that this is not
+  known, and `/finish` asks. The same goes for a program that has its browser started in the background and lets go of it,
+  or as another user, and for a system on which no terminal was opened since this was added.
 - It works in the terminals of this service, not in a tmux or a container that you start inside one. There the
   address is printed.
 
@@ -1903,13 +1908,14 @@ and the offer says "Handed to the program on NAME".
   service does not log or store it. The activity log records that it was sent to the system, or could not
   be, and the port. It does not say whether you were signed in: the service cannot tell.
 - `/finish#ADDRESS` takes an address as it is. First it asks the other pages of the service in the same browser whether
-  one of them has opened this sign-in with "Open", for a program that asked for it. That page knows it by its host, port
+  one of them has opened this sign-in with "Open", for a program that waits for it. That page knows it by its host, port
   and path and by its `state`, a value of 16 characters or more that the program has made up. Only the program and the
   pages of that sign-in know it. It then sends the address to the system of that terminal, once, without another click. If
   that page does not answer within 5 seconds, `/finish` says so and does not send it a second time: start the sign-in
   again. This works without the extension too.
 - For any other address `/finish` asks on which system to finish it, also if the page with the terminal was closed or
-  loaded again, the terminal was left, or the sign-in came from a link in what the terminal shows. It sends nothing
+  loaded again, the terminal was left, or no program on the system is known to
+  wait for it. It sends nothing
   before a click, and a click within half a second after the page came to the front does not count. Go on
   only if you began that sign-in: anybody can make such a link, and it could sign your program in to an
   account of theirs. The page takes the address out of the browser's history, but a browser may have

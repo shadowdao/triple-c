@@ -526,6 +526,12 @@ async fn an_extension_that_does_not_answer_changes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_link_that_a_program_opens_needs_the_press() {
+    browse_with_programs("a_link_that_a_program_opens_needs_the_press").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_link_that_is_only_printed_needs_the_press() {
     browse_with_programs("a_link_that_is_only_printed_needs_the_press").await;
 }

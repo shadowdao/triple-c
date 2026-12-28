@@ -28,8 +28,8 @@ Nothing is published, and no address is built in.
   few it refuses altogether, for example one of umlauts. A sign-in without a `state` is not waited for either, as it could
   be that of any program. The page of the service then says that the button is needed.
 - The page of the service that has opened it compares the whole `state`, and hands the address to the program. If that page
-  was closed or loaded again, if the `state` has fewer than 16 characters, or if the sign-in came from a link in what the
-  terminal shows, `/finish` asks as it does after the button.
+  was closed or loaded again, if the `state` has fewer than 16 characters, or if the program that asked does not itself
+  wait for the sign-in (it may only have opened a link), `/finish` asks as it does after the button.
 - It closes a window only if it came after "Open", has nothing else in it, and has brought that sign-in.
 - **After its own button was pressed** it takes the next page on `localhost`, whichever program it is for, also one of
   your own computer. It waits for five minutes at most. "Open" in the service ends this: then only that sign-in is taken.

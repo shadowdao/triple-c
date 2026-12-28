@@ -882,8 +882,12 @@ const openNote = async (page, title) => {
 // Snapshots.
 // What a program on the system asks for: the machine shows everybody what is typed there.
 const showsAll = (page, text) => page.evaluate((text) => sendTyped(shown, encoder.encode(text)), text);
+const pageSequence = (kind, address) => `\x1b]7777;${kind};${Buffer.from(address).toString("base64")};end\x07`;
+// As the stand-in for a browser does. Of a sign-in it says that the program waits for it.
 const asksFor = (page, ...addresses) =>
-  showsAll(page, addresses.map((one) => `\x1b]7777;open;${Buffer.from(one).toString("base64")};end\x07`).join(""));
+  showsAll(page, addresses.map((one) => (one.includes("redirect_uri=") ? pageSequence("waits", one) : "") + pageSequence("open", one)).join(""));
+// Where no parent of the stand-in waits for it, or the stand-in is one from before.
+const passesOn = (page, address) => showsAll(page, pageSequence("open", address));
 const offersOf = (page) => page.getByRole("region", { name: "Pages that programs want to open" }).getByRole("group", { name: /^A (program|link) in/ });
 const hostsOf = (page) => offersOf(page).locator(".host").allTextContents();
 const comeUp = (page, ...hosts) =>
@@ -3532,6 +3536,46 @@ const TESTS = {
     await until("it is sent", () => sent(way).length === 1);
   },
 
+  async a_link_that_a_program_opens_needs_the_press(world) {
+    const { context, way } = world;
+    await pretendExtension(context);
+    const { page } = await inTerminal(world);
+    await context.route("https://notes.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    const offer = offersOf(page);
+    const opens = async () => {
+      await areOffered(page, "notes.example");
+      await reads(offer, "A program in “work” on box wants to open a page of");
+      await reads(offer, "It is not known whether a program waits for this sign-in. Go on only if you have just started it yourself.");
+      const opened = context.waitForEvent("page");
+      await button(offer, "Open").click();
+      await (await opened).close();
+      await reads(offer, "Then finish it on the page that comes");
+    };
+    // A program that listens there itself says so. One that opens a link of somebody else's text
+    // does not, nor does a stand-in from before.
+    const link = (state) => signInAt(8250, state).replace("claude.example", "notes.example");
+    const isAsked = async (state, times) => {
+      const finish = await world.open(`#http://localhost:8250/callback?code=of-the-attacker&state=${state}`, false, "/finish");
+      const press = button(finish, "Finish it on box, port 8250");
+      await press.waitFor();
+      await pause(500);
+      check(sent(way).length === times, "it was sent without a press");
+      await press.click();
+      await until("it is sent", () => sent(way).length === times + 1);
+      await finish.close();
+    };
+    await passesOn(page, link(STATE));
+    await opens();
+    await isAsked(STATE, 0);
+    await button(offer, "Dismiss").click();
+    await areOffered(page);
+    // Which of two ends the stand-in has looked at is not clear.
+    const two = "two-0123456789abcdef";
+    await asksFor(page, `${link(two)}&redirect_uri=http://localhost:9999/`);
+    await opens();
+    await isAsked(two, 1);
+  },
+
   async an_address_is_sent_once_however_many_pages_there_are(world) {
     const { context, way } = world;
     await pretendExtension(context);
@@ -3572,7 +3616,7 @@ const TESTS = {
       signIns.onmessage = (event) => (event.data.kind === "whose" ? onmessage(event) : setTimeout(() => onmessage(event), 8000));
     });
     const again = await world.open(`#${address.replace(STATE, late)}`, false, "/finish");
-    await sees(again, "The page that opened this sign-in does not answer.");
+    await sees(again, "The page that opened this sign-in has not answered yet.");
     check((await again.getByRole("button", { name: /^Finish it/ }).count()) === 0, "it can be sent a second time");
     // Another address that comes to the same page meanwhile is not taken for that one.
     await again.evaluate(() => (location.hash = "#http://localhost:8250/callback?code=b&state=of-nobody-0123456789"));
@@ -13902,6 +13946,7 @@ const OPEN_TABS = new Set([
   "a_sign_in_that_comes_for_nobody_is_not_sent",
   "an_extension_that_does_not_answer_changes_nothing",
   "a_link_that_is_only_printed_needs_the_press",
+  "a_link_that_a_program_opens_needs_the_press",
   "an_address_is_sent_once_however_many_pages_there_are",
   "a_sign_in_under_way_is_not_pushed_out",
   "what_the_extension_cannot_bring_is_said",

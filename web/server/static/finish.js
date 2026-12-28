@@ -85,7 +85,7 @@
         setTimeout(() => {
           if (current !== handing) return;
           say(
-            "The page that opened this sign-in does not answer.",
+            "The page that opened this sign-in has not answered yet.",
             `Look in the terminal on ${name} whether you are signed in. If not, start its sign-in again.`,
           );
           addLink("Show my systems", "/terminal");
