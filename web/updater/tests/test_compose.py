@@ -515,6 +515,30 @@ class Test(kit.Case):
                 self.is_whole(self.state()["current"]["version"])
 
 
+class AtOnce(unittest.TextTestResult):
+    """Says what is wrong when it happens: at the end nobody may be there to say it."""
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.tell(self.errors)
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.tell(self.failures)
+
+    def addSubTest(self, test, subtest, err):
+        before = len(self.errors), len(self.failures)
+        super().addSubTest(test, subtest, err)
+        for number, those in zip(before, (self.errors, self.failures)):
+            if len(those) > number:
+                self.tell(those)
+
+    def tell(self, those):
+        test, why = those[-1]
+        self.stream.writeln(f"\n{self.getDescription(test)}\n{why}")
+        self.stream.flush()
+
+
 def main():
     """`--part N OF`: the tests are dealt out, and those that cut take their share of the cuts."""
     global PART, PARTS
@@ -526,7 +550,7 @@ def main():
         sys.argv += [*mine, "Test.test_cut_off_at_every_step", "Test.test_cut_off_while_it_goes_back"]
     # Most often it takes five to eleven minutes. If Docker does not answer, this says where that was.
     faulthandler.dump_traceback_later(LIMIT, exit=True)
-    unittest.main(verbosity=2)
+    unittest.main(testRunner=unittest.TextTestRunner(verbosity=2, resultclass=AtOnce))
 
 
 if __name__ == "__main__":

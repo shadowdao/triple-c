@@ -44,8 +44,19 @@ const TERMS: [&str; 37] = [
     "verification code",
 ];
 /// Only as whole words or as parts of a name: they are in "keyboard" and "spinning" too.
-const WORDS: [&str; 9] = [
-    "pin", "pins", "key", "keys", "pw", "otp", "totp", "tan", "tans",
+const WORDS: [&str; 12] = [
+    "pin",
+    "pins",
+    "key",
+    "keys",
+    "pw",
+    "otp",
+    "totp",
+    "tan",
+    "tans",
+    "codeword",
+    "codewords",
+    "codewort",
 ];
 /// Before "pass" these say that it is something that tests do.
 const DOES: [&str; 34] = [
@@ -53,6 +64,46 @@ const DOES: [&str; 34] = [
     "all", "both", "they", "you", "we", "i", "must", "should", "can", "could", "will", "would",
     "may", "might", "to", "not", "now", "still", "again", "do", "does", "and", "then", "that",
 ];
+/// "Log in as somebody with" one of these tells no secret: ways to do it, and words that begin
+/// a description.
+const WAYS: [&str; 34] = [
+    "the",
+    "a",
+    "an",
+    "this",
+    "that",
+    "these",
+    "those",
+    "your",
+    "my",
+    "our",
+    "their",
+    "his",
+    "her",
+    "its",
+    "no",
+    "any",
+    "both",
+    "two",
+    "der",
+    "die",
+    "das",
+    "dem",
+    "den",
+    "einem",
+    "einer",
+    "ssh",
+    "sso",
+    "oidc",
+    "saml",
+    "google",
+    "github",
+    "gitlab",
+    "microsoft",
+    "webauthn",
+];
+/// How far "with" can be from "log in as".
+const NAMED_WITHIN: usize = 4;
 /// For a password in other languages.
 const ELSEWHERE: [&str; 19] = [
     "mot de passe",
@@ -159,6 +210,7 @@ pub(super) fn about(sentence: &str) -> About {
         || has(&TERMS)
         || names(sentence).any(|n| WORDS.contains(&&*n))
         || is_of_a_pass(sentence)
+        || is_sign_in(&folded)
         || is_code(&folded);
     let all: Vec<&str> = folded
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
@@ -207,6 +259,29 @@ fn is_of_a_pass(sentence: &str) -> bool {
             None => is_said,
             Some(_) => !does,
         }
+    })
+}
+
+/// Whether it says as whom to sign in and with what, as in "Log in as admin with letmein".
+fn is_sign_in(folded: &str) -> bool {
+    let words = folded.split(|c: char| !c.is_alphanumeric());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    let is_in = |at: usize| match (words[at], words.get(at + 1)) {
+        ("log" | "logs" | "logged" | "logging" | "sign" | "signs" | "signed" | "signing", next) => {
+            next == Some(&"in")
+        }
+        // "Melde dich als", "angemeldet als".
+        (word, _) => word.starts_with("meld") || word.ends_with("gemeldet"),
+    };
+    (0..words.len()).filter(|at| is_in(*at)).any(|at| {
+        let after = &words[at + 1..];
+        let Some(at) = after.iter().take(3).position(|w| ["as", "als"].contains(w)) else {
+            return false;
+        };
+        let after = &after[at + 1..];
+        let mut named = after.iter().take(NAMED_WITHIN);
+        let with = named.position(|w| ["with", "using", "mit"].contains(w));
+        with.is_some_and(|at| after.get(at + 1).is_none_or(|word| !WAYS.contains(word)))
     })
 }
 

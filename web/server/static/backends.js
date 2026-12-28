@@ -492,14 +492,18 @@ const aboutBedrock = (isShared, me) => [
 
 const INLINE = "Permissions, Add permissions, Create inline policy, JSON";
 
-// What somebody does in AWS, in the order in which its console lets them.
-function stepsInAws(hasRole, hasOwnRole) {
+const MODEL_IN_AWS =
+  "Open Amazon Bedrock and its model catalog, choose the model, and ask it something there once. That turns it on for the account. For some models AWS first asks what you want to do.";
+
+// What somebody does in AWS, in the order in which its console lets them. `first` is what
+// has to do with the one service of AWS that is to be used.
+function stepsInAws(hasRole, hasOwnRole, first = [MODEL_IN_AWS]) {
   const makesRole = (name, whose) =>
     `Under Roles choose Create role, then Custom trust policy. Replace what is there by "Who may take on the role" from below, with ${whose} instead of ${name}. Choose nothing on the page for permissions. Give the role the name that ends the ARN which you have entered under "Role".`;
   const ofRole = `Open the new role and choose ${INLINE}. Replace what is there by "Rights of the role".`;
   return [
     "Sign in to AWS as an administrator of the account that is to pay, and choose a region at the top. The 12 digits of the account are in the menu at the top right, under your name.",
-    "Open Amazon Bedrock and its model catalog, choose the model, and ask it something there once. That turns it on for the account. For some models AWS first asks what you want to do.",
+    ...first,
     ...(hasOwnRole
       ? [
           `Choose a name for a new role, and enter its ARN under "Role" now: arn:aws:iam::, the 12 digits, :role/ and the name. Open IAM. ${makesRole("ROLE_OF_THIS_SERVICE", "the name of the role that this service has already, which is that of the EC2 instance or the task role in ECS")}`,
@@ -689,17 +693,22 @@ function rightsForBedrock(region, models, role, hasOwnRole) {
       }),
     profiles.length > 0 && allows([...invoke, "bedrock:GetInferenceProfile"], profiles),
   ].filter(Boolean);
+  return rightsInAws(partition, account, role, hasOwnRole, ofModels);
+}
+
+// Who needs which rights, so that these `statements` are allowed to what the service asks for.
+function rightsInAws(partition, account, role, hasOwnRole, statements) {
   const policy = (...Statement) => ({ Version: "2012-10-17", Statement });
   if (!role) {
     if (hasOwnRole) return null;
     const temporary = allows("sts:GetFederationToken", `arn:${partition}:sts::${account}:federated-user/*`);
-    return [["Rights of the user", policy(temporary, ...ofModels)]];
+    return [["Rights of the user", policy(temporary, ...statements)]];
   }
   const asks = hasOwnRole ? "role/ROLE_OF_THIS_SERVICE" : "user/USER";
   const Principal = { AWS: `arn:${partition}:iam::${account}:${asks}` };
   return [
     [hasOwnRole ? "Rights of the role of this service" : "Rights of the user", policy(allows("sts:AssumeRole", role))],
-    ["Rights of the role", policy(...ofModels)],
+    ["Rights of the role", policy(...statements)],
     ["Who may take on the role", policy({ Effect: "Allow", Principal, Action: "sts:AssumeRole" })],
   ];
 }

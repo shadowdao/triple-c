@@ -96,7 +96,7 @@ pub async fn check_key(pool: &PgPool, sealer: &Sealer) -> Result<()> {
          WHERE NOT EXISTS (SELECT 1 FROM secrets) AND NOT EXISTS (SELECT 1 FROM platforms)
              AND NOT EXISTS (SELECT 1 FROM backends WHERE sealed IS NOT NULL)
              AND NOT EXISTS (SELECT 1 FROM push_key)
-             AND NOT EXISTS (SELECT 1 FROM voice_services)
+             AND NOT EXISTS (SELECT 1 FROM voice_services WHERE sealed IS NOT NULL)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(sealer.seal(CHECK_CONTEXT, CHECK_VALUE))
