@@ -14,8 +14,8 @@ const SLOWEST = 120_000;
 const ADDRESS = "http://localhost:8250/callback?code=s3cret%2Fa+b&state=x==";
 
 // What a program in a terminal writes: the machine of the test shows everybody what
-// is typed there. This types it, as one more page that is attached.
-const types = (way, path, text) =>
+// is typed there. This is one more page that is attached, and gives what types.
+const attached = (way, path) =>
   new Promise((resolve, reject) => {
     const headers = {
       connection: "Upgrade",
@@ -28,12 +28,17 @@ const types = (way, path, text) =>
     request.on("error", reject);
     request.on("response", ({ statusCode }) => reject(new Error(`the terminal answered ${statusCode}`)));
     request.on("upgrade", (_, socket) => {
-      const mask = randomBytes(4);
-      const bytes = Buffer.from(text).map((byte, at) => byte ^ mask[at % 4]);
-      const head = Buffer.from([0x82, 0x80 | 126, bytes.length >> 8, bytes.length & 255]);
       socket.on("error", () => {});
-      socket.write(Buffer.concat([head, mask, bytes]));
-      resolve(() => socket.end());
+      // What comes is not looked at, but has to go somewhere.
+      socket.resume();
+      const type = (text) => {
+        const mask = randomBytes(4);
+        const bytes = Buffer.from(text).map((byte, at) => byte ^ mask[at % 4]);
+        const head = Buffer.from([0x82, 0x80 | (bytes.length < 126 ? bytes.length : 126)]);
+        const length = bytes.length < 126 ? [] : [bytes.length >> 8, bytes.length & 255];
+        socket.write(Buffer.concat([head, Buffer.from(length), mask, bytes]));
+      };
+      resolve({ type, leave: () => socket.destroy() });
     });
   });
 
@@ -55,7 +60,7 @@ const provider = await elsewhere("provider.example", () => `<button>Sign in</but
     location.href = given.get("redirect_uri") + "?code=s3cret%2Fby-itself&state=" + encodeURIComponent(given.get("state"));
   };</script>`);
 let browser;
-let leaves = () => {};
+let writer;
 try {
   const { api, create } = asked(way);
   const id = await create("box");
@@ -98,17 +103,17 @@ try {
   const before = await windows();
   const terminal = await browser.open();
   await terminal.go(`${service}/terminal#terminal=${id}/${work}`);
-  const terminals = `/api/systems/${id}/terminals/${work}`;
+  writer = await attached(way, `/api/systems/${id}/terminals/${work}`);
   // It is there once something was written to it.
   await until("the terminal is attached", async () => {
-    (await types(way, terminals, "x"))();
+    writer.type("x");
     await pause(500);
     return (await terminal.text()).includes("Attached.");
   }, SLOWEST);
   const state = "made-up-0123456789.~abc";
   const end = "http://localhost:8250/callback";
   const page = `${provider.origin}/authorize?redirect_uri=${encodeURIComponent(end)}&state=${encodeURIComponent(state)}`;
-  leaves = await types(way, terminals, `\x1b]7777;open;${Buffer.from(page).toString("base64")};end\x07`);
+  writer.type(`\x1b]7777;open;${Buffer.from(page).toString("base64")};end\x07`);
   await has(terminal, "Your browser extension brings it there.");
   await until("it is opened", async () => {
     if ((await terminal.text()).includes("Sign in in the window")) return true;
@@ -131,7 +136,7 @@ try {
   console.error(error.stack);
   process.exitCode = 1;
 } finally {
-  leaves();
+  writer?.leave();
   await browser?.stop().catch(() => {});
   provider.stop();
   way.stop();
