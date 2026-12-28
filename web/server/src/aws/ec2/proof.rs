@@ -8,8 +8,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::types::{AccountId, Instance, InstanceId};
-use super::{Ec2, Ec2Error};
-use crate::aws::Region;
+use super::{Ec2, Ec2Error, Place};
 use crate::systems::SystemId;
 
 /// How long after it was begun a proof is good for.
@@ -74,8 +73,8 @@ impl std::error::Error for NotOurs {}
 /// already: see [`Instance::state`].
 #[derive(Debug)]
 pub struct OwnedInstance {
-    /// Where, and with which key, it was looked at.
-    at: (Region, String),
+    /// Where, and as whom, it was looked at.
+    at: Place,
     expected: ExpectedInstance,
     instance: Instance,
     /// Before the question was asked.
@@ -105,7 +104,8 @@ impl OwnedInstance {
 
 impl Ec2 {
     /// Looks at the instance once, and says whether it is ours: whether it has the ID, is in
-    /// the account, and carries the three tags.
+    /// the account, and carries the three tags. The account is that which AWS names with the
+    /// instance, so it is the same proof for a key and for the service's own role.
     pub async fn prove(&self, expected: &ExpectedInstance) -> Result<OwnedInstance, NotOurs> {
         let since = Instant::now();
         let instance = self.instance(&expected.instance).await?;

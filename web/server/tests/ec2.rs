@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::Response;
+use chrono::TimeDelta;
 use serde_json::json;
 use triple_c_web::aws::ec2::{
     DryRun, Ec2, Ec2Error, ImageId, Instance, InstanceId, InstanceState, Launch, NotOurs, SubnetId,
@@ -18,7 +19,7 @@ use zeroize::Zeroizing;
 
 mod common;
 
-use common::aws::{key, region};
+use common::aws::{key, region, Aws, Metadata};
 use common::ec2::{
     refusal, tags_of, FakeEc2, How, ACCOUNT, GROUP, IMAGE, INSTALLATION, LONG, OTHER_ACCOUNT,
     REGION, SUBNET,
@@ -315,7 +316,7 @@ async fn a_key_and_a_clock_that_are_wrong_are_told_apart() {
         assert_eq!(said, Err(Ec2Error::Unauthorized), "{wrong}");
     }
     for minutes in [-20, 20] {
-        fake.set_ahead(chrono::TimeDelta::minutes(minutes));
+        fake.set_ahead(TimeDelta::minutes(minutes));
         let said = fake.client().instances_of(INSTALLATION).await;
         assert_eq!(said, Err(Ec2Error::Clock), "{minutes}");
     }
@@ -618,6 +619,9 @@ async fn tags_are_never_those_of_another_instance() {
     assert!(ec2.prove(&expected).await.is_err());
     let expected = fake.expected(&InstanceId::parse(first).unwrap(), SYSTEM);
     assert!(ec2.prove(&expected).await.is_ok());
+    // Nor is it shown for the one that was.
+    let other = InstanceId::parse(second).unwrap();
+    assert_eq!(ec2.instance(&other).await, Err(Ec2Error::Broken));
 }
 
 /// An empty list means that an instance is not there. Whatever is no list must not.
@@ -853,4 +857,91 @@ async fn nobody_is_waited_for_longer_than_the_limit() {
     fake.recover();
     fake.fail(2, How::Late(Duration::from_millis(100)));
     assert_eq!(ec2.instances_of(INSTALLATION).await, Ok(Vec::new()));
+}
+
+/// What the service is itself at AWS ends after some hours, also between two tries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_is_the_same_request_after_the_credentials_were_renewed() {
+    let (fake, aws) = (FakeEc2::start().await, Aws::start().await);
+    // So short that there are others for each call.
+    aws.set_metadata(Metadata::Good, TimeDelta::minutes(4));
+    let ec2 = fake.client_with_role(&aws, ACCOUNT, LONG);
+    let launch = fake.launch(JOB, SYSTEM);
+    fake.fail(1, How::LoseAnswer);
+    let lost = ec2.run(&launch, &data()).await;
+    assert_eq!(lost, Err(Ec2Error::Unreachable));
+    let made = ec2.run(&launch, &data()).await.unwrap();
+    let calls = fake.calls();
+    let signed_by: Vec<_> = calls.iter().map(|call| &*call.signed_by).collect();
+    assert_eq!(signed_by, ["ASIAFAKEOWN1", "ASIAFAKEOWN2"]);
+    assert_eq!(calls[0].body, calls[1].body);
+    assert_eq!(fake.costs().0, [made.id.to_string()]);
+    // Nor does it matter if a key takes over from the role.
+    let again = run(&fake, &fake.client()).await;
+    assert_eq!(again.id, made.id);
+    assert_eq!(fake.calls()[2].body, calls[0].body);
+
+    // A proof holds over a renewal, and the account is proven as with a key.
+    let expected = fake.expected(&made.id, SYSTEM);
+    let proof = ec2.prove(&expected).await.unwrap();
+    assert_eq!(ec2.stop(&proof).await, Ok(InstanceState::Stopping));
+    let mut other = expected.clone();
+    other.account = OTHER_ACCOUNT.to_owned().try_into().unwrap();
+    let refused = ec2.prove(&other).await.unwrap_err();
+    assert_eq!(refused, NotOurs::Foreign("it is in another account"));
+    // But not for somebody else.
+    let refused = fake.client().terminate(&proof).await;
+    let elsewhere = NotOurs::Foreign("it was looked at on another platform");
+    assert_eq!(refused, Err(elsewhere));
+    let role_of_others = fake.client_with_role(&aws, OTHER_ACCOUNT, LONG);
+    let refused = role_of_others.prove(&expected).await.unwrap_err();
+    assert_eq!(refused, NotOurs::Unseen);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credentials_are_kept_until_aws_does_not_take_them() {
+    let (fake, aws) = (FakeEc2::start().await, Aws::start().await);
+    let ec2 = fake.client_with_role(&aws, ACCOUNT, LONG);
+    let ask = async || ec2.instances_of(INSTALLATION).await;
+    let last = || fake.calls().last().unwrap().signed_by.clone();
+    for _ in 0..2 {
+        assert_eq!(ask().await, Ok(Vec::new()));
+        assert_eq!(last(), "ASIAFAKEOWN1");
+    }
+    // It is not sent again by itself, but the next call has others.
+    aws.expire("ASIAFAKEOWN1");
+    assert_eq!(ask().await, Err(Ec2Error::Clock));
+    assert_eq!(ask().await, Ok(Vec::new()));
+    assert_eq!(last(), "ASIAFAKEOWN2");
+    aws.unlearn("ASIAFAKEOWN2");
+    assert_eq!(ask().await, Err(Ec2Error::Unauthorized));
+    assert_eq!(ask().await, Ok(Vec::new()));
+    assert_eq!(fake.calls().len(), 6);
+    // What is only not allowed is no reason for others.
+    fake.fail(7, How::Refuse("UnauthorizedOperation"));
+    assert_eq!(ask().await, Err(Ec2Error::Denied));
+    assert_eq!(ask().await, Ok(Vec::new()));
+    assert_eq!(last(), "ASIAFAKEOWN3");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_role_nothing_is_sent() {
+    let (fake, aws) = (FakeEc2::start().await, Aws::start().await);
+    let launch = fake.launch(JOB, SYSTEM);
+    // Nobody says who it is, at once or in the time for the whole call.
+    for (metadata, limit) in [
+        (Metadata::NotFound, LONG),
+        (Metadata::Never, Duration::from_millis(500)),
+    ] {
+        aws.set_metadata(metadata, TimeDelta::hours(6));
+        let ec2 = fake.client_with_role(&aws, ACCOUNT, limit);
+        let error = ec2.run(&launch, &data()).await.unwrap_err();
+        assert_eq!(error, Ec2Error::NoIdentity, "{metadata:?}");
+        assert!(error.has_done_nothing());
+        assert_eq!(
+            ec2.instances_of(INSTALLATION).await,
+            Err(Ec2Error::NoIdentity)
+        );
+    }
+    assert!(fake.calls().is_empty());
 }

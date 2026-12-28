@@ -17,13 +17,14 @@ use axum::http::{header, HeaderValue, StatusCode};
 use bytes::Bytes;
 use chrono::Utc;
 use reqwest::{redirect, retry, Certificate};
+use tokio::time::Instant;
 use url::form_urlencoded::Serializer;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::sign::{self, Signer, ToSign};
 use super::sts::{Only, FORM};
-use super::{is_made_of, AccessKey, Elsewhere, Region};
+use super::{is_made_of, AccessKey, Elsewhere, Region, Session, Sts};
 
 mod launch;
 mod proof;
@@ -62,11 +63,14 @@ pub enum Ec2Error {
     /// No connection, or it ended before the answer.
     Unreachable,
     TimedOut,
-    /// AWS does not know the key, or the signature is wrong.
+    /// AWS does not take the credentials. Those of the service's own role may have ended: the
+    /// next call asks for others, so that it is worth another try.
     Unauthorized,
+    /// This service has no role of its own at AWS, or cannot find out which. Nothing was sent.
+    NoIdentity,
     /// The clock of this service is wrong.
     Clock,
-    /// The key's policy does not allow it.
+    /// The policy of the key or the role does not allow it.
     Denied,
     /// The account may not have more of something.
     Quota,
@@ -94,6 +98,7 @@ impl Ec2Error {
     pub fn has_done_nothing(&self) -> bool {
         match self {
             Ec2Error::Unauthorized
+            | Ec2Error::NoIdentity
             | Ec2Error::Clock
             | Ec2Error::Denied
             | Ec2Error::Quota
@@ -133,7 +138,9 @@ impl Ec2Error {
             | "SignatureDoesNotMatch"
             | "IncompleteSignature"
             | "MissingAuthenticationToken"
-            | "UnrecognizedClientException" => Ec2Error::Unauthorized,
+            | "UnrecognizedClientException"
+            | "ExpiredToken"
+            | "ExpiredTokenException" => Ec2Error::Unauthorized,
             "UnauthorizedOperation" | "AccessDenied" | "AccessDeniedException" => Ec2Error::Denied,
             // The documentation does not say which code it is.
             _ if message.contains("free tier") || message.contains("free plan") => {
@@ -150,9 +157,10 @@ impl fmt::Display for Ec2Error {
         f.write_str(match self {
             Ec2Error::Unreachable => "AWS cannot be reached",
             Ec2Error::TimedOut => "AWS did not answer in time",
-            Ec2Error::Unauthorized => "AWS does not accept the access key",
+            Ec2Error::Unauthorized => "AWS does not accept the credentials",
+            Ec2Error::NoIdentity => "this service has no role of its own at AWS",
             Ec2Error::Clock => "AWS does not accept requests of this service: its clock is wrong",
-            Ec2Error::Denied => "the policy of the access key does not allow this",
+            Ec2Error::Denied => "the policy of the key or the role does not allow this",
             Ec2Error::Quota => "the AWS account has reached one of its quotas",
             Ec2Error::NoCapacity => "AWS has no machine of this type left at the moment",
             Ec2Error::NotOnThisPlan => "the free plan of the AWS account does not have this type",
@@ -176,7 +184,54 @@ pub enum DryRun {
     Denied,
 }
 
-/// EC2 in one region, as one access key may use it.
+/// As whom AWS is asked. The account that they belong to is not believed of either: it is
+/// proven with each instance, by what AWS says of that.
+#[derive(Clone)]
+pub enum AsWhom {
+    /// As the user whose key it is.
+    Key(AccessKey),
+    /// As this service is itself at AWS, when it runs there. These credentials end after some
+    /// hours, so they are asked for before each call.
+    Service(Arc<Sts>),
+}
+
+impl fmt::Debug for AsWhom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AsWhom::Key(_) => "Key(<redacted>)",
+            AsWhom::Service(_) => "Service",
+        })
+    }
+}
+
+/// What one call is signed with.
+enum Credentials {
+    Key(AccessKey),
+    Own(Arc<Session>),
+}
+
+impl Credentials {
+    fn signer(&self) -> Signer<'_> {
+        match self {
+            Credentials::Key(key) => Signer {
+                id: &key.id,
+                secret: &key.secret,
+                token: None,
+            },
+            Credentials::Own(own) => Signer {
+                id: &own.id,
+                secret: &own.secret,
+                token: Some(&own.token),
+            },
+        }
+    }
+}
+
+/// Where instances are looked at, and as whom: the ID of a key, or nothing for the service
+/// itself, whose credentials change.
+type Place = (Region, Option<String>);
+
+/// EC2 in one region, as somebody may use it.
 #[derive(Clone)]
 pub struct Ec2(Arc<Inner>);
 
@@ -184,7 +239,9 @@ struct Inner {
     http: reqwest::Client,
     region: Region,
     host: String,
-    key: AccessKey,
+    who: AsWhom,
+    /// For a call, with the credentials for it.
+    limit: Duration,
 }
 
 impl fmt::Debug for Ec2 {
@@ -201,10 +258,9 @@ struct Failure {
 
 impl Ec2 {
     /// Nothing is asked of AWS yet.
-    pub fn new(region: &Region, key: &AccessKey, elsewhere: Option<Elsewhere>) -> Result<Ec2> {
+    pub fn new(region: &Region, who: AsWhom, elsewhere: Option<Elsewhere>) -> Result<Ec2> {
         let limit = elsewhere.as_ref().map_or(LIMIT, |to| to.limit);
         let mut http = reqwest::Client::builder()
-            .timeout(limit)
             .https_only(true)
             .no_proxy()
             .redirect(redirect::Policy::none())
@@ -221,13 +277,32 @@ impl Ec2 {
             http: http.build().context("cannot set up requests to AWS")?,
             region: region.clone(),
             host: region.ec2_host(),
-            key: key.clone(),
+            who,
+            limit,
         })))
     }
 
     /// What a proof is good for.
-    fn place(&self) -> (Region, String) {
-        (self.0.region.clone(), self.0.key.id.clone())
+    fn place(&self) -> Place {
+        let who = match &self.0.who {
+            AsWhom::Key(key) => Some(key.id.clone()),
+            AsWhom::Service(_) => None,
+        };
+        (self.0.region.clone(), who)
+    }
+
+    /// What the next call is signed with, and until when that has to be over.
+    async fn begin(&self) -> Result<(Credentials, Instant), Ec2Error> {
+        let end = Instant::now() + self.0.limit;
+        let by = match &self.0.who {
+            AsWhom::Key(key) => Credentials::Key(key.clone()),
+            AsWhom::Service(sts) => match tokio::time::timeout_at(end, sts.own()).await {
+                Ok(Ok(own)) => Credentials::Own(own),
+                // The log says why.
+                Ok(Err(_)) | Err(_) => return Err(Ec2Error::NoIdentity),
+            },
+        };
+        Ok((by, end))
     }
 
     // Reading.
@@ -277,7 +352,7 @@ impl Ec2 {
         let action = "DescribeImages";
         // By its ID: a filter looks through every public image, page after page.
         let asked = [("ImageId.1".into(), id.to_string())];
-        let text = match self.ask(action, &asked, &[]).await {
+        let text = match self.ask(action, &asked).await {
             Ok(text) => text,
             Err(no)
                 if ["InvalidAMIID.NotFound", "InvalidAMIID.Unavailable"].contains(&&*no.code) =>
@@ -306,7 +381,7 @@ impl Ec2 {
         ];
         let mut all = Vec::new();
         for _ in 0..MOST_PAGES {
-            let text = self.ask(action, &asked, &[]).await;
+            let text = self.ask(action, &asked).await;
             let text = text.map_err(|no| no.error)?;
             let (found, next) = page(&text, action, set, &read).map_err(|_| odd(action))?;
             all.extend(found);
@@ -332,7 +407,8 @@ impl Ec2 {
         let asked = launch.parameters(Tagged::Yes);
         let more = [("ClientToken", &*job), ("UserData", &encoded)];
         let secrets = [data.expose(), &encoded];
-        let sent = self.send(action, &asked, &more, &secrets).await;
+        let begun = self.begin().await?;
+        let sent = self.send(begun, action, &asked, &more, &secrets).await;
         let text = sent.map_err(|no| no.error)?;
         let made = Answer::parse(&text).and_then(|answer| {
             let made = Instance::read_all(answer.root("RunInstancesResponse")?)?;
@@ -348,7 +424,7 @@ impl Ec2 {
     pub async fn dry_run(&self, launch: &Launch, tagged: Tagged) -> Result<DryRun, Ec2Error> {
         let mut asked = launch.parameters(tagged);
         asked.push(("DryRun".into(), "true".into()));
-        match self.ask("RunInstances", &asked, &[]).await {
+        match self.ask("RunInstances", &asked).await {
             Err(no) if no.code == "DryRunOperation" => Ok(DryRun::Allowed),
             Err(no) if no.error == Ec2Error::Denied => Ok(DryRun::Denied),
             Err(no) => Err(no.error),
@@ -372,26 +448,29 @@ impl Ec2 {
     }
 
     async fn change(&self, action: &str, owned: &OwnedInstance) -> Result<InstanceState, NotOurs> {
+        let begun = self.begin().await?;
+        // After that, which may take some seconds: the proof is good for few.
         let id = owned.check(self)?;
         let asked = [("InstanceId.1".into(), id.to_string())];
-        let text = self.ask(action, &asked, &[]).await.map_err(|no| no.error)?;
+        let sent = self.send(begun, action, &asked, &[], &[]).await;
+        let text = sent.map_err(|no| no.error)?;
         Ok(types::changed(&text, action, id).map_err(|_| odd(action))?)
     }
 
     // Sending.
 
-    async fn ask(
-        &self,
-        action: &str,
-        asked: &[(String, String)],
-        secrets: &[&str],
-    ) -> Result<String, Failure> {
-        self.send(action, asked, &[], secrets).await
+    async fn ask(&self, action: &str, asked: &[(String, String)]) -> Result<String, Failure> {
+        let begun = self.begin().await.map_err(|error| Failure {
+            error,
+            code: String::new(),
+        })?;
+        self.send(begun, action, asked, &[], &[]).await
     }
 
     /// Sends it once. Gives the text of a good answer, and logs why there is none.
     async fn send(
         &self,
+        (by, end): (Credentials, Instant),
         action: &str,
         asked: &[(String, String)],
         more: &[(&str, &str)],
@@ -404,8 +483,10 @@ impl Ec2 {
                 code: String::new(),
             }
         };
-        let request = self.request(form(action, asked, more));
-        let request = request.map_err(|why| failed(Ec2Error::Broken, why))?;
+        let by = by.signer();
+        let request = self.request(form(action, asked, more), &by);
+        let mut request = request.map_err(|why| failed(Ec2Error::Broken, why))?;
+        *request.timeout_mut() = Some(end.saturating_duration_since(Instant::now()));
         let unanswered = |error: reqwest::Error| {
             let kind = match error.is_timeout() {
                 true => Ec2Error::TimedOut,
@@ -432,13 +513,19 @@ impl Ec2 {
         // Whatever stands between here and AWS says no in other forms.
         let said = xml::refusal(&text).ok();
         let said = said.filter(|(code, _)| code.len() <= 100 && is_made_of(code, "."));
-        let secrets = [&[self.0.key.secret.as_str()], secrets].concat();
+        let secrets = [&[by.secret, by.token.unwrap_or_default()], secrets].concat();
         let said = said.filter(|(code, _)| !gives_away(code, &secrets));
         let Some((code, message)) = said else {
             let why = format!("a refusal that cannot be read ({})", status.as_u16());
             return Err(failed(Ec2Error::Broken, &why));
         };
         let error = Ec2Error::of(status, &code, &message);
+        if let AsWhom::Service(sts) = &self.0.who {
+            // AWS says "expired" of a request and of credentials.
+            if matches!(error, Ec2Error::Unauthorized | Ec2Error::Clock) {
+                sts.forget_own(by.id).await;
+            }
+        }
         if code != "DryRunOperation" {
             let shown = for_log(&message, &secrets);
             let status = status.as_u16();
@@ -448,13 +535,10 @@ impl Ec2 {
     }
 
     /// The error has no part of the request.
-    fn request(&self, body: Bytes) -> Result<reqwest::Request, &'static str> {
+    fn request(&self, body: Bytes, by: &Signer<'_>) -> Result<reqwest::Request, &'static str> {
         const ODD: &str = "it cannot be sent";
         let Inner {
-            http,
-            region,
-            host,
-            key,
+            http, region, host, ..
         } = &*self.0;
         let at = Utc::now();
         let signed = ToSign {
@@ -466,21 +550,24 @@ impl Ec2 {
             headers: &[("content-type", FORM)],
             body: &body,
         };
-        let by = Signer {
-            id: &key.id,
-            secret: &key.secret,
-            token: None,
+        let secret = |text: &str| {
+            let mut value = HeaderValue::try_from(text).map_err(|_| ODD)?;
+            value.set_sensitive(true);
+            Ok::<_, &str>(value)
         };
-        let authorization = sign::authorization(&signed, &by, at);
-        let mut authorization = HeaderValue::try_from(authorization).map_err(|_| ODD)?;
-        authorization.set_sensitive(true);
-        http.post(format!("https://{host}/"))
+        let mut sent = http
+            .post(format!("https://{host}/"))
             .header(header::CONTENT_TYPE, FORM)
             .header("x-amz-date", sign::time(at))
-            .header(header::AUTHORIZATION, authorization)
-            .body(body)
-            .build()
-            .map_err(|_| ODD)
+            .header(
+                header::AUTHORIZATION,
+                secret(&sign::authorization(&signed, by, at))?,
+            );
+        // Beside the form and not in it: the same launch is the same request with others.
+        if let Some(token) = by.token {
+            sent = sent.header("x-amz-security-token", secret(token)?);
+        }
+        sent.body(body).build().map_err(|_| ODD)
     }
 }
 
@@ -575,18 +662,25 @@ mod tests {
     fn ec2() -> Ec2 {
         let region = Region::parse("us-west-2").unwrap();
         let key = AccessKey::parse("AKIAFAKEFAKE1234:marker+not/a/real/secret=").unwrap();
-        Ec2::new(&region, &key, None).unwrap()
+        Ec2::new(&region, AsWhom::Key(key), None).unwrap()
     }
 
     #[tokio::test]
     async fn it_is_only_sent_encrypted_and_its_secrets_are_marked() {
         let ec2 = ec2();
-        let mut request = ec2.request(form("Any", &[], &[])).unwrap();
+        let by = Signer {
+            id: "ASIAFAKE",
+            secret: "marker-secret",
+            token: Some("marker-token"),
+        };
+        let mut request = ec2.request(form("Any", &[], &[]), &by).unwrap();
         assert_eq!(
             request.url().as_str(),
             "https://ec2.us-west-2.amazonaws.com/"
         );
-        assert!(request.headers()["authorization"].is_sensitive());
+        for name in ["authorization", "x-amz-security-token"] {
+            assert!(request.headers()[name].is_sensitive(), "{name}");
+        }
         assert!(!format!("{request:?} {ec2:?}").contains("marker"));
 
         let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -626,6 +720,7 @@ mod tests {
             (401, "AuthFailure", "", Unauthorized, true),
             (403, "SignatureDoesNotMatch", "", Unauthorized, true),
             (403, "SignatureDoesNotMatch", late, Clock, true),
+            (400, "ExpiredToken", "", Unauthorized, true),
             (400, "RequestExpired", "", Clock, true),
             (403, "UnauthorizedOperation", "", Denied, true),
             (400, "VcpuLimitExceeded", "", Quota, true),
@@ -658,6 +753,7 @@ mod tests {
             assert_eq!(found, error, "{status} {code}");
             assert_eq!(found.has_done_nothing(), is_certain, "{status} {code}");
         }
+        assert!(NoIdentity.has_done_nothing());
         for error in [Unreachable, TimedOut] {
             assert!(!error.has_done_nothing(), "{error}");
         }

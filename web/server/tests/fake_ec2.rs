@@ -3,13 +3,14 @@
 
 use std::time::Duration;
 
-use triple_c_web::aws::ec2::{InstanceId, InstanceState, UserData, INSTALLATION_TAG};
+use triple_c_web::aws::ec2::{Ec2Error, InstanceId, InstanceState, UserData, INSTALLATION_TAG};
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod common;
 
+use common::aws::Aws;
 use common::ec2::{
     FakeEc2, How, Parameters, Started, ACCOUNT, INSTALLATION, LONG, OTHER_ACCOUNT, SUBNET,
 };
@@ -392,4 +393,28 @@ async fn who_starts_finds_the_user_data_and_hears_of_the_end() {
     ec2.terminate(&proof).await.unwrap();
     assert!(second.off.is_cancelled());
     assert!(told.try_recv().is_err());
+}
+
+/// What the service still has is not what AWS knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_token_has_to_be_the_one_of_its_credentials() {
+    let (fake, aws) = (FakeEc2::start().await, Aws::start().await);
+    for (n, is_good) in [(1, true), (2, false), (3, false)] {
+        let ec2 = fake.client_with_role(&aws, ACCOUNT, LONG);
+        assert_eq!(ec2.instances_of(INSTALLATION).await, Ok(Vec::new()));
+        let id = fake.calls().last().unwrap().signed_by.clone();
+        let (secret, token, _) = aws.known(&id).unwrap();
+        let token = match n {
+            1 => token,
+            2 => Some("another".into()),
+            _ => None,
+        };
+        aws.knows(&id, &secret, token.as_deref());
+        let said = ec2.instances_of(INSTALLATION).await;
+        let expected = match is_good {
+            true => Ok(Vec::new()),
+            false => Err(Ec2Error::Unauthorized),
+        };
+        assert_eq!(said, expected, "{token:?}");
+    }
 }

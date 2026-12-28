@@ -328,6 +328,17 @@ impl Sts {
         })
     }
 
+    /// What this service is itself at AWS, for as long as that lasts. Whoever keeps it for later
+    /// may find that it has ended.
+    pub(super) async fn own(&self) -> Result<Arc<Session>, Refusal> {
+        self.own.get().await
+    }
+
+    /// AWS does not take these any more: whoever asks next gets others.
+    pub(super) async fn forget_own(&self, id: &str) {
+        self.own.forget(id).await;
+    }
+
     /// Credentials for an hour, which can do no more than `policy` says. It knows nothing of
     /// what that is.
     pub async fn issue(

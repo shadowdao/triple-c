@@ -244,6 +244,13 @@ impl Aws {
         self.lock().keys.insert(id.into(), known);
     }
 
+    /// The secret and the session token of what it knows, and whether that has expired.
+    pub fn known(&self, id: &str) -> Option<(String, Option<String>, bool)> {
+        let inside = self.lock();
+        let known = inside.keys.get(id)?;
+        Some((known.secret.clone(), known.token.clone(), known.is_expired))
+    }
+
     pub fn next(&self, answers: impl IntoIterator<Item = Answer>) {
         self.lock().next.extend(answers);
     }

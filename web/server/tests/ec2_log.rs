@@ -15,8 +15,8 @@ use zeroize::Zeroizing;
 
 mod common;
 
-use common::aws::{key, SECRET};
-use common::ec2::{refusal, FakeEc2, How};
+use common::aws::{key, Aws, SECRET};
+use common::ec2::{refusal, FakeEc2, How, ACCOUNT, LONG};
 use common::log::Log;
 
 /// Not one that this service has given out.
@@ -88,6 +88,24 @@ async fn nothing_secret_is_in_a_log_or_an_error() {
             shown += &format!("{error:?} {error}\n");
         }
     }
+    // The credentials of the service's own role, repeated to it.
+    fake.recover();
+    let aws = Aws::start().await;
+    let ec2 = fake.client_with_role(&aws, ACCOUNT, LONG);
+    let expected = fake.expected(&made.id, system);
+    shown += &format!("{ec2:?} {:?}", ec2.prove(&expected).await);
+    let (secret, token, _) = aws.known("ASIAFAKEOWN1").unwrap();
+    for said in [secret, token.unwrap()] {
+        for text in [refusal("InvalidParameterValue", &said), refusal(&said, "")] {
+            fake.answer(move |_| {
+                let answer = Response::builder().status(400);
+                answer.body(text.clone().into()).unwrap()
+            });
+            shown += &format!("{:?}", ec2.run(&launch, &data).await);
+            shown += &format!("{:?}", ec2.prove(&expected).await);
+        }
+    }
+
     let said = "You are not authorized to perform this operation.";
     fake.answer(move |_| {
         let answer = Response::builder().status(403);

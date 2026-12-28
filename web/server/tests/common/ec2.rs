@@ -23,14 +23,14 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use triple_c_web::aws::ec2::{
-    marks, AccountId, Ec2, ExpectedInstance, GroupId, ImageId, InstanceId, InstanceType, Launch,
-    RootDevice, SubnetId,
+    marks, AccountId, AsWhom, Ec2, ExpectedInstance, GroupId, ImageId, InstanceId, InstanceType,
+    Launch, RootDevice, SubnetId,
 };
 use triple_c_web::aws::{AccessKey, Elsewhere, Region};
 use triple_c_web::systems::SystemId;
 use uuid::Uuid;
 
-use super::aws::{fits, key, region, ID, SECRET};
+use super::aws::{fits, key, region, Aws, ID, SECRET};
 use super::aws_signature::authorization_of;
 use super::https::Https;
 
@@ -115,6 +115,8 @@ struct Known {
 
 struct State {
     keys: BTreeMap<String, Known>,
+    /// Who knows the credentials of a role, and the account of that.
+    role: Option<(Aws, String)>,
     installation: Uuid,
     /// See [`FakeEc2::set_policy`].
     policy: String,
@@ -214,6 +216,7 @@ impl FakeEc2 {
             is_held: watch::Sender::default(),
             state: Arc::new(Mutex::new(State {
                 keys: BTreeMap::from([(ID.into(), known)]),
+                role: None,
                 installation: INSTALLATION,
                 policy: POLICY.into(),
                 image: Image {
@@ -278,7 +281,15 @@ impl FakeEc2 {
     }
 
     pub fn client_in(&self, region: &Region, key: &AccessKey, limit: Duration) -> Ec2 {
-        Ec2::new(region, key, Some(self.elsewhere(limit))).unwrap()
+        let who = AsWhom::Key(key.clone());
+        Ec2::new(region, who, Some(self.elsewhere(limit))).unwrap()
+    }
+
+    /// As a service that runs in AWS, with the role that `aws` tells it of, in this account.
+    pub fn client_with_role(&self, aws: &Aws, account: &str, limit: Duration) -> Ec2 {
+        self.lock().role = Some((aws.clone(), account.into()));
+        let who = AsWhom::Service(Arc::new(aws.sts(LONG)));
+        Ec2::new(&region(REGION), who, Some(self.elsewhere(limit))).unwrap()
     }
 
     pub fn elsewhere(&self, limit: Duration) -> Elsewhere {
@@ -710,8 +721,20 @@ impl State {
         };
         let id = authorization.split_once("Credential=");
         let id = id.and_then(|(_, rest)| rest.split('/').next()).unwrap();
-        let Some(known) = self.keys.get(id) else {
-            return no("AuthFailure", not_known);
+        let of_role = self.role.as_ref().and_then(|(aws, account)| {
+            let (secret, token, is_expired) = aws.known(id)?;
+            Some((secret, token?, is_expired, account))
+        });
+        // A session token has to be there with the credentials of a role, and with no others.
+        let (secret, account) = match (self.keys.get(id), &of_role, of("x-amz-security-token")) {
+            (Some(known), _, None) => (&known.secret, &known.account),
+            (None, Some((secret, token, is_expired, account)), Some(sent)) if sent == token => {
+                if *is_expired {
+                    return no("RequestExpired", "Request has expired.");
+                }
+                (secret, *account)
+            }
+            _ => return no("AuthFailure", not_known),
         };
         let form = "%Y%m%dT%H%M%SZ";
         let sent = NaiveDateTime::parse_from_str(of("x-amz-date").unwrap(), form);
@@ -719,14 +742,8 @@ impl State {
         if late.abs() > TimeDelta::minutes(15) {
             return no("RequestExpired", "Request has expired.");
         }
-        let expected = authorization_of(
-            ("ec2", "POST\n/", true),
-            headers,
-            body,
-            id,
-            &known.secret,
-            REGION,
-        );
+        let expected =
+            authorization_of(("ec2", "POST\n/", true), headers, body, id, secret, REGION);
         if authorization != expected || of("host") != Some(&region(REGION).ec2_host()) {
             return no(
                 "SignatureDoesNotMatch",
@@ -734,7 +751,7 @@ impl State {
                  Check your AWS Secret Access Key and signing method.",
             );
         }
-        Ok((id.into(), known.account.clone()))
+        Ok((id.into(), account.clone()))
     }
 
     /// What was to happen until now has happened.
