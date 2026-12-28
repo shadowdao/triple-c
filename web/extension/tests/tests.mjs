@@ -69,11 +69,21 @@ async function setUp(browser, servers, address = servers.service) {
   return own;
 }
 
+// Leaves this address as if it had been saved before. The first thing that Firefox stores
+// waits for the disk almost thirty times, one after the other, and a script may take 30 s:
+// with a busy disk that is too little. So no script waits for it.
+async function store(own, service) {
+  await own.evaluate((service) => void chrome.storage.local.set({ service }), service);
+  await until("it is stored", async () => (await own.evaluate(() => chrome.storage.local.get())).service === service);
+}
+
 async function wait(browser) {
   const popup = await browser.openOwn("popup.html");
   await until("the button is there", async () => (await popup.text()).includes("Wait for a sign-in"));
   await popup.click("Wait for a sign-in");
   await until("it waits", async () => (await stateOf(popup)).badge === "ON");
+  // The popup says it a moment later than the icon.
+  await until("the button to stop is there", async () => (await popup.text()).includes("Stop waiting"));
   return popup;
 }
 
@@ -506,7 +516,7 @@ const TESTS = {
   async a_set_up_of_before_goes_on_and_leads_to_the_permission({ browser, servers, address }) {
     // As 1.0 has left it: an address, and no permission for it.
     const own = await browser.openOwn("setup.html");
-    await own.evaluate((service) => chrome.storage.local.set({ service }), servers.other);
+    await store(own, servers.other);
     const popup = await browser.openOwn("popup.html");
     await until("it says what is new", async () => (await popup.text()).includes("Let it take sign-ins by itself"));
     await popup.click("Wait for a sign-in");
@@ -915,7 +925,7 @@ const TESTS = {
   async a_service_needs_no_permission_when_a_sign_in_is_caught({ browser, servers, address }) {
     const own = await browser.openOwn("setup.html");
     // Saved, and nothing granted for it: the copy for Chromium has another one.
-    await own.evaluate((service) => chrome.storage.local.set({ service }), servers.other);
+    await store(own, servers.other);
     const isGranted = await own.evaluate(() => chrome.permissions.contains({ origins: ["https://other.example/*"] }));
     check(!isGranted, "there is a permission");
     const popup = await wait(browser);

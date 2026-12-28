@@ -1,10 +1,12 @@
 //! All the systems that a service can have, when it is started again or they
 //! have lost it.
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use rustix::process::{getrlimit, setrlimit, Resource};
 use sqlx::PgPool;
+use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
 use triple_c_web::hub::{MOST_CONNECTIONS, MOST_PER_USER};
 use triple_c_web::systems::{self, SystemId};
@@ -51,6 +53,11 @@ fn allow_many_files() {
 /// The two tests need much of the machine, and measure time.
 static ALONE: Mutex<()> = Mutex::const_new(());
 
+/// The threads of the systems, which have computers of their own. On those of the service
+/// 300 attempts stood in line before each of its steps. With little time from the machine a
+/// step of theirs then took longer than they wait, they began anew, and nobody ever got in.
+static SYSTEMS: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
+
 /// The service with as many systems as it can have connected.
 struct All {
     s: Setup,
@@ -84,6 +91,7 @@ impl All {
     }
 
     fn start(&self, timing: Timing) -> Vec<Connector> {
+        let _theirs = SYSTEMS.enter();
         let machines = self.machines.iter();
         machines.map(|machine| machine.start(timing)).collect()
     }

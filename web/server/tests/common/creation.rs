@@ -390,17 +390,22 @@ async fn run_vm(started: Started, address: SocketAddr, well: Agent, inside: Arc<
             while inside.lock().unwrap().waits {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            if started.off.is_cancelled() {
+                return;
+            }
             drop(machine.take());
             agent = in_workspace(&started, &well);
             let saved = started.proxmox.file(started.vmid, CREDENTIAL_FILE);
             let mine = saved.clone().filter(|_| !forgets);
             let mine = mine.unwrap_or_else(new_credential);
             let authorization = with_token(file["token"].as_str().unwrap(), &mine);
+            // Before the service sees it, as the real connector does: the VM can be turned
+            // off once the service has it, and before the answer is here.
+            let proxmox = &started.proxmox;
+            proxmox.put_file(started.vmid, CREDENTIAL_FILE, &mine);
             credential = match connect(address, &authorization, &agent).await {
                 Ok(new) => {
                     machine = new;
-                    let proxmox = &started.proxmox;
-                    proxmox.put_file(started.vmid, CREDENTIAL_FILE, &mine);
                     Some(mine)
                 }
                 Err(Refused) => saved,
