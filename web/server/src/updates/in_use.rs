@@ -12,6 +12,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
 use crate::ports::used::Use;
+use crate::ports::Kind as PortKind;
 use crate::reports::State;
 use crate::systems::SystemId;
 use crate::terminals::{self, clean_name, Kind, TerminalId, MAX_NAME};
@@ -40,6 +41,9 @@ pub enum Work {
     Port,
     /// The service has not been there for long enough to know.
     MaybePort,
+    /// Somebody has the editor open, or had it a short time ago.
+    Editor,
+    MaybeEditor,
     /// The system did not say who works.
     NoAnswer,
 }
@@ -49,7 +53,11 @@ impl Work {
     pub fn is_sure(&self) -> bool {
         !matches!(
             self,
-            Work::Claude(_, State::Unknown) | Work::Silent | Work::MaybePort | Work::NoAnswer
+            Work::Claude(_, State::Unknown)
+                | Work::Silent
+                | Work::MaybePort
+                | Work::MaybeEditor
+                | Work::NoAnswer
         )
     }
 
@@ -81,6 +89,8 @@ impl Work {
             Work::MaybePort => {
                 "One of the system's ports may have been used a short time ago.".into()
             }
+            Work::Editor => "The editor is open, or was a short time ago.".into(),
+            Work::MaybeEditor => "The editor may have been open a short time ago.".into(),
             Work::NoAnswer => "The system did not say whether somebody works.".into(),
         }
     }
@@ -118,17 +128,23 @@ impl AtWork {
 pub async fn look(state: &AppState, system: SystemId) -> Result<Vec<Work>> {
     let mut work = in_terminals(state, system).await;
     let lately = state.update_timing.lately;
-    match state.ports_used.within(system, lately) {
-        Use::Yes => work.push(Work::Port),
-        Use::Unknown if has_ports(state, system).await? => work.push(Work::MaybePort),
-        Use::Unknown | Use::No => {}
+    for (kind, is_used, may_be_used) in [
+        (PortKind::Program, Work::Port, Work::MaybePort),
+        (PortKind::Editor, Work::Editor, Work::MaybeEditor),
+    ] {
+        match state.ports_used.within(system, kind, lately) {
+            Use::Yes => work.push(is_used),
+            Use::Unknown if has_ports(state, system, kind).await? => work.push(may_be_used),
+            Use::Unknown | Use::No => {}
+        }
     }
     Ok(work)
 }
 
-async fn has_ports(state: &AppState, system: SystemId) -> Result<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT FROM ports WHERE system_id = $1)")
+async fn has_ports(state: &AppState, system: SystemId, kind: PortKind) -> Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM ports WHERE system_id = $1 AND kind = $2)")
         .bind(system)
+        .bind(kind)
         .fetch_one(&state.pool)
         .await
         .context("cannot look up whether a system has ports")

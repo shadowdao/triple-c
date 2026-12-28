@@ -30,7 +30,7 @@ use triple_c_web::hosts::PortName;
 use triple_c_web::hub::Registration;
 use triple_c_web::ports::rules::{self, Asker, Refused};
 use triple_c_web::ports::used::Use;
-use triple_c_web::ports::HeldBack;
+use triple_c_web::ports::{HeldBack, Kind};
 use triple_c_web::routes::table;
 use triple_c_web::serve::Peer;
 use triple_c_web::updates::in_use::{self, Work};
@@ -955,7 +955,7 @@ async fn it_is_known_when_a_port_was_used_last() {
     let system = site.world.system;
     let lately = |seconds| {
         let used = &site.world.state.ports_used;
-        used.within(system, Duration::from_secs(seconds))
+        used.within(system, Kind::Program, Duration::from_secs(seconds))
     };
     // The service has not been there for so long.
     assert_eq!(lately(60), Use::Unknown);

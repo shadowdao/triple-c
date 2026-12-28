@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use triple_c_web::editor::pinned::{Release, RELEASES};
 use triple_c_web::editor::EDITOR_PORT;
+use triple_c_web::updates::in_use::{self, Work};
 
 mod common;
 
@@ -498,5 +499,50 @@ async fn a_worker_is_not_ended_because_the_service_is_busy() {
     world.pool.close().await;
     let reply = asks_for_worker(&browser, &name, &path).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    world.finish().await;
+}
+
+/// VS Code sends something every few seconds as long as a tab is open. An update says that
+/// it is the editor, since nobody looks for that among their ports.
+#[tokio::test]
+async fn an_open_editor_is_in_use_by_a_name_of_its_own() {
+    let world = World::new().await;
+    let fake = Fake::default();
+    let _machine = world.connects(&fake);
+    for port in [3000, EDITOR_PORT] {
+        fake.listen(false, port, HOSTILE);
+    }
+    let mut state = world.state.clone();
+    state.update_timing.lately = Duration::from_secs(60);
+    let work = async || in_use::look(&state, world.system).await.unwrap();
+    // Step by step, or the machine would seem to be gone.
+    let a_minute = async || {
+        for _ in 0..60 {
+            pass(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    assert_eq!(work().await, []);
+    // The service has not been there for long enough to know.
+    let editor = world.open_editor().await;
+    assert_eq!(work().await, [Work::MaybeEditor]);
+    assert!(!Work::MaybeEditor.is_sure() && Work::Editor.is_sure());
+    let program = world.open(3000).await;
+    assert_eq!(work().await, [Work::MaybePort, Work::MaybeEditor]);
+    a_minute().await;
+    assert_eq!(work().await, []);
+
+    let at_editor = world.let_in(&editor).await;
+    assert_eq!(work().await, []);
+    assert_eq!(at_editor.file(&editor).await, StatusCode::OK);
+    assert_eq!(work().await, [Work::Editor]);
+    let at_program = world.let_in(&program).await;
+    assert_eq!(at_program.file(&program).await, StatusCode::OK);
+    assert_eq!(work().await, [Work::Port, Work::Editor]);
+    a_minute().await;
+    assert_eq!(work().await, []);
+    for work in [Work::Editor, Work::MaybeEditor] {
+        assert!(work.sentence().contains("editor"), "{}", work.sentence());
+    }
     world.finish().await;
 }

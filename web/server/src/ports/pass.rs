@@ -647,7 +647,7 @@ type Work = Pin<Box<dyn Future<Output = ChannelEnd> + Send>>;
 async fn reach(state: &AppState, to: &Admitted, request: ToProgram) -> Result<Reached, Problem> {
     let agent = state.hub.agent(to.system);
     let agent = agent.map_err(|_| Problem::from(AgentError::NotConnected))?;
-    let used = state.ports_used.by(to.system);
+    let used = state.ports_used.by(to.system, to.kind);
     let mut failed: Option<Way> = None;
     let mut room: Option<PortRoom> = None;
     for _ in 0..TRIES {
