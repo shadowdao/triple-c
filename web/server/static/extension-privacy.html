@@ -16,17 +16,17 @@
 <h2>What it is for</h2>
 <p>It hands a sign-in that ends at an address on your own computer (localhost) to the Triple-C service whose address you entered.</p>
 <h2>What it stores</h2>
-<p>The address of your service, in your browser. It is not sent to anybody, and is gone when you remove the extension.</p>
+<p>The address of your service, in your browser. It is not sent to anybody, and is gone when you remove the extension. While it waits for a sign-in that you have opened, your browser also keeps in memory where that sign-in ends, and a value called state by which it is known again. That is gone when the waiting ends.</p>
 <h2>What it hands over</h2>
-<p>After you press its button, the address of the next page that opens on localhost or 127.0.0.1, once. That address usually contains the code of the sign-in. It goes to your service only: your browser opens the service's page /finish with it. The extension waits for five minutes at most and then stops. Like every page you open, that one can be in your browser's history.</p>
+<p>When you open a sign-in in a terminal of your service, the address at which that sign-in ends, on localhost or 127.0.0.1, once. When you press the extension's button, the address of the next page that opens on one of these two, once. That address usually contains the code of the sign-in. It goes to your service only: your browser opens the service's page /finish with it. The extension waits for ten minutes at most, or five after its button, and then stops. Like every page you open, that one can be in your browser's history.</p>
 <h2>What it asks your service</h2>
 <p>When you save the address, it opens the service's page /finish once, without cookies, to check that the service itself answers there. As with every request, the service sees the network address that you come from.</p>
 <h2>What else it is told</h2>
-<p>Your browser tells it about every page that opens on localhost or 127.0.0.1, also when it is not waiting. It does not keep or send this.</p>
+<p>The pages of your service tell it which sign-in you open there. It has a small script in them for this, and in no other site. Your browser also tells it about every page that opens on localhost or 127.0.0.1, also when it is not waiting. It does not keep or send this.</p>
 <h2>How it is updated</h2>
 <p>Your browser looks for new versions by itself, at the store or at the address that the publisher of your copy has set for it. As with every request, whoever runs that place sees the network address that you come from.</p>
 <h2>What it does not do</h2>
-<p>It does not read pages, does not count or track anything, has no advertising, and sends nothing to the people who made or published it. No data is sold, or used for anything but what is said here. The use of data complies with the Chrome Web Store User Data Policy, including the Limited Use requirements.</p>
+<p>It does not read what is in pages, does not count or track anything, has no advertising, and sends nothing to the people who made or published it. No data is sold, or used for anything but what is said here. The use of data complies with the Chrome Web Store User Data Policy, including the Limited Use requirements.</p>
 <h2>What your service does</h2>
 <p>What happens to the sign-in after that is up to the service. Ask whoever runs it.</p>
 </main>

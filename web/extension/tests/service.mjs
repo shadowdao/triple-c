@@ -1,6 +1,6 @@
 // The extension with the service itself: from an address on `localhost` to the
-// answer of the program on a system, after its button and by itself. Usage: service.mjs DIRECTORY BROWSER,
-// started by web/server/tests/extension.rs for run.sh.
+// answer of the program on a system, after its button and by itself. Usage:
+// service.mjs DIRECTORY BROWSER, started by web/server/tests/extension.rs for run.sh.
 
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
