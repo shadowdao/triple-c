@@ -43,6 +43,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/aloud.js", "text/javascript; charset=utf-8"),
         ("/capture.js", "text/javascript; charset=utf-8"),
         ("/voice-admin.js", "text/javascript; charset=utf-8"),
+        ("/platform-aws.js", "text/javascript; charset=utf-8"),
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/updates.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
@@ -179,6 +180,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/aloud.js",
         "/capture.js",
         "/voice-admin.js",
+        "/platform-aws.js",
         "/manage.js",
         "/updates.js",
         "/backends.js",
@@ -677,6 +679,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/teams.js",
         "/voice-admin.js",
         "/editor-admin.js",
+        "/platform-aws.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());

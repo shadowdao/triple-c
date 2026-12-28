@@ -66,6 +66,7 @@ const EXTENSION_PRIVACY: &str = include_str!("../../static/extension-privacy.htm
 const ADMIN_PAGE: &str = include_str!("../../static/admin.html");
 const ADMIN: &str = include_str!("../../static/admin.js");
 const VOICE_ADMIN: &str = include_str!("../../static/voice-admin.js");
+const PLATFORM_AWS: &str = include_str!("../../static/platform-aws.js");
 const XTERM: &str = include_str!("../../static/vendor/xterm/xterm.js");
 const XTERM_LOOK: &str = include_str!("../../static/vendor/xterm/xterm.css");
 const XTERM_FIT: &str = include_str!("../../static/vendor/addon-fit/addon-fit.js");
@@ -117,6 +118,7 @@ pub fn version() -> &'static str {
             ADMIN_PAGE,
             ADMIN,
             VOICE_ADMIN,
+            PLATFORM_AWS,
             XTERM,
             XTERM_LOOK,
             XTERM_FIT,
@@ -218,6 +220,11 @@ pub async fn capture_script(headers: HeaderMap) -> Response {
 /// Reading answers aloud, and saying which terminal is done.
 pub async fn aloud_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, ALOUD)
+}
+
+/// The part of the page for admins that is about platforms at AWS.
+pub async fn platform_aws_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, PLATFORM_AWS)
 }
 
 /// The part of the page for admins that is about dictation and reading aloud.

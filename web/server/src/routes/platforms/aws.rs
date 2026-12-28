@@ -69,10 +69,6 @@ fn yes() -> bool {
 }
 
 impl Fields {
-    pub(super) fn changes_key(&self) -> bool {
-        self.key.is_some()
-    }
-
     /// No error quotes a field: it may be the key, put in the wrong place. `old` is what it was.
     pub(super) fn into_platform(
         self,

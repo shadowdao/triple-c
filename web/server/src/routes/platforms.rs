@@ -378,9 +378,8 @@ pub async fn update(
             (Platform::from(new), change)
         }
         (OfKind::Aws(old), Given::Aws(fields)) => {
-            let key_changed = fields.changes_key();
             let new = fields.into_platform(&state.sealer, id, Some(&old))?;
-            let change = Change::at_aws(key_changed);
+            let change = Change::at_aws(new.place.key != old.place.key);
             (Platform::from(new), change)
         }
         (OfKind::Proxmox(_), Given::Aws(_)) | (OfKind::Aws(_), Given::Proxmox(_)) => {
@@ -703,7 +702,8 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
         OfKind::Proxmox(platform) => {
             json!({ "kind": "proxmox", "ca": platform.ca, "has_token": true })
         }
-        OfKind::Aws(_) => json!({ "kind": "aws" }),
+        // Until this is gone, the page does not offer to open it.
+        OfKind::Aws(_) => json!({ "not_yet": platforms::aws::NOT_YET }),
     };
     for more in [more, of_kind] {
         if let (Value::Object(shown), Value::Object(more)) = (&mut shown, more) {

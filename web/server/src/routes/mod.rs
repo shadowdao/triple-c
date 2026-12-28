@@ -207,6 +207,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/platform-aws.js",
+            Access::Public,
+            get(page::platform_aws_script),
+        ),
+        route(
+            Method::GET,
             "/manage.js",
             Access::Public,
             get(page::manage_script),
