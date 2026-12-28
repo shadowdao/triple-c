@@ -945,6 +945,7 @@ jobs:
             "https://api.github.com/repos/${GITHUB_REPO}/releases" \
             -d "{
               \"tag_name\": \"${TAG}\",
+              \"target_commitish\": \"${COMMIT_SHA}\",
               \"name\": \"Triple-C ${TAG}\",
               \"body\": \"Automated build from commit ${COMMIT_SHA}\n\nIncludes Linux, macOS, and Windows artifacts.\",
               \"draft\": false,
