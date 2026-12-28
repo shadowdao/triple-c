@@ -88,11 +88,12 @@ function expressionFor(end, state, service) {
   const isLocal = url.protocol === "http:" && LOCAL_HOSTS.includes(url.hostname);
   if (!isLocal || url.origin === service || url.username || url.password) return null;
   const at = `^${escaped(url.origin + url.pathname)}`;
-  if (!state) return `${at}(?:\\?.*)?$`;
+  // Both browsers compare what is after a "#" too, and some providers add it.
+  if (!state) return `${at}(?:[?#].*)?$`;
   const characters = [...state];
   const compared = characters.slice(0, COMPARED_STATE).map(anyWay).join("");
   // The page compares the whole of it.
-  return `${at}\\?(?:.*&)?state=${compared}${characters.length > COMPARED_STATE ? "" : "(?:&.*)?$"}`;
+  return `${at}\\?(?:.*&)?state=${compared}${characters.length > COMPARED_STATE ? "" : "(?:[&#].*)?$"}`;
 }
 
 // Whether the rule sends this request to the service. It is looked at and
