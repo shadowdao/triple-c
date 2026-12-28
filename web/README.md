@@ -158,6 +158,10 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
 | `TCW_PORTS_DOMAIN` | empty | The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). It needs a DNS name, a certificate, a rule in the proxy and more memory: see [Set up web ports](#set-up-web-ports) first. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
 | `TCW_DICTATION_URL` | empty | Where the container is that writes down what people say, such as `http://stt:9876`: see [Dictation](#dictation). `http` only for an address of a private network. Without it nobody can dictate. |
+| `TCW_DICTATION_TOKEN` | empty | The secret that this container asks for, if it asks for one, `STT_TOKEN` in its environment: at least 16 letters, digits or signs, such as from `openssl rand -hex 32`. |
+| `TCW_SPEECH_URL` | empty | Where the container is that reads aloud with [this server's own voice](#this-servers-own-voice), such as `http://tts:9877`. `http` only for an address of a private network. Without it the devices of people read, or voice services. |
+| `TCW_SPEECH_TOKEN` | empty | The secret that that one asks for, `TTS_TOKEN` in its environment, as above. |
+| `TCW_VOICE_CA` | empty | The certificate, as PEM, of an authority of your own, if these containers have certificates of it. No other is trusted for them then. With `TCW_VOICE_CA_FILE` it is a file. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -882,7 +886,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
 - **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
   All notes of a team can be deleted here, which its own deletion needs.
-- **Voice**: whether the container for [dictation](#dictation) answers, with which model, who may dictate, and who may have answers [read aloud](#reading-aloud).
+- **Voice**: whether the containers for [dictation](#dictation) and for [this server's own voice](#this-servers-own-voice) answer, where they are and what is wrong with them, who may dictate, and who may have answers [read aloud](#reading-aloud), and by which voices.
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 - **Updates**: what waits on [all systems](#updates-of-systems), which are too old for anything but a rebuild, and when
   updates are installed.
@@ -1428,17 +1432,17 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 | What is remembered of who may see ports | 200 cookies, and wrong ones | 11 KiB, with the names of 64 other cookies | 4 MiB |
 | [Dictation](#dictation): recordings on their way to its container, or being written down there | 4 | 1024 KiB: pieces of 64 on their way, what waits for its socket, and the text. The recording is nowhere whole | 4 MiB |
 | Answers that voice services read, for up to 10 minutes | 16 | 64 KiB | 1 MiB |
-| Sound of voice services on its way, or a list of their voices | 3 | 1280 KiB: a whole piece, wherever that is, and TLS | 4 MiB |
-| Reserve for fragmentation | | a quarter of all the above | 368 MiB |
+| Sound of voice services on its way, or a list of their voices, and that of [this server's own voice](#this-servers-own-voice) | 7, of which 4 are for that | 1280 KiB: a whole piece, wherever that is, and TLS | 9 MiB |
+| Reserve for fragmentation | | a quarter of all the above | 369 MiB |
 | What the kernel holds for the connections of systems, attached terminals, push services, AWS, requests to ports and all others | 1048 | 320 KiB: 192 to send, 128 received | 328 MiB |
 | What it holds of recordings for the container of dictation | 4 | 4096 KiB: a whole one, if the container does not read | 16 MiB |
 | Answers to other requests | 128 | 512 KiB, an estimate. A list of secrets can be larger, and is read and sent in parts. For the few that need access to AWS first, asking for it is in this | 64 MiB |
 | The program itself and its jobs | | an estimate | 64 MiB |
-| **All** | | | **2311 MiB** |
+| **All** | | | **2317 MiB** |
 
 That is below the 2560 MiB to which `compose.example.yml` limits the service. **236 MiB of it are for
-[ports](#web-ports), and 27 MiB for [dictation](#dictation) and [voice services](#voice-services)**: without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL`
-and a voice service nothing takes
+[ports](#web-ports), and 33 MiB for [dictation](#dictation) and [voice services](#voice-services)**: without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL`,
+`TCW_SPEECH_URL` and a voice service nothing takes
 them, and `mem_limit: 2g`, which the example had before, is still enough. Raise it to `2560m` before you set one of them or add a voice service: the
 service does not look whether you have. It does not compile with
 bounds that add up to more: they are in `server/src/memory.rs` and `server/src/hub.rs`.
@@ -1449,7 +1453,10 @@ small part of it. So the machine needs not have all of it free, but what it has 
 - **With 4 GB** it carries the service, its database and the container of [dictation](#dictation) with the model `small`, which takes 1.1 GB
   at most, or `base`. Together their limits are more than the machine has: if the service ever came near its own while people dictate, the
   kernel would end one of the programs, which can be the database. `turbo` needs a larger machine.
-- **With less than 4 GB** leave dictation off.
+- **[This server's own voice](#this-servers-own-voice)** takes 0.8 to 1.2 GB more. With dictation beside it the machine should have 6 GB, or one of the
+  two stands on [another machine](#on-another-machine). If memory runs out all the same, the example has the kernel end one of these two before
+  the service or its database.
+- **With less than 4 GB** leave both off.
 
 - **Fragmentation** is memory that is free but cannot be used again or given back, because something
   small next to it is still in use. A quarter is a reserve, not a bound: in a model of the worst case,
@@ -1505,7 +1512,7 @@ takes 50 ms, and 1 MiB where it takes 100.
 
 If the service reaches its limit all the same, it is ended and started again: people are attached
 again by themselves, and nothing in the terminals is lost. If you made your `compose.yml` before that
-limit was in the example, add `mem_limit: 2560m` to `web`, or `2g` without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL` and voice services.
+limit was in the example, add `mem_limit: 2560m` to `web`, or `2g` without `TCW_PORTS_DOMAIN`, `TCW_DICTATION_URL`, `TCW_SPEECH_URL` and voice services.
 
 ### Write to Claude in a box
 
@@ -1546,7 +1553,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. No version without the box knows
-what came after it, as [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
+what came after it, as [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
 "To go back to an older version" in [Backups](#backups).
 
 ### Dictation
@@ -1604,9 +1611,8 @@ a fast, busy machine, with recordings of people who read aloud; a small server c
 - `WHISPER_PINNED` in the file takes only the models that this version was made with, and compares their files. If one is another, the container
   does not start, and its log says which.
 
-**Who reaches the container can use it**: it has no password. In the example that is the service, and the machine that Docker
-runs on; not the database, and no other machine. It can stand elsewhere, with `TCW_DICTATION_URL` in the environment of `web`: then recordings go there
-unencrypted unless it has `https`, and a firewall has to let only the service through.
+**Who reaches the container can use it**, as long as it has no secret. In the example that is the service, and the machine that Docker
+runs on; not the database, and no other machine. It can stand [on another machine](#on-another-machine), with a secret and `https`.
 
 **It has no way to the internet**: `internal: true` under `voice` in the file takes it away. Without that, onnxruntime, the part that looks
 for speech, would tell Microsoft that it is used, though nothing of what was said. This version switches that off in the image too. **Images from
@@ -1640,8 +1646,10 @@ top, **Reading aloud**, where the voice is chosen too, and which of the three yo
 - A device that sleeps says nothing: for that there are [notifications](#an-app-and-notifications). In a tab that nobody sees, browsers can make it a minute late.
 - After the page was loaded again it may speak only once somebody has clicked or pressed a key on it. It says so.
 
-**At first everything is spoken by the voices of the device**: the service sends the text to your browser and to nobody else, and there is no key and no bill. Better voices are
-[those of ElevenLabs and Amazon Polly](#voice-services). Voices of which the browser says that they are not of the device, since they
+**Whose voice it is:** the one that you choose under **Reading aloud**. If you have chosen none, it is [this server's own voice](#this-servers-own-voice), if there is one, or else one of the device.
+
+**With the voices of the device** the service sends the text to your browser and to nobody else, and there is no key and no bill. Better voices are
+[this server's own](#this-servers-own-voice), and [those of ElevenLabs and Amazon Polly](#voice-services). Voices of which the browser says that they are not of the device, since they
 send the text to its maker, are not offered. Some Linux desktops have no voices: `speech-dispatcher` with a voice such as `espeak-ng` brings them, and Chromium has to be started with `--enable-speech-dispatcher` besides.
 
 **A voice of the device may still use a server.** Browsers do not always say so: Chrome on Android lists languages, and the speech engine of the phone chooses the voice, which can be one that a
@@ -1663,6 +1671,99 @@ The answer comes from the system when somebody asks for it: a hook writes up to 
 the service, and in the database run
 `ALTER TABLE voice_rules DROP COLUMN reading; ALTER TABLE preferences DROP COLUMN speak, DROP COLUMN speaks_on; DELETE FROM _sqlx_migrations WHERE description = 'reading';`.
 Then it is lost who may not have answers read and what each has chosen for it. That works only while no later version has changed the database: take back what came after it first, in the order under "To go back to an older version" in [Backups](#backups).
+
+#### This server's own voice
+
+A natural voice that costs nothing, and **nothing that is read leaves your installation for it**: [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), in a container of your own. There is no key, no bill, no limit of characters and nothing to agree to.
+It reads to everybody who has not chosen another voice. Whoever has chosen one keeps it.
+
+**Set it up:**
+
+1. If you have no `compose.voice.yml` yet, copy `compose.voice.example.yml` to it, and add it in `.env`: `COMPOSE_FILE=compose.yml:compose.voice.yml`, or after the other files that stand there.
+   If you have one for [dictation](#dictation), copy `TCW_SPEECH_URL` and the service `tts` from the example into it. Whoever wants no dictation takes `stt` out, with `TCW_DICTATION_URL`.
+2. In your `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals), also for what the machine has to have.
+3. Run `docker compose up -d --build`. **This fetches the voice** from GitHub into the image, about 120 MB, and compares it with the SHA-256 in the `Dockerfile`. The container itself fetches nothing, and starts in seconds.
+4. On `/admin`, under **Voice**, **Test** has it say a sentence. There it can be forbidden for everybody or for a group. A new rule for a group begins with what is set for everybody. The page also says what is wrong: that the container is not reached, wants another secret, or is of another version.
+
+**How it sounds and in what language.** At first `am_fenrir` speaks, American English. Others are under **Reading aloud**: American and British English, Spanish, French, Hindi, Italian and Brazilian Portuguese.
+If an answer is clearly in another language than the voice, the first voice that speaks it reads. If there is none, as for German, a voice of the device does, and the page says so.
+That is decided by the ordinary words of the answer, without code, paths and names, and there have to be at least eight. In doubt the voice stays, so a very short answer in another language is read by the voice that you have.
+
+**A device without voices**, such as a browser on Linux often is, has everything read by this server, also if you have chosen a voice of another device, and the page says so. A chosen voice that this device does not have is in the list as that.
+
+**How fast it is.** It makes the sound in pieces, the first one short, and each while the one before is heard. The times are what it needs for a second of speech; it keeps up as long as that is well below 1:
+
+| Processors | One person | Two at once | Four at once | Memory at most |
+|---|---|---|---|---|
+| 2, on a small server (11th generation Core i5) | 0.41 | | | 1.1 GB |
+| 1, on a fast machine | 0.29 | | | 0.75 GB |
+| 2 | 0.19 | 0.38 | 0.73 | 0.75 GB |
+| 4 | 0.14 | | | 0.75 GB |
+| 8, `TTS_AT_ONCE: 1` | 0.13 | 0.25 | 0.50 | 0.75 GB |
+| 8, `TTS_AT_ONCE: 2` | | 0.20 | 0.37 | 1.3 GB |
+
+- So a small server reads to one person at a time, mostly without gaps. Numbers are long to say, so pieces with many are shorter; there can still be a pause of a second or two before one that has more of them than the piece before.
+- **If more listen at once there are pauses**, or the page says that the voice is busy and offers to go on with the device. Up to 4 pieces are asked for at once, one for each person, and up to 8 wait for 20 seconds. A piece may take 45 seconds in all. One that takes longer is given up for that listener alone: only if the container cannot be reached at all do the devices read for a minute, without asking it again.
+- `TTS_AT_ONCE` in its environment is how many it works on at once, and `TTS_THREADS` how many processors each has: all that it may use and at most 8, if that is not set. Leave both as they are below 8 processors. From there `TTS_AT_ONCE: 2` with `mem_limit: 2g` is better.
+- **Together with dictation**, on 2 processors of the fast machine and with one person who dictates all the time: dictation takes as long as alone, since it comes first. The voice needs 0.34 instead of 0.18 for a second of speech, and 0.68 for two people at once. On the small server it needs 0.72 for one person, while a recording of 10 seconds is written down in 2.5 seconds instead of 1.5: with short pauses at the beginning at most, until the pieces have their full length, and only while somebody dictates.
+
+**It has no way to the internet** in the example, as dictation has none, and onnxruntime's messages to Microsoft are switched off in the image. Neither texts nor sound are written to a file or a log. When somebody stops, the work for them ends within a moment.
+
+**Licences.** Kokoro is under the Apache License 2.0. To know how words are pronounced the container uses [espeak-ng](https://github.com/espeak-ng/espeak-ng) and [phonemizer](https://github.com/bootphon/phonemizer), which are under the **GPL-3**, in a program of its own that the service only talks to. That is why
+no finished image is published: you build it for yourself. Whoever passes the image on has to keep to the GPL-3 for these parts.
+
+##### On another machine
+
+The containers for this voice and for dictation can stand anywhere that the service reaches: on another Docker host, on a VM that does nothing else, or in AWS on an EC2 instance. More processors make them faster, and the server of the terminals is left alone. It is the same in each case:
+
+1. **The folder** `tts-container` is all that is needed there, and Docker with Compose. For dictation it is `stt-container`. In it, copy `compose.example.yml` to `compose.yml`.
+2. **A secret and the address** in `.env` beside it. The address is that of this machine in a private network, not `0.0.0.0`:
+
+   ```sh
+   printf 'TTS_BIND_ADDRESS=192.0.2.20\nTTS_TOKEN=%s\n' "$(openssl rand -hex 32)" > .env
+   ```
+
+3. **A certificate**, from an authority that is made only for this, for the address or the name by which the service reaches it:
+
+   ```sh
+   mkdir -p certs
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
+     -subj "/CN=Triple-C voice" -keyout voice-ca.key -out voice-ca.crt
+   openssl req -x509 -CA voice-ca.crt -CAkey voice-ca.key -newkey ec \
+     -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 -subj "/CN=tts" \
+     -addext "subjectAltName=IP:192.0.2.20" -addext "basicConstraints=critical,CA:FALSE" \
+     -keyout certs/tts.key -out certs/tts.crt
+   sudo chown 10001 certs/tts.key
+   ```
+
+   With a name it is `subjectAltName=DNS:tts.example.com`. For dictation the files are `certs/stt.crt` and `certs/stt.key`, made with the same authority, and the owner of the key has to be root: `sudo chown 0 certs/stt.key`. Keep `voice-ca.key` somewhere else.
+   In a network that only the two machines are in, such as one of WireGuard, it can be left out: the file says which lines go, and the address of the service begins with `http`.
+4. **Start it** with `docker compose up -d --build`. A firewall should let only the service in, to port 9877, or 9876 for dictation.
+5. **Tell the service**, on its own machine. In its `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals). Then make a file such as `compose.voice.yml` beside that, and put `voice-ca.crt` there too:
+
+   ```yaml
+   services:
+     web:
+       environment:
+         TCW_SPEECH_URL: https://192.0.2.20:9877
+         TCW_SPEECH_TOKEN: ${TCW_SPEECH_TOKEN}
+         TCW_VOICE_CA_FILE: /run/secrets/voice_ca
+       secrets: [voice_ca]
+   secrets:
+     voice_ca:
+       file: ./voice-ca.crt
+   ```
+
+   `TCW_SPEECH_TOKEN` is the secret from above, in the `.env` of the service. For dictation it is `TCW_DICTATION_URL` and `TCW_DICTATION_TOKEN`.
+   In the same `.env`, name the file, or nothing of it is used: `COMPOSE_FILE=compose.yml:compose.voice.yml`, or after the other files that stand there. Then run `docker compose up -d`, and `/admin` says under **Voice** whether it is reached and lets the service in.
+
+In AWS the instance needs a security group that lets only the service in, no role and no public address. A dictation container that was set up before there were secrets goes on without one.
+
+**To change a secret**, change it on both sides and run `docker compose up -d` on each. In between the devices read.
+
+**Going back to a version without this server's own voice**, as long as no later version has changed the database: stop the service, and in the database run
+`ALTER TABLE voice_rules DROP COLUMN own_voice; UPDATE preferences SET speak = speak - 'on_device'; UPDATE preferences SET speak = jsonb_set(speak, '{service}', 'null') WHERE speak->'service'->>'service' = '00000000-0000-0000-0000-000000000001'; DELETE FROM _sqlx_migrations WHERE description = 'own voice';`.
+Take `TCW_SPEECH_URL` and the service `tts` out of `compose.voice.yml` too. Who had chosen this voice hears one of their device.
 
 #### Voice services
 
@@ -1688,7 +1789,8 @@ Then people choose a voice under **Reading aloud**.
 - If somebody is in several groups that have a rule, the strictest counts, of each part for itself: voices off wins, the services that all of them have, and the smallest number.
 - Changes of rules and voice services are in the activity log; being read to is not.
 
-If a voice service fails in the middle of an answer, the page says why and offers to go on from there with a voice of the device.
+If a voice service fails in the middle of an answer, the page says why and offers to go on from there with a voice of the device. If the device has no voices there is nothing to ask: this server's own voice goes on, if there is one and the person may use it. Announcements do the same without asking.
+The voice and what is announced are saved as soon as they are changed, each for itself; "Try it" says what is chosen at that moment.
 
 ##### Amazon Polly
 
@@ -2942,7 +3044,7 @@ allow them.
    name any more, and would answer with its own pages there. Nobody is signed in at them.
 2. Empty `TCW_PORTS_DOMAIN` in `.env`, and run `docker compose up -d`. "Ports" is gone from the pages. What was open
    ends with the restart, and links to it lead nowhere.
-3. `mem_limit` can go back to `2g`, unless you have [dictation](#dictation) or a [voice service](#voice-services).
+3. `mem_limit` can go back to `2g`, unless you have [dictation](#dictation), [this server's own voice](#this-servers-own-voice) or a [voice service](#voice-services).
 
 The service still remembers the addresses. If you set the same name again, they are the same as before; with
 another name they are the same below that one, and the old links stay dead. People remove those they do not want
@@ -3023,7 +3125,7 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**If you go back by more than one of the ways in this file**, take the newest first: Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.
@@ -3036,7 +3138,7 @@ Then get the older source and run `docker compose up -d --build`. All rules are 
 a login of their own.
 
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+database, or what it changed is taken back: first [this server's own voice](#this-servers-own-voice) and [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
@@ -3065,7 +3167,7 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back. If [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
+changed the database, or what it changed is taken back. If [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
 first, in this order, up to the start of the version from before Bedrock. Then delete all
 snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:

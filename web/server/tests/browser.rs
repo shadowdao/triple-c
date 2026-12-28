@@ -2,13 +2,15 @@
 //! here, and what a person does is in `web/e2e/page`, whose `run.sh` fetches the
 //! browser and starts this.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
-use triple_c_web::voice::speak::SpeakTiming;
+use triple_c_web::voice::own::Own;
+use triple_c_web::voice::speak::{Clients, SpeakTiming};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -28,6 +30,7 @@ use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
 use common::snapshots::{failed, goes_back, taken};
 use common::stt::Stt;
 use common::terminals::ANY;
+use common::tts::Tts;
 use common::updates::{plays, quick};
 use triple_c_web::updates::look;
 
@@ -1055,10 +1058,17 @@ async fn dictating_makes_it_silent() {
 /// The same where Claude has given an answer of three pieces everywhere, and everybody may
 /// use the voices of a service that is not real. `voices` is how it sounds.
 async fn browse_with_voices(name: &'static str) -> (ElevenLabs, Aws) {
+    browse_with_voices_and(name, None).await
+}
+
+/// And with a voice of this server's own, if there is one.
+async fn browse_with_voices_and(name: &'static str, own: Option<Own>) -> (ElevenLabs, Aws) {
     let (eleven, aws) = (ElevenLabs::start().await, Aws::with_polly().await);
     // What the page enters.
     aws.knows(aws::ID, "fake+secret/of+nobody", None);
     let voices = aws.voices(SpeakTiming::default(), Some(eleven.elsewhere()));
+    let voices = Arc::into_inner(voices).unwrap().with_own(own);
+    let voices = Arc::new(voices);
     let look = Duration::from_millis(20);
     let change = |state: &mut AppState| state.voices = voices;
     let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
@@ -1121,4 +1131,91 @@ with_voices! {
     sound_that_did_not_arrive_is_asked_for_once_more: &["First", "Second", "Third"];
     // The second is asked for while the first begins.
     where_sound_may_not_run_the_page_asks_for_a_press: &["First", "Second"];
+}
+
+/// The same where this server has a voice of its own, and nobody has chosen anything.
+async fn browse_with_own_voice(name: &'static str) -> Vec<String> {
+    let tts = Tts::start().await;
+    let sts = common::aws::to_nobody().into();
+    let voices = Clients::new(SpeakTiming::default(), sts, None).unwrap();
+    let voices = Arc::new(voices.with_own(Some(tts.own(None))));
+    let look = Duration::from_millis(20);
+    let change = |state: &mut AppState| state.voices = voices;
+    let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    let answer = "The first sentence says that all of the tests pass. The second is the last one.";
+    {
+        let mut tmux = site.setup.fake.tmux();
+        tmux.answers.insert(ANY.into(), answer.into());
+    }
+    browse_on(&site, name).await;
+    site.finish().await;
+    tts.spoken().into_iter().map(|one| one.voice).collect()
+}
+
+macro_rules! with_own_voice {
+    ($($name:ident: $voices:expr;)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            let voices = browse_with_own_voice(stringify!($name)).await;
+            assert_eq!(voices, $voices as &[&str]);
+        }
+    )*};
+}
+
+with_own_voice! {
+    the_own_voice_reads_without_a_choice: &["am_fenrir", "am_fenrir", "af_alloy"];
+    without_the_own_voice_the_device_reads_and_says_why: &["am_fenrir"];
+    the_own_voice_says_announcements: &["am_fenrir", "am_fenrir"];
+    a_chosen_voice_that_is_not_on_this_device_is_shown_as_that: &[];
+    a_voice_is_saved_when_it_is_chosen: &["ef_dora"];
+    a_voice_reads_only_to_the_account_that_the_page_is_of: &[];
+    what_is_announced_and_the_voice_are_saved_each_for_itself: &[];
+    without_voices_on_the_device_this_server_reads: &["am_fenrir", "am_fenrir", "am_fenrir", "am_fenrir"];
+    an_admin_sees_tests_and_forbids_the_own_voice: &["af_alloy"];
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_own_voice_stands_beside_those_of_services() {
+    let tts = Tts::start().await;
+    let name = "the_own_voice_stands_beside_those_of_services";
+    let (eleven, aws) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    let voices = aws.said().into_iter().map(|one| one.voice);
+    assert_eq!(voices.collect::<Vec<_>>(), ["Vicki"]);
+    assert_eq!(eleven.texts().len(), 0);
+    let voices = tts.spoken().into_iter().map(|one| one.voice);
+    assert_eq!(voices.collect::<Vec<_>>(), ["am_fenrir"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn this_server_goes_on_where_a_service_fails_and_the_device_has_no_voices() {
+    let tts = Tts::start().await;
+    let name = "this_server_goes_on_where_a_service_fails_and_the_device_has_no_voices";
+    let (eleven, _) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    // One piece there, and the rest here, nothing twice and nothing lost.
+    let there = eleven.texts();
+    assert_eq!(there.len(), 1);
+    assert!(there[0].starts_with("First"), "{there:?}");
+    let here: Vec<String> = tts.spoken().into_iter().map(|one| one.text).collect();
+    let here = here.join(" ");
+    assert!(here.starts_with("Second"), "{here}");
+    assert_eq!(here.matches("word").count(), 340);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn this_server_says_an_announcement_that_a_service_does_not() {
+    let tts = Tts::start().await;
+    let name = "this_server_says_an_announcement_that_a_service_does_not";
+    let (eleven, _) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    // Where it was switched on there, and what was announced here.
+    assert_eq!(eleven.texts().len(), 1);
+    assert_eq!(tts.spoken().len(), 1);
 }

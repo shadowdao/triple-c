@@ -1,0 +1,33 @@
+# This server's own voice for the web service of Triple-C, on a machine of its own: nothing
+# else of the repository is needed there but this folder. See "On another machine" in
+# web/README.md: copy this file to compose.yml, and put into .env beside it:
+#
+#   TTS_BIND_ADDRESS=192.0.2.20   the address of this machine that the service reaches
+#   TTS_TOKEN=...                 from: openssl rand -hex 32
+
+services:
+  tts:
+    build: .
+    image: triple-c-tts:local
+    restart: unless-stopped
+    ports: ["${TTS_BIND_ADDRESS:?set TTS_BIND_ADDRESS in .env}:9877:9877"]
+    environment:
+      TTS_TOKEN: ${TTS_TOKEN:?set TTS_TOKEN in .env}
+      # How many people it speaks to at once. With 8 processors or more 2 is better, and then
+      # `mem_limit` has to be 2g.
+      TTS_AT_ONCE: ${TTS_AT_ONCE:-1}
+      # Without these two lines and `volumes` it speaks without TLS: only for a network that
+      # nobody else is in.
+      UVICORN_SSL_CERTFILE: /certs/tts.crt
+      UVICORN_SSL_KEYFILE: /certs/tts.key
+    volumes: ["./certs:/certs:ro"]
+    read_only: true
+    # A library is put there when it starts, and used from there.
+    tmpfs: ["/tmp:size=16m,exec"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${TTS_MEMORY:-1500m}
+    # Without a limit, logs grow until the disk is full.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}

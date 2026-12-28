@@ -16,6 +16,8 @@ use super::machine::until;
 pub struct Heard {
     pub language: Option<String>,
     pub vad: Option<String>,
+    /// The secret that came with it.
+    pub token: Option<String>,
     /// The samples, without the header.
     pub sound: Vec<u8>,
 }
@@ -58,6 +60,8 @@ pub struct Stt {
     inside: Arc<Mutex<Inside>>,
     act: Arc<Mutex<Act>>,
     pub health: Arc<Mutex<(u16, String)>>,
+    /// What it asks for, if it asks for a secret.
+    pub token: Arc<Mutex<Option<String>>>,
     /// Whether it reads bodies, and whether it answers.
     reads: watch::Sender<bool>,
     answers: watch::Sender<bool>,
@@ -83,10 +87,12 @@ impl Stt {
         let health = (200, r#"{"status":"ok","model":"small"}"#.to_owned());
         let health = Arc::new(Mutex::new(health));
         let (reads, answers) = (watch::Sender::new(true), watch::Sender::new(true));
+        let token = Arc::new(Mutex::new(None));
         let one = One {
             inside: inside.clone(),
             act: act.clone(),
             health: health.clone(),
+            token: token.clone(),
             reads: reads.subscribe(),
             answers: answers.subscribe(),
         };
@@ -103,6 +109,7 @@ impl Stt {
             inside,
             act,
             health,
+            token,
             reads,
             answers,
             server,
@@ -173,6 +180,7 @@ struct One {
     inside: Arc<Mutex<Inside>>,
     act: Arc<Mutex<Act>>,
     health: Arc<Mutex<(u16, String)>>,
+    token: Arc<Mutex<Option<String>>>,
     reads: watch::Receiver<bool>,
     answers: watch::Receiver<bool>,
 }
@@ -195,7 +203,14 @@ impl One {
         let mut body = taken.split_off(head_ends);
         let head = String::from_utf8(taken).unwrap();
         if head.starts_with("GET /health HTTP/1.1\r\n") {
-            let (status, body) = self.health.lock().unwrap().clone();
+            let (status, mut body) = self.health.lock().unwrap().clone();
+            // As `server.py` does, if it has a secret.
+            if let Some(token) = &*self.token.lock().unwrap() {
+                let given = header(&head, "authorization");
+                let is_good = given == Some(format!("Bearer {token}").as_str());
+                let token = if is_good { "good" } else { "wrong" };
+                body = body.replacen('{', &format!("{{\"token\":\"{token}\","), 1);
+            }
             answer(&mut stream, status, "", body.as_bytes()).await;
             return;
         }
@@ -302,6 +317,9 @@ fn take_apart(head: &str, body: &[u8]) -> Result<Heard, String> {
     let mut heard = Heard {
         language: None,
         vad: None,
+        token: header(head, "authorization")
+            .and_then(|one| one.strip_prefix("Bearer "))
+            .map(str::to_owned),
         sound: Vec::new(),
     };
     let mut has_file = false;

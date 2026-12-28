@@ -1,6 +1,7 @@
 //! Reading aloud with voices of the device: who may, which device speaks, what is said by
 //! itself, and what the page gets of an answer.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
@@ -18,6 +19,7 @@ mod common;
 use common::elevenlabs::{ElevenLabs, ANNA, KEY};
 use common::machine::soon;
 use common::terminals::Setup;
+use common::tts::Tts;
 use common::{add_user, Client, ALL_AREAS};
 
 const MARKER: &str = "heron";
@@ -365,6 +367,50 @@ async fn a_voice_service_says_announcements_once_somebody_has_agreed() {
     ] });
     let reply = world.ann.send(Method::POST, NEWS, Some(body)).await;
     assert_eq!(reply.json(), texts);
+    world.finish().await;
+}
+
+/// A device without voices has them said by this server, also while nobody has agreed to what
+/// was chosen: an announcement asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn this_server_says_announcements_for_a_device_without_voices() {
+    let (eleven, tts) = (ElevenLabs::start().await, Tts::start().await);
+    let clients = Arc::into_inner(eleven.clients(SpeakTiming {
+        wait: Duration::from_secs(20),
+        ..SpeakTiming::default()
+    }));
+    let voices = Arc::new(clients.unwrap().with_own(Some(tts.own(None))));
+    let world = World::with(|state| state.voices = voices).await;
+    let root = add_user(&world.setup.pool, "root", true, &[]).await;
+    let root = world.setup.client(root).await;
+    let service = json!({ "kind": "elevenlabs", "name": "Office", "region": "global",
+                          "model": "any", "no_logging": false, "key": KEY });
+    let path = "/api/admin/voice/services";
+    let made = root.send(Method::POST, path, Some(service)).await.json();
+    let rule = json!({ "dictation": false, "service_voices": true });
+    let path = "/api/admin/voice/everybody";
+    root.send(Method::PUT, path, Some(rule)).await;
+    let of = world.agents(1, done(5)).await;
+    let news = json!({ "device": world.desk, "no_voices": true, "of": [
+        { "system": of[0]["system"], "terminal": of[0]["terminal"], "change": of[0]["change"] },
+    ] });
+    let office = json!({ "service": made["id"], "voice": ANNA });
+    for service in [Value::Null, office] {
+        let speak = json!({ "voice": null, "states": ["done"], "on_device": true,
+                            "service": service });
+        let chosen = json!({ "speak": speak });
+        let chosen = world.ann.send(Method::PUT, MINE, Some(chosen)).await;
+        assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.text());
+        let said = world.ann.send(Method::POST, NEWS, Some(news.clone())).await;
+        let said = said.json();
+        assert_eq!(said["instead"], "no_voices", "{said}");
+        assert_eq!((&said["pieces"], &said["texts"]), (&json!(1), &json!([])));
+        let path = format!("/api/voice/readings/{}/0", said["id"].as_str().unwrap());
+        let sound = world.ann.send(Method::POST, &path, None).await;
+        assert_eq!(sound.status, StatusCode::OK);
+        assert_eq!(tts.spoken().pop().unwrap().text, "tests 0, on box: done.");
+    }
+    assert_eq!(eleven.texts(), [""; 0]);
     world.finish().await;
 }
 

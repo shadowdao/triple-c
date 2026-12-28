@@ -604,3 +604,93 @@ fn tests_pass_and_code_is_changed() {
         assert_eq!(spoken(answer), answer);
     }
 }
+
+/// Joined they are what was there. None is long, and none is much longer than the one before,
+/// or whoever listens would wait for it.
+#[test]
+fn for_our_own_voice_the_pieces_are_short_and_the_first_is_shortest() {
+    let lengths = |pieces: &[String]| -> Vec<usize> {
+        pieces.iter().map(|one| one.chars().count()).collect()
+    };
+    let sentence = "This is one of the sentences that Claude writes about a test. ";
+    let long = of(&sentence.repeat(40));
+    assert!(long.iter().any(|piece| piece.chars().count() > 800));
+    let short = shorter(&long);
+    assert_eq!(short.join(" "), long.join(" "));
+    assert!(short.iter().all(|piece| piece.ends_with('.')), "{short:?}");
+    let lengths_of_it = lengths(&short);
+    assert_eq!(lengths_of_it[0], 61);
+    assert!(lengths_of_it.iter().all(|one| *one <= 250));
+    for two in lengths_of_it.windows(2) {
+        assert!(two[1] <= (two[0] * 3 / 2).max(61), "{lengths_of_it:?}");
+    }
+    // Shorter sentences are taken together more and more.
+    let list = lengths(&shorter(&of(&"All of it is well. ".repeat(80))));
+    assert_eq!(list[..6], [56, 75, 94, 132, 189, 246], "{list:?}");
+
+    let shorter = |text: &str| shorter(&[text.to_owned()]);
+    // Short sentences are said together.
+    assert_eq!(
+        shorter("Done. It works. All good."),
+        ["Done. It works. All good."]
+    );
+    // A long one is cut after a comma, but not after its first word.
+    assert_eq!(
+        shorter(
+            "So, I have changed the parser, which reads empty lines now, and the test for it, \
+             which no longer waits for 1,000 seconds."
+        ),
+        [
+            "So, I have changed the parser, which reads empty lines now,",
+            "and the test for it, which no longer waits for 1,000 seconds."
+        ]
+    );
+    // Without one near it stays whole, as long as it is not too long.
+    let whole = "word ".repeat(40) + "end, and then some more.";
+    assert_eq!(lengths(&shorter(&whole)), [204, 19]);
+    assert_eq!(lengths(&shorter(&"word ".repeat(80))), [249, 149]);
+    assert_eq!(lengths(&shorter(&"\u{6f22}".repeat(300))), [250, 50]);
+    assert!(super::shorter(&[]).is_empty());
+}
+
+/// Numbers are long to say, and a piece that is takes as long to make.
+#[test]
+fn pieces_with_numbers_are_shorter() {
+    let report =
+        "The migration ran through, and the numbers look right. I compared both databases \
+        before and after, and nothing is missing.\n\n\
+        - orders: 1,204,331 rows before and 1,204,331 after, copied in 412.6 seconds\n\
+        - events: 12,771,906 rows before and 12,771,906 after, copied in 1,848.9 seconds\n\n\
+        The slowest request took 1,348.9 ms before and takes 212.4 ms now, the median went from \
+        112.4 ms to 38.7 ms, and the share of errors from 0.42% to 0.03%. The backup from \
+        2026-12-27 03:15 is 48,231 MB large and was checked at 04:47. I would keep it until \
+        2027-01-31 and then delete it.";
+    let answer = of(report);
+    let short = shorter(&answer);
+    assert_eq!(short.join(" "), answer.join(" "));
+    // As measured: a digit is as long as seven letters.
+    let length = |piece: &String| {
+        let digits = piece.chars().filter(char::is_ascii_digit).count();
+        piece.chars().count() + 6 * digits
+    };
+    let lengths: Vec<usize> = short.iter().map(length).collect();
+    assert!(
+        lengths.iter().all(|one| *one <= 250),
+        "{lengths:?} {short:?}"
+    );
+    let digits = shorter(&["1".repeat(300)]);
+    assert_eq!(digits.concat(), "1".repeat(300));
+    assert!(
+        digits.iter().all(|piece| length(piece) <= 250),
+        "{digits:?}"
+    );
+}
+
+#[test]
+fn plain_words_are_those_of_a_language() {
+    let answer = "## Done\n\nI have moved the `session` of `parse_config` to src/config.rs, as Anna said. All 214 \
+        tests pass in CI: see https://example.com/x and myFunction.\n\n```\nlet x = 1;\n```\n\n\
+        | a | b |\n|---|---|\n| le | la |\n\n- `README.md`: says so";
+    let expected = "done i have moved the of to as said all tests pass in see and says so";
+    assert_eq!(plain_words(answer).join(" "), expected);
+}
