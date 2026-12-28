@@ -362,6 +362,7 @@ jobs:
       - name: Build the image
         working-directory: ./web
         run: |
+          ci/leftovers.sh
           RUN="${{ gitea.run_id }}-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
           IMAGE="tcw-ci-web:$RUN"
           BUILDER="tcw-ci-builder-$RUN"
