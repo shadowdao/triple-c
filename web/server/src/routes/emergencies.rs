@@ -62,6 +62,8 @@ struct Concerned {
     is_off: bool,
     /// It has no disk yet, or gets another one.
     is_being_made: bool,
+    /// Going back to a snapshot was cut off. No update begins before that is done again.
+    is_half_way_back: bool,
     done_at: Option<DateTime<Utc>>,
     let_in_at: Option<DateTime<Utc>>,
     /// Of its last update, since this was declared.
@@ -79,6 +81,8 @@ impl Concerned {
             "updating"
         } else if self.let_in_at.is_some() {
             "let_in"
+        } else if self.is_half_way_back {
+            "half_way_back"
         } else if self.is_off {
             "off"
         } else if !state.hub.is_connected(self.system) {
@@ -113,7 +117,7 @@ async fn open(
         "SELECT e.emergency_id AS emergency, s.id AS system, s.name, s.owner_id,
                 o.subject, o.email, o.display_name,
                 m.power IS NOT DISTINCT FROM 'stopped' AS is_off, e.done_at, e.let_in_at,
-                e.is_being_made, u.facts,
+                e.is_being_made, m.restore_unfinished AS is_half_way_back, u.facts,
                 CASE WHEN u.failed_at >= e.created_at THEN u.failure END AS failure
          FROM open_emergencies e JOIN systems s ON s.id = e.system_id
              JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id

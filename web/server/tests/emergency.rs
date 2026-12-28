@@ -597,8 +597,15 @@ async fn one_that_is_half_way_back_is_not_done() {
     run(&site, "UPDATE machines SET restore_unfinished = true").await;
     begins(&site).await;
     stays_open(&site).await;
-    assert_ne!(anns(&site).await[0]["systems"][0]["state"], "done");
+    assert_eq!(anns(&site).await[0]["systems"][0]["state"], "half_way_back");
+    let shown = admins(&site).await["open"][0]["counts"].clone();
+    assert_eq!(shown, json!({ "half_way_back": 1 }));
     assert_eq!(site.state().hub.shut(system), EMERGENCY);
+    // It is never updated like that, whoever asks.
+    assert_eq!(tries(&site, system).await, 0);
+    let path = format!("/api/systems/{}/update", system.0);
+    let hers = site.setup.ann().await.send(Method::POST, &path, None).await;
+    assert_eq!(hers.status, StatusCode::CONFLICT);
     site.finish().await;
 }
 

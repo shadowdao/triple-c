@@ -543,6 +543,7 @@ function addWindowOfAll(place, first, mine) {
 // What is so in a system, in the order in which somebody has to look at them.
 const IN_EMERGENCY = new Map([
   ["locked", "closed, not updated yet"],
+  ["half_way_back", "half way back to a snapshot"],
   ["not_connected", "not connected"],
   ["updating", "being updated"],
   ["being_made", "being made or taken back, updated right after that"],
@@ -566,7 +567,7 @@ function addOpenEmergency(place, { id, reason, for_all, by, starts_at, has_begun
     for (const { id: system, name, owner, state, failure, is_held_up } of left) {
       const which = `${name} of ${owner.label}`;
       const line = added(list, "li", "");
-      added(line, "p", `${which}: ${state === "off" ? "off, updated when it starts" : IN_EMERGENCY.get(state) ?? state}.${failure ? ` Its last update failed: ${failure}` : ""}${is_held_up ? ` ${HELD_UP} Its owner can undo that once you let people in.` : ""}`);
+      added(line, "p", `${which}: ${state === "off" ? "off, updated when it starts" : IN_EMERGENCY.get(state) ?? state}.${state === "half_way_back" ? " It cannot be updated like that. Look at it in Proxmox first, as the README says under “A system between two moments”. Then its owner goes back again, or deletes it. You can also delete it under All systems, or end the emergency." : ""}${failure ? ` Its last update failed: ${failure}` : ""}${is_held_up ? ` ${HELD_UP} Its owner can undo that once you let people in.` : ""}`);
       if (!has_begun || !["locked", "not_connected", "off"].includes(state)) continue;
       addKeyed(line, "Let people in", "wraps", `in:${id}:${system}`, () =>
         confirmFirst({

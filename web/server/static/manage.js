@@ -805,6 +805,9 @@ function describeLast({ is_starting, last }) {
   if (is_starting) return "Its set-up terminal is being started.";
   if (!last) return "It has not run yet.";
   const when = moment(last.at);
+  if (last.was_left_out) {
+    return `It was left out on ${when}, because ${last.problem}. Its repositories were not cloned and its script did not run. Once the system runs, press “Run set-up again”.`;
+  }
   if (!last.terminal) return `It could not be started on ${when}: ${last.problem ?? "nobody knows why"}.`;
   const without = last.problem ? ` It went without your git secrets: ${last.problem}.` : "";
   const instead = last.backend_problem

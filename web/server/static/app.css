@@ -1699,6 +1699,12 @@ ul.rows {
   gap: var(--space-4);
 }
 
+/* A phone with its text twice as large has no room for some in one line. */
+.confirm button {
+  padding-block: var(--space-1);
+  white-space: normal;
+}
+
 .confirm h2 {
   font-size: var(--text-large);
   line-height: 1.3;

@@ -462,6 +462,8 @@ impl MachineWork {
         left.map_err(internal)?;
         let forgotten = updates::forget(&mut tx, system).await;
         forgotten.map_err(internal)?;
+        let forgotten = set_up::forget_last(&mut tx, system).await;
+        forgotten.map_err(internal)?;
         self.goes_on_ready(job, tx, credential).await
     }
 

@@ -736,6 +736,7 @@ with_a_system_in_a_browser! {
     an_admin_sets_when_all_are_updated
     what_waits_on_all_systems_is_said_in_words
     an_admin_sees_snapshots_and_deletes_them
+    a_set_up_that_was_left_out_is_said
     an_emergency_is_said_on_every_page
     a_system_that_is_closed_for_updates_says_so
     an_admin_declares_an_emergency_and_ends_it

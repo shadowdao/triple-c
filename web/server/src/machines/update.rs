@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use super::set_up::SET_UP;
+use super::set_up::{self, SET_UP};
 use super::snapshot::BUSY;
 use super::work::{
     forget, internal, is_enough, note, noted, waited, MachineWork, Off, Tried, Unused,
@@ -269,6 +269,9 @@ pub(crate) async fn interrupt(
         // As if it had failed: it does not count, and the page says how many terminals ended.
         let ended = noted::<i32>(&job, TERMINALS).unwrap_or(0);
         updates::save_end(&mut **tx, system, Some(Failure::Stopped), false, ended).await?;
+    }
+    if comes_before_set_up(&job) {
+        set_up::was_left_out(tx, system).await?;
     }
     let is_calling = is_held && [BACK, LEAVE].contains(&job.step.as_str());
     Ok(Some(match is_calling {

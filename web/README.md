@@ -2116,6 +2116,8 @@ or for some, and in how many minutes it begins, from 5 to 1440. **Nothing else e
 - **One where somebody has set that some packages stay as they are** (`apt-mark hold`), while others are kept back, is not done:
   they may be waiting for each other. Nothing fails then, so its page and the page for admins say that this is the reason. Let people
   in, so that whoever has set it can undo it.
+- **One that is half way back to a snapshot**, because going back was cut off, is never updated, and keeps the emergency open. Both pages say so.
+  Do what is said under [A system between two moments](#a-system-between-two-moments), or delete it, or end the emergency.
 - It ends by itself once every system has asked Ubuntu for updates since it was declared, or up to 5 minutes before, and has
   installed all. While a system that it concerns is being made, rebuilt or taken back to a snapshot, it goes on, and what was done
   before does not count for the new disk. That it has ended is in the activity log. Or an admin ends it, and then all are open again. What is being installed is finished first.
@@ -2142,7 +2144,7 @@ is no longer in Proxmox, the update ends at once, and the system can be deleted.
 
 An admin need not wait. *Stop* and *Delete* under **Admin > All systems** ask first and then go through, and so does
 [blocking its owner](#block-a-user), **which asks nothing**. That is also so of the first updates of a new or rebuilt system; its
-repositories are not cloned then and its script does not run, until its owner starts that again. What is being installed is cut off then. Mostly the system repairs
+repositories are not cloned then and its script does not run. Its settings say so, and once it runs, *Run set-up again* there does it. What is being installed is cut off then. Mostly the system repairs
 itself when it starts. If it does not start, only a rebuild helps, which keeps its files. With `tcw`, a stop says that you
 know:
 

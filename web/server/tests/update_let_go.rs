@@ -431,6 +431,10 @@ async fn first_updates(how: New, waits_for: (&str, &str)) -> (Site, SystemId, Wo
         New::Rebuilt => {
             let system = site.created("box").await;
             until(|| site.state().hub.is_connected(system)).await;
+            // Its set-up has run on the machine that it had.
+            let last = "UPDATE systems SET setup_last = jsonb_build_object('at', now(),
+                            'terminal', gen_random_uuid(), 'problem', NULL)";
+            run(&site, last).await;
             common::updates::at_start(&site, true).await;
             let reply = common::rebuild::ask(&site, system).await;
             assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
@@ -482,6 +486,60 @@ async fn a_new_or_rebuilt_system_is_deleted_during_its_first_updates() {
                 let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count));
                 assert_eq!(count.fetch_one(site.pool()).await.unwrap(), 0, "{table}");
             }
+            site.finish().await;
+        }
+    }
+}
+
+/// Or they would think that all is in place.
+#[tokio::test]
+async fn the_owner_learns_that_the_set_up_was_left_out() {
+    for how in NEW {
+        for (at, script) in [
+            (FIRST_DOWNLOADS, Some("true")),
+            (FIRST_INSTALLS, Some("true")),
+            (FIRST_INSTALLS, None),
+        ] {
+            let (site, system, worker) = first_updates(how, at).await;
+            let ann = site.setup.ann().await;
+            let path = format!("/api/systems/{}", system.0);
+            let last = async || ann.get(&path).await.json()["setup"]["last"].clone();
+            // What was so of the machine before the rebuild says nothing about this one.
+            assert_eq!(last().await, Value::Null, "{how:?} {at:?}");
+            let given = sqlx::query("UPDATE systems SET setup_script = $1").bind(script);
+            given.execute(site.pool()).await.unwrap();
+            let body = json!({ "even_if_updating": true });
+            let reply = admin_asks(&site, Method::POST, system, Some(body)).await;
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+            assert_eq!(ended(site.pool(), system).await, done());
+            worker.stop().await;
+            let told = last().await;
+            if script.is_none() {
+                // Nothing was left out.
+                assert_eq!(told, Value::Null, "{how:?} {at:?}");
+                site.finish().await;
+                continue;
+            }
+            assert_eq!(told["terminal"], Value::Null, "{how:?} {at:?}");
+            let why = told["problem"].as_str().unwrap();
+            assert!(why.contains("was stopped"), "{why}");
+            // It does not run by itself, and can be run.
+            common::updates::at_start(&site, false).await;
+            site.setup.fake.tmux().kit.waits(0);
+            assert_eq!(does(&site, Does::Start, system).await, done());
+            until(|| site.state().hub.is_connected(system)).await;
+            assert_eq!(last().await, told);
+            let version = ann.get(&format!("{path}/setup")).await.json()["version"].clone();
+            let run_it = format!("{path}/setup/run");
+            let body = Some(json!({ "version": version }));
+            let reply = ann.send(Method::POST, &run_it, body).await;
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+            assert_eq!(
+                common::snapshots::to_the_end(&site, system).await,
+                done(),
+                "{how:?} {at:?}"
+            );
+            assert!(last().await["terminal"].is_string(), "{how:?} {at:?}");
             site.finish().await;
         }
     }

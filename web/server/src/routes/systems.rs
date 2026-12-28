@@ -580,6 +580,7 @@ async fn went(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
             "problem": last.problem,
             "backend_problem": last.backend_problem,
             "settings_problem": last.settings_problem,
+            "was_left_out": last.was_left_out,
         })),
     }))
 }

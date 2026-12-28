@@ -234,7 +234,7 @@
 
   // Emergencies: what somebody has to know before their terminals end, on every page.
   const LOOK_EVERY = 60 * 1000;
-  const TO_DO = new Set(["waits", "updating", "being_made", "off", "not_connected", "locked"]);
+  const TO_DO = new Set(["waits", "updating", "being_made", "half_way_back", "off", "not_connected", "locked"]);
   let notice = null;
   let noticeSays = "[]";
   let nextLook = 0;
@@ -269,6 +269,11 @@
     const at = atTime(starts_at);
     addLine(part, "title", has_begun ? "Urgent updates: some of your systems are closed until they are installed" : `Urgent updates from ${at} on`);
     addLine(part, "reason", `An administrator writes: ${reason}`);
+    // No update can begin there, whatever is waited for.
+    const halfWay = systems.filter(({ state }) => state === "half_way_back");
+    systems = systems.filter(({ state }) => state !== "half_way_back");
+    if (halfWay.length > 0) addLine(part, "", "Going back to a snapshot was cut off here, so there can be no update. Once an administrator has looked at it, go back again in the settings: ", ...linksTo(halfWay), ".");
+    if (systems.length === 0) return;
     if (!has_begun) {
       addLine(part, "", `From ${at} on nobody gets into these systems until their updates are installed, and all terminals in them end: `, ...linksTo(systems), ".");
       addLine(part, "", "Save your work before that. This cannot be put off. If you want it done sooner, use “Update now” in the settings of the system.");

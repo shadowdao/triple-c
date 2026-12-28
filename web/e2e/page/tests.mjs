@@ -3538,6 +3538,16 @@ const TESTS = {
     check(bodies(way, "POST", `${path}/stop`)[0].even_if_updating === true, "it does not say that it knows");
   },
 
+  async a_set_up_that_was_left_out_is_said({ open, way, api }) {
+    const [{ id }] = await api("GET", "/api/systems");
+    const last = { at: new Date().toISOString(), terminal: null, problem: "the system was stopped during its first updates", backend_problem: null, settings_problem: null, was_left_out: true };
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === `/api/systems/${id}` ? (body) => JSON.stringify({ ...JSON.parse(body), setup: { is_starting: false, last } }) : undefined;
+    const part = partOf(await open(settingsOf(id)), "Repositories and set-up");
+    await reads(part, "It was left out on");
+    await reads(part, "because the system was stopped during its first updates. Its repositories were not cloned and its script did not run. Once the system runs, press “Run set-up again”.");
+  },
+
   async first_updates_keep_nobody_from_deleting({ open, way, api }) {
     const [{ id }] = await api("GET", "/api/systems");
     const page = await open();
@@ -3551,6 +3561,7 @@ const TESTS = {
     await reads(dialog(hers), "It is getting its first updates just now. The deletion does not wait for them");
     for (const colorScheme of ["light", "dark"]) {
       await hers.emulateMedia({ colorScheme });
+      await isWithin(hers, "the question", "dialog");
       await isRead(hers);
     }
     await hers.setViewportSize({ width: 320, height: 900 });
@@ -3669,6 +3680,14 @@ const TESTS = {
     await comesBack(page);
     await pause(300);
     check((await notice.getByRole("link").getAttribute("data-is-same")) === "yes", "it is said again though nothing has changed");
+    all = [one(["waits", "half_way_back"])];
+    await comesBack(page);
+    await reads(notice, "all terminals in them end: box0.");
+    await reads(notice, "Going back to a snapshot was cut off here, so there can be no update. Once an administrator has looked at it, go back again in the settings: box1.");
+    all = [one(["half_way_back"], { has_begun: true })];
+    await comesBack(page);
+    await reads(notice, "go back again in the settings: box0.");
+    check(!(await notice.textContent()).includes("by themselves"), "it promises an update that does not come");
     all = [one(["locked", "off", "not_connected"], { has_begun: true })];
     await comesBack(page);
     await reads(notice, "you get in again once that is done: box0, box2.");
@@ -3800,7 +3819,7 @@ const TESTS = {
     const [{ id }] = await api("GET", "/api/systems");
     const at = new Date(Date.now() - 3600_000).toISOString();
     const system = (index, state, failure = null) => ({ id: index === 0 ? id : `${index}`, name: `<b>box${index}</b>`, owner: { id: "1", label: "ann@example.com" }, state, failure });
-    const systems = [system(0, "locked", "There is no room."), system(1, "not_connected"), system(2, "off"), system(3, "updating"), system(4, "let_in"), system(5, "done"), system(6, "being_made")];
+    const systems = [system(0, "locked", "There is no room."), system(1, "not_connected"), system(2, "off"), system(3, "updating"), system(4, "let_in"), system(5, "done"), system(6, "being_made"), system(8, "half_way_back")];
     systems.push({ ...system(7, "locked"), is_held_up: true });
     const counts = { ...Object.fromEntries(systems.map(({ state }) => [state, 1])), locked: 2 };
     const one = { id: "e", reason: "<i>Now</i>", for_all: true, by: "admin@example.com", created_at: at, starts_at: at, has_begun: true, ended_at: null, systems, counts };
@@ -3813,10 +3832,11 @@ const TESTS = {
     for (const text of [
       "<i>Now</i>",
       "for all systems. Declared by admin@example.com.",
-      "Systems: 2 closed, not updated yet, 1 not connected, 1 being updated, 1 being made or taken back, updated right after that, 1 off, updated when they start, 1 open without the updates, 1 done.",
+      "Systems: 2 closed, not updated yet, 1 half way back to a snapshot, 1 not connected, 1 being updated, 1 being made or taken back, updated right after that, 1 off, updated when they start, 1 open without the updates, 1 done.",
       "<b>box0</b> of ann@example.com: closed, not updated yet. Its last update failed: There is no room.",
       "<b>box2</b> of ann@example.com: off, updated when it starts.",
       "<b>box7</b> of ann@example.com: closed, not updated yet. It is not up to date, and an update cannot change that: somebody has set in the system that some packages stay as they are",
+      "<b>box8</b> of ann@example.com: half way back to a snapshot. It cannot be updated like that. Look at it in Proxmox first, as the README says under “A system between two moments”. Then its owner goes back again, or deletes it. You can also delete it under All systems, or end the emergency.",
       "It ends by itself once all of these systems are done, also those that are being made.",
     ]) await reads(card, text);
     check(!(await card.textContent()).includes("box5"), "it names those that are done");
