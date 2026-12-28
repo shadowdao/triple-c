@@ -2,6 +2,8 @@
 //! service's, and what is made of an answer. The EC2 of these tests is in this process, and
 //! checks each signature; its own rules are tested in `fake_ec2.rs`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -358,7 +360,12 @@ async fn an_instance_that_ends_at_once_says_why() {
     let (ec2, launch) = (fake.client(), fake.launch(JOB, SYSTEM));
     fake.end_at_once(Some("Client.VolumeLimitExceeded"));
     fake.changes_take(Duration::from_secs(3600));
-    fake.on_start(|_| async { panic!("nothing starts on it") });
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = starts.clone();
+    fake.on_start(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async {}
+    });
     let made = run(&fake, &ec2).await;
     assert_eq!(made.state, InstanceState::Pending);
     let expected = fake.expected(&made.id, SYSTEM);
@@ -371,6 +378,7 @@ async fn an_instance_that_ends_at_once_says_why() {
     assert_eq!(reason, Some("Client.VolumeLimitExceeded"));
     assert_eq!(fake.costs(), Default::default());
     assert!(fake.cards().is_empty());
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "nothing runs on it");
     // The job is used up by that.
     let again = ec2.run(&launch, &data(), SoFar::NothingMade).await;
     let (error, so_far) = (Ec2Error::EndedSince, SoFar::MaybeMade);
