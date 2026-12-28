@@ -24,8 +24,8 @@ use sqlx::{Postgres, Transaction};
 
 use super::work::{is_of, is_unlocked, refused, unknown_disk, Proven};
 use crate::agent::AgentClient;
-use crate::jobs::{Job, Next, Running, StepError, To};
-use crate::machines::create::{Left, REMOVE, RESERVE, VERIFY};
+use crate::jobs::{Job, Next, Phase, Running, StepError, To};
+use crate::machines::create::Left;
 use crate::machines::set_up::SET_UP;
 use crate::machines::work::{
     failed, forget, internal, is_enough, note, noted, run, shut_out, waited, MachineWork, Tried,
@@ -38,12 +38,16 @@ use crate::proxmox::{
 };
 use crate::systems::{self, SystemId};
 
+const RESERVE: &str = "reserve";
 const CLONE: &str = "clone";
 const CONFIGURE: &str = "configure";
 const DATA_DISK: &str = "data_disk";
 const FIREWALL: &str = "firewall";
 const START: &str = "start";
 const ENROL: &str = "enrol";
+const VERIFY: &str = "verify";
+const REMOVE: &str = "remove";
+
 // What is noted in the job.
 /// The VMID that a clone was asked for with.
 const ASKED: &str = "clone_asked";
@@ -63,6 +67,23 @@ const UNPROVEN: &str = "proof";
 
 /// How many VMIDs a job tries. More than one is rare.
 const MOST_VMIDS: usize = 5;
+
+pub(in crate::machines) fn first(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Forward => RESERVE,
+        Phase::Back => REMOVE,
+    }
+}
+
+pub(in crate::machines) fn limit(job: &Job) -> Option<Duration> {
+    let minutes = |minutes: u64| Some(Duration::from_secs(60 * minutes));
+    match job.step.as_str() {
+        REMOVE => None,
+        // The image is pulled then.
+        VERIFY => minutes(20),
+        _ => minutes(10),
+    }
+}
 
 /// What the VMID of a new clone is about.
 enum Clone {

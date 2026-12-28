@@ -299,14 +299,17 @@ async fn the_page_has_words_for_every_state_and_step() {
     ] {
         assert!(has(state.as_str()), "{}", state.as_str());
     }
-    let steps = steps(include_str!("../src/machines/create.rs"), "const ASKED");
+    let steps = steps(
+        include_str!("../src/machines/on_proxmox/create.rs"),
+        "const ASKED",
+    );
     assert_eq!(steps.len(), 9, "{steps:?}");
     for step in steps {
         assert!(has(step), "{step}");
     }
     // It says which step of how many this is, so these are in their order.
     let steps = self::steps(
-        include_str!("../src/machines/rebuild.rs"),
+        include_str!("../src/machines/on_proxmox/rebuild.rs"),
         "// What is noted",
     );
     let named = |map: &str| -> Vec<&str> {

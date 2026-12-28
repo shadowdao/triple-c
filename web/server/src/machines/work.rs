@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 
 use super::set_up::SET_UP;
-use super::{create, delete, power, rebuild, restore, snapshot, update, Machine};
+use super::{delete, on_proxmox, power, rebuild, restore, snapshot, update, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
@@ -50,7 +50,7 @@ pub struct MachineWork(pub AppState);
 impl Work for MachineWork {
     fn first(&self, kind: JobKind, phase: Phase) -> &'static str {
         match kind {
-            JobKind::Create => create::first(phase),
+            JobKind::Create => on_proxmox::create::first(phase),
             JobKind::Rebuild => rebuild::first(phase),
             JobKind::Start => power::first_of_start(phase),
             JobKind::Stop => power::first_of_stop(phase),
@@ -65,7 +65,7 @@ impl Work for MachineWork {
     fn limit(&self, job: &Job) -> Option<Duration> {
         match job.kind {
             _ if update::comes_before_set_up(job) => None,
-            JobKind::Create => create::limit(job),
+            JobKind::Create => on_proxmox::create::limit(job),
             JobKind::Rebuild => rebuild::limit(job),
             JobKind::Start | JobKind::Stop => power::limit(job),
             JobKind::Delete => delete::limit(job),

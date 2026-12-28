@@ -1,18 +1,12 @@
 //! Makes the machine of a new system, and says what became of it if that fails. The VM is
 //! made in [`super::on_proxmox`].
 
-use std::time::Duration;
-
 use anyhow::Context;
 
 use super::work::{internal, left, MachineWork, Tried};
 use super::Power;
-use crate::jobs::{Job, Next, Phase, Running, To};
+use crate::jobs::{Next, Running, To};
 use crate::systems;
-
-pub(super) const RESERVE: &str = "reserve";
-pub(super) const VERIFY: &str = "verify";
-pub(super) const REMOVE: &str = "remove";
 
 /// What going back leaves in Proxmox.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,23 +15,6 @@ pub(super) enum Left {
     Nothing,
     /// A VM that was not seen to be gone, and whether it was seen to be off.
     Vm { is_off: bool },
-}
-
-pub(super) fn first(phase: Phase) -> &'static str {
-    match phase {
-        Phase::Forward => RESERVE,
-        Phase::Back => REMOVE,
-    }
-}
-
-pub(super) fn limit(job: &Job) -> Option<Duration> {
-    let minutes = |minutes: u64| Some(Duration::from_secs(60 * minutes));
-    match job.step.as_str() {
-        REMOVE => None,
-        // The image is pulled then.
-        VERIFY => minutes(20),
-        _ => minutes(10),
-    }
 }
 
 impl MachineWork {
