@@ -99,6 +99,7 @@ async fn fixture_for(
         | "/api/systems/{id}/terminals/{terminal}"
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"
+        | "/api/systems/{id}/editor"
         | "/api/systems/{id}/sign-in"
         | "/api/systems/{id}/terminals/{terminal}/message"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
@@ -139,6 +140,7 @@ async fn fixture_for(
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 "/api/systems/{id}/ports" => json!({ "port": 3000 }),
+                "/api/systems/{id}/editor" => json!({}),
                 "/api/systems/{id}/terminals/{terminal}/message" => {
                     json!({ "text": "hello", "send": true })
                 }
@@ -989,6 +991,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
         "GET /api/systems/{id}/ports",
+        "GET /api/systems/{id}/editor",
         "POST /api/ports/{name}/enter",
     ];
     assert_eq!(no_use, expected);

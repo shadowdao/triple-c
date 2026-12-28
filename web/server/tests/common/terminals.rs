@@ -176,6 +176,8 @@ pub struct Tmux {
     /// Nothing listens in the agent's place as long as there is this file: the workspace is
     /// still starting.
     pub absent: Option<PathBuf>,
+    /// What the editor's script prints there, how it ends, and what it was asked to do.
+    pub editor: (String, i64, Vec<String>),
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// The same for the next one that asks for an answer of Claude's.
@@ -457,6 +459,12 @@ impl Fake {
                 let code = tmux.browser_exit.unwrap_or(0);
                 tmux.browser = text.map(String::from).filter(|_| code == 0);
                 return (String::new(), code);
+            }
+            ["/bin/sh", "-c", script, "triple-c-editor", word, .., extension, itself] => {
+                assert!(script.contains("code-server") && script == itself);
+                let asked = format!("{word} {extension}").trim_end().to_owned();
+                tmux.editor.2.push(asked);
+                return (tmux.editor.0.clone(), tmux.editor.1);
             }
             _ => {}
         }

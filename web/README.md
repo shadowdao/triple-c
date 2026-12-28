@@ -157,6 +157,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_EXTENSION_FIREFOX_URL` | empty | The same for Firefox. It may be the signed `.xpi` itself. |
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
 | `TCW_PORTS_DOMAIN` | empty | The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). It needs a DNS name, a certificate, a rule in the proxy and more memory: see [Set up web ports](#set-up-web-ports) first. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
+| `TCW_EDITOR_URL` | `https://github.com/coder/code-server/releases/download` | Where systems download the editor from, for systems that do not reach GitHub: an `https` address with nothing secret in it, below which the files are as there, such as `v4.151.0/code-server-4.151.0-linux-amd64.tar.gz`. Whatever is there, a system unpacks only what has the SHA-256 that this service knows. |
 | `TCW_DICTATION_URL` | empty | Where the container is that writes down what people say, such as `http://stt:9876`: see [Dictation](#dictation). `http` only for an address of a private network. Without it nobody can dictate. |
 | `TCW_DICTATION_TOKEN` | empty | The secret that this container asks for, if it asks for one, `STT_TOKEN` in its environment: at least 16 letters, digits or signs, such as from `openssl rand -hex 32`. |
 | `TCW_SPEECH_URL` | empty | Where the container is that reads aloud with [this server's own voice](#this-servers-own-voice), such as `http://tts:9877`. `http` only for an address of a private network. Without it the devices of people read, or voice services. |
@@ -2112,6 +2113,10 @@ In the API, with a session and never with an API token: `GET /api/systems/{id}/p
 (`ports`) and what has an address (`open`). While the system does not answer, `ports` is `null` and `problem` says
 why. `POST` there with `{"port": 3000}` gives one, and
 `DELETE /api/systems/{id}/ports/3000` takes it away.
+
+`GET /api/systems/{id}/editor` says how the editor of a system is, `POST` with `{"extension": false}` installs it if need be and
+starts it, and `DELETE` ends it. `GET` has `set_up`, `allowed` and a `reason`; and if it is allowed the `address`, once there is one,
+and under `editor` its `state` (`none`, `installing`, `extension`, `starting`, `running` or `failed`, with a `problem`).
 
 **Going back to a version without web ports** needs the [backup](#backups) from before the update. To keep the
 rest, stop the service, and in the database run

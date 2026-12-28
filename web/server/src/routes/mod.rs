@@ -40,6 +40,7 @@ mod mcp;
 mod me;
 mod message;
 mod notes;
+mod open_editor;
 mod page;
 mod platforms;
 mod ports;
@@ -1386,6 +1387,36 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/ports/{port}",
                 Access::SignedIn,
                 delete(ports::close),
+            )
+        },
+        // The page asks this again and again while the editor is installed.
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/editor",
+                Access::SignedIn,
+                get(open_editor::show),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/editor",
+                Access::SignedIn,
+                post(open_editor::open),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/editor",
+                Access::SignedIn,
+                delete(open_editor::stop),
             )
         },
         // The page that leads to a port asks this by itself, for whatever page there

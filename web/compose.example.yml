@@ -72,6 +72,7 @@ services:
       TCW_PUSH_HOSTS: ${TCW_PUSH_HOSTS:-}
       # First read "Set up web ports" in README.md.
       TCW_PORTS_DOMAIN: ${TCW_PORTS_DOMAIN:-}
+      TCW_EDITOR_URL: ${TCW_EDITOR_URL:-}
       RUST_LOG: ${RUST_LOG:-info}
     secrets:
       - database_url
