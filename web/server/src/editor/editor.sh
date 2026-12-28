@@ -31,7 +31,11 @@ NEEDS_KB=1572864
 MARK=.triple-c-installed
 
 # Whole or not at all, also for whoever reads it just then.
-put() { printf '%s\n' "$2" > "$ed_home/$1.$$" && mv -f "$ed_home/$1.$$" "$ed_home/$1"; }
+put() {
+  printf '%s\n' "$2" > "$ed_home/$1.$$" && mv -f "$ed_home/$1.$$" "$ed_home/$1" && return
+  rm -f "$ed_home/$1.$$"
+  return 1
+}
 say() { put state "$1"; }
 fail() { say "failed $1"; exit 1; }
 wants() { case " $ed_how " in *" $1 "*) ;; *) return 1 ;; esac; }
@@ -52,17 +56,18 @@ is_there() {
   case $ed_pid in '' | *[!0-9]*) return 1 ;; esac
   [ -n "$ed_began" ] && [ "$(began "$ed_pid")" = "$ed_began" ]
 }
-# Ends it with all of its session's group.
+# Ends it with all of its session's group. The editor is two processes: the first can be gone
+# while the other, which listens, hangs. So this looks at the group, not at the first one.
 end() {
   is_there "$1" || return 0
   kill -s TERM -- "-$ed_pid" 2> /dev/null
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    is_there "$1" || return 0
+    kill -s 0 -- "-$ed_pid" 2> /dev/null || return 0
     sleep 0.5
   done
   kill -s KILL -- "-$ed_pid" 2> /dev/null
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    is_there "$1" || return 0
+    kill -s 0 -- "-$ed_pid" 2> /dev/null || return 0
     sleep 0.2
   done
 }
@@ -294,7 +299,8 @@ case $ed_do in
       ! flock -w 1 9 || break
     done
     end editor
-    say none
+    # On a full disk it has ended all the same.
+    say none || :
     ;;
   *) exit 2 ;;
 esac

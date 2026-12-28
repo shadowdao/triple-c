@@ -56,6 +56,10 @@ case "$*" in *--install-extension*)
 echo $$ >> "$HOME/editor-pids"
 trap 'mv "$HOME/answers" "$HOME/ended"; exit 0' TERM
 [ ! -e "$HOME/stubborn" ] || trap "" TERM
+[ ! -e "$HOME/stubborn-child" ] || {
+  (trap "" TERM; exec /bin/sleep 60) &
+  echo $! >> "$HOME/children"
+}
 [ ! -e "$HOME/never-answers" ] || exec /bin/sleep 60
 env > "$HOME/editor-env"
 umask > "$HOME/editor-umask"
@@ -466,6 +470,40 @@ fn one_that_does_not_end_by_itself_is_ended_all_the_same() {
     system.waits_for(|| system.started().len() == 3);
     system.run(Do::Stop);
     assert!(!is_there(&system.started()[2]));
+}
+
+/// The editor's first process only looks after a second one, and that is what listens.
+#[test]
+fn one_whose_second_process_hangs_is_ended_as_a_whole() {
+    let system = System::new();
+    let child = |n: usize| system.text("children").lines().nth(n).unwrap().to_owned();
+    system.makes("stubborn-child");
+    assert_eq!(system.opens().state, State::Running);
+    system.waits_for(|| system.is_free());
+    fs::remove_file(system.at("answers")).unwrap();
+    system.run(END_FIRST);
+    system.waits_for(|| system.started().len() == 2);
+    assert!(!is_there(&child(0)));
+    assert_eq!(system.settled().state, State::Running);
+    assert!(is_there(&child(1)));
+    system.run(Do::Stop);
+    assert!(!is_there(&child(1)));
+}
+
+/// With a full disk nothing can be written down, but it can be ended.
+#[test]
+fn stopping_it_works_where_nothing_can_be_written() {
+    let system = System::new();
+    assert_eq!(system.opens().state, State::Running);
+    system.waits_for(|| system.is_free());
+    let folder = system.editor("");
+    let may_write = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    may_write(0o500);
+    let done = system.run(Do::Stop);
+    may_write(0o700);
+    assert!(done.status.success(), "{done:?}");
+    assert!(!is_there(&system.started()[0]));
+    assert_eq!(system.look().state, State::None);
 }
 
 /// On a slow system it may still come.
