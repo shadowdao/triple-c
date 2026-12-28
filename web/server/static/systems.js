@@ -764,6 +764,7 @@ const canRun =
   typeof showMyVariables === "function" &&
   typeof showMyNotes === "function" &&
   typeof askForAddress === "function" &&
+  typeof listenForPages === "function" &&
   typeof addPorts === "function" &&
   typeof addOverview === "function" &&
   typeof addDevice === "function" &&
