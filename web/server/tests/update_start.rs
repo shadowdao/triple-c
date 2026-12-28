@@ -21,7 +21,7 @@ use common::proxmox::FIRST;
 use common::snapshots::{failed, run, taken};
 use common::updates::{
     at_start, goes_to, known, page, plays, quick, site, starts_again, switched, until_shut,
-    until_waits_for, Doors,
+    until_waits_for, works_in_the_editor, Doors,
 };
 
 const START: Option<Shut> = Some(Shut::Start);
@@ -87,6 +87,22 @@ async fn a_system_that_was_off_is_updated_before_anybody_gets_in() {
     assert!(known(&site, system).await.updated_at.is_some());
     assert_eq!(notes(&site, system).await, (false, false, false));
     assert_eq!(ann.get(&terminals).await.status, StatusCode::OK);
+    site.finish().await;
+}
+
+/// It has ended with the VM, whatever is remembered of it.
+#[tokio::test]
+async fn an_editor_from_before_does_not_hold_off_a_start() {
+    let (mut site, system) = on().await;
+    works_in_the_editor(&mut site, system).await;
+    starts_again(&site, system).await;
+    let _doors = Doors::of(&site);
+    let worker = site.worker();
+    until_shut(&site, system, None).await;
+    worker.stop().await;
+    let updates = updates_of(&site, system).await;
+    assert_eq!(updates, [("done".into(), None, json!({ "of": "start" }))]);
+    assert_eq!(site.setup.fake.tmux().kit.installed, 1);
     site.finish().await;
 }
 

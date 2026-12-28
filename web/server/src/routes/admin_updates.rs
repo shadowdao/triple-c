@@ -24,7 +24,7 @@ use crate::machines::{self, update};
 use crate::systems::{self, SystemId};
 use crate::updates::due::{self, Pause};
 use crate::updates::window::Rule;
-use crate::updates::{self, in_use, rules, Known, Why, MOST_LOST_OF_ONE};
+use crate::updates::{self, emergency, in_use, rules, Known, Why, MOST_LOST_OF_ONE};
 use crate::AppState;
 
 /// For how long it is told that a system had no turn: a window is often each night.
@@ -207,7 +207,8 @@ pub struct Now {
     even_if_in_use: bool,
 }
 
-/// Acts like a window. Whether somebody works is asked first, and by the job again.
+/// Acts like a window. Whether somebody works is asked first, and by the job again, but not in
+/// an emergency that has begun.
 pub async fn update_any(
     State(state): State<AppState>,
     admin: CurrentUser,
@@ -219,7 +220,8 @@ pub async fn update_any(
     state.activity_limit.change(admin.id, Instant::now())?;
     // One that is not connected or is not ours is refused below, or by its job.
     let is_ours = machines::find(&state.pool, id).await?.is_some();
-    if !even_if_in_use && is_ours && state.hub.is_connected(id) {
+    let may_wait = !even_if_in_use && !emergency::is_locked(&state.pool, id).await?;
+    if may_wait && is_ours && state.hub.is_connected(id) {
         let work = in_use::look(&state, id).await?;
         let is_in_use = !work.is_empty();
         state.at_work.note(id, work);

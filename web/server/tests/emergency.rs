@@ -4,10 +4,11 @@
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
+use chrono::TimeDelta;
 use serde_json::{json, Value};
 use triple_c_web::systems::SystemId;
 use triple_c_web::updates::door::{self, Shut};
-use triple_c_web::updates::{look, Failure};
+use triple_c_web::updates::{due, look, Failure};
 use uuid::Uuid;
 
 mod common;
@@ -20,7 +21,8 @@ use common::managed::{asks, does, done, Does};
 use common::proxmox::FIRST;
 use common::snapshots::{entries, run};
 use common::updates::{
-    at_start, known, page, passes, plays, site, starts_again, until_shut, updated, Doors,
+    at_start, known, page, passes, plays, site, starts_again, until_shut, updated, window_in,
+    works_in_the_editor, Doors,
 };
 use common::Reply;
 
@@ -209,6 +211,53 @@ async fn when_it_begins_all_are_out_and_the_updates_are_installed() {
     door::once(site.state()).await.unwrap();
     assert_eq!(tries(&site, system).await, 1);
     site.finish().await;
+}
+
+/// Nobody can be asked to end their work first: nobody gets in.
+#[tokio::test]
+async fn work_in_the_editor_does_not_hold_it_off() {
+    let (mut site, system) = site().await;
+    works_in_the_editor(&mut site, system).await;
+    declares(&site, None).await;
+    begins(&site).await;
+    let _doors = Doors::of(&site);
+    until_shut(&site, system, EMERGENCY).await;
+    let worker = site.worker();
+    until_shut(&site, system, None).await;
+    worker.stop().await;
+    assert_eq!(site.setup.fake.tmux().kit.installed, 1);
+    assert_eq!(until_tried(&site, system, 1).await, done());
+    assert_eq!(tries(&site, system).await, 1);
+    until_over(&site).await;
+    site.finish().await;
+}
+
+/// An admin helps, or it was a system's turn just before: that installs as well.
+#[tokio::test]
+async fn once_it_has_begun_no_update_waits_for_whoever_worked() {
+    for by_admin in [true, false] {
+        let (mut site, system) = site().await;
+        works_in_the_editor(&mut site, system).await;
+        look::once(site.state()).await.unwrap();
+        window_in(&site, TimeDelta::minutes(-30)).await;
+        declares(&site, None).await;
+        if !by_admin {
+            due::once(site.state()).await.unwrap();
+        }
+        begins(&site).await;
+        if by_admin {
+            let path = format!("/api/admin/systems/{}/update", system.0);
+            let body = json!({ "even_if_in_use": false });
+            let reply = site.admin.send(Method::POST, &path, Some(body)).await;
+            assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+        }
+        let worker = site.worker();
+        assert_eq!(ended(site.pool(), system).await, done());
+        worker.stop().await;
+        assert_eq!(site.setup.fake.tmux().kit.installed, 1, "{by_admin}");
+        assert_eq!(tries(&site, system).await, 0);
+        site.finish().await;
+    }
 }
 
 async fn until_over(site: &Site) {

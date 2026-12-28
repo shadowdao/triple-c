@@ -682,7 +682,9 @@ impl MachineWork {
         if !is_still_on.map_err(internal)? {
             return Ok(Some(self.end()));
         }
-        if is_forced(why) {
+        // In an emergency that has begun nobody is let in, whoever has worked before.
+        let is_locked = emergency::is_locked(&state.pool, job.system).await;
+        if is_forced(why) || is_locked.map_err(internal)? {
             state.at_work.note(job.system, Vec::new());
             return Ok(None);
         }

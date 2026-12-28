@@ -22,7 +22,7 @@ use common::proxmox::How;
 use common::snapshots::{entries, failed, run, to_the_end};
 use common::updates::{
     asks_to_update, known, page, passes, plays, site, site_with, until_waits_for, updated,
-    window_in, MINUTE,
+    window_in, works_in_the_editor, MINUTE,
 };
 
 /// Ann's system with one update waiting, which is known. Everybody's window has been open
@@ -220,6 +220,35 @@ async fn a_scheduled_task_counts() {
         assert_eq!(runs(&site), 0);
         let shown = page(&site, system).await;
         assert_eq!(shown["put_off"]["because"], json!([sentence]));
+        site.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn an_editor_is_waited_for_and_so_is_a_claude_in_it() {
+    for (works, sentence) in [
+        (false, "The editor may have been open a short time ago."),
+        (
+            true,
+            "Claude Code runs where this service cannot see whether it waits: in a \
+             scheduled task or in a terminal of the editor.",
+        ),
+    ] {
+        let (mut site, system) = tonight().await;
+        works_in_the_editor(&mut site, system).await;
+        site.setup.fake.tmux().kit.facts["works"] = works.into();
+        assert_eq!(begun(&site).await.len(), 1);
+        let worker = site.worker();
+        if !works {
+            until_waits_for(&site, system, "count", "who works").await;
+            passes(&site, system, 2).await;
+        }
+        assert_eq!(ended(site.pool(), system).await, done());
+        worker.stop().await;
+        assert_eq!(runs(&site), 0);
+        let because = page(&site, system).await["put_off"]["because"].clone();
+        let because = because.as_array().unwrap();
+        assert!(because.contains(&json!(sentence)), "{because:?}");
         site.finish().await;
     }
 }

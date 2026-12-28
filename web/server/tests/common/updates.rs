@@ -217,3 +217,20 @@ pub async fn until_shut(site: &Site, system: SystemId, why: Option<updates::door
     let hub = &site.state().hub;
     until(|| hub.is_connected(system) && hub.shut(system) == why).await;
 }
+
+/// The editor may have been open a short time ago, and a Claude Code runs in one of its
+/// terminals.
+pub async fn works_in_the_editor(site: &mut Site, system: SystemId) {
+    let timing = &mut site.setup.state.update_timing;
+    timing.editor_lately = UpdateTiming::default().editor_lately;
+    site.setup.fake.tmux().kit.facts["works"] = true.into();
+    sqlx::query(
+        "INSERT INTO ports (id, name, system_id, owner_id, port, kind)
+         SELECT gen_random_uuid(), repeat('a', 26), id, owner_id, 27901, 'editor'
+         FROM systems WHERE id = $1",
+    )
+    .bind(system)
+    .execute(site.pool())
+    .await
+    .unwrap();
+}
