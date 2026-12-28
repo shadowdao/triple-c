@@ -750,6 +750,15 @@ async fn a_program_asks_each_attached_page_once() {
                 aHR0cDovL2EuYi8=;end\\a\\033\\\\\"";
     types(&client, id, fake).await;
     assert_eq!(pages(&mut one, 1, QUIET).await.0, [""; 0]);
+    // Nor in two pieces, in a title, or in a link, which tmux passes on.
+    for fake in [
+        "printf \"\\033]77\"; sleep 1; printf \"77;open;aHR0cDovL2EuYi8=;end\\a\"",
+        "printf \"\\033]2;x\\033]7777;open;aHR0cDovL2EuYi8=;end\\a\\033\\134\"",
+        "printf \"\\033]8;;http://a/\\033]7777;open;aHR0cDovL2EuYi8=;end\\aT\\033]8;;\\a\"",
+    ] {
+        types(&client, id, fake).await;
+        assert_eq!(pages(&mut one, 1, QUIET).await.0, [""; 0], "{fake}");
+    }
 
     // With a character for ESC ] that is different: tmux passes it on as text, at once and
     // to a page that comes later. So the page must not take it for a sequence, and does not:

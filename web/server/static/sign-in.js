@@ -16,8 +16,10 @@ const theExtension = (() => {
   const say = (message) => window.postMessage({ to: NAME, ...message }, location.origin);
   const own = {
     version: null,
-    // Whether it can take a sign-in that ends there: it may use no other address.
-    canTake: (end) => own.version !== null && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(end),
+    // Whether it can take this sign-in: it may use no other address, sees neither a form nor what
+    // is after a "#", and tells one from another by its `state`.
+    canTake: ({ end, state, isInQuery }) =>
+      own.version !== null && isInQuery && Boolean(state) && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(end),
     // Has it bring what ends there with this `state` to /finish. Whether it will.
     expect: ({ end, state }) =>
       new Promise((resolve) => {
@@ -52,8 +54,7 @@ const theExtension = (() => {
 // Between the pages of this service in this browser: /finish asks which of them has opened the
 // sign-in that it was brought, and gives it the address. No other site hears it.
 const SIGN_INS = "sign-ins";
-// Of a `state` that is shorter somebody could guess it, and have a program signed in to an
-// account of theirs.
+// One that is shorter somebody could guess, and have a program signed in to an account of theirs.
 const LEAST_STATE = 16;
 // What tells one sign-in from another: where it ends, and the `state` that whoever began it has
 // made up, or null.

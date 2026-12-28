@@ -41,7 +41,9 @@ const stateOf = (own) =>
   });
 const isIdle = async (own) => {
   const state = await stateOf(own);
-  return state.rules === 0 && state.badge === "" && Object.keys(state.alarms).length === 0;
+  // One alarm may be left, by which it forgets which window it may close.
+  const alarms = Object.keys(state.alarms).filter((name) => name !== "forget");
+  return state.rules === 0 && state.badge === "" && alarms.length === 0;
 };
 const idle = (own) => until("it no longer waits", () => isIdle(own));
 
@@ -181,39 +183,84 @@ const TESTS = {
     await idle(own);
   },
 
+  async opening_a_sign_in_ends_what_the_button_began({ browser, servers, local }) {
+    const own = await setUp(browser, servers);
+    const terminal = await openTerminal(browser, servers.service);
+    const popup = await browser.openOwn("popup.html");
+    const sees = (text) => until(`the popup says "${text}"`, async () => (await popup.text()).includes(text));
+    const mine = `${local}/own?code=1&state=of-this-computer-0123`;
+    const address = `${local}/callback?state=${encodeURIComponent(STATE)}`;
+    await sees("Wait for a sign-in");
+    const tab = await browser.open();
+    // As people did it with 1.0, and the other way round.
+    for (const isFirst of [true, false]) {
+      if (!isFirst) await expects(terminal, address, STATE);
+      await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).wait());
+      await sees("Waiting for any sign-in");
+      if (isFirst) {
+        await expects(terminal, address, STATE);
+        await until("the popup says only the other", async () => !(await popup.text()).includes("Waiting for any sign-in"));
+        await tab.go(mine);
+        check((await tab.title()) === "Program", "it took one of this computer before");
+      }
+      await sees("Waiting for the sign-in that you have opened in Triple-C");
+      await sees(`It ends at ${new URL(local).host}`);
+      await tab.go(address);
+      await isGiven(tab, address);
+      await idle(own);
+      await tab.go(mine);
+      check((await tab.title()) === "Program", "it took one of this computer afterwards");
+    }
+  },
+
   async two_sign_ins_at_once_end_one_by_one({ browser, servers, local }) {
     const own = await setUp(browser, servers);
     const terminal = await openTerminal(browser, servers.service);
     const [one, other] = ["first", "second"].map((name) => `${local}/callback?code=1&state=${name}-0123456789abc`);
     await expects(terminal, one, "first-0123456789abc");
     await expects(terminal, other, "second-0123456789abc");
-    // The button is for one that began elsewhere, and goes on too.
-    await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).wait());
     const tab = await browser.open();
     await tab.go(other);
     await isGiven(tab, other);
-    await until("one has ended", async () => (await stateOf(own)).rules === 3);
+    await until("one has ended", async () => (await stateOf(own)).rules === 1);
+    check((await stateOf(own)).badge === "ON", "it stopped waiting for the other");
     await tab.go(one);
     await isGiven(tab, one);
-    await until("both have ended", async () => (await stateOf(own)).rules === 2);
-    check((await stateOf(own)).badge === "ON", "it stopped waiting for what the button is for");
-    await tab.go(`${local}/any`);
-    await isGiven(tab, `${local}/any`);
     await idle(own);
   },
 
-  async without_a_state_the_port_and_the_path_count({ browser, servers, local }) {
+  async a_state_that_the_browser_refuses_is_not_expected({ browser, servers, local }) {
     const own = await setUp(browser, servers);
     const terminal = await openTerminal(browser, servers.service);
-    await expects(terminal, `${local}/callback`, null);
+    // Chromium takes no rule for it, and Firefox does. Either way the answer is true, and what
+    // the button began goes on if the sign-in is not expected.
+    await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).wait());
+    const isTaken = await isExpected(terminal, `${local}/callback`, "ü".repeat(80));
+    const { rules, badge } = await stateOf(own);
+    check(badge === "ON" && rules === (isTaken ? 1 : 2), `${isTaken}, with ${rules} rules`);
+  },
+
+  async whatever_a_state_is_made_of_it_is_waited_for({ browser, servers, local }) {
+    await setUp(browser, servers);
+    const terminal = await openTerminal(browser, servers.service);
     const tab = await browser.open();
-    for (const address of [`${local}/callback2`, `${local}/`]) {
+    const states = [
+      JSON.stringify({ from: "a program", to: "http://localhost:1/x?y=z", n: "0123456789".repeat(9) }),
+      "a b+c/d=".repeat(20),
+      "x".repeat(300),
+    ];
+    for (const state of states) {
+      const address = `${local}/callback?code=1&state=${encodeURIComponent(state)}`;
+      await expects(terminal, address, state);
+      await tab.go(address.replace("code=1&state=", "code=1&state=z"));
+      check((await tab.title()) === "Program", "it caught another");
       await tab.go(address);
-      check((await tab.title()) === "Program", `it caught ${address}`);
+      await isGiven(tab, address);
     }
-    await tab.go(`${local}/callback?code=1`);
-    await isGiven(tab, `${local}/callback?code=1`);
-    await idle(own);
+    // Those that begin alike are told apart, as far as the browser compares them.
+    await expects(terminal, `${local}/callback`, `${"x".repeat(42)}1`);
+    await tab.go(`${local}/callback?state=${"x".repeat(42)}2`);
+    check((await tab.title()) === "Program", "it caught one that begins alike");
   },
 
   async what_is_no_end_of_a_sign_in_is_not_expected({ browser, servers, local }) {
@@ -224,7 +271,8 @@ const TESTS = {
       "http://[::1]:1/cb", "javascript:alert(1)", `${servers.localService}/terminal`, `http://localhost:1/${"long".repeat(2000)}`,
     ];
     for (const end of ends) check((await isExpected(terminal, end, STATE)) === false, `it expects ${end}`);
-    for (const state of [5, {}, "long".repeat(2000)]) {
+    // Without a `state` it could be any program's of this computer.
+    for (const state of [null, undefined, "", 5, {}, "long".repeat(2000)]) {
       check((await isExpected(terminal, `${local}/callback`, state)) === false, `it expects the state ${state}`);
     }
     check(await isIdle(own), "it waits");
@@ -327,6 +375,45 @@ const TESTS = {
     check((await tab.title()) === "Finish", "it closed a tab");
   },
 
+  async a_window_with_something_else_in_it_stays({ browser, servers }) {
+    const own = await setUp(browser, servers);
+    // No browser here lets a pop-up have two tabs, so this says that it has.
+    const closed = await own.evaluate(async () => {
+      const { closeWindow } = await import(chrome.runtime.getURL("waiting.js"));
+      const seen = [];
+      chrome.tabs.get = async () => ({ windowId: 7 });
+      chrome.windows.remove = async (id) => void seen.push(id);
+      for (const many of [2, 1]) {
+        chrome.windows.get = async () => ({ type: "popup", tabs: Array(many).fill({}) });
+        await chrome.storage.session.set({ closing: [{ tab: 5, windows: [], until: Date.now() + 60_000 }] });
+        await closeWindow(5);
+        seen.push(`after ${many}`);
+      }
+      return seen.join();
+    });
+    check(closed === "after 2,7,after 1", `it closed: ${closed}`);
+  },
+
+  async which_windows_there_were_is_forgotten({ browser, servers, local }) {
+    const own = await setUp(browser, servers);
+    const terminal = await openTerminal(browser, servers.service);
+    const address = `${local}/callback?state=${encodeURIComponent(STATE)}`;
+    const tab = await browser.open();
+    const kept = async () => Object.keys(await own.evaluate(() => chrome.storage.session.get())).join();
+    await expects(terminal, address, STATE);
+    await tab.go(address);
+    await isGiven(tab, address);
+    await idle(own);
+    check((await kept()) === "closing", `it has ${await kept()}`);
+    // Its page never asks. The same end, only sooner.
+    await own.evaluate(async () => {
+      const { closing } = await chrome.storage.session.get("closing");
+      await chrome.storage.session.set({ closing: closing.map((one) => ({ ...one, until: Date.now() - 1 })) });
+      await chrome.alarms.create((await chrome.alarms.getAll())[0]?.name ?? "none", { when: Date.now() });
+    });
+    await until("nothing is kept", async () => (await kept()) === "");
+  },
+
   async nobody_but_the_page_of_the_service_is_heard({ browser, servers, local }) {
     const own = await setUp(browser, servers);
     const [end, state] = [`${local}/callback`, STATE];
@@ -353,7 +440,34 @@ const TESTS = {
     await until("that frame has spoken too", () => servers.asked.spoken > 1);
     await outside.evaluate(() => new Promise((resolve) => setTimeout(resolve, 2000)));
     check(await isIdle(own), "it listened to a frame");
+    // Nor one of the service's own, should the script ever get into it.
+    await terminal.evaluate((src) => new Promise((resolve) => {
+      const frame = document.createElement("iframe");
+      frame.name = "own";
+      frame.onload = resolve;
+      frame.src = src;
+      document.body.append(frame);
+    }), `${servers.service}/framed`);
+    await own.evaluate(async (origin) => {
+      const [{ id }] = await chrome.tabs.query({ url: `${origin.replace(/:\d+$/, "")}/terminal` });
+      await chrome.scripting.executeScript({ target: { tabId: id, allFrames: true }, files: ["page.js"] });
+    }, servers.service);
+    const heard = await terminal.evaluate(([end, state]) => new Promise((resolve) => {
+      const inside = document.querySelector("[name=own]").contentDocument;
+      const script = inside.createElement("script");
+      script.textContent = `addEventListener("message", ({ data }) => data?.kind === "expected" && (document.title = String(data.isExpected)));
+        postMessage(${JSON.stringify({ to: "triple-c-sign-in", kind: "expect", id: 1, end, state })}, location.origin);`;
+      inside.body.append(script);
+      const look = setInterval(() => {
+        if (!["true", "false"].includes(inside.title)) return;
+        clearInterval(look);
+        resolve(inside.title);
+      }, 50);
+    }), [end, state]);
+    check(heard === "false", "a frame of the service was heard");
+    check(await isIdle(own), "it listened to a frame of the service");
     // The page itself is still heard.
+    await isHeard(terminal);
     await expects(terminal, end, state);
   },
 

@@ -526,6 +526,30 @@ async fn an_extension_that_does_not_answer_changes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_link_that_is_only_printed_needs_the_press() {
+    browse_with_programs("a_link_that_is_only_printed_needs_the_press").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_address_is_sent_once_however_many_pages_there_are() {
+    browse_with_programs("an_address_is_sent_once_however_many_pages_there_are").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_under_way_is_not_pushed_out() {
+    browse_with_programs("a_sign_in_under_way_is_not_pushed_out").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn what_the_extension_cannot_bring_is_said() {
+    browse_with_programs("what_the_extension_cannot_bring_is_said").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn a_run_of_quick_clicks_finishes_no_sign_in() {
     browse_with_programs("a_run_of_quick_clicks_finishes_no_sign_in").await;
 }

@@ -21,15 +21,15 @@ const TEXTS = {
   ],
 };
 const timeOf = (until) => new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-const expecting = (until) => [
+const expecting = ({ at, until }) => [
   "Waiting for the sign-in that you have opened in Triple-C.",
-  `Only that one goes to your service. This stops when you have signed in, or at ${timeOf(until)}.`,
+  `It ends at ${at}. Only that one goes to your service. This stops when you have signed in, or at ${timeOf(until)}.`,
 ];
 const waiting = (until) => {
   const time = timeOf(until);
   return [
-    "Waiting for a sign-in.",
-    `Sign in now, as the program asks. The next page that opens on localhost goes to your service instead. This stops after one, or at ${time}.`,
+    "Waiting for any sign-in.",
+    `Sign in now, as the program asks. The next page that opens on localhost goes to your service, whichever program it is for. This stops after one, or at ${time}.`,
   ];
 };
 
@@ -42,23 +42,23 @@ async function show() {
   const service = await getService();
   const isSetUp = service !== null && (await isAllowed());
   const hasPages = isSetUp && (await isLinked(service));
-  const { waits, expects } = isSetUp ? await settle() : { waits: null, expects: null };
-  const until = waits ?? expects;
-  const now = `${service} ${isSetUp} ${hasPages} ${waits} ${expects}`;
+  const { waits, expects } = isSetUp ? await settle() : { waits: null, expects: [] };
+  const isWaiting = waits !== null || expects.length > 0;
+  const now = JSON.stringify([service, isSetUp, hasPages, waits, expects]);
   // What has not changed is not said again by a screen reader.
   if (now === shown) return;
   shown = now;
   const [texts, name, does] = !isSetUp
     ? [TEXTS.missing, "Set it up", openSetup]
-    : until === null
+    : !isWaiting
       ? [hasPages ? TEXTS.ready : TEXTS.byHand, "Wait for a sign-in", wait]
-      : [waits === null ? expecting(expects) : waiting(waits), "Stop waiting", stop];
+      : [[...(waits === null ? [] : waiting(waits)), ...expects.flatMap(expecting)], "Stop waiting", stop];
   element("state").replaceChildren(
     ...texts.map((text) => Object.assign(document.createElement("p"), { textContent: text })),
   );
-  element("state").classList.toggle("waiting", until !== null);
+  element("state").classList.toggle("waiting", isWaiting);
   element("act").textContent = name;
-  element("act").classList.toggle("quiet", until !== null);
+  element("act").classList.toggle("quiet", isWaiting);
   element("act").hidden = false;
   act = does;
   element("allow").hidden = !isSetUp || hasPages;

@@ -79,8 +79,8 @@ How it works:
 
 What it does not do:
 - It takes nothing unless you have opened a sign-in in your service or pressed its button. It waits for ten minutes at most, or five after the button.
-- It leaves the sign-ins of programs on your own computer alone.
-- It stores the address of your service and nothing else.
+- After Open it takes only that sign-in. After the button it takes the next page on localhost, whichever program it is for, also one on your own computer.
+- On your disk it stores the address of your service and nothing else. In memory, while it waits, it has where the sign-in ends and which windows were open.
 - It does not read pages, and sends nothing to whoever made it.
 
 The address that it hands over contains the code of that sign-in. Only enter a service that you trust.
@@ -106,13 +106,13 @@ When the user opens a sign-in in their own Triple-C service, one session rule re
 `alarms`
 
 ```text
-Ends the waiting after five or ten minutes, also if the browser has stopped the extension's service worker meanwhile. A second alarm checks every minute, only while it waits, that the end was not missed.
+Ends the waiting after five or ten minutes, also if the browser has stopped the extension's service worker meanwhile. A second alarm checks every minute, only while it waits, that the end was not missed. A third one, a minute after a sign-in has come, forgets which window belonged to it.
 ```
 
 `storage`
 
 ```text
-Stores the address of the Triple-C service that the user entered. Nothing else is stored.
+Stores the address of the Triple-C service that the user entered. Nothing else is stored on disk. In storage.session, which is in memory, it keeps for each sign-in that the user has opened: the number of its rule, the localhost host and port where it ends, until when it waits, and the IDs of the windows that were open before. For up to a minute after the sign-in has come it keeps those window IDs and the ID of its tab, so that it closes only the window of that sign-in.
 ```
 
 `scripting`
@@ -230,7 +230,7 @@ review yours later, and ask. Then, or if there is such a field:
 ```text
 What it does: some programs end an OAuth or OIDC sign-in at http://localhost:PORT/... If the program runs on a server (a Triple-C service), the browser finds nobody there. When the user opens a sign-in in the service, its page tells the content script where that ends (host, port, path, state), and one declarativeNetRequest session rule redirects exactly that top-level GET to https://SERVICE/finish#ADDRESS. SERVICE is what the user entered. The rule is removed after that sign-in or ten minutes. When the user presses the extension's button, a rule does the same for the next top-level GET to localhost or 127.0.0.1, for five minutes at most.
 
-Data: authenticationInfo, because ADDRESS contains the code of the sign-in. It goes to the user's own service, behind a "#", and only to its page. Nothing goes to the developer. Only the service's address is stored.
+Data: authenticationInfo, because ADDRESS contains the code of the sign-in. It goes to the user's own service, behind a "#", and only to its page. Nothing goes to the developer. On disk only the service's address is stored; storage.session has what it waits for.
 
 scripting: registers page.js for the origin of the service only. It takes messages of that page's own window and passes them to the background, which checks the sender's origin and frame again. It reads nothing of the page.
 
@@ -275,7 +275,7 @@ What it is for
 It hands a sign-in that ends at an address on your own computer (localhost) to the Triple-C service whose address you entered.
 
 What it stores
-The address of your service, in your browser. It is not sent to anybody, and is gone when you remove the extension. While it waits for a sign-in that you have opened, your browser also keeps in memory where that sign-in ends, and a value called state by which it is known again. That is gone when the waiting ends.
+The address of your service, in your browser. It is not sent to anybody, and is gone when you remove the extension. While it waits for a sign-in that you have opened, your browser also keeps in memory where that sign-in ends, a value called state by which it is known again, until when it waits, and the numbers of the windows that were open before. For up to a minute after the sign-in has come it keeps the numbers of those windows and of its tab, so that it closes no other window. Then all of that is gone.
 
 What it hands over
 When you open a sign-in in a terminal of your service, the address at which that sign-in ends, on localhost or 127.0.0.1, once. When you press the extension's button, the address of the next page that opens on one of these two, once. That address usually contains the code of the sign-in. It goes to your service only: your browser opens the service's page /finish with it. The extension waits for ten minutes at most, or five after its button, and then stops. Like every page you open, that one can be in your browser's history.

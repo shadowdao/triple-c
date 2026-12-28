@@ -57,7 +57,7 @@
     return isThere ? Number(url.port || 80) : null;
   }
 
-  // How long the page that has opened the sign-in may take to take it.
+  // How long the page that has opened the sign-in may take to say that it has it.
   const LONGEST_TAKING = 5 * 1000;
 
   // Asks the other pages whether one of them has opened this sign-in: it goes there without a
@@ -68,22 +68,31 @@
     if (!isSameSignIn(signIn, signIn)) return;
     const pages = new BroadcastChannel(SIGN_INS);
     const key = Math.random();
-    let by = null;
-    let name = "";
+    let name = null;
     mine.end = () => pages.close();
     pages.onmessage = ({ data }) => {
       if (data.key !== key) return;
-      if (data.kind === "mine" && by === null && current === mine && address) {
-        ({ by, name } = data);
-        // No button of this page counts any more.
-        current = null;
+      // The first that answers gets it, and this page has it no more: whatever becomes of it
+      // there, it is not sent twice.
+      if (data.kind === "mine" && current === mine && address) {
+        name = data.name;
+        // No button of this page counts any more. Another address ends this.
+        const handing = { end: mine.end };
+        current = handing;
+        pages.postMessage({ kind: "take", key, by: data.by, address });
+        address = "";
         say(`Handing the address to the page that opened this sign-in, for the program on ${name}.`);
-        pages.postMessage({ kind: "take", key, by, address });
-        setTimeout(() => by !== null && address && start(true), LONGEST_TAKING);
+        setTimeout(() => {
+          if (current !== handing) return;
+          say(
+            "The page that opened this sign-in does not answer.",
+            `Look in the terminal on ${name} whether you are signed in. If not, start its sign-in again.`,
+          );
+          addLink("Show my systems", "/terminal");
+        }, LONGEST_TAKING);
       }
-      if (data.kind !== "taken" || by === null) return;
-      by = null;
-      address = "";
+      if (data.kind !== "taken" || name === null) return;
+      current = null;
       pages.close();
       say(`The address was handed to the program on ${name} by the page that opened this sign-in. You can close this page.`);
       theExtension.close();
@@ -135,8 +144,7 @@
     return isOver ? null : found;
   }
 
-  // `isAsked` is that no other page has taken it.
-  async function start(isAsked = false) {
+  async function start() {
     const mine = {};
     current?.end?.();
     current = mine;
@@ -162,7 +170,7 @@
       return;
     }
     say(`Looking which of your systems waits for it on port ${port}.`);
-    if (!isAsked) askWhose(mine);
+    askWhose(mine);
     try {
       const found = await find(port);
       if (current !== mine) return;
@@ -231,7 +239,7 @@
     addLink("Show my systems", "/terminal");
   }
 
-  document.addEventListener("DOMContentLoaded", () => start());
+  document.addEventListener("DOMContentLoaded", start);
   // Another address, with this page still open.
   window.addEventListener("hashchange", () => {
     if (!location.hash) return;

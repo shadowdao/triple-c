@@ -1860,16 +1860,19 @@ of your browser, or in a small window if it is a sign-in that [the browser exten
 "Dismiss" takes the offer away. By the keyboard, Ctrl+Shift+Up and then Tab lead to it.
 
 - **Nothing opens by itself.** Any program there, and Claude too, can ask for any page, and your browser may be
-  signed in there. Look at the host before you press. What a terminal only prints, a log for example, asks for nothing.
+  signed in there. Look at the host before you press. What a terminal only prints, a log for example, opens and offers
+  nothing by itself, also if it contains what the stand-in for a browser writes.
 - Only `http` and `https` are offered, without a user name or password in the address, and up to 8192 characters. The
   program is told if an address is not offered for one of these. A host in other letters is shown as `xn--…`.
 - An address of the system itself, such as `http://localhost:3000`, cannot be opened from your browser. The offer
   leads to its [ports](#web-ports) instead, if there are web ports.
 - Each page that has the terminal open at that moment offers it, once. It is not offered again after a reload or by a
   page that comes later. If nobody has the terminal open, the program is told the address to open by hand. At most
-  three are offered at a time: of more, the last ones.
+  three are offered at a time: of more, the last ones. A sign-in that you have opened stays, and does not count.
 - The service passes the address on like all that a terminal shows. It does not log or store it.
-- If a program prints a sign-in that ends on the system as a link, a click on it brings up the same offer.
+- If something that is printed has a sign-in that ends on the system as a link, your click on it brings up an offer too. It
+  says that no program has asked for it: whoever wrote the text chose where it ends. So `/finish` always asks before it
+  sends such a one. An address that is printed as plain text is not a link.
 - It works in the terminals of this service, not in a tmux or a container that you start inside one. There the
   address is printed.
 
@@ -1891,7 +1894,7 @@ terminal: `bao` answers in the same way when it refuses.
 `claude auth login` prints an address that ends with a code to paste, and asks to open another one, which ends at the
 system. You get that one as an [offer in its terminal](#pages-that-programs-open). It says that the sign-in ends at the
 system, and once you have pressed "Open" it has "Finish a sign-in" too. With the [browser
-extension](#the-browser-extension) "Open" is the only press: a small window opens, you sign in, the window closes itself,
+extension](#the-browser-extension) "Open" is the only press in the service: a small window opens, you sign in, the window closes itself,
 and the offer says "Handed to the program on NAME".
 
 - Only `http` to `localhost`, `127.0.0.1` or `[::1]` is called, on a port where something listens, and
@@ -1900,11 +1903,13 @@ and the offer says "Handed to the program on NAME".
   service does not log or store it. The activity log records that it was sent to the system, or could not
   be, and the port. It does not say whether you were signed in: the service cannot tell.
 - `/finish#ADDRESS` takes an address as it is. First it asks the other pages of the service in the same browser whether
-  one of them has opened this sign-in with "Open". That page knows it by its host, port and path and by its `state`, a
-  value of 16 characters or more that the program has made up and nobody else can know. It then sends the address to
-  the system of that terminal, once, without another click. This works without the extension too.
+  one of them has opened this sign-in with "Open", for a program that asked for it. That page knows it by its host, port
+  and path and by its `state`, a value of 16 characters or more that the program has made up. Only the program and the
+  pages of that sign-in know it. It then sends the address to the system of that terminal, once, without another click. If
+  that page does not answer within 5 seconds, `/finish` says so and does not send it a second time: start the sign-in
+  again. This works without the extension too.
 - For any other address `/finish` asks on which system to finish it, also if the page with the terminal was closed or
-  loaded again, or the terminal was left. It sends nothing
+  loaded again, the terminal was left, or the sign-in came from a link in what the terminal shows. It sends nothing
   before a click, and a click within half a second after the page came to the front does not count. Go on
   only if you began that sign-in: anybody can make such a link, and it could sign your program in to an
   account of theirs. The page takes the address out of the browser's history, but a browser may have
@@ -1915,7 +1920,8 @@ and the offer says "Handed to the program on NAME".
 
 With it nobody has to copy the address: the browser brings it to `/finish`. From version 1.1 it is told which sign-in
 was opened from a terminal, and brings exactly that one by itself. Users of 1.0 press "Let it take sign-ins by itself" in it
-once; until then, and for sign-ins that were opened in another way, they press "Wait for a sign-in" in it before "Open".
+once; until then, and for sign-ins that were opened in another way or that the offer says it for (those without a `state`,
+for example), they press "Wait for a sign-in" in it first. That takes the next page on `localhost`, whichever it is.
 The service does not come with it. You
 publish it yourself, unlisted, or your users load it by hand: see [extension/README.md](extension/README.md) and, for the
 stores' forms, [extension/STORES.md](extension/STORES.md).

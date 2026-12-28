@@ -22,12 +22,18 @@ Nothing is published, and no address is built in.
 
 - **After "Open" in the service** it waits for that one sign-in, ten minutes at most: for the host, the port and the
   path at which it ends, and for its `state`, a value that the program has made up for it. Whatever else opens on
-  `localhost` is left alone, also a program of your own computer that signs in at the same port. If a sign-in has no
-  `state`, the next page at that host, port and path is taken. Five can be open at once; of more, the last ones.
-- The page of the service that has opened it knows it again, and hands it to the program. If that page was closed or
-  loaded again, or the sign-in has no `state` of 16 characters or more, `/finish` asks as it does after the button.
+  `localhost` is left alone, also a program of your own computer that signs in at the same port. Five can be open at once;
+  of more, the last ones.
+- Of a long `state` only the beginning is compared, as much as the browser takes: in Chromium 16 to 80 characters. A
+  few it refuses altogether, for example one of umlauts. A sign-in without a `state` is not waited for either, as it could
+  be that of any program. The page of the service then says that the button is needed.
+- The page of the service that has opened it compares the whole `state`, and hands the address to the program. If that page
+  was closed or loaded again, if the `state` has fewer than 16 characters, or if the sign-in came from a link in what the
+  terminal shows, `/finish` asks as it does after the button.
 - It closes a window only if it came after "Open", has nothing else in it, and has brought that sign-in.
-- **After its own button was pressed** it waits for one sign-in, whichever comes, and five minutes at most.
+- **After its own button was pressed** it takes the next page on `localhost`, whichever program it is for, also one of
+  your own computer. It waits for five minutes at most. "Open" in the service ends this: then only that sign-in is taken.
+  So does any sign-in that has come.
 - The icon says `ON` while it waits, and the button then ends all of it. It also ends when the browser is closed. If the computer sleeps meanwhile, it should end within a minute after it wakes.
   If its clock is set back meanwhile, Chromium waits longer by as much, or until the popup is opened: its alarms go by
   the clock.
@@ -42,8 +48,10 @@ Nothing is published, and no address is built in.
 - The address comes after a `#`, which a browser does not send. The service's server and its logs do not get it; the
   page `/finish` does. If `/finish` sent the browser on to another address, that one would get it. So an address is
   only saved if its `/finish` answers itself, see [below](#a-proxy-with-a-sign-in-of-its-own).
-- It stores the address of the service and nothing else, and reads no page. While it waits for a sign-in from "Open",
-  the browser keeps in memory where that ends and its `state`, never its code.
+- On disk it stores the address of the service and nothing else, and it reads no page. While it waits for a sign-in from
+  "Open", the browser keeps in memory where that ends, its `state`, until when it waits, and the numbers of the windows that
+  were open before. For a minute after the sign-in has come it keeps those and the number of its tab, to close no other
+  window. It never keeps the code.
 - In the pages of the service it has a small script, which hears from the page which sign-in was opened. No other site
   gets it, and it takes nothing from frames or other windows.
 - The service's own pages are never caught, also if the service runs on `localhost`. Then a program that uses the very
@@ -155,8 +163,8 @@ again later: whoever puts such a proxy in front of a service that is in use alre
 | Permission | What for |
 | --- | --- |
 | `declarativeNetRequestWithHostAccess` | The rule. This variant can do nothing on sites without a permission of their own. |
-| `alarms` | The end of the five minutes, also if the browser ended the extension's background meanwhile. |
-| `storage` | The address of the service. |
+| `alarms` | The end of the waiting, also if the browser ended the extension's background meanwhile. |
+| `storage` | The address of the service, and in memory what it waits for. |
 | `webRequest` | To be told that a tab is on its way to `localhost`, and so that a sign-in was caught. The extension listens for those two hosts only, and this permission cannot change a request. |
 | `http://localhost/*`, `http://127.0.0.1/*` | A redirect needs the permission for the address that is left. Permissions are for all ports. |
 | `scripting` | To put its script into the pages of the service, and only there. |
