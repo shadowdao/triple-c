@@ -28,14 +28,11 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use super::on_proxmox::snapshot::BUSY;
-use super::on_proxmox::work::Unused;
 use super::set_up::{self, SET_UP};
 use super::work::{forget, internal, note, noted, waited, MachineWork, Tried};
 use crate::auth;
 use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, JobTiming, Next, Phase, Running, StepError, To};
-use crate::proxmox::Power;
 use crate::snapshots::CUT_OFF;
 use crate::systems::{CredentialId, SystemId};
 use crate::terminals;
@@ -497,14 +494,7 @@ impl MachineWork {
         if blocked != Some(false) {
             return fail(BLOCKED);
         }
-        // While Proxmox has it locked, it could not be switched off and on.
-        let proven = match self.look_for_long(job, &machine).await {
-            Err(StepError::Fail(reason)) if reason == BUSY => {
-                return Err(StepError::Fail(format!("Nothing was changed. {reason}")))
-            }
-            proven => proven?,
-        };
-        if self.power(job, &proven).await? != Power::Running {
+        if !self.is_on(job, &machine).await? {
             return fail(IS_OFF);
         }
         if why(job) == Why::Start {
@@ -957,9 +947,7 @@ impl MachineWork {
             // An error of what follows would forget it, and it would be switched off again.
             job.save().await?;
         }
-        let os = machine.os_volume.as_ref();
-        let os = os.ok_or_else(|| StepError::Fail("the machine has no OS disk".into()))?;
-        self.runs(job, &machine, os, Unused::Any).await?;
+        self.is_switched_on(job, &machine).await?;
         note(job, SWITCHED, &true);
         let spent: Duration = noted(job, SPENT).unwrap_or_default();
         note(job, SPENT, &spent.min(WHOLE - AFTER));

@@ -1,14 +1,44 @@
-//! What an update asks of Proxmox about a VM that gives no sign.
+//! What an update asks of Proxmox: whether the VM runs, or is gone, and to switch it off and
+//! on. The rest of its work is done inside the VM.
 
+use super::snapshot::BUSY;
+use super::work::Unused;
 use crate::jobs::{Running, StepError};
 use crate::machines::work::{forget, is_enough, MachineWork, Off};
 use crate::machines::Machine;
-use crate::proxmox::{Marks, NotOurs};
+use crate::proxmox::{Marks, NotOurs, Power};
 
 /// How often in a row Proxmox had no such VM.
 const MISSING: &str = "missing";
 
 impl MachineWork {
+    /// Whether the VM runs. Fails while nobody could switch it off and on.
+    pub(in crate::machines) async fn is_on(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+    ) -> Result<bool, StepError> {
+        // While Proxmox has it locked, it could not be switched off and on.
+        let proven = match self.look_for_long(job, machine).await {
+            Err(StepError::Fail(reason)) if reason == BUSY => {
+                return Err(StepError::Fail(format!("Nothing was changed. {reason}")))
+            }
+            proven => proven?,
+        };
+        Ok(self.power(job, &proven).await? == Power::Running)
+    }
+
+    pub(in crate::machines) async fn is_switched_on(
+        &self,
+        job: &mut Running,
+        machine: &Machine,
+    ) -> Result<(), StepError> {
+        let os = machine.os_volume.as_ref();
+        let os = os.ok_or_else(|| StepError::Fail("the machine has no OS disk".into()))?;
+        self.runs(job, machine, os, Unused::Any).await?;
+        Ok(())
+    }
+
     /// Whether Proxmox says for certain, some times in a row, that there is no such VM. Then
     /// nothing can be installing in it.
     pub(in crate::machines) async fn is_gone(

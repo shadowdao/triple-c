@@ -62,7 +62,7 @@ pub(super) const NOT_GRANTED: &str =
 const CANNOT: &str = "The storage of this system cannot take snapshots.";
 const FULL: &str = "There is too little room left on the platform's storage to take a snapshot. \
                     Ask an administrator.";
-pub(in crate::machines) const BUSY: &str =
+pub(super) const BUSY: &str =
     "Proxmox is busy with the machine, for example with a backup. Try again later.";
 /// For a lock among [`LOCKS`]. Which one, and what to do, is for administrators.
 pub(super) const LEFT: &str =
@@ -385,7 +385,7 @@ impl MachineWork {
     }
 
     /// As [`Self::look`], but fails once Proxmox has had the VM locked for too long.
-    pub(in crate::machines) async fn look_for_long(
+    pub(super) async fn look_for_long(
         &self,
         job: &mut Running,
         machine: &Machine,

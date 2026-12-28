@@ -2,11 +2,13 @@
 //! made in [`super::on_proxmox`].
 
 use anyhow::Context;
+use chrono::Utc;
+use sqlx::{Postgres, Transaction};
 
 use super::work::{internal, left, MachineWork, Tried};
 use super::Power;
 use crate::jobs::{Next, Running, To};
-use crate::systems;
+use crate::systems::{self, CredentialId};
 
 /// What going back leaves in Proxmox.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,41 @@ pub(super) enum Left {
 impl MachineWork {
     pub(super) fn again(&self) -> Tried {
         Ok(To::Again(self.state().machine_timing.look).into())
+    }
+
+    /// The end of the step that found the machine with this `credential` well: makes it
+    /// the active one, unless it has enrolled once more since.
+    pub(super) async fn verified(
+        &self,
+        job: &mut Running,
+        mut tx: Transaction<'static, Postgres>,
+        credential: CredentialId,
+    ) -> Tried {
+        let locked = systems::lock(&mut tx, job.system).await;
+        locked.map_err(internal)?;
+        let newest = systems::enrolled(&mut *tx, job.system, None).await;
+        if newest.map_err(internal)?.map(|(newest, _)| newest) != Some(credential) {
+            // It was another that was found well.
+            return self.again();
+        }
+        // Also if it is active already: a token that was not used must not be
+        // good any more.
+        let activated = systems::activate(&mut tx, credential).await;
+        activated.map_err(internal)?;
+        // From here on the disk may hold what somebody put there.
+        sqlx::query(
+            "UPDATE machines SET data_ready = true, power = $2, power_since = $3, failure = NULL
+             WHERE system_id = $1",
+        )
+        .bind(job.system)
+        .bind(Power::Running)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await
+        .context("cannot save that a machine is ready")
+        .map_err(internal)?;
+        // It is ready, whatever comes of the rest.
+        self.goes_on_ready(job, tx, credential).await
     }
 
     /// The end.

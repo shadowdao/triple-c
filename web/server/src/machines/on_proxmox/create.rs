@@ -19,7 +19,6 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use chrono::Utc;
 use sqlx::{Postgres, Transaction};
 
 use super::work::{is_of, is_unlocked, refused, unknown_disk, Proven};
@@ -30,7 +29,7 @@ use crate::machines::set_up::SET_UP;
 use crate::machines::work::{
     failed, forget, internal, is_enough, note, noted, run, shut_out, waited, MachineWork, Tried,
 };
-use crate::machines::{self, Machine, Power};
+use crate::machines::{self, Machine};
 use crate::platforms::{Addressing, Platform};
 use crate::proxmox::{
     self, Change, IpConfig, Marks, NotOurs, Number, Proxmox, PveError, TaskState, Upid, VmConfig,
@@ -481,31 +480,7 @@ impl MachineWork {
         .await
         .context("cannot save what a system can reach")
         .map_err(internal)?;
-        let locked = systems::lock(&mut tx, job.system).await;
-        locked.map_err(internal)?;
-        let newest = systems::enrolled(&mut *tx, job.system, None).await;
-        if newest.map_err(internal)?.map(|(newest, _)| newest) != Some(credential) {
-            // It was another that was found well.
-            return self.again();
-        }
-        // Also if it is active already: a token that was not used must not be
-        // good any more.
-        let activated = systems::activate(&mut tx, credential).await;
-        activated.map_err(internal)?;
-        // From here on the disk may hold what somebody put there.
-        sqlx::query(
-            "UPDATE machines SET data_ready = true, power = $2, power_since = $3, failure = NULL
-             WHERE system_id = $1",
-        )
-        .bind(job.system)
-        .bind(Power::Running)
-        .bind(Utc::now())
-        .execute(&mut *tx)
-        .await
-        .context("cannot save that a machine is ready")
-        .map_err(internal)?;
-        // It is ready, whatever comes of the rest.
-        self.goes_on_ready(job, tx, credential).await
+        self.verified(job, tx, credential).await
     }
 
     // Going back.
