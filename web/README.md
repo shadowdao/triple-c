@@ -1369,8 +1369,9 @@ be removed. How much each user may have, and a platform in all, is under
 
 ### A platform at AWS
 
-**Systems on AWS come with the next version.** Until then a platform at AWS can be added, checked and given sizes,
-so that all is ready. It cannot be opened to users, and nobody can create a system on it, admins neither.
+A system can also be a machine of its own (an EC2 instance) in an AWS account. **It can be created, used, stopped, started and
+deleted. It cannot be rebuilt, has no snapshots, and is not updated by this service**: see
+[what is different there](#systems-at-aws).
 
 **It costs money by the hour.** For each system AWS charges about $0.10 for every hour that it runs, with 2 cores and 8 GB of
 memory. That is about $75 a month if it is never stopped. A stopped one still costs its disks, about $3 to $6 a month. What is
@@ -1387,11 +1388,12 @@ service. `setup.sh access` asks for the ID of this installation, which the form 
    what is still empty. They can also be typed.
 3. Say how many systems may run at once, 4 at first, and whether only admins may use them, as it is at first.
 4. The service asks AWS at once whether it may make systems there, makes nothing, and says what is wrong and what to
-   do. It is a dry run of what the next version will send, for each size and subnet, so check again after you have added
-   sizes. A dry run looks at the permissions: whether the quotas of the account and AWS itself have room for a system
+   do. It is a dry run of what is sent for a system, for each size and subnet. A dry run looks at the permissions: whether the quotas of the account and AWS itself have room for a system
    shows only when one is made.
 5. Add **sizes**: one of the four machines that the policy allows, `m7i-flex.large`, `c7i-flex.large`, `t3.large` and `t3.medium`, with a disk of 1
    to 50 GB. An account on the free plan of AWS can only have the first two.
+6. **Check again, and open it.** It opens only after a check that found no error, of the settings and sizes as they are saved.
+   After another setting or a new size nothing new can be created there until it was checked again; what there is goes on.
 
 What to know:
 
@@ -1400,6 +1402,9 @@ What to know:
 - **If AWS suddenly refuses everything**, the public address of this service may have changed: a key made with `--from` is good
   only from there. Run `setup.sh access` again with the new one.
 - Systems call this service from the internet. So the name in its public URL, or in `connect_url`, has to lead to a public address.
+- **To close a platform, or to give it back to admins only, stops nothing.** The systems that are there go on and cost money, and
+  their owners can still start them. Stop them under **All systems**.
+- Two platforms can be in the same account and region, for example with different limits.
 - To go back to the user's key after the role, or to change it, enter the new one. The old one is forgotten here, and has to be
   deleted in AWS by you.
 
@@ -1426,7 +1431,44 @@ Through the API, `POST /api/platforms` takes this. `"key": null` is the role of 
 A size has `name`, `instance_type` and `data_gib`; its cores and memory follow from the type. `GET /api/platforms/aws` gives the ID of
 the installation and the types, and `POST /api/platforms/aws/offers` with `region` and `key` what there is to choose from; both are only for a
 session, not for a token. With
-[Terraform](terraform/README.md) platforms can only be read, and of one at AWS it gives the name and sizes, not the kind.
+[Terraform](terraform/README.md) platforms can only be read: their name, kind and sizes.
+
+### Systems at AWS
+
+**What it costs, and whom.** The account pays for every hour that a system is on, also when nobody uses it, and a little for the
+disks of one that is off. **None stops by itself.** The pages say so to its owner, without a price, since this service does not know
+the bill. `setup.sh budget` has AWS send mails.
+
+**What is not there.** No rebuild, so an image that is broken from inside can only be repaired there; a system that was
+shut out with *Emergency disconnect* can only be deleted. No snapshots. No updates: the windows, the updates at a start and
+[emergencies](#emergencies) leave these systems out, and the page for updates says how many. **An emergency does not close their door
+either**, since it would open again only after an update that never comes: stop one that must not be used. Its owner updates
+it with `sudo apt-get update && sudo apt-get upgrade`.
+
+**What a machine is told when it is made** is in its *user data*: the ID of its system, the address of this service, the name of the
+workspace image, and a token with which it enrols. **Everybody on the machine can read that, and everybody who may look at instances in the
+account.** The token works once and for a short time, and a machine that has enrolled does not need it. There is nothing else secret in it. In
+this service's database it is encrypted, and goes once the machine has enrolled.
+
+**One order makes one machine.** If AWS's answer is lost, the service asks again for the same one. If AWS never says whether there is one,
+the creation ends after a while and says that there may be: **delete that system**, which looks again and ends what it finds.
+If AWS has no room in a subnet's zone, the creation fails and says so, and the next one takes another subnet of the platform.
+
+**This needs a look**, on the page for platforms and the first page of admins:
+
+| What it says | What to do |
+|---|---|
+| No system here has a machine that has this service's tags | It costs money, and the service ends nothing that it does not know. It is left of a system that was forgotten, or of a database from a backup. Find out whose it is, then end it in the AWS console |
+| ... but it was made for a system whose creation was given up | Delete that system: that ends the machine too |
+| A machine is not shown by AWS | It may be gone. After several looks, for 10 minutes or more, the system says that its machine is gone; it can then only be deleted |
+| A machine does not have all of its tags | Nothing is done to it, not even a deletion, until they are back |
+| AWS has not answered as it should | **Check** says why. Nothing is taken for gone meanwhile |
+
+A machine that somebody stops or starts in the AWS console is shown as it is there. One that is ended there is gone with its files.
+
+**If a deletion fails**, the system stays, with the reason: its machine runs and costs money until it is deleted for good. If somebody has
+switched on its *termination protection*, switch that off in the console and delete the system again. If AWS refuses it, run
+`setup.sh access` again. **Forget** is only for what cannot be deleted at all: it changes nothing at AWS, and says which machine to look for.
 
 ### What is kept, and what is lost
 
@@ -2321,8 +2363,8 @@ from a backup with the same number.
 
 ## Updates of systems
 
-The service keeps the systems up to date that it made on a platform. One that somebody enrolled by hand is updated by its
-owner. Each running system is asked once a day what waits. **One that is off is not started for it**: the page shows what
+The service keeps the systems up to date that it made on a Proxmox. One that somebody enrolled by hand, or that is
+[at AWS](#systems-at-aws), is updated by its owner. Each running system is asked once a day what waits. **One that is off is not started for it**: the page shows what
 was known last, and when that was.
 
 | What | How it gets there |
@@ -2408,8 +2450,8 @@ or for some, and in how many minutes it begins, from 5 to 1440. **Nothing else e
 - It ends by itself once every system has asked Ubuntu for updates since it was declared, or up to 5 minutes before, and has
   installed all. While a system that it concerns is being made, rebuilt or taken back to a snapshot, it goes on, and what was done
   before does not count for the new disk. That it has ended is in the activity log. Or an admin ends it, and then all are open again. What is being installed is finished first.
-- Systems that were made or rebuilt meanwhile are concerned too, if it is for all. Those of blocked people, and those that somebody
-  enrolled by hand, are not.
+- Systems that were made or rebuilt meanwhile are concerned too, if it is for all. Those of blocked people, those that somebody
+  enrolled by hand, and those [at AWS](#systems-at-aws) are not.
 
 **It closes the way through this service, and nothing in the machine.** What runs there goes on until it is updated.
 
@@ -3292,7 +3334,7 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**To go back to the version from before platforms at AWS**, only a backup from before the update helps, also if there is
+**To go back to the version from before platforms at AWS, or from before systems there**, only a backup from before the update helps, also if there is
 none at AWS: that version does not start on the newer database, and there is no way to take the change back. The same is
 so for every version before it: the ways below begin only once a database is restored that does not have the change.
 
@@ -3544,7 +3586,8 @@ They run on Docker's default bridge, where every other container can reach them.
 the tests in a container on a network of its own, and name that network in `TCW_TEST_NETWORK`.
 
 A fourth, `live_proxmox`, makes VMs on a real Proxmox. It does nothing unless it is told which: the top
-of `server/tests/live_proxmox.rs` says how, and which rules it keeps.
+of `server/tests/live_proxmox.rs` says how, and which rules it keeps. A fifth, `live_ec2`, makes one machine at the real AWS, which costs
+some cents, and ends it again. It too does nothing unless it is told where: see the top of `server/tests/live_ec2.rs`.
 
 `e2e/tests/sign_in.rs` finishes a real `bao login` in a container of the workspace image, and calls the
 listener of Claude Code. It is run by hand: the top of the file says how.
