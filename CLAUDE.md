@@ -128,7 +128,8 @@ docker exec stdout → tokio task → emit("terminal-output-{sessionId}") → li
     is Tauri's native drop event (window-wide, so routed by `lib/dropTarget.ts` — geometry for
     *whose* drop it is, a document-wide `dropIsBlocked` for whether the app should accept one
     at all; keep both halves and keep `PaneVisibility`). Backup is
-    `file_commands::download_container_backup`.
+    `file_commands::download_container_backup`. No sign-in or key may reach the archive: a new
+    file with secrets below `~/.claude` needs an exclude in `BACKUP_SCRIPT` and a line in its test.
   - **`resolve_host_path` applies the full lexical predicate twice — as written, and again
     after canonicalisation.** That includes the general hidden-component rule, which
     deliberately over-catches: a path resolving through `node_modules/.pnpm`, `~/.cache` or
