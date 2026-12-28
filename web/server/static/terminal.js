@@ -157,13 +157,14 @@ function newTerminal(path) {
     fontSize: isNarrow.matches ? 12 : 14,
   });
   const fit = new FitAddon.FitAddon();
-  const mine = { path, term, fit, tries: 0, failures: 0, works: false };
+  const mine = { path, term, fit, tries: 0, failures: 0, works: false, isHalf: false };
   term.loadAddon(fit);
   term.open(box);
   term.attachCustomKeyEventHandler((event) => isForTerminal(term, event));
   term.onData((text) => sendTyped(mine, encoder.encode(text)));
   term.onBinary((text) => sendTyped(mine, Uint8Array.from(text, (c) => c.charCodeAt(0))));
   term.onResize(() => sendSize(mine));
+  listenForPages(mine);
   return mine;
 }
 
@@ -172,6 +173,19 @@ function attach(mine) {
   // Once everything of the last connection is drawn: xterm.js may answer it,
   // and that must not get into the new one.
   mine.term.write("", () => shown === mine && connect(mine));
+}
+
+// tmux drops what a program prints as ESC ] and the like. The characters U+0080 to U+009F
+// it passes on as text, also from a file, and xterm.js takes them for the same sequences. A
+// text could then ask for a page, switch modes, or have xterm.js answer as if somebody had
+// typed. The second byte of each becomes a NUL, which xterm.js leaves out together with the
+// first. So nothing has to wait for the next piece, and as many bytes are confirmed as came.
+function dropControls(mine, output) {
+  output.forEach((byte, at) => {
+    if (mine.isHalf && byte >= 0x80 && byte < 0xa0) output[at] = 0;
+    mine.isHalf = byte === 0xc2;
+  });
+  return output;
 }
 
 function connect(mine) {
@@ -215,7 +229,7 @@ function connect(mine) {
       noteSeen();
       if (mine.find) sayLater(mine);
     }
-    draw(new Uint8Array(data));
+    draw(dropControls(mine, new Uint8Array(data)));
   };
   socket.onclose = ({ code }) => {
     if (shown !== mine) return;
@@ -348,6 +362,7 @@ function attachLater(mine, why) {
 function leave() {
   noteSeen();
   stopWriting();
+  dropPages();
   const left = shown;
   shown = null;
   clearTimeout(left?.timer);
