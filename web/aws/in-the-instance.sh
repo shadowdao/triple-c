@@ -21,9 +21,16 @@ if [ "$1" = work ]; then
   tar -xf files.tar --no-same-owner -C unpacked
   # Ubuntu's images for AWS have an agent through which the account's administrators
   # can get into a machine. Nobody signs in here.
-  if command -v snap >/dev/null && snap list amazon-ssm-agent >/dev/null 2>&1; then
-    snap remove --purge amazon-ssm-agent
+  if command -v snap >/dev/null; then
+    # Ubuntu's own snaps are still being put in place at the first start.
+    snap wait system seed.loaded
+    # On its own line, so that a failure of it is none of "there is no agent".
+    snaps=$(snap list)
+    if grep -q '^amazon-ssm-agent ' <<<"$snaps"; then snap remove --purge amazon-ssm-agent; fi
+    snaps=$(snap list)
+    if grep -q '^amazon-ssm-agent ' <<<"$snaps"; then echo "the SSM agent is still there"; exit 1; fi
   fi
+  if [ -e /usr/bin/amazon-ssm-agent ]; then echo "there is an SSM agent that is no snap"; exit 1; fi
   bash unpacked/install.sh
   bash unpacked/clean.sh
   exit 0
