@@ -2,8 +2,9 @@
 
 // Reading aloud: the last answer of a terminal when somebody asks for it, and by itself
 // which terminal is done or needs somebody. What is said comes from the service, and never
-// from anything that is on this page. It is said by a voice of the device, or by one of a
-// voice service: then the service of this page gives the sound, piece by piece.
+// from anything that is on this page. It is said by a voice of the device, by that of this
+// server, or by one of a voice service: then the service of this page gives the sound, piece
+// by piece.
 
 const VOICE_OF_ME = "/api/me/voice";
 // On while this browser is the one that says announcements, and the ID it made up for itself.
@@ -63,6 +64,16 @@ const WHY_NO_SOUND = new Map([
   ["slow", (name) => `“${name}” does not answer.`],
   ["not_reached", (name) => `“${name}” cannot be reached.`],
 ]);
+// The same of this server's own voice, which the service calls like this: voice/own.rs.
+const OWN_NAME = "This server’s voice";
+const WHY_NOT_OWN = new Map([
+  ["gone", "This server's voice is not there for you any more."],
+  ["key_refused", "This server's voice does not let the service in: their secrets are not the same. An admin can change that."],
+  ["busy", "This server's voice is reading to others."],
+  ["slow", "This server's voice does not answer."],
+  ["not_reached", "This server's voice cannot be reached."],
+  ["language", "This answer is in a language that this server's voice does not speak."],
+]);
 const TRIED = "This is how it sounds when something is read aloud.";
 
 const CAN_SPEAK = "speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
@@ -72,6 +83,10 @@ const aloudTabs = new BroadcastChannel("aloud");
 let chosenVoice = null;
 // A voice of a voice service that is to speak instead, if it can.
 let chosenService = null;
+// The voice of this server, if there is one. It speaks if nothing is chosen, and not if it was
+// chosen that the browser may take any of its own.
+let ownVoice = null;
+let isOnDevice = false;
 let chosenStates = null;
 // Raised by whatever makes it silent. What belongs to an older one is thrown away.
 let turn = 0;
@@ -96,6 +111,8 @@ let knownChanges = null;
 // What is to be said, by terminal.
 const pending = new Map();
 
+// Whose voice the service of this page is to give the sound of, if not the device's.
+const voiceOfService = () => chosenService ?? (chosenVoice || isOnDevice ? null : ownVoice);
 const isOn = () => localStorage.getItem(IS_ON) !== null;
 const speaksHere = () => giveUpSpeaking !== null;
 // Browsers let a page make a sound only after somebody has done something on it.
@@ -147,7 +164,7 @@ function pickVoice(voices, wanted) {
 // Some browsers let a page speak later only if it has spoken during a press.
 let isUnlocked = false;
 function unlock() {
-  if (chosenService && !sounds) wakeSounds();
+  if (voiceOfService() && !sounds) wakeSounds();
   if (isUnlocked || !CAN_SPEAK || speaks) return;
   isUnlocked = true;
   speechSynthesis.speak(new SpeechSynthesisUtterance(""));
@@ -342,7 +359,8 @@ function sayFound(found, voice, mine, begins = () => {}) {
   return sayAll(found.texts, voice, mine, (index) => begins(before + index, before + found.texts.length));
 }
 
-const whyNoSound = ({ code }, name) => (WHY_NO_SOUND.get(code) ?? (() => `“${name}” cannot read this.`))(name);
+const whyNoSound = ({ code }, name) =>
+  name === OWN_NAME ? (WHY_NOT_OWN.get(code) ?? "This server's voice cannot read this.") : (WHY_NO_SOUND.get(code) ?? (() => `“${name}” cannot read this.`))(name);
 // What is left of a reading, for the device.
 const askForTexts = ({ id }, at) => ask(`/api/voice/readings/${id}/${at}/texts`, { method: "POST" });
 
@@ -494,19 +512,19 @@ async function readAnswer() {
   if (!from) return;
   hushAll();
   const mine = turn;
-  if (!CAN_SPEAK && !chosenService) return tellAloud(NO_VOICES);
+  if (!CAN_SPEAK && !voiceOfService()) return tellAloud(NO_VOICES);
   // While this is a press.
-  if (chosenService) wakeSounds();
+  if (voiceOfService()) wakeSounds();
   become("answer");
   tellAloud("Reading.", false);
   try {
     if (await isRecording()) return void (mine === turn && tellAloud(NOT_WHILE_RECORDING));
     if (mine !== turn) return;
-    const get = (isOnDevice) => {
+    const get = (byDevice) => {
       const over = (aloudRequest = new AbortController());
       const signal = AbortSignal.any([over.signal, AbortSignal.timeout(LONGEST_LOOK)]);
       const headers = { "content-type": "application/json" };
-      return ask(`${from.path}/reading`, { method: "POST", headers, body: JSON.stringify({ on_device: isOnDevice }), signal });
+      return ask(`${from.path}/reading`, { method: "POST", headers, body: JSON.stringify({ on_device: byDevice }), signal });
     };
     const how = await readFound(mine, get, (index, count) => become("answer", count > 1 ? `${index + 1} of ${count}` : ""));
     if (mine !== turn || !how) return;
@@ -568,6 +586,8 @@ async function knowChoices() {
 function takeChoices(found) {
   chosenVoice = found.speak.voice;
   chosenService = found.speak.service;
+  isOnDevice = Boolean(found.speak.on_device);
+  ownVoice = found.own && { service: found.own.service, voice: found.own.voice };
   chosenStates = found.speak.states;
   // Another person may have signed in here, or another device was chosen.
   if (isOn() && (found.speaks !== "here" || !found.reading)) turnOffHere();
@@ -755,8 +775,8 @@ const ABOUT_ANSWERS = [
 const ABOUT_OWN_VOICES =
   "The voices of this device cost nothing, and this page sends nothing to anybody for them. But what speaks on a device may use a server of its maker, as on some Android phones, and browsers do not always say so. The settings of the device for speech may say more.";
 const REMEMBERED = "The choice is remembered for you, on all your devices.";
-const ABOUT_VOICES = [ABOUT_OWN_VOICES, REMEMBERED];
-const ABOUT_ALL_VOICES = [ABOUT_OWN_VOICES, "The others are of a voice service, to which the text is sent, and count.", REMEMBERED];
+const ABOUT_THIS_SERVER = "This server's voice costs nothing either, and what it reads goes to nobody else. If an answer is in another language, another of its voices reads it, or one of this device.";
+const ABOUT_SERVICES = "Those of a voice service get the text sent, and count.";
 
 async function showAloud() {
   const mine = begin("Reading aloud");
@@ -783,10 +803,10 @@ async function showAloud() {
 async function trySaying(text) {
   hushAll();
   const mine = turn;
-  if (chosenService) wakeSounds();
+  if (voiceOfService()) wakeSounds();
   become("answer");
   try {
-    const get = (isOnDevice) => (isOnDevice || !chosenService ? { texts: [text] } : change("POST", "/api/voice/try", chosenService));
+    const get = (byDevice) => (byDevice || !voiceOfService() ? { texts: [text] } : change("POST", "/api/voice/try", voiceOfService()));
     const how = await readFound(mine, get);
     if (mine === turn && how) sayHowItEnded(how);
   } catch (error) {
@@ -806,7 +826,7 @@ async function trySaying(text) {
 let savingSpeak = Promise.resolve();
 function saveSpeak() {
   const run = async () => {
-    const answer = await change("PUT", VOICE_OF_ME, { speak: { voice: chosenVoice, states: chosenStates, service: chosenService } });
+    const answer = await change("PUT", VOICE_OF_ME, { speak: { voice: chosenVoice, states: chosenStates, service: chosenService, on_device: isOnDevice } });
     if (answer) aloudTabs.postMessage({ type: "changed" });
     return answer;
   };
@@ -871,14 +891,15 @@ function addAnnouncing(place, isElsewhere) {
   done.role = "status";
 }
 
-async function addVoices(place, mine, { services, characters }) {
+async function addVoices(place, mine, { services, own, characters }) {
   const known = await voicesOfDevice();
+  const all = own ? [own, ...services] : services;
   const lists = await Promise.all(
-    services.map(({ service }) => ask(`/api/voice/services/${service}/voices`).catch((error) => ({ voices: [], error }))),
+    all.map(({ service }) => ask(`/api/voice/services/${service}/voices`).catch((error) => ({ voices: [], error }))),
   );
   if (listing !== mine || lists.includes(null)) return;
-  const part = addPart(place, "Voice", services.length > 0 ? ABOUT_ALL_VOICES : ABOUT_VOICES);
-  if (known.length === 0) added(part, "p", NO_VOICES, "none");
+  const part = addPart(place, "Voice", [ABOUT_OWN_VOICES, own && ABOUT_THIS_SERVER, services.length > 0 && ABOUT_SERVICES, REMEMBERED].filter(Boolean));
+  if (known.length === 0 && !own) added(part, "p", NO_VOICES, "none");
   if (known.length === 0 && lists.every(({ voices }) => voices.length === 0)) return;
   const select = addField(part, "Voice", "select");
   const actions = added(part, "div", "", "actions");
@@ -904,17 +925,25 @@ async function addVoices(place, mine, { services, characters }) {
     for (const [text, voice, service] of sorted) offer(parent, text, voice, service);
   };
   const ofDevice = known.map(({ name, lang }) => [`${languageIn(lang)}: ${name}`, { name, language: lang }, null]);
-  const group = (label) => (services.length > 0 ? Object.assign(added(select, "optgroup", ""), { label }) : select);
-  const first = group("This device");
-  offer(first, "The browser's own choice", null, null);
-  addSorted(first, ofDevice);
-  for (const [index, { service, name, kind }] of services.entries()) {
+  const group = (label) => (all.length > 0 ? Object.assign(added(select, "optgroup", ""), { label }) : select);
+  const addOfDevice = () => {
+    const first = group("This device");
+    offer(first, "The browser's own choice", null, null);
+    addSorted(first, ofDevice);
+  };
+  if (!own) addOfDevice();
+  for (const [index, { service, name, kind }] of all.entries()) {
     const { voices, has_more, error } = lists[index];
-    if (error) added(part, "p", `The voices of “${name}” cannot be shown. ${whyNoSound(error, name)}`, "none");
+    const isOwn = service === own?.service;
+    if (error) added(part, "p", isOwn ? `${whyNoSound(error, name)} Its voices cannot be shown.` : `The voices of “${name}” cannot be shown. ${whyNoSound(error, name)}`, "none");
     if (has_more) added(part, "p", `“${name}” has more voices than these ${voices.length}.`, "about");
-    if (voices.length === 0) continue;
+    if (voices.length === 0) {
+      if (isOwn) addOfDevice();
+      continue;
+    }
     const ofService = voices.map((one) => [one.language ? `${languageIn(one.language)}: ${one.name}` : one.name, undefined, { service, voice: one.id }]);
-    addSorted(group(`${name} (${KINDS_OF_VOICES.get(kind) ?? kind})`), ofService);
+    addSorted(group(isOwn ? "This server" : `${name} (${KINDS_OF_VOICES.get(kind) ?? kind})`), ofService);
+    if (isOwn) addOfDevice();
   }
   for (const telling of services) added(part, "p", `“${telling.name}”: ${whereItGoes(telling)}`, "about");
   if (services.length > 0) {
@@ -924,25 +953,27 @@ async function addVoices(place, mine, { services, characters }) {
   }
 
   const isChosen = ({ voice, service }) => {
-    if (chosenService || service) return service?.service === chosenService?.service && service?.voice === chosenService?.voice;
+    const speaks = voiceOfService();
+    if (speaks || service) return service?.service === speaks?.service && service?.voice === speaks?.voice;
     return voice?.name === chosenVoice?.name && voice?.language === chosenVoice?.language;
   };
   const show = () => {
     const at = options.findIndex(isChosen);
     select.value = Math.max(at, 0);
-    if (at >= 0) return;
+    // Without a choice any voice of this server will do.
+    if (at >= 0 || (!chosenService && !chosenVoice)) return;
     if (chosenService) done.textContent = "The voice that you have chosen is not there now.";
     else done.textContent = known.length > 0 ? `“${chosenVoice.name}” is not on this device. “${pickVoice(known, chosenVoice).name}” reads instead.` : "";
   };
   show();
   select.addEventListener("change", () => {
-    const before = [chosenVoice, chosenService];
+    const before = [chosenVoice, chosenService, isOnDevice];
     const { voice, service } = options[select.value];
     // That of the device stays, for when the other one fails.
-    if (voice !== undefined) chosenVoice = voice;
+    if (voice !== undefined) [chosenVoice, isOnDevice] = [voice, voice === null];
     chosenService = service;
     showSaving(done, problem, () => {
-      [chosenVoice, chosenService] = before;
+      [chosenVoice, chosenService, isOnDevice] = before;
       show();
     });
   });

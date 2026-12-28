@@ -776,7 +776,9 @@ progress::-moz-progress-bar {
   padding-left: var(--space-4);
 }
 
-.attention li {
+.attention li,
+#voice-state,
+#own-voice-state {
   overflow-wrap: anywhere;
 }
 

@@ -10303,12 +10303,14 @@ const TESTS = {
     const page = await openAsAdmin(world, "#voice");
     await isAt(page, "Voice");
     for (const [now, words] of [
-      [{ is_set_up: true, answers: true, model: "small", is_old: false }, "Dictation works. The speech container answers, with the model small."],
+      [{ is_set_up: true, answers: true, model: "small", is_old: false }, "Dictation works. The speech container at http://stt:9876 answers, with the model small."],
+      [{ is_set_up: true, answers: true, model: "small", is_old: false, secret: "not_asked" }, "But it asks nobody for a secret, though this service has one: whoever reaches it can use it. Set STT_TOKEN there."],
+      [{ is_set_up: true, answers: true, model: "small", is_old: false, secret: "wrong" }, "It does not let this service in: TCW_DICTATION_TOKEN of this service and STT_TOKEN of the container have to be the same."],
       [{ is_set_up: true, answers: true, model: null, is_old: true }, "The speech container answers, but it is an old one"],
-      [{ is_set_up: true, answers: false, model: null, is_old: false }, "The speech container does not answer."],
+      [{ is_set_up: true, answers: false, model: null, is_old: false }, "The speech container at http://stt:9876 does not answer."],
       [{ is_set_up: false, answers: false, model: null, is_old: false }, "Dictation is not set up."],
     ]) {
-      state = now;
+      state = { address: "http://stt:9876", secret: "none", ...now };
       await button(page, "Refresh").click();
       await reads(partOf(page, "Dictation"), words);
       check((await page.locator("#voice-state").count()) === 1, "there is more than one sentence");
@@ -11737,6 +11739,150 @@ const TESTS = {
     await becomes(way, page, agent("talk", "done", { change: 4 }));
     await isSpoken(page, "This is how it sounds when something is read aloud.", "talk: done.");
     await saidAloud(page, "“Office” does not answer. A voice of this device says this.");
+  },
+
+  async the_own_voice_reads_without_a_choice(world) {
+    const { way, open, api } = world;
+    const { page: terminal } = await atAnAnswer(world);
+    await button(terminal, "Read the last answer").click();
+    await hasPlayed(terminal, 2);
+    await saidAloud(terminal, "That was all.");
+    check((await question(terminal).count()) === 0, "it asks something");
+    check((await spokenBy(terminal)).length === 0, "the device spoke as well");
+    const page = await open("#aloud");
+    const part = partOf(page, "Voice");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    await reads(part, "This server's voice costs nothing either, and what it reads goes to nobody else.");
+    check((await chosenIn(select)) === "American English: Fenrir", await chosenIn(select));
+    const offered = await optionsOf(select);
+    const expected = ["American English: Alloy", "American English: Fenrir", "European Spanish: Dora", "The browser's own choice", "American English: Samantha", "German (Germany): Anna"];
+    check(String(offered) === String(expected), String(offered));
+    check(!(await part.textContent()).includes("characters"), "it speaks of what is counted");
+    const saved = async () => (await api("GET", "/api/me/voice")).speak;
+    // The device, if somebody wants that.
+    await select.selectOption("The browser's own choice");
+    await reads(part, "Saved.");
+    check((await saved()).on_device === true, "that is not kept");
+    const sounds = spokenPieces(way).length;
+    await button(page, "Try it").click();
+    await isSpoken(page, "This is how it sounds when something is read aloud.");
+    check(spokenPieces(way).length === sounds, "this server spoke as well");
+    await page.reload();
+    await select.waitFor();
+    check((await chosenIn(select)) === "The browser's own choice", await chosenIn(select));
+    // And another one of this server.
+    await select.selectOption("American English: Alloy");
+    await reads(part, "Saved.");
+    check((await saved()).service.voice === "af_alloy", "another one is chosen");
+    await button(page, "Try it").click();
+    await hasPlayed(page, 1);
+    await isWithin(page, "the voices");
+    await inPictures(page, "own-voice");
+  },
+
+  async without_the_own_voice_the_device_reads_and_says_why(world) {
+    const { way, open } = world;
+    const { page } = await atAnAnswer(world, { isHeld: true });
+    const own = "This server’s voice";
+    const answers = (instead) => (way.meddle = ({ method, path }) => (method === "POST" && path.endsWith("/reading") ? { status: 200, body: { texts: ["In its place."], why: null, instead, service: own } } : undefined));
+    for (const [instead, words] of [
+      ["language", "This answer is in a language that this server's voice does not speak."],
+      ["not_reached", "This server's voice cannot be reached."],
+      ["key_refused", "This server's voice does not let the service in: their secrets are not the same. An admin can change that."],
+    ]) {
+      answers(instead);
+      await button(page, "Read the last answer").click();
+      await saidAloud(page, `${words} A voice of this device reads.`);
+      await page.waitForTimeout(400);
+      await button(page, "Stop reading").click();
+      await isOffered(page, "Read the last answer");
+    }
+    // Others listen to it.
+    way.meddle = ({ path }) => (/readings\/[^/]+\/1$/.test(path) ? { status: 503, body: { error: "it does not", code: "busy" } } : undefined);
+    await button(page, "Read the last answer").click();
+    await reads(question(page), "This server's voice is reading to others. Shall a voice of this device go on?");
+    // Its list cannot be had either.
+    way.meddle = ({ path }) => (path.endsWith("/voices") ? { status: 502, body: { error: "it does not", code: "not_reached" } } : undefined);
+    const about = await open("#aloud");
+    await reads(partOf(about, "Voice"), "This server's voice cannot be reached. Its voices cannot be shown.");
+    check((await optionsOf(listOf(about, "Voice"))).length === 3, "there are other voices");
+  },
+
+  async the_own_voice_says_announcements(world) {
+    const { way, open, api, context } = world;
+    await withVoices(context);
+    await withSound(context);
+    newsIs(way, agent("talk", "working", { change: 1 }));
+    const page = await open("#aloud");
+    await button(page, "Switch on for this device").click();
+    await hasPlayed(page, 1);
+    await speaksNow(page);
+    const { own } = await api("GET", "/api/me/voice");
+    way.announce = { status: 200, body: await api("POST", "/api/voice/try", { service: own.service, voice: own.voice }) };
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    await hasPlayed(page, 2);
+    check((await spokenBy(page)).length === 0, "the device spoke as well");
+  },
+
+  async an_admin_sees_tests_and_forbids_the_own_voice(world) {
+    const { way, api } = world;
+    let state = {};
+    way.meddle = ({ method, path }) =>
+      method === "GET" && path === "/api/admin/voice"
+        ? (text) => {
+            const found = JSON.parse(text);
+            return JSON.stringify({ ...found, own: { ...found.own, ...state } });
+          }
+        : undefined;
+    const page = await openAsAdmin(world, "#voice");
+    const part = partOf(page, "This server's voice");
+    await reads(part, "answers, with the model kokoro. It uses 2 processors and works for one person at a time.");
+    await isRead(page);
+    await button(page, "Test this server's voice").click();
+    await reads(part, "It speaks. It has 3 voices.");
+    for (const [now, words] of [
+      [{ secret: "wrong" }, "It does not let this service in: TCW_SPEECH_TOKEN of this service and TTS_TOKEN of the container have to be the same."],
+      [{ secret: "not_asked" }, "But it asks nobody for a secret, though this service has one"],
+      [{ is_old: true }, "is of another version than this service. Build it again from the same source."],
+      [{ answers: false }, "at http://tts:9877 does not answer, so the devices read."],
+      [{ is_set_up: false }, "It is not set up."],
+    ]) {
+      state = { address: "http://tts:9877", ...now };
+      await button(page, "Refresh").click();
+      await reads(page.locator("#own-voice-state"), words);
+    }
+    check((await button(page, "Test this server's voice").count()) === 0, "what is not there can be tested");
+    check((await button(page, "Forbid this server's voice for everybody").count()) === 0, "what is not there can be forbidden");
+    state = {};
+    await button(page, "Refresh").click();
+    const mine = async () => {
+      way.session = process.env.SESSION;
+      const found = await api("GET", "/api/me/voice");
+      way.session = process.env.ADMIN_SESSION;
+      return found.own !== null;
+    };
+    const everybody = partOf(page, "For everybody");
+    await reads(everybody, "Everybody may use this server's voice, except where a group may not.");
+    await button(page, "Forbid this server's voice for everybody").click();
+    await reads(everybody, "Nobody may use this server's voice, except where a group may.");
+    await hasFocus(page, "Allow this server's voice for everybody");
+    check((await mine()) === false, "it is still there");
+    // Another change leaves that as it is.
+    await button(page, "Allow dictation for everybody").click();
+    await reads(everybody, "Everybody may dictate");
+    await reads(everybody, "Nobody may use this server's voice");
+    await button(page, "Allow this server's voice for everybody").click();
+    await reads(everybody, "Everybody may use this server's voice");
+    check((await mine()) === true, "it does not come back");
+    const groups = partOf(page, "For groups");
+    await chooseGroup(page, "developers");
+    await button(page, "Add this rule").click();
+    await reads(groups, "They may use this server's voice.");
+    await button(page, "Forbid this server's voice for developers").click();
+    await reads(groups, "They may not use this server's voice.");
+    await isWithin(page, "the page about voice");
+    await inPictures(page, "own-voice-admin");
   },
 
   async a_voice_that_is_gone_says_so(world) {

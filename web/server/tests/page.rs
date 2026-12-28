@@ -709,6 +709,14 @@ async fn the_pages_have_words_for_every_setting_and_mode() {
     assert_eq!(named, modes.map(|mode| (mode.as_str(), mode.title())));
 }
 
+/// The page knows by it that a voice is that of this server.
+#[tokio::test]
+async fn the_page_calls_the_own_voice_as_the_service_does() {
+    let script = get("/aloud.js").await;
+    let name = format!("const OWN_NAME = \"{}\";", triple_c_web::voice::own::NAME);
+    assert!(script.text().contains(&name), "{name}");
+}
+
 #[tokio::test]
 async fn the_admin_page_has_words_for_every_area_of_a_token() {
     use triple_c_web::auth::Area::*;

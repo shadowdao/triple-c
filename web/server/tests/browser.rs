@@ -2,13 +2,14 @@
 //! here, and what a person does is in `web/e2e/page`, whose `run.sh` fetches the
 //! browser and starts this.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
-use triple_c_web::voice::speak::SpeakTiming;
+use triple_c_web::voice::speak::{Clients, SpeakTiming};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -28,6 +29,7 @@ use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
 use common::snapshots::{failed, goes_back, taken};
 use common::stt::Stt;
 use common::terminals::ANY;
+use common::tts::Tts;
 use common::updates::{plays, quick};
 use triple_c_web::updates::look;
 
@@ -1025,4 +1027,46 @@ with_voices! {
     sound_that_did_not_arrive_is_asked_for_once_more: &["First", "Second", "Third"];
     // The second is asked for while the first begins.
     where_sound_may_not_run_the_page_asks_for_a_press: &["First", "Second"];
+}
+
+/// The same where this server has a voice of its own, and nobody has chosen anything.
+async fn browse_with_own_voice(name: &'static str) -> Vec<String> {
+    let tts = Tts::start().await;
+    let sts = common::aws::to_nobody().into();
+    let voices = Clients::new(SpeakTiming::default(), sts, None).unwrap();
+    let voices = Arc::new(voices.with_own(Some(tts.own(None))));
+    let look = Duration::from_millis(20);
+    let change = |state: &mut AppState| state.voices = voices;
+    let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    let answer = "The first sentence says that all of the tests pass. The second is the last one.";
+    {
+        let mut tmux = site.setup.fake.tmux();
+        tmux.answers.insert(ANY.into(), answer.into());
+    }
+    browse_on(&site, name).await;
+    site.finish().await;
+    tts.spoken().into_iter().map(|one| one.voice).collect()
+}
+
+macro_rules! with_own_voice {
+    ($($name:ident: $voices:expr;)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            let voices = browse_with_own_voice(stringify!($name)).await;
+            assert_eq!(voices, $voices as &[&str]);
+        }
+    )*};
+}
+
+with_own_voice! {
+    the_own_voice_reads_without_a_choice: &["am_fenrir", "am_fenrir", "af_alloy"];
+    without_the_own_voice_the_device_reads_and_says_why: &["am_fenrir"];
+    the_own_voice_says_announcements: &["am_fenrir", "am_fenrir"];
+    an_admin_sees_tests_and_forbids_the_own_voice: &["af_alloy"];
 }

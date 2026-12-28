@@ -1,6 +1,6 @@
 "use strict";
 
-// The part #voice of the page for admins: how the speech container is doing, who may
+// The part #voice of the page for admins: how the containers for voice are doing, who may
 // dictate, who may have answers read aloud, and the voice services for that. The helpers of admin.js and manage.js are used here.
 
 const VOICE = "/api/admin/voice";
@@ -56,16 +56,65 @@ const estimateWith = (services) =>
 
 const voiceOf = (group) => `${VOICE}/groups?group=${encodeURIComponent(group)}`;
 
-function voiceInWords({ is_set_up, answers, model, is_old }) {
+// What is wrong with a container that has another secret, or none.
+const notLetIn = (here, there) => `It does not let this service in: ${here} of this service and ${there} of the container have to be the same.`;
+const letsAllIn = (there) => ` But it asks nobody for a secret, though this service has one: whoever reaches it can use it. Set ${there} there.`;
+
+function voiceInWords({ is_set_up, answers, model, is_old, address, secret }) {
   if (!is_set_up) return "Dictation is not set up. “Dictation” in the README says what to do.";
-  if (!answers) return "The speech container does not answer. After a start it may need a minute. Its log says more.";
+  if (!answers) return `The speech container at ${address} does not answer. After a start it may need a minute. Its log says more.`;
   if (is_old) return "The speech container answers, but it is an old one, which goes on with recordings that nobody waits for any more. Build it again.";
-  return `Dictation works. The speech container answers${model ? `, with the model ${model}` : ""}.`;
+  if (secret === "wrong") return `The speech container at ${address} answers. ${notLetIn("TCW_DICTATION_TOKEN", "STT_TOKEN")}`;
+  return `Dictation works. The speech container at ${address} answers${model ? `, with the model ${model}` : ""}.${secret === "not_asked" ? letsAllIn("STT_TOKEN") : ""}`;
+}
+
+function ownVoiceInWords({ is_set_up, answers, model, is_old, address, secret, at_once, threads }) {
+  if (!is_set_up) return "It is not set up. “This server's own voice” in the README says what to do.";
+  if (!answers) return `Its container at ${address} does not answer, so the devices read. After a start it may need a minute. Its log says more.`;
+  if (is_old) return `Its container at ${address} answers, but is of another version than this service. Build it again from the same source.`;
+  if (secret === "wrong") return `Its container at ${address} answers. ${notLetIn("TCW_SPEECH_TOKEN", "TTS_TOKEN")}`;
+  const size = threads && at_once ? ` It uses ${threads === 1 ? "one processor" : `${threads} processors`} and works for ${at_once === 1 ? "one person" : `${at_once} people`} at a time.` : "";
+  return `It works. Its container at ${address} answers${model ? `, with the model ${model}` : ""}.${size}${secret === "not_asked" ? letsAllIn("TTS_TOKEN") : ""}`;
 }
 
 // Changes a rule at once. Whatever comes of it, what is shown then is what there is now.
 function changeVoice(button, doing, problem, failed, method, path, body) {
   return once(button, doing, problem, failed, () => changeAsAdmin(method, path, body), lookAgain);
+}
+
+// The voice of this server: how it is, and a button to hear whether it speaks.
+const WHY_NOT_OWN_VOICE = new Map([
+  ["key_refused", notLetIn("TCW_SPEECH_TOKEN", "TTS_TOKEN")],
+  ["busy", "It is reading to others."],
+  ["slow", "It does not answer."],
+  ["not_reached", "It cannot be reached."],
+]);
+function addOwnVoice(place) {
+  const part = addPart(place, "This server's voice", [
+    "A natural voice from a container of your own. What it reads goes nowhere else, and it costs nothing. It reads to everybody who may have answers read aloud and has not chosen another voice.",
+  ]);
+  const state = added(part, "p", "");
+  state.id = "own-voice-state";
+  const actions = added(part, "div", "", "actions");
+  let id = null;
+  const test = addKeyed(actions, "Test", "", "test-own", async () => {
+    said.textContent = "";
+    let found = null;
+    const run = async () => (found = await changeAsAdmin("POST", `${SERVICES}/${id}/test`));
+    if (!(await once(test, "Testing", problem, "It was not tested", run))) return;
+    const { voices, trouble } = found;
+    if (trouble) problem.textContent = `It does not speak. ${WHY_NOT_OWN_VOICE.get(trouble) ?? "Its log says more."}`;
+    else said.textContent = `It speaks. It has ${voices} voices.`;
+  });
+  test.ariaLabel = "Test this server's voice";
+  const said = added(part, "p", "", "done");
+  said.role = "status";
+  const problem = addProblem(part);
+  return (own) => {
+    id = own.id;
+    actions.hidden = !own.is_set_up;
+    putText(state, ownVoiceInWords(own));
+  };
 }
 
 // The voice services: what there are, and a form for another one or for a change.
@@ -383,17 +432,18 @@ function showVoice() {
     state.id = "voice-state";
     addPart(place, "Reading aloud", [
       "People can have the last answer of a terminal of Claude read to them, and hear which terminal is done or needs them.",
-      "At first that is done by the voices of their own device. The service sends nothing to anybody for that, and it costs nothing. Some devices speak with the help of a server of their maker.",
-      "Voices of a voice service sound better. What is read is sent there, and costs. Nobody has them until you allow it, and each person is told first where the text goes.",
+      "At first that is done by this server's voice, if it is set up, or else by the voices of their own device. The service sends nothing to anybody for that, and it costs nothing. Some devices speak with the help of a server of their maker.",
+      "There can be voices of voice services too. What is read is sent there, and costs. Nobody has them until you allow it, and each person is told first where the text goes.",
     ]);
 
+    const showOwn = addOwnVoice(place);
     const showServices = addServices(place);
 
     const forAll = addPart(place, "For everybody", "It counts from the next recording or answer on.");
     // Which of them are open, since they are drawn anew.
     const open = new Set();
-    const showForAll = addArea(forAll, (area, rule, services) => {
-      const { dictation, reading, version } = rule;
+    const showForAll = addArea(forAll, (area, rule, services, hasOwn) => {
+      const { dictation, reading, own_voice, version } = rule;
       area.className = "fields";
       added(area, "p", dictation ? "Everybody may dictate, except where a group may not." : "Nobody may dictate, except where a group may.");
       const button = addKeyed(area, `${dictation ? "Forbid" : "Allow"} dictation for everybody`, "wraps", "all", async () => {
@@ -407,6 +457,13 @@ function showVoice() {
         const body = { dictation, reading: !reading, version };
         if (await changeVoice(read, "Saving", ofAll, "This rule was not changed", "PUT", `${VOICE}/everybody`, body)) lookAgain();
       });
+      if (hasOwn && reading) {
+        added(area, "p", own_voice ? "Everybody may use this server's voice, except where a group may not." : "Nobody may use this server's voice, except where a group may.");
+        const own = addKeyed(area, `${own_voice ? "Forbid" : "Allow"} this server's voice for everybody`, "wraps", "all-own", async () => {
+          const body = { dictation, reading, own_voice: !own_voice, version };
+          if (await changeVoice(own, "Saving", ofAll, "This rule was not changed", "PUT", `${VOICE}/everybody`, body)) lookAgain();
+        });
+      }
       addServiceRule(area, rule, services, `${VOICE}/everybody`, "everybody", ofAll, open);
     });
     const ofAll = addProblem(forAll);
@@ -415,17 +472,18 @@ function showVoice() {
       "It counts for the members instead of what is set for everybody. Who is in several groups with a rule may do only what all of them allow, with the lowest number of characters.",
       "Who is added to a group has it after signing in again.",
     ]);
-    const showGroups = addArea(ofGroups, (area, groups, services) => {
+    const showGroups = addArea(ofGroups, (area, groups, services, hasOwn) => {
       area.className = "fields";
       if (groups.length === 0) added(area, "p", "No group has a rule.", "none");
       const rows = added(area, "ul", "", "rows");
       for (const rule of groups) {
-        const { group, name, dictation, reading, version } = rule;
+        const { group, name, dictation, reading, own_voice, version } = rule;
         const called = groupInWords({ group, name });
         const row = added(rows, "li", "", "row");
         const words = added(row, "div", "");
         added(words, "span", called, "title");
         const both = [`Its members may ${dictation ? "" : "not "}dictate.`, `They may ${reading ? "" : "not "}have answers read aloud.`];
+        if (hasOwn && reading) both.push(`They may ${own_voice ? "" : "not "}use this server's voice.`);
         added(words, "span", both.join(" "), "seen");
         const actions = added(row, "div", "", "actions");
         const turn = addKeyed(actions, `${dictation ? "Forbid" : "Allow"} dictation`, "wraps", `turn:${group}`, async () => {
@@ -438,6 +496,13 @@ function showVoice() {
           if (await changeVoice(read, "Saving", problem, "This rule was not changed", "PUT", voiceOf(group), body)) lookAgain();
         });
         read.ariaLabel = `${reading ? "Forbid" : "Allow"} reading aloud for ${called}`;
+        if (hasOwn && reading) {
+          const own = addKeyed(actions, `${own_voice ? "Forbid" : "Allow"} this server's voice`, "wraps", `own:${group}`, async () => {
+            const body = { dictation, reading, own_voice: !own_voice, version };
+            if (await changeVoice(own, "Saving", problem, "This rule was not changed", "PUT", voiceOf(group), body)) lookAgain();
+          });
+          own.ariaLabel = `${own_voice ? "Forbid" : "Allow"} this server's voice for ${called}`;
+        }
         const remove = addKeyed(actions, "Remove", "", `remove:${group}`, async () => {
           if (await changeVoice(remove, "Removing", problem, "This rule was not removed", "DELETE", voiceOf(group), { version })) lookAgain();
         });
@@ -476,9 +541,10 @@ function showVoice() {
 
     return (found) => {
       putText(state, voiceInWords(found));
+      showOwn(found.own);
       showServices(found.services);
-      showForAll(found.everybody, found.services);
-      showGroups(found.groups, found.services);
+      showForAll(found.everybody, found.services, found.own.is_set_up);
+      showGroups(found.groups, found.services, found.own.is_set_up);
       showUse(found.use, found.services);
       group.show(found.known);
     };
@@ -488,5 +554,5 @@ function showVoice() {
     const [found, use, known] = (await askAll(VOICE, `${VOICE}/use`, KNOWN_GROUPS)) ?? [null];
     return found && { ...found, use, known };
   };
-  return showView("Voice", "#voice", load, draw, ({ is_set_up, answers }) => is_set_up && !answers);
+  return showView("Voice", "#voice", load, draw, (found) => [found, found.own].some(({ is_set_up, answers }) => is_set_up && !answers));
 }

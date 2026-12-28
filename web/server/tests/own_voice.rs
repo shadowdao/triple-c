@@ -2,13 +2,16 @@
 //! choosing anything, what happens without it, and what admins see of its container.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::http::{Method, Response, StatusCode};
 use serde_json::{json, Value};
 use triple_c_web::routes::router;
-use triple_c_web::voice::own;
+use triple_c_web::voice::own::{self, Own};
 use triple_c_web::voice::speak::{Clients, SpeakTiming};
+use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 mod common;
 
@@ -45,9 +48,14 @@ impl World {
     /// This service has the secret `token`.
     async fn with(token: Option<&str>) -> World {
         let tts = Tts::start().await;
+        let own = tts.own(token);
+        World::of(tts, own).await
+    }
+
+    async fn of(tts: Tts, own: Own) -> World {
         let sts = common::aws::to_nobody().into();
         let clients = Clients::new(SpeakTiming::default(), sts, None).unwrap();
-        let clients = Arc::new(clients.with_own(Some(tts.own(token))));
+        let clients = Arc::new(clients.with_own(Some(own)));
         let mut setup = Setup::empty(|state| state.voices = clients).await;
         let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
         (setup.system, setup.machine) = (system, Some(machine));
@@ -435,4 +443,32 @@ async fn only_the_authority_that_is_named_is_trusted() {
         assert_eq!(shown["answers"], is_trusted);
     }
     common::drop_test_db(pool).await;
+}
+
+/// Prints how long each piece takes, and for how long it is heard.
+#[tokio::test]
+#[ignore = "needs the real container: TCW_LIVE_SPEECH_URL, and _TOKEN and _CA if it has them"]
+async fn the_real_container_reads_an_answer() {
+    let live = |name: &str| std::env::var(format!("TCW_LIVE_SPEECH_{name}")).ok();
+    let url = Url::parse(&live("URL").unwrap()).unwrap();
+    let token = live("TOKEN").map(Zeroizing::new);
+    let ca = live("CA").map(|path| std::fs::read_to_string(path).unwrap());
+    let own = Own::new(&url, token.as_ref(), ca.as_deref()).unwrap();
+    let world = World::of(Tts::start().await, own).await;
+    println!("{}", world.state().await);
+    let read = world.reads(&format!("{ENGLISH} ").repeat(5)).await;
+    let pieces = usize::try_from(read["pieces"].as_u64().unwrap()).unwrap();
+    assert!(pieces > 5, "{read}");
+    for number in 0..pieces {
+        let began = Instant::now();
+        let sound = world.piece(&read, number).await;
+        assert_eq!(sound.status, StatusCode::OK, "{}", sound.text());
+        assert_eq!(sound.headers["content-type"], "audio/mpeg");
+        let took = began.elapsed().as_secs_f32();
+        println!("piece {number}: {} bytes in {took:.2} s", sound.body.len());
+        assert!(sound.body.len() > 5000);
+    }
+    let read = world.reads(SPANISH).await;
+    assert_eq!(world.piece(&read, 0).await.status, StatusCode::OK);
+    world.finish().await;
 }
