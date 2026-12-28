@@ -16,6 +16,7 @@ use super::extract::{ApiJson, Id};
 use super::limit::Entering;
 use crate::activity::{self, Entry, Outcome};
 use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::editor::EDITOR_PORT;
 use crate::error::ApiError;
 use crate::finishing;
 use crate::hosts::{PortName, PortsDomain};
@@ -82,7 +83,11 @@ pub async fn list(
 
 async fn listening(state: &AppState, system: SystemId) -> Result<Vec<u16>, ApiError> {
     let found = finishing::listeners(&state.hub.agent(system)?).await?;
-    Ok(found.into_keys().collect())
+    // The editor has a place of its own on the page.
+    Ok(found
+        .into_keys()
+        .filter(|port| *port != EDITOR_PORT)
+        .collect())
 }
 
 #[derive(Deserialize)]

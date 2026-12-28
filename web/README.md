@@ -1553,7 +1553,7 @@ as "a message was not sent to a terminal", without their text.
 the service, and in the database run
 `DROP TABLE preferences; DELETE FROM _sqlx_migrations WHERE description = 'preferences';`. Then it is lost who
 had the box open, and nothing else. No version without the box knows
-what came after it, as [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
+what came after it, as [the editor](#backups), [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), [updates of systems](#backups), [dictation](#dictation), [Bedrock and snapshots](#backups): take that back first, in the order under
 "To go back to an older version" in [Backups](#backups).
 
 ### Dictation
@@ -3100,10 +3100,16 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**If you go back by more than one of the ways in this file**, take the newest first: this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.
+
+**To go back to the version from before the editor**, no backup is needed, as long as no later version has
+changed the database. Stop the service (`docker compose stop web`), and in the database run
+`DROP TABLE editor_rules; DELETE FROM ports WHERE kind = 'editor'; DROP INDEX ports_one_editor; ALTER TABLE ports DROP COLUMN kind; DELETE FROM _sqlx_migrations WHERE description = 'editor';`.
+Then get the older source and run `docker compose up -d --build`. The addresses of editors are lost, and who may not use them.
+What was installed for them on systems stays there, and does no harm.
 
 **To go back to the version from before "only these backends"**, no backup is needed, as long as no later version has
 changed the database. Stop the service (`docker compose stop web`), and in the database run
@@ -3113,7 +3119,7 @@ Then get the older source and run `docker compose up -d --build`. All rules are 
 a login of their own.
 
 **To go back to the version from before Bedrock**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first [this server's own voice](#this-servers-own-voice) and [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
+database, or what it changed is taken back: first the editor, [this server's own voice](#this-servers-own-voice) and [Amazon Polly](#amazon-polly), then updates of systems, with the steps below, and then as above for "only these backends" and for [voice services, reading aloud](#reading-aloud) and [dictation](#dictation). Backends on Amazon Bedrock are lost with their keys, and systems that had one say that it is gone. Stop the
 service (`docker compose stop web`), and save this as `before-bedrock.sql`:
 
 ```sql
@@ -3142,7 +3148,7 @@ docker compose exec -T db psql -v ON_ERROR_STOP=1 -U tcw -d tcw < before-bedrock
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before snapshots**, no backup is needed, as long as no later version has
-changed the database, or what it changed is taken back. If [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
+changed the database, or what it changed is taken back. If the editor, [this server's own voice](#this-servers-own-voice), [Amazon Polly](#amazon-polly), updates of systems, "only these backends", [voice services, reading aloud](#reading-aloud), [dictation](#dictation) or Bedrock are there, do the steps for them
 first, in this order, up to the start of the version from before Bedrock. Then delete all
 snapshots on the page, and wait until that is done: the older version cannot, and does not rebuild systems that have some. Then stop the service (`docker compose stop web`), and
 save this as `before-snapshots.sql`:
@@ -3181,7 +3187,7 @@ nothing. After it, get the older source and run `docker compose up -d --build`. 
 stay. How many snapshots were allowed is forgotten.
 
 **To go back to the version from before updates of systems**, no backup is needed either, as long as no later
-version has changed the database. If [Amazon Polly](#amazon-polly) is there, take that back first. If you want to go back further, do this before the rest. Wait until no system is being
+version has changed the database. If the editor, [this server's own voice](#this-servers-own-voice) or [Amazon Polly](#amazon-polly) is there, take that back first. If you want to go back further, do this before the rest. Wait until no system is being
 updated, stop the service, and save this as `before-updates.sql`:
 
 ```sql
