@@ -21,6 +21,11 @@ const WORD: &str = "Zaunkoenig";
 
 #[tokio::test]
 async fn what_the_own_voice_reads_is_nowhere() {
+    // Nobody's: a proxy from the environment would be told all of it, and nothing would be
+    // spoken below.
+    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+        std::env::set_var(name, "http://127.0.0.1:1");
+    }
     let log = Log::capture(Level::TRACE);
     let pool = common::test_db().await;
     let tts = Tts::start().await;

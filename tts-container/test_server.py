@@ -177,7 +177,8 @@ class Serves(Server):
         for body in wrong:
             self.assertEqual(Asked(self.port, "POST", "/speech", body).answer()[0], 422, body)
         self.assertEqual(self.says("a" * 1001).answer()[0], 413)
-        self.assertEqual(self.says("a" * 100_000).answer()[0], 413)
+        long = b" " * 20_000 + b'{"text": "a", "voice": "am_fenrir"}'
+        self.assertEqual(Asked(self.port, "POST", "/speech", long).answer()[0], 413)
         self.assertEqual(self.model.spoken, [])
 
     def test_health_answers_while_it_works(self):
@@ -204,9 +205,11 @@ class Serves(Server):
         first = self.says("one two three")
         until("it works", lambda: self.model.at_once == 1)
         waits, last = self.says("waits"), self.says("last")
-        time.sleep(0.5)
-        first.leave()
+        speaks = server.app.state.speaks
+        until("both wait", lambda: speaks.waiting == 2)
         waits.leave()
+        until("one does not wait any more", lambda: speaks.waiting == 1)
+        first.leave()
         # In the middle of a word.
         until("the last is worked on", lambda: [one[0] for one in self.model.spoken][1:] == ["last"])
         self.assertEqual(self.model.ended, ["one two three"])
@@ -223,6 +226,8 @@ class Serves(Server):
                 waiting.append(self.says("waits"))
                 until("it waits", lambda: speaks.waiting == count)
             self.assertEqual(self.says("one too many").answer()[0], 503)
+            # At once.
+            self.assertEqual(speaks.waiting, 8)
             self.assertEqual([one.answer()[0] for one in waiting], [503] * 8)
             self.assertEqual(speaks.waiting, 0)
             self.lets_go_on(2)

@@ -304,6 +304,31 @@ async fn who_leaves_or_is_forbidden_uses_nothing_of_it() {
 }
 
 #[tokio::test]
+async fn one_of_several_groups_is_enough_to_forbid_it() {
+    let world = World::new().await;
+    sqlx::query("UPDATE users SET groups = '{a,b}' WHERE id = $1")
+        .bind(world.setup.ann)
+        .execute(&world.setup.pool)
+        .await
+        .unwrap();
+    world.rule(json!({ "own_voice": false })).await;
+    // Theirs count instead of what is for everybody.
+    for (group, own_voice, is_there) in [("a", true, true), ("b", false, false)] {
+        sqlx::query(
+            "INSERT INTO voice_rules (oidc_group, dictation, own_voice) VALUES ($1, false, $2)",
+        )
+        .bind(group)
+        .bind(own_voice)
+        .execute(&world.setup.pool)
+        .await
+        .unwrap();
+        let mine = world.ann.get(MINE).await.json();
+        assert_eq!(!mine["own"].is_null(), is_there, "{group}");
+    }
+    world.finish().await;
+}
+
+#[tokio::test]
 async fn one_piece_at_a_time_for_each_person() {
     let world = World::new().await;
     let read = world.reads(ENGLISH).await;
