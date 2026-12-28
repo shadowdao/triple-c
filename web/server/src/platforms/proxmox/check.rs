@@ -9,7 +9,8 @@ use futures_util::{stream, StreamExt};
 use url::{Host, Url};
 use uuid::Uuid;
 
-use super::{Addressing, Finding, Level, Platform};
+use super::network::Addressing;
+use crate::platforms::{Finding, Level, Platform};
 use crate::proxmox::{
     Bridge, BridgeName, Listed, Net0, Number, Permissions, Proxmox, PveError, VmConfig, Vmid,
 };

@@ -22,11 +22,12 @@ use crate::proxmox::{ApiToken, BridgeName, NodeName, Proxmox, StorageId, Vmid};
 use crate::systems::SystemId;
 use crate::AppState;
 
-mod check;
-mod network;
+mod proxmox;
 
-pub use check::{check, FOR_SNAPSHOTS, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE};
-pub use network::{Addressing, Network, NetworkFields, StaticRange};
+pub use proxmox::check::{
+    check, FOR_SNAPSHOTS, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE,
+};
+pub use proxmox::network::{Addressing, Network, NetworkFields, StaticRange};
 
 /// The most sizes a platform may have.
 pub const MAX_SIZES: i64 = 50;
