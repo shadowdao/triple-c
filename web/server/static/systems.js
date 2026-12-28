@@ -303,6 +303,7 @@ function addSystem(place, first, heading = null, asked = null) {
   const progress = added(side, "progress", "");
   const hint = added(side, "p", "", "none");
   const terminals = added(side, "div", "", "terminals");
+  const editor = first.has_web_ports ? addEditor(side, first) : null;
   const ports = first.has_web_ports ? addPorts(side, first) : null;
 
   const start = addedButton(actions, "Start", "", () => {
@@ -358,6 +359,8 @@ function addSystem(place, first, heading = null, asked = null) {
     const does = isRestoring ? "Going back:" : isRebuilding ? "Rebuilding" : "Creating";
     progress.ariaLabel = `${does} ${system.name}`;
     setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
+
+    editor?.(isRunning && system.connected && !system.step);
 
     // Also of one that is away, or to remove an address one would have to wait for it.
     if (ports) ports.hidden = ["creating", "deleting", "failed"].includes(system.state);
@@ -781,6 +784,7 @@ const canRun =
   typeof askForAddress === "function" &&
   typeof listenForPages === "function" &&
   typeof addPorts === "function" &&
+  typeof addEditor === "function" &&
   typeof addOverview === "function" &&
   typeof addDevice === "function" &&
   typeof startWriting === "function" &&

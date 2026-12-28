@@ -28,6 +28,7 @@ pub fn quick() -> UpdateTiming {
         prepare: Duration::from_secs(60),
         // Of ports: what they did before this is not known, so it would count.
         lately: Duration::ZERO,
+        editor_lately: Duration::ZERO,
         doors: Duration::from_millis(20),
         start: UpdateTiming::default().start,
     }

@@ -11,9 +11,9 @@ const target = `${directory}/screenshots`;
 fs.mkdirSync(target);
 const servers = await startServers(directory);
 
-async function take(scheme, options, work) {
+async function take(scheme, options, work, allowed) {
   const own = fs.mkdtempSync(`${directory}/pictures-`);
-  const browser = await startChromium({ extension, directory: own, options: { ...options, colorScheme: scheme } });
+  const browser = await startChromium({ extension, directory: own, options: { ...options, colorScheme: scheme }, allowed });
   const shoot = async (tab, name) => {
     const path = `${target}/${name}-${scheme}.png`;
     await tab.page.screenshot({ path });
@@ -49,7 +49,7 @@ try {
       await button.click();
       await popup.page.getByRole("button", { name: "Stop waiting" }).waitFor();
       await shoot(popup, "3-waiting");
-    });
+    }, new URL(SERVICE).hostname);
   }
 } finally {
   servers.stop();

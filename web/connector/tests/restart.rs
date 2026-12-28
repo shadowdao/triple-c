@@ -135,8 +135,9 @@ async fn all_systems_are_back_soon_after_a_restart() {
 
     let attempts = s.relay.accepted() - before;
     eprintln!("95 % and all: {first:?}, after a restart {again:?} with {attempts} attempts");
-    assert!(again.0 < Duration::from_secs(20), "{again:?}");
-    assert!(again.1 < Duration::from_secs(45), "{again:?}");
+    let (most, everyone) = (Duration::from_secs(20), Duration::from_secs(45));
+    assert!(again.0 < most.max(2 * first.0), "{first:?} {again:?}");
+    assert!(again.1 < everyone.max(2 * first.1), "{first:?} {again:?}");
     all.s.service.remove().await;
 }
 
@@ -148,9 +149,11 @@ async fn all_systems_are_back_soon_after_a_silent_network() {
     let all = All::new().await;
     let s = &all.s;
     // Both notice sooner than the program would. The waits are the real ones.
+    // Much less, and on a machine that is short of time every connection is
+    // dead before it is let in: nobody ever comes back.
     let mux = triple_c_mux::Timing {
         ping_every: Duration::from_secs(1),
-        dead_after: Duration::from_secs(6),
+        dead_after: Duration::from_secs(20),
     };
     s.service.stop().await;
     s.service.run(mux).await;

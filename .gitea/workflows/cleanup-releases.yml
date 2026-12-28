@@ -141,15 +141,19 @@ jobs:
                 fi
               fi
 
-              # Delete the GitHub tag
-              if [ "$DRY_RUN" = "true" ]; then
-                echo "    [DRY RUN] Would delete GitHub tag: ${VERSION}"
-              else
-                curl -sf -X DELETE \
-                  -H "Authorization: Bearer ${GH_PAT}" \
-                  -H "Accept: application/vnd.github+json" \
-                  "https://api.github.com/repos/${GITHUB_REPO}/git/refs/tags/${VERSION}" 2>/dev/null || true
-              fi
+              # Delete the GitHub tags, those of the platforms too:
+              # sync-github.yml brings them there and never deletes one.
+              for SUFFIX in "" "-mac" "-win"; do
+                TAG="${VERSION}${SUFFIX}"
+                if [ "$DRY_RUN" = "true" ]; then
+                  echo "    [DRY RUN] Would delete GitHub tag: ${TAG}"
+                else
+                  curl -sf -X DELETE \
+                    -H "Authorization: Bearer ${GH_PAT}" \
+                    -H "Accept: application/vnd.github+json" \
+                    "https://api.github.com/repos/${GITHUB_REPO}/git/refs/tags/${TAG}" 2>/dev/null || true
+                fi
+              done
             fi
 
             echo ""

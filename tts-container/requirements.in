@@ -1,0 +1,7 @@
+# After a change here, in this folder:
+#   uv pip compile requirements.in --universal --python-version 3.13 --generate-hashes --no-annotate -o requirements.txt
+kokoro-onnx==0.7.0
+onnxruntime==1.32.0
+soundfile==0.14.0
+starlette==1.11.2
+uvicorn

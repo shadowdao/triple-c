@@ -522,20 +522,24 @@ class Test(unittest.TestCase):
         self.answers["--download-only"] = lambda _: next(answers, (0, ""))
 
         def configure(_):
-            time.sleep(1.5)
+            self.seconds += 200
             self.kit.is_free = lambda path: False
             return 0, ""
 
         self.answers["--configure"] = configure
-        self.ask(seconds=1)
+        self.ask(seconds=100)
         self.kit.run(FIRST)
         self.assertEqual(self.obey("state")["run"]["result"], "ok")
         (download,) = {call for call in self.called("--download-only") if "exec" not in call}
         self.assertGreater(self.given[download], 500)
 
     def test_what_a_cut_has_left_is_not_finished_after_the_time(self):
-        self.answers["--download-only"] = lambda _: (time.sleep(1.5), (100, "E: dpkg was interrupted"))[1]
-        self.ask(seconds=1)
+        def download(_):
+            self.seconds += 200
+            return 100, "E: dpkg was interrupted"
+
+        self.answers["--download-only"] = download
+        self.ask(seconds=100)
         self.kit.run(FIRST)
         self.assertEqual(self.step(), "cancelled")
         self.assertEqual(self.called("--configure"), [])
@@ -786,12 +790,19 @@ class Test(unittest.TestCase):
 
     # Who works
 
-    def test_a_claude_without_a_terminal_works(self):
+    def test_a_claude_that_the_service_does_not_see_works(self):
         inside = f"0::/system.slice/docker-{WORKSPACE}.scope"
+        TMUX = dict(name="tmux: server", arguments=["-L", "triple-c-1", "new-session"])
         for case, processes, works in (
             ("a scheduled task", [dict(name="claude", arguments=["-p", "x"])], True),
-            ("in a terminal", [dict(name="claude", tty=34817)], False),
-            ("started by one in a terminal", [dict(name="claude", tty=34817), dict(name="bash", parent=10), dict(name="claude", parent=11)], False),
+            ("in a terminal of tmux", [TMUX, dict(name="bash", tty=34817, parent=10), dict(name="claude", tty=34817, parent=11)], False),
+            ("beside a command of tmux's", [TMUX, dict(name="sh", parent=10), dict(name="claude")], True),
+            ("in place of its shell", [TMUX, dict(name="claude", tty=34817, parent=10)], False),
+            ("started by one in a terminal", [TMUX, dict(name="claude", tty=34817, parent=10), dict(name="bash", parent=11), dict(name="claude", parent=12)], False),
+            ("in a terminal of the editor", [TMUX, dict(name="bash", tty=34817, parent=10), dict(name="node"), dict(name="bash", tty=34818, parent=12), dict(name="claude", tty=34818, parent=13)], True),
+            ("in a tmux of the user's own", [dict(name="tmux: server", arguments=["-L", "mine"]), dict(name="claude", tty=34817, parent=10)], True),
+            ("our update in the editor", [dict(name="node"), dict(name="claude", tty=34818, parent=10, arguments=["update"])], False),
+            ("only a shell in the editor", [dict(name="node"), dict(name="bash", tty=34818, parent=10)], False),
             ("our look", [dict(name="claude", arguments=["agents", "--json"])], False),
             ("our update", [dict(name="claude", arguments=["update"])], False),
             ("something else", [dict(name="node")], False),

@@ -32,6 +32,7 @@ use uuid::Uuid;
 use crate::agent::AGENT_PORT;
 use crate::auth::session::{self, hash, is_token, random_token};
 use crate::auth::CurrentUser;
+use crate::editor::{self, EDITOR_PORT};
 use crate::error::ApiError;
 use crate::hosts::PortName;
 use crate::jobs::{self, JobKind};
@@ -43,6 +44,7 @@ pub mod pass;
 pub mod programs;
 pub mod rules;
 pub mod used;
+mod worker;
 
 pub use admissions::{Admissions, Admitted, NotAdmitted};
 
@@ -67,6 +69,16 @@ const LONGEST_HELD_BACK: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
 #[sqlx(transparent)]
 pub struct PortId(pub Uuid);
+
+/// What an address is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum Kind {
+    /// What a person has running there, at the port that they named.
+    Program,
+    /// The [`crate::editor`], at a port that nobody can name.
+    Editor,
+}
 
 /// A port that has an address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,20 +105,39 @@ impl Row {
     }
 }
 
-/// The ports of a system of `user` that have an address.
+/// The ports of a system of `user` that have an address, without that of the editor.
 pub async fn list(
     db: impl PgExecutor<'_>,
     user: &CurrentUser,
     system: SystemId,
 ) -> Result<Vec<Open>, ApiError> {
+    of_kind(db, user, system, Kind::Program).await
+}
+
+/// The address of the editor of a system of `user`, if it has one.
+pub async fn of_editor(
+    db: impl PgExecutor<'_>,
+    user: &CurrentUser,
+    system: SystemId,
+) -> Result<Option<Open>, ApiError> {
+    Ok(of_kind(db, user, system, Kind::Editor).await?.pop())
+}
+
+async fn of_kind(
+    db: impl PgExecutor<'_>,
+    user: &CurrentUser,
+    system: SystemId,
+    kind: Kind,
+) -> Result<Vec<Open>, ApiError> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT p.port, p.name, p.created_at
          FROM ports p JOIN systems s ON s.id = p.system_id AND s.owner_id = p.owner_id
-         WHERE p.system_id = $1 AND p.owner_id = $2
+         WHERE p.system_id = $1 AND p.owner_id = $2 AND p.kind = $3
          ORDER BY p.port",
     )
     .bind(system)
     .bind(user.id)
+    .bind(kind)
     .fetch_all(db)
     .await
     .context("cannot list the ports of a system")?;
@@ -127,6 +158,31 @@ pub async fn open(
             "port must be 1 to 65535, and not that of the system itself".into(),
         ));
     }
+    if port == EDITOR_PORT {
+        return Err(ApiError::Invalid(format!(
+            "port {EDITOR_PORT} is for the editor: use another one"
+        )));
+    }
+    open_as(tx, user, system, port, Kind::Program).await
+}
+
+/// Gives the editor of a system of `user` an address, or finds the one it has. Says whether
+/// it is new.
+pub async fn open_editor(
+    tx: &mut Transaction<'_, Postgres>,
+    user: &CurrentUser,
+    system: SystemId,
+) -> Result<(Open, bool), ApiError> {
+    open_as(tx, user, system, EDITOR_PORT, Kind::Editor).await
+}
+
+async fn open_as(
+    tx: &mut Transaction<'_, Postgres>,
+    user: &CurrentUser,
+    system: SystemId,
+    port: u16,
+    kind: Kind,
+) -> Result<(Open, bool), ApiError> {
     systems::find(&mut **tx, user, system).await?;
     systems::lock(tx, system).await?;
     // Again: it may have changed hands before it was locked.
@@ -134,7 +190,7 @@ pub async fn open(
     if is_being_deleted(tx, system).await? {
         return Err(ApiError::Conflict("the system is being deleted".into()));
     }
-    check_settings(tx, user.id, system).await?;
+    check_allowed(tx, user.id, system, kind).await?;
     // Those of an owner before count for nothing, and their names are never used again.
     sqlx::query("DELETE FROM ports WHERE system_id = $1 AND owner_id <> $2")
         .bind(system)
@@ -142,9 +198,20 @@ pub async fn open(
         .execute(&mut **tx)
         .await
         .context("cannot close the ports of another owner")?;
-    let there = list(&mut **tx, user, system).await?;
+    let there = of_kind(&mut **tx, user, system, kind).await?;
     if let Some(open) = there.iter().find(|open| open.port == port) {
         return Ok((open.clone(), false));
+    }
+    if kind == Kind::Editor {
+        // What an older instance of this service gave there while both ran, or an editor at
+        // another number.
+        let others = "DELETE FROM ports WHERE system_id = $1 AND (port = $2 OR kind = 'editor')";
+        sqlx::query(others)
+            .bind(system)
+            .bind(i32::from(port))
+            .execute(&mut **tx)
+            .await
+            .context("cannot make room for the address of an editor")?;
     }
     if there.len() as i64 >= MOST_PER_SYSTEM {
         return Err(ApiError::Conflict(format!(
@@ -152,7 +219,8 @@ pub async fn open(
         )));
     }
     let row: Row = sqlx::query_as(
-        "INSERT INTO ports (id, name, system_id, owner_id, port) VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO ports (id, name, system_id, owner_id, port, kind)
+         VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING port, name, created_at",
     )
     .bind(Uuid::new_v4())
@@ -160,13 +228,14 @@ pub async fn open(
     .bind(system)
     .bind(user.id)
     .bind(i32::from(port))
+    .bind(kind)
     .fetch_one(&mut **tx)
     .await
     .context("cannot give a port an address")?;
     Ok((row.open()?, true))
 }
 
-/// Takes the address of a port away, with all cookies and codes for it. Tell
+/// Takes the address of a program's port away, with all cookies and codes for it. Tell
 /// [`Admissions::forget`] once that is committed.
 pub async fn close(
     tx: &mut Transaction<'_, Postgres>,
@@ -177,11 +246,13 @@ pub async fn close(
     systems::find(&mut **tx, user, system).await?;
     systems::lock(tx, system).await?;
     let closed: Option<PortId> = sqlx::query_scalar(
-        "DELETE FROM ports WHERE system_id = $1 AND port = $2 AND owner_id = $3 RETURNING id",
+        "DELETE FROM ports WHERE system_id = $1 AND port = $2 AND owner_id = $3 AND kind = $4
+         RETURNING id",
     )
     .bind(system)
     .bind(i32::from(port))
     .bind(user.id)
+    .bind(Kind::Program)
     .fetch_optional(&mut **tx)
     .await
     .context("cannot close a port")?;
@@ -214,16 +285,33 @@ async fn is_being_deleted(
     Ok(job.is_some_and(|job| job.kind == JobKind::Delete))
 }
 
-/// Refuses if the settings of `owner` and `system` say that no port can be opened.
-async fn check_settings(
+/// Refuses if the settings of `owner` and `system` say that no port can be opened, or the
+/// rules that they may not use the editor.
+async fn check_allowed(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     system: SystemId,
+    kind: Kind,
 ) -> Result<(), ApiError> {
     let levels = settings::find(&mut **tx, Some(owner), Some(system)).await?;
-    match why_off(&levels.effective().web_ports) {
-        Some(why) => Err(ApiError::Refused(why.into())),
-        None => Ok(()),
+    if let Some(why) = why_off(&levels.effective().web_ports) {
+        return Err(ApiError::Refused(why.into()));
+    }
+    match may_use(tx, owner, kind).await? {
+        true => Ok(()),
+        false => Err(ApiError::Refused(editor::FORBIDDEN.into())),
+    }
+}
+
+/// Whether the rules let `owner` have an address of this kind, if they may have any.
+async fn may_use(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    kind: Kind,
+) -> Result<bool, ApiError> {
+    match kind {
+        Kind::Program => Ok(true),
+        Kind::Editor => Ok(editor::is_allowed(&mut **tx, owner).await?),
     }
 }
 
@@ -421,13 +509,14 @@ pub async fn hand_out(
     struct Found {
         port_id: PortId,
         port: i32,
+        kind: Kind,
         #[sqlx(flatten)]
         system: System,
     }
     // Until the end nobody closes the port, or shuts the system out: whoever does so
     // afterwards sees the code.
     let found: Option<Found> = sqlx::query_as(
-        "SELECT p.id AS port_id, p.port, s.id, s.owner_id, s.name
+        "SELECT p.id AS port_id, p.port, p.kind, s.id, s.owner_id, s.name
          FROM ports p JOIN systems s ON s.id = p.system_id AND s.owner_id = p.owner_id
          WHERE p.name = $1 AND p.owner_id = $2
          FOR SHARE OF s, p",
@@ -441,7 +530,7 @@ pub async fn hand_out(
     if is_being_deleted(tx, found.system.id).await? {
         return Err(ApiError::NotFound);
     }
-    check_settings(tx, user.id, found.system.id).await?;
+    check_allowed(tx, user.id, found.system.id, found.kind).await?;
     remove_old_codes(&mut **tx, now).await?;
     let code = Code(random_token()?);
     sqlx::query(

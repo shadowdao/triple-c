@@ -30,6 +30,7 @@ mod backend_rules;
 mod backends;
 pub(crate) mod connect;
 mod devices;
+mod editor;
 mod emergencies;
 mod extract;
 mod finish;
@@ -40,6 +41,7 @@ mod mcp;
 mod me;
 mod message;
 mod notes;
+mod open_editor;
 mod page;
 mod platforms;
 mod ports;
@@ -337,6 +339,30 @@ pub fn table() -> Vec<Route> {
             "/port.js",
             Access::Public,
             get(page::port_script),
+        ),
+        route(
+            Method::GET,
+            "/editor.js",
+            Access::Public,
+            get(page::editor_script),
+        ),
+        route(
+            Method::GET,
+            "/editor",
+            Access::Public,
+            get(page::open_editor),
+        ),
+        route(
+            Method::GET,
+            "/open-editor.js",
+            Access::Public,
+            get(page::open_editor_script),
+        ),
+        route(
+            Method::GET,
+            "/editor-admin.js",
+            Access::Public,
+            get(page::editor_admin_script),
         ),
         route(
             Method::GET,
@@ -959,6 +985,39 @@ pub fn table() -> Vec<Route> {
                 delete(voice::remove_group),
             )
         },
+        route(
+            Method::GET,
+            "/api/admin/editor",
+            Access::Admin,
+            get(editor::rules),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/editor/everybody",
+                Access::Admin,
+                put(editor::set_everybody),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/admin/editor/groups",
+                Access::Admin,
+                put(editor::set_group),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::DELETE,
+                "/api/admin/editor/groups",
+                Access::Admin,
+                delete(editor::remove_group),
+            )
+        },
         Route {
             object: true,
             ..route(
@@ -1389,6 +1448,36 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/ports/{port}",
                 Access::SignedIn,
                 delete(ports::close),
+            )
+        },
+        // The page asks this again and again while the editor is installed.
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/editor",
+                Access::SignedIn,
+                get(open_editor::show),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/editor",
+                Access::SignedIn,
+                post(open_editor::open),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/editor",
+                Access::SignedIn,
+                delete(open_editor::stop),
             )
         },
         // The page that leads to a port asks this by itself, for whatever page there

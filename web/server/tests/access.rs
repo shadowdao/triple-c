@@ -99,6 +99,7 @@ async fn fixture_for(
         | "/api/systems/{id}/terminals/{terminal}"
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"
+        | "/api/systems/{id}/editor"
         | "/api/systems/{id}/sign-in"
         | "/api/systems/{id}/terminals/{terminal}/message"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
@@ -142,6 +143,7 @@ async fn fixture_for(
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 "/api/systems/{id}/ports" => json!({ "port": 3000 }),
+                "/api/systems/{id}/editor" => json!({}),
                 "/api/systems/{id}/terminals/{terminal}/message" => {
                     json!({ "text": "hello", "send": true })
                 }
@@ -358,7 +360,12 @@ async fn add_machine(pool: &PgPool, system: SystemId) {
 
 /// `path` with every parameter replaced by a new id.
 fn any_url(path: &str) -> String {
-    if ["/api/limits/groups", "/api/admin/voice/groups"].contains(&path) {
+    let of_groups = [
+        "/api/limits/groups",
+        "/api/admin/voice/groups",
+        "/api/admin/editor/groups",
+    ];
+    if of_groups.contains(&path) {
         return format!("{path}?group=any");
     }
     if path == "/api/backend-rules" {
@@ -685,6 +692,9 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("PUT", "/api/admin/voice/everybody" | "/api/admin/voice/groups") => {
             json!({ "dictation": true })
         }
+        ("PUT", "/api/admin/editor/everybody" | "/api/admin/editor/groups") => {
+            json!({ "allowed": false })
+        }
         ("PUT", "/api/me/settings") => json!({ "settings": settings() }),
         ("PUT", "/api/settings") => {
             json!({ "settings": settings(), "max_permission_mode": null })
@@ -791,6 +801,20 @@ async fn every_change_is_limited() {
                         .await
                         .unwrap();
                         sqlx::query("UPDATE voice_rules SET dictation = false")
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                    }
+                    if route.path.starts_with("/api/admin/editor/") {
+                        body["version"] = json!(null);
+                        sqlx::query(
+                            "INSERT INTO editor_rules VALUES ('any', true) ON CONFLICT (oidc_group)
+                             DO NOTHING",
+                        )
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                        sqlx::query("UPDATE editor_rules SET allowed = true")
                             .execute(&pool)
                             .await
                             .unwrap();
@@ -974,6 +998,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
         "GET /api/systems/{id}/ports",
+        "GET /api/systems/{id}/editor",
         "POST /api/ports/{name}/enter",
     ];
     assert_eq!(no_use, expected);

@@ -15,11 +15,12 @@ const MOST_IN_A_GROUP = 256;
 const inPeople = (number) => (number === 1 ? "1 person" : `${number} people`);
 
 // What is there for a group already. The teams are named, since one is often called otherwise.
-function setForGroup({ limits, voice, backend_rule, team, manages }) {
+function setForGroup({ limits, voice, backend_rule, editor, team, manages }) {
   return [
     limits && "limits",
     voice && "rule for voice",
     backend_rule && "rule for backends",
+    editor && "rule for the editor",
     team !== null && `team ${team}`,
     manages.length > 0 && `manager of ${inARow(manages)}`,
   ].filter(Boolean);

@@ -1,0 +1,70 @@
+name: Sync GitHub
+
+# GitHub gets `main`, the version tags and the update channel's tag, and
+# nothing else. Working branches stay on Gitea.
+#
+# This replaces Gitea's push mirror, which copies every ref and cannot be told
+# to leave branches out. Do not add the mirror back beside this: it would
+# publish every branch again. Releases and their files are not made here but by
+# build-app.yml.
+#
+# Dispatched on another branch it is a dry run: it signs in to GitHub, says what
+# it would push, and changes nothing.
+on:
+  push:
+    branches: [main]
+    tags: ["v*", "web-v*", "linux-latest"]
+  # Makes up for a push that GitHub did not take, as the mirror did.
+  schedule:
+    - cron: "17 */4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-github
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push main and the version tags to GitHub
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPO: shadowdao/triple-c
+          PUBLISH: ${{ gitea.ref == 'refs/heads/main' || startsWith(gitea.ref, 'refs/tags/') }}
+        run: |
+          set -euo pipefail
+          : "${GH_PAT:?GH_PAT is required to push to GitHub}"
+
+          # As they are now, not as they were when this run was queued. `--prune`
+          # for a runner that kept its clone: a tag deleted since must not come
+          # back on GitHub.
+          git fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main'
+          git fetch --quiet --prune origin '+refs/tags/*:refs/tags/*'
+
+          # Never forced: if GitHub's main or a tag there differs, that is for a
+          # person to look at. Nothing is deleted there either; a removed
+          # release takes its tags along in cleanup-releases.yml.
+          REFS=("refs/remotes/origin/main:refs/heads/main")
+          while read -r TAG; do
+            REFS+=("${TAG}:${TAG}")
+          done < <(git for-each-ref --format='%(refname)' \
+            'refs/tags/v*' 'refs/tags/web-v*' 'refs/tags/linux-latest')
+
+          MODE=()
+          if [ "$PUBLISH" != "true" ]; then
+            echo "Not main or a tag: a dry run, nothing is changed on GitHub."
+            MODE=(--dry-run)
+          fi
+
+          # The helper reads the token from the environment, so it is never on
+          # a command line or in the git configuration.
+          git -c credential.helper= \
+            -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_PAT"; }; f' \
+            push "${MODE[@]}" "https://github.com/${GITHUB_REPO}.git" "${REFS[@]}"

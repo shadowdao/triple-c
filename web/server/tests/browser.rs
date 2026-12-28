@@ -2,13 +2,15 @@
 //! here, and what a person does is in `web/e2e/page`, whose `run.sh` fetches the
 //! browser and starts this.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
-use triple_c_web::voice::speak::SpeakTiming;
+use triple_c_web::voice::own::Own;
+use triple_c_web::voice::speak::{Clients, SpeakTiming};
 use triple_c_web::AppState;
 use uuid::Uuid;
 
@@ -28,6 +30,7 @@ use common::restore::{both, bytes, write, DISKS, SINCE, THEN};
 use common::snapshots::{failed, goes_back, taken};
 use common::stt::Stt;
 use common::terminals::ANY;
+use common::tts::Tts;
 use common::updates::{plays, quick, Doors};
 use triple_c_web::updates::look;
 
@@ -81,6 +84,7 @@ in_a_browser! {
     an_offer_with_the_focus_stays_and_gives_it_back
     an_offer_belongs_to_its_terminal
     no_more_is_read_or_kept_of_offers_than_needed
+    a_link_to_a_sign_in_in_a_terminal_is_offered
     each_page_that_is_attached_offers_it_once
     a_system_from_its_creation_to_its_end
     a_deletion_needs_the_name_and_is_sent_once
@@ -492,6 +496,66 @@ async fn browse_with_programs(name: &'static str) {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn an_address_that_is_brought_waits_for_a_click() {
     browse_with_programs("an_address_that_is_brought_waits_for_a_click").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_that_the_extension_brings_is_handed_over_by_itself() {
+    browse_with_programs("a_sign_in_that_the_extension_brings_is_handed_over_by_itself").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn only_the_sign_in_that_was_opened_goes_without_a_press() {
+    browse_with_programs("only_the_sign_in_that_was_opened_goes_without_a_press").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn two_sign_ins_go_each_to_its_own_program() {
+    browse_with_programs("two_sign_ins_go_each_to_its_own_program").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_that_comes_for_nobody_is_not_sent() {
+    browse_with_programs("a_sign_in_that_comes_for_nobody_is_not_sent").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_extension_that_does_not_answer_changes_nothing() {
+    browse_with_programs("an_extension_that_does_not_answer_changes_nothing").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_link_that_a_program_opens_needs_the_press() {
+    browse_with_programs("a_link_that_a_program_opens_needs_the_press").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_link_that_is_only_printed_needs_the_press() {
+    browse_with_programs("a_link_that_is_only_printed_needs_the_press").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_address_is_sent_once_however_many_pages_there_are() {
+    browse_with_programs("an_address_is_sent_once_however_many_pages_there_are").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_under_way_is_not_pushed_out() {
+    browse_with_programs("a_sign_in_under_way_is_not_pushed_out").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn what_the_extension_cannot_bring_is_said() {
+    browse_with_programs("what_the_extension_cannot_bring_is_said").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1008,6 +1072,15 @@ at_ports! {
     a_hostile_neighbour_gets_nowhere
     ports_fit_a_small_screen_and_are_only_text
     an_admin_forbids_ports
+    a_program_in_the_editors_place_leaves_no_worker
+    the_way_in_clears_what_an_editor_left
+    the_editor_is_installed_after_a_click_and_opens
+    an_editor_that_is_there_opens_by_itself
+    an_editor_that_does_not_answer_is_ended_only_by_a_click
+    a_new_version_and_a_broken_one_are_offered
+    what_goes_wrong_with_an_editor_is_said_in_its_tab
+    an_editor_opens_after_signing_in_again
+    an_admin_says_who_may_use_the_editor
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1031,10 +1104,17 @@ async fn dictating_makes_it_silent() {
 /// The same where Claude has given an answer of three pieces everywhere, and everybody may
 /// use the voices of a service that is not real. `voices` is how it sounds.
 async fn browse_with_voices(name: &'static str) -> (ElevenLabs, Aws) {
+    browse_with_voices_and(name, None).await
+}
+
+/// And with a voice of this server's own, if there is one.
+async fn browse_with_voices_and(name: &'static str, own: Option<Own>) -> (ElevenLabs, Aws) {
     let (eleven, aws) = (ElevenLabs::start().await, Aws::with_polly().await);
     // What the page enters.
     aws.knows(aws::ID, "fake+secret/of+nobody", None);
     let voices = aws.voices(SpeakTiming::default(), Some(eleven.elsewhere()));
+    let voices = Arc::into_inner(voices).unwrap().with_own(own);
+    let voices = Arc::new(voices);
     let look = Duration::from_millis(20);
     let change = |state: &mut AppState| state.voices = voices;
     let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
@@ -1097,4 +1177,91 @@ with_voices! {
     sound_that_did_not_arrive_is_asked_for_once_more: &["First", "Second", "Third"];
     // The second is asked for while the first begins.
     where_sound_may_not_run_the_page_asks_for_a_press: &["First", "Second"];
+}
+
+/// The same where this server has a voice of its own, and nobody has chosen anything.
+async fn browse_with_own_voice(name: &'static str) -> Vec<String> {
+    let tts = Tts::start().await;
+    let sts = common::aws::to_nobody().into();
+    let voices = Clients::new(SpeakTiming::default(), sts, None).unwrap();
+    let voices = Arc::new(voices.with_own(Some(tts.own(None))));
+    let look = Duration::from_millis(20);
+    let change = |state: &mut AppState| state.voices = voices;
+    let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
+    sqlx::query("UPDATE users SET groups = '{qa,developers}' WHERE id = $1")
+        .bind(site.setup.ann)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    let answer = "The first sentence says that all of the tests pass. The second is the last one.";
+    {
+        let mut tmux = site.setup.fake.tmux();
+        tmux.answers.insert(ANY.into(), answer.into());
+    }
+    browse_on(&site, name).await;
+    site.finish().await;
+    tts.spoken().into_iter().map(|one| one.voice).collect()
+}
+
+macro_rules! with_own_voice {
+    ($($name:ident: $voices:expr;)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            let voices = browse_with_own_voice(stringify!($name)).await;
+            assert_eq!(voices, $voices as &[&str]);
+        }
+    )*};
+}
+
+with_own_voice! {
+    the_own_voice_reads_without_a_choice: &["am_fenrir", "am_fenrir", "af_alloy"];
+    without_the_own_voice_the_device_reads_and_says_why: &["am_fenrir"];
+    the_own_voice_says_announcements: &["am_fenrir", "am_fenrir"];
+    a_chosen_voice_that_is_not_on_this_device_is_shown_as_that: &[];
+    a_voice_is_saved_when_it_is_chosen: &["ef_dora"];
+    a_voice_reads_only_to_the_account_that_the_page_is_of: &[];
+    what_is_announced_and_the_voice_are_saved_each_for_itself: &[];
+    without_voices_on_the_device_this_server_reads: &["am_fenrir", "am_fenrir", "am_fenrir", "am_fenrir"];
+    an_admin_sees_tests_and_forbids_the_own_voice: &["af_alloy"];
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn the_own_voice_stands_beside_those_of_services() {
+    let tts = Tts::start().await;
+    let name = "the_own_voice_stands_beside_those_of_services";
+    let (eleven, aws) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    let voices = aws.said().into_iter().map(|one| one.voice);
+    assert_eq!(voices.collect::<Vec<_>>(), ["Vicki"]);
+    assert_eq!(eleven.texts().len(), 0);
+    let voices = tts.spoken().into_iter().map(|one| one.voice);
+    assert_eq!(voices.collect::<Vec<_>>(), ["am_fenrir"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn this_server_goes_on_where_a_service_fails_and_the_device_has_no_voices() {
+    let tts = Tts::start().await;
+    let name = "this_server_goes_on_where_a_service_fails_and_the_device_has_no_voices";
+    let (eleven, _) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    // One piece there, and the rest here, nothing twice and nothing lost.
+    let there = eleven.texts();
+    assert_eq!(there.len(), 1);
+    assert!(there[0].starts_with("First"), "{there:?}");
+    let here: Vec<String> = tts.spoken().into_iter().map(|one| one.text).collect();
+    let here = here.join(" ");
+    assert!(here.starts_with("Second"), "{here}");
+    assert_eq!(here.matches("word").count(), 340);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn this_server_says_an_announcement_that_a_service_does_not() {
+    let tts = Tts::start().await;
+    let name = "this_server_says_an_announcement_that_a_service_does_not";
+    let (eleven, _) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    // Where it was switched on there, and what was announced here.
+    assert_eq!(eleven.texts().len(), 1);
+    assert_eq!(tts.spoken().len(), 1);
 }

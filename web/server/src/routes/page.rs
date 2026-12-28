@@ -58,6 +58,10 @@ const OPEN_PAGE: &str = include_str!("../../static/open-page.js");
 const PORTS: &str = include_str!("../../static/ports.js");
 const PORT_PAGE: &str = include_str!("../../static/port.html");
 const PORT: &str = include_str!("../../static/port.js");
+const EDITOR: &str = include_str!("../../static/editor.js");
+const OPEN_EDITOR_PAGE: &str = include_str!("../../static/open-editor.html");
+const OPEN_EDITOR: &str = include_str!("../../static/open-editor.js");
+const EDITOR_ADMIN: &str = include_str!("../../static/editor-admin.js");
 const EXTENSION_PRIVACY: &str = include_str!("../../static/extension-privacy.html");
 const ADMIN_PAGE: &str = include_str!("../../static/admin.html");
 const ADMIN: &str = include_str!("../../static/admin.js");
@@ -123,6 +127,10 @@ pub fn version() -> &'static str {
             UPDATES,
             PORT_PAGE,
             PORT,
+            EDITOR,
+            OPEN_EDITOR_PAGE,
+            OPEN_EDITOR,
+            EDITOR_ADMIN,
             EXTENSION_PRIVACY,
         ];
         let mut hash = Sha256::new();
@@ -312,6 +320,16 @@ pub async fn ports_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, PORTS)
 }
 
+/// The editor of a system, in the list.
+pub async fn editor_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, EDITOR)
+}
+
+/// Who may use the editor.
+pub async fn editor_admin_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, EDITOR_ADMIN)
+}
+
 /// Where a browser is sent from the address of a port, with its name and more in the
 /// fragment. There is none without such addresses.
 pub async fn port(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -320,6 +338,15 @@ pub async fn port(State(state): State<AppState>, headers: HeaderMap) -> Response
 
 pub async fn port_script(State(state): State<AppState>, headers: HeaderMap) -> Response {
     of_ports(&state, &headers, SCRIPT, PORT)
+}
+
+/// The way to the editor of a system, which has an address as a port has.
+pub async fn open_editor(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    of_ports(&state, &headers, HTML, OPEN_EDITOR_PAGE)
+}
+
+pub async fn open_editor_script(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    of_ports(&state, &headers, SCRIPT, OPEN_EDITOR)
 }
 
 fn of_ports(

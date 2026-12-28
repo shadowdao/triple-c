@@ -1,15 +1,21 @@
-# Dictation: people speak, and the text stands in the box under a terminal. See
-# "Dictation" in README.md: copy this file to compose.voice.yml, and name both in .env:
+# Dictation: people speak, and the text stands in the box under a terminal. And this server's
+# own voice, which reads answers aloud. See "Dictation" and "This server's own voice" in
+# README.md: copy this file to compose.voice.yml, and name both in .env:
 #
 #   COMPOSE_FILE=compose.yml:compose.voice.yml
 #
-# Nobody can dictate until an admin allows it on the page.
+# Whoever wants only one of them takes out `stt` or `tts`, and its address in `web`. Nobody can
+# dictate until an admin allows it on the page. The voice reads to everybody from the start.
+#
+# Both together need a machine with 6 GB. With 4 GB take one of them out, or put it on another
+# machine: see "Memory" and "On another machine" in README.md.
 
 services:
   web:
     networks: [default, voice]
     environment:
       TCW_DICTATION_URL: http://stt:9876
+      TCW_SPEECH_URL: http://tts:9877
 
   stt:
     # Built from the same source as the service, so that both fit together. The image that
@@ -41,6 +47,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     # 3g for turbo.
     mem_limit: 2g
+    # If the machine has no memory left, this ends before the service and its database.
+    oom_score_adj: 500
     # A whole number, not more than the machine has: Docker would not start it. While
     # others want the processors, they come first.
     cpus: ${TCW_DICTATION_CPUS:-1}
@@ -51,6 +59,28 @@ services:
       timeout: 10s
       start_period: 2m
     # Without a limit, logs grow until the disk is full.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}
+
+  tts:
+    # It has parts under the GPL-3, so it is published nowhere, and built here.
+    build:
+      context: ../tts-container
+    image: triple-c-tts:local
+    restart: unless-stopped
+    networks: [voice]
+    # No ports: whoever reaches it can use it.
+    read_only: true
+    # A library is put there when it starts, and used from there.
+    tmpfs: ["/tmp:size=16m,exec"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1500m
+    oom_score_adj: 500
+    # It takes all processors that nobody else wants. The service and its database come first,
+    # and then dictation: somebody waits for that with nothing to hear.
+    cpu_shares: 64
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "5"}

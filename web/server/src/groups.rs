@@ -21,10 +21,12 @@ pub struct Known {
     /// How many of them have signed in so lately that they get what is shared.
     pub recent: i64,
     pub blocked: i64,
-    /// Whether it has limits, a rule for dictation and reading aloud, and one for backends.
+    /// Whether it has limits, a rule for dictation and reading aloud, one for backends, and
+    /// one for the editor.
     pub limits: bool,
     pub voice: bool,
     pub backend_rule: bool,
+    pub editor: bool,
     /// The team whose members it has.
     pub team: Option<String>,
     /// The teams that its members manage.
@@ -46,6 +48,7 @@ pub async fn known(pool: &PgPool, now: DateTime<Utc>) -> Result<Vec<Known>> {
                UNION SELECT oidc_group FROM group_limits
                UNION SELECT oidc_group FROM voice_rules
                UNION SELECT oidc_group FROM backend_rules
+               UNION SELECT oidc_group FROM editor_rules
                UNION SELECT oidc_group FROM teams
                UNION SELECT manager_group FROM teams)
            SELECT known.id AS \"group\", coalesce(l.name, r.name) AS name,
@@ -54,6 +57,7 @@ pub async fn known(pool: &PgPool, now: DateTime<Utc>) -> Result<Vec<Known>> {
                l.oidc_group IS NOT NULL AS limits,
                v.oidc_group IS NOT NULL AS voice,
                r.oidc_group IS NOT NULL AS backend_rule,
+               e.oidc_group IS NOT NULL AS editor,
                t.name AS team,
                ARRAY(SELECT name FROM teams WHERE manager_group = known.id ORDER BY name)
                    AS manages
@@ -62,6 +66,7 @@ pub async fn known(pool: &PgPool, now: DateTime<Utc>) -> Result<Vec<Known>> {
            LEFT JOIN group_limits l ON l.oidc_group = known.id
            LEFT JOIN voice_rules v ON v.oidc_group = known.id
            LEFT JOIN backend_rules r ON r.oidc_group = known.id
+           LEFT JOIN editor_rules e ON e.oidc_group = known.id
            LEFT JOIN teams t ON t.oidc_group = known.id
            WHERE known.id IS NOT NULL
            ORDER BY lower(coalesce(l.name, r.name, known.id)), known.id",

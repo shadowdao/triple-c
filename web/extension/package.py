@@ -20,6 +20,7 @@ FILES = [
     "icons/32.png",
     "icons/48.png",
     "manifest.json",
+    "page.js",
     "popup.html",
     "popup.js",
     "service.js",

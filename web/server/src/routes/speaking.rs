@@ -19,15 +19,15 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::extract::{ApiJson, Id};
-use super::reading::{may_read, not_told, of_service};
+use super::reading::{may_read, not_told, of_own, of_service, rule_here};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::readings::What;
 use crate::voice::counts::{self, No};
 use crate::voice::services::Telling;
 use crate::voice::speak::{is_voice, Trouble, SOUND};
-use crate::voice::{self, ServiceVoice};
-use crate::{settings, AppState};
+use crate::voice::{own, ServiceVoice};
+use crate::{settings, speech, AppState};
 
 /// What a voice is tried with.
 const TRIED: &str = "This is how it sounds when something is read aloud.";
@@ -67,7 +67,9 @@ pub async fn sound(
 ) -> Result<Response, ApiError> {
     state.activity_limit.speak(user.id, Instant::now())?;
     check(&state, user.id, reading).await?;
-    let place = state.voices.place(user.id).await;
+    let service = state.kept_readings.service(user.id, reading);
+    let service = service.ok_or(ApiError::NotFound)?;
+    let place = state.voices.place(service, user.id).await;
     let place = place.map_err(|_| ApiError::Voice(StatusCode::SERVICE_UNAVAILABLE, "busy"))?;
     // After waiting.
     check(&state, user.id, reading).await?;
@@ -115,19 +117,42 @@ pub(super) fn in_trouble(trouble: Trouble) -> ApiError {
     ApiError::Voice(status, trouble.as_str())
 }
 
+/// Who is to read the rest.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Rest {
+    /// The device cannot: see `reading.rs`.
+    #[serde(default)]
+    no_voices: bool,
+}
+
 /// The pieces of a reading from this one on, for a voice of the device: so it goes on where
-/// a voice service has failed. Nothing leaves the installation by that, and it counts
-/// nothing.
+/// a voice service has failed. If the device has none it is a reading by our own server, if
+/// that may and can. Nothing leaves the installation by that, and it counts nothing.
 pub async fn texts(
     State(state): State<AppState>,
     user: CurrentUser,
     Piece(reading, number): Piece,
+    rest: Option<ApiJson<Rest>>,
 ) -> Result<Json<Value>, ApiError> {
     state.activity_limit.speak(user.id, Instant::now())?;
     may_read(&state, user.id).await?;
     check(&state, user.id, reading).await?;
     let texts = state.kept_readings.texts(user.id, reading, number);
     let texts = texts.ok_or(ApiError::NotFound)?;
+    let kept = &state.kept_readings;
+    let is_own = kept.service(user.id, reading) == Some(own::ID);
+    let no_voices = rest.is_some_and(|ApiJson(rest)| rest.no_voices);
+    if no_voices && !is_own && rule_here(&state, user.id).await?.own_voice {
+        let what = kept.what(user.id, reading).ok_or(ApiError::NotFound)?;
+        let texts: Vec<String> = texts.iter().map(|one| one.to_string()).collect();
+        let words = speech::plain_words(&texts.join(" "));
+        let voice = ServiceVoice::own();
+        let goes_on = of_own(&state, user.id, what, voice, &texts, &words).await?;
+        if let Ok(read) = goes_on {
+            return Ok(read);
+        }
+    }
     let texts: Vec<&str> = texts.iter().map(|one| one.as_str()).collect();
     Ok(Json(json!({ "texts": texts })))
 }
@@ -138,7 +163,7 @@ pub async fn voices(
     user: CurrentUser,
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
-    let rule = voice::rule_of(&state.pool, user.id).await?;
+    let rule = rule_here(&state, user.id).await?;
     let open = counts::usable(&state.pool, &rule, id).await?;
     let open = open.ok_or(ApiError::NotFound)?;
     state.activity_limit.speak(user.id, Instant::now())?;
@@ -182,11 +207,11 @@ pub async fn try_out(
     }
     state.activity_limit.speak(user.id, Instant::now())?;
     may_read(&state, user.id).await?;
-    let rule = voice::rule_of(&state.pool, user.id).await?;
+    let rule = rule_here(&state, user.id).await?;
     let open = counts::usable(&state.pool, &rule, wanted.service).await?;
     let open = open.ok_or(ApiError::NotFound)?;
     let told = counts::confirmed(&state.pool, user.id).await?;
-    if !told.contains(&open.service.told) {
+    if !open.is_own() && !told.contains(&open.service.told) {
         return Ok(not_told(&open.service.telling()));
     }
     let voices = &state.voices;

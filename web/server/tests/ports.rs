@@ -1589,6 +1589,10 @@ async fn the_way_back_keeps_the_rest() {
     // The later migrations first.
     let emergencies = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()));
     emergencies.execute(&world.pool).await.unwrap();
+    let editor = command("DROP TABLE editor_rules;");
+    editor.execute(&world.pool).await.unwrap();
+    let own_voice = command("ALTER TABLE voice_rules DROP COLUMN own_voice;");
+    own_voice.execute(&world.pool).await.unwrap();
     let polly = command("DELETE FROM voice_services WHERE kind = 'polly';");
     polly.execute(&world.pool).await.unwrap();
     let updates = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_updates()));

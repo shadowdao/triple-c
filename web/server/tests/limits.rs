@@ -947,7 +947,7 @@ async fn an_admin_is_told_of_each_group_who_has_it_and_what_is_set() {
     };
     let one = |group: &str, people: i64| {
         json!({ "group": group, "name": null, "people": people, "recent": people, "blocked": 0, "limits": false, "voice": false,
-                "backend_rule": false, "team": null, "manages": [] })
+                "backend_rule": false, "editor": false, "team": null, "manages": [] })
     };
     assert_eq!(groups().await, json!([one("Dev", 1), one("staff", 2)]));
 
@@ -959,6 +959,11 @@ async fn an_admin_is_told_of_each_group_who_has_it_and_what_is_set() {
     .await;
     let voice = json!({ "dictation": true, "reading": true });
     put(&admin, "/api/admin/voice/groups?group=staff", voice).await;
+    // Also one that nothing else names.
+    for group in ["Dev", "writers"] {
+        let path = format!("/api/admin/editor/groups?group={group}");
+        put(&admin, &path, json!({ "allowed": false })).await;
+    }
     let rule = |name: &str| {
         json!({ "name": name, "backends": [], "own_backends": false, "own_keys": false,
                 "claude_login": true })
@@ -985,6 +990,7 @@ async fn an_admin_is_told_of_each_group_who_has_it_and_what_is_set() {
     for (field, value) in [
         ("limits", json!(true)),
         ("backend_rule", json!(true)),
+        ("editor", json!(true)),
         ("team", json!("First")),
     ] {
         dev[field] = value;
@@ -1004,6 +1010,7 @@ async fn an_admin_is_told_of_each_group_who_has_it_and_what_is_set() {
             with(one("new", 0), "team", "Second"),
             with(one("staff", 2), "voice", true),
             with(one("third", 0), "team", "Third"),
+            with(one("writers", 0), "editor", true),
         ])
     );
 
@@ -1030,7 +1037,7 @@ async fn an_admin_is_told_of_each_group_who_has_it_and_what_is_set() {
         .collect();
     assert_eq!(
         names,
-        ["Dev", "old", "gone", "leads", "new", "staff", "third"]
+        ["Dev", "old", "gone", "leads", "new", "staff", "third", "writers"]
     );
     let numbers =
         |at: usize| ["people", "recent", "blocked"].map(|field| now[at][field].as_i64().unwrap());

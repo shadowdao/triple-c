@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import hmac
 import io
 import os
 import pathlib
@@ -65,7 +66,34 @@ PINNED = {
     ),
 }
 
+# Whoever is to use it from another machine has to say this. Without one everybody may who
+# reaches it, as the desktop app does.
+TOKEN = os.environ.get("STT_TOKEN", "")
+if TOKEN and len(TOKEN) < 16:
+    raise RuntimeError("STT_TOKEN must have 16 characters or more")
+
+
+def is_let_in(headers) -> bool:
+    given = dict(headers).get(b"authorization", b"")
+    return not TOKEN or hmac.compare_digest(given, b"Bearer " + TOKEN.encode())
+
+
+class Guard:
+    """Asks for the secret before anything of a recording is read."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        is_open = scope["type"] != "http" or scope["path"] == "/health"
+        if is_open or is_let_in(scope["headers"]):
+            return await self.app(scope, receive, send)
+        refused = JSONResponse(status_code=401, content={"error": "The secret is wrong"})
+        await refused(scope, receive, send)
+
+
 app = FastAPI()
+app.add_middleware(Guard)
 model: WhisperModel | None = None
 model_name = ""
 # One recording at a time: each takes all processors.
@@ -181,5 +209,9 @@ async def transcribe(
 
 
 @app.get("/health")
-async def health():
-    return {"status": "ok", "model": model_name}
+async def health(request: Request):
+    about = {"status": "ok", "model": model_name}
+    # Without a secret it is as it was.
+    if TOKEN:
+        about["token"] = "good" if is_let_in(request.scope["headers"]) else "wrong"
+    return about

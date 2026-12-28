@@ -439,16 +439,22 @@ def something_old(place):
 
 
 def works(container):
-    """Whether a `claude` runs in the workspace without a terminal, as scheduled tasks
-    do. Not one that belongs to one with a terminal, nor what we run there ourselves."""
+    """Whether a `claude` runs in the workspace that the service does not see: without a
+    terminal, as scheduled tasks do, or in one that the service did not open, as those of
+    the editor. Nobody can say whether that one waits, so it works. Not one that belongs to
+    one with a terminal, nor what we run there ourselves."""
     found = {}
     for entry, is_workspace in processes(container):
         fields = re.fullmatch(r"\d+ \((.*)\) (.*)\s*", read(f"{PROC}/{entry}/stat") or "", re.S)
         if is_workspace and fields:
             rest = fields.group(2).split()
-            found[entry] = (fields.group(1), rest[1], rest[4] != "0")
-    for entry, (name, parent, has_terminal) in found.items():
-        if name != "claude" or has_terminal:
+            found[entry] = (fields.group(1), rest[1], rest[4])
+    # The service opens each terminal in a tmux of its own, whose server starts the first
+    # process there.
+    servers = {e for e, (name, _, _) in found.items() if name.startswith("tmux") and "\0triple-c-" in (read(f"{PROC}/{e}/cmdline") or "")}
+    seen = {tty for _, parent, tty in found.values() if parent in servers}
+    for entry, (name, parent, tty) in found.items():
+        if name != "claude" or (tty != "0" and tty in seen):
             continue
         arguments = (read(f"{PROC}/{entry}/cmdline") or "").split("\0")[1:]
         if arguments[:1] == ["update"] or arguments[:2] == ["agents", "--json"]:
@@ -458,7 +464,7 @@ def works(container):
         while parent in found and parent not in above:
             above.add(parent)
             parent = found[parent][1]
-        if not any(found[one][0] == "claude" and found[one][2] for one in above):
+        if not any(found[one][0] == "claude" and found[one][2] != "0" for one in above):
             return True
     return False
 

@@ -4,6 +4,9 @@
 //! person without one.** It looks at the rule and at what the person has confirmed, and
 //! counts, all in one transaction that first locks the person's row: two at once count one
 //! after the other.
+//!
+//! The voice of this installation's own server costs nothing and gets no text elsewhere: it is
+//! begun by the rule alone.
 
 use std::collections::BTreeSet;
 
@@ -13,10 +16,10 @@ use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::services::{self, Open, Service, Telling};
-use super::Rule;
+use super::{own, Rule};
 use crate::error::ApiError;
 
-/// Leave to have so many characters spoken, which are counted already.
+/// Leave to have so many characters spoken, which are counted already, but for [`own`].
 pub struct Begun {
     pool: PgPool,
     user: Uuid,
@@ -39,6 +42,7 @@ pub enum No {
 /// The one that `user` may use by `rule`, as it is now.
 pub async fn usable(db: impl PgExecutor<'_>, rule: &Rule, service: Uuid) -> Result<Option<Open>> {
     match rule.has(service) {
+        true if service == own::ID => Ok(Some(Open::own())),
         true => services::open(db, service).await,
         false => Ok(None),
     }
@@ -61,14 +65,24 @@ pub async fn begin(
     let Some(open) = usable(&mut *tx, &rule, service).await? else {
         return Ok(Err(No::NoSuchService));
     };
+    let month = month(now);
+    let characters = i64::try_from(characters).context(context)?;
+    let begun = |open| Begun {
+        pool: pool.clone(),
+        user,
+        month,
+        characters,
+        open,
+    };
+    if open.is_own() {
+        return Ok(Ok(begun(open)));
+    }
     if !confirmed(&mut *tx, user)
         .await?
         .contains(&open.service.told)
     {
         return Ok(Err(No::NotTold(open.service.telling())));
     }
-    let month = month(now);
-    let characters = i64::try_from(characters).context(context)?;
     let used = used(&mut *tx, user, now).await?;
     if rule.speak_characters > 0 && used + characters > i64::from(rule.speak_characters) {
         return Ok(Err(No::UsedUp));
@@ -92,13 +106,7 @@ pub async fn begin(
     .await
     .context(context)?;
     tx.commit().await.context(context)?;
-    Ok(Ok(Begun {
-        pool: pool.clone(),
-        user,
-        month,
-        characters,
-        open,
-    }))
+    Ok(Ok(begun(open)))
 }
 
 /// Others that only refer to the person go on.
@@ -115,6 +123,9 @@ impl Begun {
     /// Nothing was made of it, so nothing is counted. In the month that it was counted for:
     /// if that is over and gone, in none.
     pub async fn give_back(self) -> Result<()> {
+        if self.open.is_own() {
+            return Ok(());
+        }
         sqlx::query(
             "UPDATE voice_use SET characters = characters - $4, requests = requests - 1
              WHERE user_id = $1 AND month = $2 AND service_id = $3",
@@ -193,6 +204,8 @@ pub async fn confirm(
 ) -> Result<std::result::Result<(), Telling>, ApiError> {
     let rule = super::rule_of(&mut **tx, user).await?;
     let open = usable(&mut **tx, &rule, service).await?;
+    // Of our own there is nothing to know.
+    let open = open.filter(|open| !open.is_own());
     let service: Service = open.ok_or(ApiError::NotFound)?.service;
     if service.told != told {
         return Ok(Err(service.telling()));

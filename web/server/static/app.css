@@ -793,6 +793,7 @@ main:has(#emergency:not([hidden], [data-is-seen])) #soon {
 
 .why {
   color: var(--warning);
+  overflow-wrap: anywhere;
 }
 
 .problem {
@@ -875,6 +876,11 @@ progress::-moz-progress-bar {
   display: grid;
   gap: var(--space-1);
   padding-left: var(--space-4);
+}
+
+#voice-state,
+#own-voice-state {
+  overflow-wrap: anywhere;
 }
 
 /* How the Claude terminals are doing. */
@@ -1861,6 +1867,10 @@ ul.rows {
 .ports .value {
   max-width: 100%;
   user-select: all;
+}
+
+.editor .none {
+  margin-top: var(--space-2);
 }
 
 /* What a program on a system says, and not this page. */
