@@ -285,6 +285,22 @@ class GuestTest(unittest.TestCase):
         # Again, with nothing there.
         self.assertEqual(machine.run("enrol"), 0)
 
+    def test_what_the_service_sends_to_ec2_is_taken(self):
+        # As the service writes it: its tests compare it with this text.
+        text = (GUEST.parent.parent / "tests" / "user-data").read_text()
+        first, config = text.split("\n", 1)
+        self.assertEqual(first, "#cloud-config")
+        (file,) = json.loads(config)["write_files"]
+        self.assertEqual(file["path"], "/run/triple-c/enrol/enrol.json")
+        self.assertEqual((file["owner"], file["permissions"]), ("root:root", "0600"))
+        machine = self.machine()
+        machine.write_enrol(file["content"])
+        self.assertEqual(machine.run("enrol"), 0, machine.output)
+        self.assertEqual(json.loads(machine.read("var/lib/triple-c/workspace.json")),
+                         {"system": SYSTEM, "image": IMAGE})
+        self.assertEqual(machine.read("run/triple-c/token"), FIRST)
+        self.assertIsNone(machine.read("run/triple-c/enrol/enrol.json"))
+
     def test_a_file_in_pieces_is_waited_for(self):
         machine = self.machine()
         text = json.dumps(machine.file())

@@ -1,0 +1,2 @@
+#cloud-config
+{"write_files":[{"path":"/run/triple-c/enrol/enrol.json","owner":"root:root","permissions":"0600","content":"{\"version\":1,\"system\":\"11111111-2222-4333-8444-555555555555\",\"token\":\"not-a-real-token-not-a-real-token-not-a-rea\",\"connector\":{\"agent\":\"127.0.0.1:47900\",\"ca\":null,\"url\":\"wss://tcw.example.com/connect\"},\"workspace\":{\"image\":\"registry.example/workspace:1\"},\"data\":{\"new\":true}}"}]}

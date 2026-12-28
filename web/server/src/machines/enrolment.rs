@@ -82,6 +82,25 @@ mod tests {
 
     use super::*;
 
+    /// The machine's own program is tested with the very same text.
+    #[test]
+    fn user_data_is_what_the_program_in_the_image_is_tested_with() {
+        let file = Enrolment {
+            version: 1,
+            system: "11111111-2222-4333-8444-555555555555".parse().unwrap(),
+            token: "not-a-real-token-not-a-real-token-not-a-rea",
+            connector: json!({
+                "url": "wss://tcw.example.com/connect",
+                "ca": null,
+                "agent": AGENT_ADDRESS,
+            }),
+            workspace: json!({ "image": "registry.example/workspace:1" }),
+            data: json!({ "new": true }),
+        };
+        let tested = include_str!("../../../proxmox/tests/user-data");
+        assert_eq!(&**file.user_data(4096).unwrap(), tested);
+    }
+
     #[test]
     fn user_data_puts_the_same_file_in_its_place() {
         let file = Enrolment {
