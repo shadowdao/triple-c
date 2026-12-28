@@ -16,7 +16,13 @@ const FLOOD_EVERY = 10 * 1000;
 // A program may try several ways to open one page.
 const ANSWERED_FOR = 10 * 1000;
 
-// Those that are shown: `href` and `place`.
+// How long what went well stays. The terminal says the rest.
+const DONE_FOR = 10 * 1000;
+// Of the window for a sign-in: the pages of the providers are made for this.
+const SIGN_IN_SIZE = [600, 760];
+
+// Those that are shown: `href` and `place`, `sayEnd` if it is a sign-in, and `signIn` once that
+// was opened, until its address has come.
 let offers = [];
 let comingOffers = [];
 // Whether some of those that waited were dropped for later ones.
@@ -55,18 +61,22 @@ function readPage(data) {
   } catch {
     return null;
   }
+  return readAddress(text);
+}
+
+function readAddress(text) {
   // Before it is parsed, which drops some of them.
   if (text.length > LONGEST_PAGE || /[\s\p{Cc}\p{Cf}]/u.test(text)) return null;
   const url = parsed(text);
   if (!url || !["http:", "https:"].includes(url.protocol) || !url.hostname) return null;
   if (url.username || url.password || url.href.length > LONGEST_PAGE) return null;
-  const ends = url.searchParams.getAll("redirect_uri").map(parsed);
+  const end = url.searchParams.getAll("redirect_uri").map(parsed).find((one) => one !== null && isOfSystem(one));
   return {
     // As it is opened: all in ASCII, and a name in other letters as `xn--`.
     href: url.href,
     host: url.host,
     isOfSystem: isOfSystem(url),
-    isSignIn: ends.some((end) => end !== null && isOfSystem(end)),
+    signIn: end ? signInOf(end, url.searchParams.getAll("state")) : null,
   };
 }
 
@@ -77,6 +87,19 @@ function listenForPages(mine) {
     hearOfPage(readPage(data));
     return true;
   });
+  // A link that a program prints as one. A sign-in that ends on the system is offered, as it
+  // would end nowhere otherwise. For others it is as in xterm.js.
+  mine.term.options.linkHandler = {
+    activate: (_, address) => {
+      const page = readAddress(address);
+      if (page?.signIn && !page.isOfSystem) {
+        answeredOffers = answeredOffers.filter(({ href }) => href !== page.href);
+        return hearOfPage(page);
+      }
+      const isMeant = confirm(`Do you want to navigate to ${address}?\n\nWARNING: This link could potentially be dangerous`);
+      if (isMeant) window.open(address, "_blank", "noopener,noreferrer");
+    },
+  };
 }
 
 function hearOfPage(page) {
@@ -104,7 +127,7 @@ function showOffers() {
   const isFlood = hadTooMany || offers.length > most;
   hadTooMany = false;
   while (offers.length > most) dropOffer(offers.find((offer) => !isWanted(offer)) ?? offers[0]);
-  for (const page of coming) offers.push({ href: page.href, place: addOffer(mine, page) });
+  for (const page of coming) addOffer(mine, page);
   offersChanged = performance.now();
   nextOffers = offersChanged + (isFlood ? FLOOD_EVERY : OFFERS_EVERY);
   element("pages").hidden = false;
@@ -124,10 +147,18 @@ function dropOffer(offer) {
   if (hadFocus) shown?.term.focus();
 }
 
-function addOffer(mine, { href, host, isOfSystem, isSignIn }) {
+// Said below what is asked, in place of what was there.
+function tellIn(about, ...texts) {
+  about.replaceChildren();
+  for (const text of texts) added(about, "p", text);
+}
+
+function addOffer(mine, { href, host, isOfSystem, signIn }) {
   const { name, has_web_ports, id } = mine.system;
   const place = added(element("pages"), "div", "", "offer");
   place.role = "group";
+  const offer = { href, place, system: mine.system, signIn: null };
+  offers.push(offer);
   const what = isOfSystem ? "wants to open an address of the system itself:" : "wants to open a page of";
   const asks = added(place, "p", `A program in “${element("title").textContent}” on ${name} ${what} `);
   // The whole of it: what counts is at its end.
@@ -143,9 +174,10 @@ function addOffer(mine, { href, host, isOfSystem, isSignIn }) {
   };
   const leaveIt = () => {
     answer();
-    dropOffer(offers.find((offer) => offer.place === place));
+    dropOffer(offer);
     shown?.term.focus();
   };
+  offer.about = about;
 
   if (isOfSystem) {
     added(about, "p", "Your browser cannot reach it there, and would look on your own computer.");
@@ -157,34 +189,51 @@ function addOffer(mine, { href, host, isOfSystem, isSignIn }) {
       ports.append(".");
     }
   } else {
-    if (isSignIn) {
-      added(
-        about,
-        "p",
-        "This sign-in ends at an address that only the system can reach. If you have the browser extension, press “Wait for a sign-in” in it before you open the page.",
-      );
+    if (signIn) {
+      offer.sayEnd = () =>
+        tellIn(
+          about,
+          theExtension.canTake(signIn.end)
+            ? "This sign-in ends at an address that only the system can reach. Your browser extension brings it there."
+            : "This sign-in ends at an address that only the system can reach. If you have the browser extension, press “Wait for a sign-in” in it before you open the page.",
+        );
+      offer.sayEnd();
     }
-    const open = addedButton(actions, "Open", "primary", () => {
-      if (isTooSoon(open, offersChanged)) return;
-      window.open(href, "_blank", "noopener,noreferrer");
-      if (!isSignIn) return leaveIt();
+    const open = addedButton(actions, "Open", "primary", async () => {
+      if (open.ariaDisabled === "true" || isTooSoon(open, offersChanged)) return;
+      if (!signIn) {
+        window.open(href, "_blank", "noopener,noreferrer");
+        return leaveIt();
+      }
+      let isBrought = false;
+      if (theExtension.canTake(signIn.end)) {
+        // First, as a provider that knows somebody already is quick. A browser lets a page
+        // open a window for some seconds after a press.
+        open.ariaDisabled = "true";
+        isBrought = await theExtension.expect(signIn);
+        if (!offers.includes(offer)) return;
+      }
+      window.open(href, "_blank", isBrought ? signInWindow() : "noopener,noreferrer");
       answer();
       offersChanged = performance.now();
-      about.replaceChildren();
-      added(
+      offer.sayEnd = null;
+      offer.signIn = signIn;
+      tellIn(
         about,
-        "p",
-        "It was opened in a new tab. If the sign-in ends at a page that your browser cannot open, copy the whole address of that page and finish it here.",
+        isBrought
+          ? `Sign in in the window that has opened. The rest goes to the program on ${name} by itself. If the window stops at a page that your browser cannot open, copy the whole address of that page and finish it here.`
+          : "It was opened in a new tab. If the sign-in ends at a page that your browser cannot open, copy the whole address of that page and finish it here.",
       );
       const finish = document.createElement("button");
       finish.type = "button";
-      finish.className = "primary";
+      finish.className = isBrought ? "" : "primary";
       finish.textContent = "Finish a sign-in";
       finish.addEventListener("click", () => {
         if (isTooSoon(finish, offersChanged)) return;
         leaveIt();
         askForAddress(mine.system);
       });
+      offer.finish = finish;
       open.replaceWith(finish);
       finish.focus();
     });
@@ -192,7 +241,75 @@ function addOffer(mine, { href, host, isOfSystem, isSignIn }) {
   const dismiss = addedButton(actions, "Dismiss", "", () => {
     if (!isTooSoon(dismiss, offersChanged)) leaveIt();
   });
-  return place;
+}
+
+// In front of this one, in its middle.
+function signInWindow() {
+  const [width, height] = SIGN_IN_SIZE;
+  const [left, top] = [screenX + (outerWidth - width) / 2, screenY + (outerHeight - height) / 2].map((at) => Math.max(0, Math.round(at)));
+  return `popup,noopener,noreferrer,width=${width},height=${height},left=${left},top=${top}`;
+}
+
+// It may be set up while this is open.
+window.addEventListener("extension", () => {
+  for (const { sayEnd } of offers) sayEnd?.();
+});
+
+// A sign-in that was opened here has come to /finish, which gives its address to this page. It
+// needs no other press: only whoever has seen the page that was opened knows its `state`.
+// What is not known here stays there, and is asked about.
+const signIns = new BroadcastChannel(SIGN_INS);
+const isMine = (brought) => !isSignedOut() && offers.find(({ signIn }) => signIn && isSameSignIn(signIn, brought));
+signIns.onmessage = ({ data }) => {
+  const { kind, key } = data;
+  if (kind === "whose") {
+    const offer = isMine(data.signIn);
+    if (!offer) return;
+    // There can be more pages like this one.
+    offer.key ??= Math.random();
+    signIns.postMessage({ kind: "mine", key, by: offer.key, name: offer.system.name });
+  }
+  if (kind !== "take") return;
+  const url = parsed(data.address);
+  const offer = url && isMine(signInOf(url, url.searchParams.getAll("state")));
+  if (!offer || offer.key !== data.by) return;
+  signIns.postMessage({ kind: "taken", key });
+  handOver(offer, data.address);
+};
+
+async function handOver(offer, address) {
+  const { about, place } = offer;
+  const { id, name } = offer.system;
+  // Once.
+  offer.signIn = null;
+  // The terminal goes on.
+  if (place.contains(document.activeElement)) shown?.term.focus();
+  offer.finish.remove();
+  tellIn(about, `Handing the address to the program on ${name}.`);
+  let isDone = false;
+  try {
+    const answer = await change("POST", `/api/systems/${encodeURIComponent(id)}/sign-in`, { address });
+    if (!answer) {
+      tellIn(about, `The address was not given to the program on ${name}: ${whyNobody()}.`, "Sign in here, then start the sign-in of your program again.");
+    } else if (answer.status >= 400) {
+      showAnswer(about, answer, name);
+    } else {
+      isDone = true;
+      tellIn(about, `Handed to the program on ${name}. Look in its terminal whether you are signed in.`);
+    }
+  } catch (error) {
+    showFailure(about, error, name);
+  }
+  if (!offers.includes(offer)) return;
+  setText(element("pages-said"), about.innerText);
+  if (isDone) setTimeout(() => goByItself(offer), DONE_FOR);
+}
+
+// Not while somebody is in it with the keyboard. The mouse may only lie where it pressed "Open".
+function goByItself(offer) {
+  if (!offers.includes(offer)) return;
+  if (offer.place.matches(":focus-within")) setTimeout(() => goByItself(offer), OFFERS_EVERY);
+  else dropOffer(offer);
 }
 
 // They belong to the terminal that is left.

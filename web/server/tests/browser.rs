@@ -81,6 +81,7 @@ in_a_browser! {
     an_offer_with_the_focus_stays_and_gives_it_back
     an_offer_belongs_to_its_terminal
     no_more_is_read_or_kept_of_offers_than_needed
+    a_link_to_a_sign_in_in_a_terminal_is_offered
     each_page_that_is_attached_offers_it_once
     a_system_from_its_creation_to_its_end
     a_deletion_needs_the_name_and_is_sent_once
@@ -491,6 +492,36 @@ async fn browse_with_programs(name: &'static str) {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn an_address_that_is_brought_waits_for_a_click() {
     browse_with_programs("an_address_that_is_brought_waits_for_a_click").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_that_the_extension_brings_is_handed_over_by_itself() {
+    browse_with_programs("a_sign_in_that_the_extension_brings_is_handed_over_by_itself").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn only_the_sign_in_that_was_opened_goes_without_a_press() {
+    browse_with_programs("only_the_sign_in_that_was_opened_goes_without_a_press").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn two_sign_ins_go_each_to_its_own_program() {
+    browse_with_programs("two_sign_ins_go_each_to_its_own_program").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sign_in_that_comes_for_nobody_is_not_sent() {
+    browse_with_programs("a_sign_in_that_comes_for_nobody_is_not_sent").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_extension_that_does_not_answer_changes_nothing() {
+    browse_with_programs("an_extension_that_does_not_answer_changes_nothing").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

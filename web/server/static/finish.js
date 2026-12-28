@@ -57,6 +57,40 @@
     return isThere ? Number(url.port || 80) : null;
   }
 
+  // How long the page that has opened the sign-in may take to take it.
+  const LONGEST_TAKING = 5 * 1000;
+
+  // Asks the other pages whether one of them has opened this sign-in: it goes there without a
+  // click. Meanwhile this page goes on as if there was none.
+  function askWhose(mine) {
+    const url = new URL(address);
+    const signIn = signInOf(url, url.searchParams.getAll("state"));
+    if (!isSameSignIn(signIn, signIn)) return;
+    const pages = new BroadcastChannel(SIGN_INS);
+    const key = Math.random();
+    let by = null;
+    let name = "";
+    mine.end = () => pages.close();
+    pages.onmessage = ({ data }) => {
+      if (data.key !== key) return;
+      if (data.kind === "mine" && by === null && current === mine && address) {
+        ({ by, name } = data);
+        // No button of this page counts any more.
+        current = null;
+        say(`Handing the address to the page that opened this sign-in, for the program on ${name}.`);
+        pages.postMessage({ kind: "take", key, by, address });
+        setTimeout(() => by !== null && address && start(true), LONGEST_TAKING);
+      }
+      if (data.kind !== "taken" || by === null) return;
+      by = null;
+      address = "";
+      pages.close();
+      say(`The address was handed to the program on ${name} by the page that opened this sign-in. You can close this page.`);
+      theExtension.close();
+    };
+    pages.postMessage({ kind: "whose", key, signIn });
+  }
+
   // The answer, or null if nobody is signed in.
   async function ask(path, most, options = {}) {
     const signal = AbortSignal.timeout(most);
@@ -101,10 +135,12 @@
     return isOver ? null : found;
   }
 
-  async function start() {
+  // `isAsked` is that no other page has taken it.
+  async function start(isAsked = false) {
     const mine = {};
+    current?.end?.();
     current = mine;
-    if (typeof showAnswer !== "function" || typeof isTooSoon !== "function") {
+    if (typeof showAnswer !== "function" || typeof isTooSoon !== "function" || typeof signInOf !== "function") {
       address = "";
       say("This page did not load completely, and nothing was sent. Start the sign-in of your program again.");
       return;
@@ -126,6 +162,7 @@
       return;
     }
     say(`Looking which of your systems waits for it on port ${port}.`);
+    if (!isAsked) askWhose(mine);
     try {
       const found = await find(port);
       if (current !== mine) return;
@@ -194,7 +231,7 @@
     addLink("Show my systems", "/terminal");
   }
 
-  document.addEventListener("DOMContentLoaded", start);
+  document.addEventListener("DOMContentLoaded", () => start());
   // Another address, with this page still open.
   window.addEventListener("hashchange", () => {
     if (!location.hash) return;
