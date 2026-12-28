@@ -202,7 +202,7 @@ async fn open_as(
     if let Some(open) = there.iter().find(|open| open.port == port) {
         return Ok((open.clone(), false));
     }
-    if kind == Kind::Program && there.len() as i64 >= MOST_PER_SYSTEM {
+    if there.len() as i64 >= MOST_PER_SYSTEM {
         return Err(ApiError::Conflict(format!(
             "{MOST_PER_SYSTEM} ports of this system have an address already; remove one of them first"
         )));

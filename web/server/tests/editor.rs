@@ -68,6 +68,25 @@ async fn nobody_can_name_the_editors_port() {
 }
 
 #[tokio::test]
+async fn the_editor_takes_no_place_of_a_program() {
+    let world = World::new().await;
+    world.open_editor().await;
+    for port in 3000..3020 {
+        world.open(port).await;
+    }
+    let one_more = world.try_open(3020).await;
+    assert_eq!(one_more.status, StatusCode::CONFLICT);
+    world.finish().await;
+
+    let world = World::new().await;
+    for port in 3000..3020 {
+        world.open(port).await;
+    }
+    world.open_editor().await;
+    world.finish().await;
+}
+
+#[tokio::test]
 async fn the_editor_is_none_of_the_ports_that_a_page_lists() {
     let world = World::new().await;
     let fake = Fake::default();
