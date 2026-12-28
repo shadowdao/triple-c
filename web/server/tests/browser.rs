@@ -1081,6 +1081,7 @@ at_ports! {
     what_goes_wrong_with_an_editor_is_said_in_its_tab
     an_editor_opens_after_signing_in_again
     an_admin_says_who_may_use_the_editor
+    an_editor_of_a_closed_system_says_why
 }
 
 #[tokio::test(flavor = "multi_thread")]

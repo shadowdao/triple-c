@@ -686,7 +686,10 @@ async fn reach(state: &AppState, to: &Admitted, request: ToProgram) -> Result<Re
                 room.insert(found.await?).clone()
             }
         };
-        match call(&agent, to.number, way, &request, stream_room, used.clone()).await? {
+        let called = call(&agent, to.number, way, &request, stream_room, used.clone()).await;
+        // Cut off by the door, it is not the program's fault.
+        agent.is_let_in()?;
+        match called? {
             Some(reached) => return Ok(reached),
             None => failed = Some(way),
         }

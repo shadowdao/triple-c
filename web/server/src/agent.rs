@@ -612,7 +612,8 @@ impl AgentClient {
         Ok(Stream::new(stream, self.opening.as_ref()))
     }
 
-    fn is_let_in(&self) -> Result<(), AgentError> {
+    /// An error if the door has closed since this was given out.
+    pub(crate) fn is_let_in(&self) -> Result<(), AgentError> {
         let over = self.opening.as_ref().and_then(Opening::is_over);
         over.map_or(Ok(()), |why| Err(AgentError::Shut(why)))
     }
