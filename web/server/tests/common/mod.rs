@@ -19,6 +19,7 @@ use triple_c_web::AppState;
 use uuid::Uuid;
 
 pub mod aws;
+pub mod aws_signature;
 pub mod browser;
 pub mod by_hand;
 pub mod cases;
