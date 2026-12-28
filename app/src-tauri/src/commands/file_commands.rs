@@ -1177,6 +1177,13 @@ fn push_capped(buf: &mut String, frame: &[u8]) {
     buf.push_str(&text[..end]);
 }
 
+/// Append a stderr frame, keeping the *last* [`MAX_EXEC_STDERR`] bytes: for a
+/// line that a script writes at its end, whatever was written before it.
+fn push_tail(buf: &mut Vec<u8>, frame: &[u8]) {
+    buf.extend_from_slice(&frame[frame.len().saturating_sub(MAX_EXEC_STDERR)..]);
+    buf.drain(..buf.len().saturating_sub(MAX_EXEC_STDERR));
+}
+
 /// One regular file's bytes, pulled out of a container.
 pub(crate) struct FetchedFile {
     pub(crate) bytes: Vec<u8>,
@@ -2267,7 +2274,7 @@ SANITIZE='
     then map_values(if type == "string" and ref then . else "" end) else "" end;
   def scrub:
     gsub("(?<k>authorization[\"\u0027]?\\s*[=:]\\s*)(?!\\s*(?:bearer\\s+)?[$])[^\"\u0027]+"; .k; "i")
-    | gsub("(?<k>(?:key|token|secret|passw(?:or)?d|credential|auth(?!or))[A-Za-z0-9_-]*[\"\u0027]?\\s*[=:]\\s*)(?:\"[^\"]*\"|\u0027[^\u0027]*\u0027|(?![$*])[^\\s\"\u0027&]+)"; .k; "i")
+    | gsub("(?<k>(?:key|(?<!max[_-])token|secret|passw(?:or)?d|credential|auth(?!or))[A-Za-z0-9_-]*(?<![_-]file)[\"\u0027]?\\s*[=:]\\s*)(?:\"[^\"]*\"|\u0027[^\u0027]*\u0027|(?![$*])[^\\s\"\u0027&]+)"; .k; "i")
     | gsub("(?<k>(?:^|\\s)(?:-e\\s+|--env[=\\s]\\s*)[A-Za-z_][A-Za-z0-9_]*=)(?:\"[^\"]*\"|\u0027[^\u0027]*\u0027|(?![$])[^\\s\"\u0027]+)"; .k)
     | gsub("(?<k>(?:^|\\s)(?:-H|--header)[=\\s]*[\"\u0027]?[A-Za-z0-9-]+:\\s*)(?!\\s*(?:Bearer )?[$])[^\"\u0027]+"; .k)
     | gsub("(?<k>[?&](?:sig|signature|code|pat|pwd)=)(?![$])[^&#\\s\"\u0027]+"; .k; "i")
@@ -2284,6 +2291,7 @@ SANITIZE='
       if ref then . elif test("^[A-Za-z0-9_-]+\\s*[:=]")
       then cut("^(?<k>[A-Za-z0-9_-]+\\s*[:=]\\s*)(?<v>[\\s\\S]*)$") else "" end
     elif ($prev | test("^(--?[a-z0-9_-]*(key|token|secret|passw|passphrase|pwd|credential|auth)[a-z0-9_-]*|--?pat)$"; "i"))
+      and ($prev | test("(max[_-]?tokens|[_-]file)$"; "i") | not)
       and (test("^-") or ref | not) then ""
     else cut("^(?<k>(?:-e[A-Z_][A-Za-z0-9_]*|--env=[A-Za-z_][A-Za-z0-9_.-]*)=)(?<v>[\\s\\S]*)$")
       | cut("^(?<k>(?:-H|--?(?i:[a-z0-9_-]*header[a-z0-9_-]*)=)[A-Za-z0-9_-]+\\s*[:=]\\s*)(?<v>[\\s\\S]*)$")
@@ -2333,7 +2341,7 @@ if [ -d "$HOME/.claude" ]; then
     --exclude='./statsig' --exclude='./cache' \
     --exclude='./triple-c/marketplace/incoming' \
     --exclude='./plugins/known_marketplaces.json*' \
-    . 2>"$STAGE/unread" || code=$?; echo "$code" >&3; } | tar xpf - -C "$STAGE/home-claude/.claude" >&2; } 3>&1) || exit 70
+    . 2>"$STAGE/unread" || code=$?; echo "$code" >&3; } | tar xpf - --warning=no-timestamp -C "$STAGE/home-claude/.claude" >&2; } 3>&1) || exit 70
   case $status in 0|1) ;; *) cat "$STAGE/unread" >&2; exit 70 ;; esac
   skipped=$(count_skipped "$STAGE/unread")
 fi
@@ -2488,6 +2496,7 @@ pub async fn download_container_backup(
     let mut writer = tokio::io::BufWriter::new(file);
     let mut total: u64 = 0;
     let mut stderr_text = String::new();
+    let mut stderr_tail = Vec::new();
     let mut stream_err: Option<String> = None;
 
     while let Some(msg) = output.next().await {
@@ -2501,6 +2510,7 @@ pub async fn download_container_backup(
             }
             Ok(ExecChunk::StdErr(message)) => {
                 push_capped(&mut stderr_text, &message);
+                push_tail(&mut stderr_tail, &message);
             }
             Ok(_) => {}
             Err(e) => {
@@ -2529,7 +2539,7 @@ pub async fn download_container_backup(
             text if text.is_empty() => text,
             text => format!(" ({text})"),
         };
-        match (exit_code, parse_backup_notes(&stderr_text)) {
+        match (exit_code, parse_backup_notes(&String::from_utf8_lossy(&stderr_tail))) {
             (Some(0), Some((skipped, unsanitized))) if total > 0 => {
                 outcome.skipped = skipped;
                 outcome.unsanitized = unsanitized;
@@ -3734,7 +3744,9 @@ mod tests {
 /// what is in the archive. Skipped when `jq` or `tar` is missing.
 #[cfg(all(test, unix))]
 mod backup_script_tests {
-    use super::{parse_backup_notes, BACKUP_COPY_FAILED, BACKUP_SCRIPT};
+    use super::{
+        parse_backup_notes, push_tail, BACKUP_COPY_FAILED, BACKUP_SCRIPT, MAX_EXEC_STDERR,
+    };
     use serde_json::{json, Value};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -3876,6 +3888,7 @@ mod backup_script_tests {
             "settings.json~",
             "settings.json.bak",
             "settings.bak",
+            "settings copy.json",
             ".settings.json.swp",
             "#settings.json#",
         ] {
@@ -4067,6 +4080,46 @@ mod backup_script_tests {
     }
 
     #[test]
+    fn files_dated_in_the_future_say_nothing() {
+        let Some(b) = Backup::new() else { return };
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+        for i in 0..200 {
+            let path = format!("home/.claude/plans/{i}.md");
+            b.write(&path, "kept");
+            let file = fs::File::options().write(true).open(b.root.path().join(path)).unwrap();
+            file.set_modified(later).unwrap();
+        }
+        let (_, stderr) = b.run();
+        assert_eq!(stderr, "skipped 0\n");
+    }
+
+    #[test]
+    fn the_last_line_is_read_however_much_stands_before_it() {
+        let mut tail = Vec::new();
+        for _ in 0..2_000 {
+            push_tail(&mut tail, "tar: a chatty méssage\n".as_bytes());
+        }
+        push_tail(&mut tail, &b"x".repeat(3 * MAX_EXEC_STDERR));
+        // Split as a stream may split it.
+        for part in ["\nunsanitized .claude.json\nskip", "ped 4\n"] {
+            push_tail(&mut tail, part.as_bytes());
+        }
+        assert_eq!(tail.len(), MAX_EXEC_STDERR);
+        assert_eq!(
+            parse_backup_notes(&String::from_utf8_lossy(&tail)),
+            Some((4, vec!["~/.claude.json".to_string()]))
+        );
+    }
+
+    /// The count reads tar's messages, so they must not be translated.
+    #[test]
+    fn tar_runs_in_the_c_locale() {
+        let Some(b) = Backup::new() else { return };
+        let out = b.output("tar() { [ \"$LC_ALL\" = C ] || return 9; command tar \"$@\"; }");
+        assert!(out.status.success());
+    }
+
+    #[test]
     fn a_file_that_vanishes_is_counted_and_the_rest_is_kept() {
         let Some(b) = Backup::new() else { return };
         b.write("home/.claude/CLAUDE.md", "kept");
@@ -4145,6 +4198,7 @@ mod backup_script_tests {
         for same in [
             json!(["run", "-i", "--rm", "-e", "FOO", "--env=production", "-endpoint=a", "img:1.2"]),
             json!(["-e", "FOO=${FOO}", "-H", "X-A: ${FOO}", "--header", "Authorization: Bearer ${FOO}"]),
+            json!(["--max-tokens", "500", "--max-tokens=500", "--token-file", "/run/t", "--token-file=/run/t"]),
             json!(["--path", "/workspace/a", "--auth", "--port", "80"]),
             json!(["https://abcdefgh12345678abcd.lambda.example.com/v1/streamable_http_v2?mode=ro"]),
             json!([1, null, "a"]),
