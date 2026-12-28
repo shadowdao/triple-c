@@ -196,7 +196,7 @@ function startWriting(mine, kind) {
         const answer = await ask(`${mine.path}/pictures`, { method: "POST", headers, body: one.blob });
         one.id = answer?.picture ?? null;
         one.failed = one.id === null;
-        one.said.textContent = one.failed ? "Not added: you are not signed in any more." : "";
+        one.said.textContent = one.failed ? `Not added: ${whyNobody()}.` : "";
       } catch (error) {
         one.failed = true;
         one.said.textContent =

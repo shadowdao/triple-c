@@ -32,7 +32,8 @@ export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // has each request, with the `status` that the service answered.
 // `way.meddle` may return, for a request: "hang" (it never arrives), "lose" (it
 // arrives, and its answer does not), a wait in ms, an answer `{ status, body }`,
-// or a function that changes the service's answer, or holds it back. What `way.pipes` is
+// or a function that changes the service's answer, or holds it back; or a promise of one of
+// these. What `way.pipes` is
 // true for goes through as it comes, and is not noted.
 export async function startProxy(session) {
   const way = { session, asked: [], meddle: () => undefined, pipes: () => false };
@@ -61,7 +62,7 @@ export async function startProxy(session) {
     const body = Buffer.concat(chunks);
     const asked = { method: request.method, path: request.url, body: body.toString(), bytes: body, headers: request.headers };
     way.asked.push(asked);
-    const instead = way.meddle(asked);
+    const instead = await way.meddle(asked);
     if (instead === "hang") return;
     const wait = SLOW + (typeof instead === "number" ? instead : 0);
     if (wait > 0) await pause(wait);

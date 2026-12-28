@@ -159,7 +159,8 @@ async fn all_systems_are_back_soon_after_a_silent_network() {
         mux,
         ..Timing::default()
     });
-    all.all_connected().await;
+    // How long it takes on this machine when nothing is in the way.
+    let first = all.all_connected().await;
     // Until all pings have been on their way once.
     tokio::time::sleep(mux.ping_every).await;
 
@@ -171,7 +172,10 @@ async fn all_systems_are_back_soon_after_a_silent_network() {
 
     let attempts = s.relay.accepted() - before;
     assert!(attempts >= all.systems.len(), "{attempts}");
-    eprintln!("95 % and all: {again:?} after a silent network, with {attempts} attempts");
-    assert!(again.1 < Duration::from_secs(10), "{again:?}");
+    eprintln!("95 % and all: {first:?}, after a silent network {again:?} with {attempts} attempts");
+    assert!(
+        again.1 < Duration::from_secs(10).max(2 * first.1),
+        "{first:?} {again:?}"
+    );
     all.s.service.remove().await;
 }

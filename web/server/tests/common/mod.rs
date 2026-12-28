@@ -36,6 +36,7 @@ pub mod machine;
 pub mod managed;
 pub mod notes;
 pub mod page;
+pub mod polly;
 pub mod ports;
 pub mod provider;
 pub mod proxmox;

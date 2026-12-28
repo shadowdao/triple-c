@@ -496,6 +496,91 @@ async fn every_route_enforces_its_access() {
     common::drop_test_db(pool).await;
 }
 
+/// A page was opened by one, and somebody else has signed in since: nothing of it is done
+/// or shown for the other.
+#[tokio::test]
+async fn a_page_of_one_account_is_no_use_with_the_session_of_another() {
+    let pool = common::test_db().await;
+    let ann = add_user(&pool, "ann", true, &[]).await;
+    let bob = add_user(&pool, "bob", true, &[]).await;
+    let mut routes = table();
+    routes.retain(|route| matches!(route.access, Access::SignedIn | Access::Admin));
+    assert!(routes.len() > 100);
+    let named: Vec<_> = routes
+        .iter()
+        .map(|route| (route.method.clone(), route.path))
+        .collect();
+    for route in &mut routes {
+        let method = route.method.clone().try_into().unwrap();
+        route.handler = on(method, || async { StatusCode::OK });
+    }
+    let state = common::state(pool.clone());
+    let router = router_from(state.clone(), routes);
+    let client = Client::signed_in(&router, &pool, bob).await;
+    let ask = async |method: &Method, url: &str, account: &str| {
+        let request = client.request(method.clone(), url);
+        let request = request.header("x-account", account);
+        send(&router, request.body(Body::empty()).unwrap()).await
+    };
+    for (method, path) in named {
+        let url = any_url(path);
+        // Each answer says whose it is.
+        let reply = client.send(method.clone(), &url, None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{method} {path}");
+        assert_eq!(reply.headers["x-account"], *bob.to_string(), "{path}");
+        let own = ask(&method, &url, &bob.to_string()).await;
+        assert_eq!(own.status, StatusCode::OK, "{method} {path}");
+        for other in [&*ann.to_string(), "", "bob"] {
+            let reply = ask(&method, &url, other).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(reply.json()["code"], "other_account", "{method} {path}");
+            assert!(!reply.headers.contains_key("x-account"));
+        }
+    }
+
+    // With the real handler.
+    let router = triple_c_web::routes::router(state);
+    let client = Client::signed_in(&router, &pool, bob).await;
+    let mine = client.get("/api/me/settings").await.json();
+    let mut settings = mine["settings"].clone();
+    settings["instructions"] = "Of Ann.".into();
+    let body = json!({ "settings": settings, "version": mine["version"] });
+    let save = async |account: Uuid| {
+        let request = client.request(Method::PUT, "/api/me/settings");
+        let request = request.header("x-account", account.to_string());
+        let request = request.header(header::CONTENT_TYPE, "application/json");
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        send(&router, request).await.status
+    };
+    assert_eq!(save(ann).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(client.get("/api/me/settings").await.json(), mine);
+    assert_eq!(save(bob).await, StatusCode::NO_CONTENT);
+
+    // A refusal names the caller's own account too, and never the owner's.
+    let system = add_system(&pool, ann, "box").await;
+    let cat = add_user(&pool, "cat", false, &[]).await;
+    let cats = Client::signed_in(&router, &pool, cat).await;
+    for (client, own) in [(&client, bob), (&cats, cat)] {
+        for path in [
+            format!("/api/systems/{}", system.0),
+            any_url("/api/systems/{id}"),
+        ] {
+            let reply = client.get(&path).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND);
+            let told: Vec<_> = reply.headers.get_all("x-account").iter().collect();
+            assert_eq!(told, [&*own.to_string()], "{path}");
+        }
+    }
+    // Who is not let in at all is told none.
+    let reply = cats.get("/api/users").await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(!reply.headers.contains_key("x-account"));
+    let reply = Client::anonymous(&router).get("/api/me").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert!(!reply.headers.contains_key("x-account"));
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn every_object_route_hides_other_peoples_objects() {
     let pool = common::test_db().await;
