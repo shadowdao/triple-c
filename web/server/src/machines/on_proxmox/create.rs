@@ -442,7 +442,8 @@ impl MachineWork {
 
     async fn enrol(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
-        match self.enrolled(job, None, !machine.data_ready).await? {
+        let deliver = async |job: &mut Running| self.deliver(job, None, !machine.data_ready).await;
+        match self.enrolled(job, None, deliver).await? {
             Some(_) => Ok(To::Step(VERIFY).into()),
             None => self.again(),
         }

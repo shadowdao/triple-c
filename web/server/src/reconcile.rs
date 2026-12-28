@@ -25,7 +25,7 @@ use crate::activity::{self, Actor, Entry, Outcome};
 use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
 use crate::machines::{power, set_up, update, Machine, Power};
-use crate::platforms;
+use crate::platforms::{self, Kind, Platform};
 use crate::proxmox::NodeName;
 use crate::systems::{self, System};
 use crate::{users, AppState};
@@ -146,17 +146,18 @@ pub async fn once(state: &AppState) {
         Ok(platforms) => {
             let known: HashSet<Uuid> = platforms.iter().map(|platform| platform.id).collect();
             state.seen.lock().retain(|id, _| known.contains(id));
-            join_all(
-                platforms
-                    .iter()
-                    .map(|platform| proxmox::look(state, platform)),
-            )
-            .await;
+            join_all(platforms.iter().map(|platform| look(state, platform))).await;
         }
         Err(error) => tracing::error!("{error:#}"),
     }
     // Some were only now seen to run.
     logged(stop_blocked(state).await);
+}
+
+async fn look(state: &AppState, platform: &Platform) {
+    match platform.place.kind() {
+        Kind::Proxmox => proxmox::look(state, platform).await,
+    }
 }
 
 fn logged(done: Result<()>) {

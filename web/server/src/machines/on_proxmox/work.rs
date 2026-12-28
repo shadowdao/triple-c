@@ -462,7 +462,7 @@ impl MachineWork {
     ///
     /// `new_data` lets the VM format its data disk if that is blank: **only for
     /// a disk that nobody has used**.
-    pub(in crate::machines) async fn deliver(
+    pub(super) async fn deliver(
         &self,
         job: &mut Running,
         active: Option<CredentialId>,

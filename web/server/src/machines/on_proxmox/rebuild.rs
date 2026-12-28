@@ -391,7 +391,8 @@ impl MachineWork {
     async fn enrol_new(&self, job: &mut Running) -> Tried {
         let old = old_credential(job);
         // Never `true`: there is work on that disk.
-        match self.enrolled(job, old, false).await? {
+        let deliver = async |job: &mut Running| self.deliver(job, old, false).await;
+        match self.enrolled(job, old, deliver).await? {
             Some(_) => Ok(To::Step(VERIFY).into()),
             None => self.again(),
         }

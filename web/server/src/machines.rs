@@ -98,6 +98,13 @@ pub struct Machine {
     pub seen_lock: Option<Value>,
 }
 
+impl Machine {
+    /// Whether there is, or may be, something at its platform.
+    pub fn is_made(&self) -> bool {
+        self.vmid.is_some()
+    }
+}
+
 impl<'r> FromRow<'r, PgRow> for Machine {
     fn from_row(row: &'r PgRow) -> sqlx::Result<Machine> {
         fn checked<T, E>(result: Result<T, E>) -> sqlx::Result<T>

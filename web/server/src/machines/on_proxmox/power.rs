@@ -73,7 +73,7 @@ impl MachineWork {
 
     async fn turn_off(&self, job: &mut Running) -> Tried {
         let machine = self.machine(job.system).await?;
-        if machine.vmid.is_none() {
+        if !machine.is_made() {
             return Ok(To::Done.into());
         }
         let how = Off::Gently(self.state().machine_timing.shutdown);

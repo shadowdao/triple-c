@@ -841,7 +841,7 @@ async fn stop_system(
     state.activity_limit.change(user.id, Instant::now())?;
     systems::lock(&mut tx, system.id).await?;
     let machine = machines::find(&mut *tx, system.id).await?;
-    if machine.is_none_or(|machine| machine.vmid.is_none()) {
+    if machine.is_none_or(|machine| !machine.is_made()) {
         return Err(no_machine());
     }
     if if_updating == IfUpdating::Warn {

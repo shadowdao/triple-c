@@ -62,7 +62,7 @@ impl MachineWork {
         let Some(machine) = machine.map_err(internal)? else {
             return Ok(Found::None);
         };
-        if machine.vmid.is_none() {
+        if !machine.is_made() {
             return Ok(Found::None);
         }
         let Place { proxmox, expected } = self.place(&machine).await?;

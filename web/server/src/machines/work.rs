@@ -22,8 +22,8 @@ use super::set_up::SET_UP;
 use super::{delete, on_proxmox, power, rebuild, restore, snapshot, update, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
-use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
-use crate::platforms::{self, Platform};
+use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, Work};
+use crate::platforms::{self, Kind, Platform};
 use crate::systems::{self, CredentialId, SystemId};
 use crate::AppState;
 
@@ -81,21 +81,14 @@ impl Work for MachineWork {
 
     fn run<'a>(&'a self, job: &'a mut Running) -> BoxFuture<'a, Tried> {
         Box::pin(async move {
-            let is_back = job.phase == Phase::Back;
-            let tried = match job.kind {
-                // Nor do they ever need an admin to end: see `snapshot`.
-                JobKind::Snapshot | JobKind::DropSnapshot => return self.snapshot(job).await,
-                JobKind::Restore => return self.restore_snapshot(job).await,
-                JobKind::Update => return self.update(job).await,
-                _ if update::comes_before_set_up(job) => return self.update_first(job).await,
-                JobKind::Create => self.create(job).await,
-                JobKind::Rebuild => self.rebuild(job).await,
-                JobKind::Start => self.start_system(job).await,
-                JobKind::Stop => self.stop_system(job).await,
-                JobKind::Delete => self.delete_system(job).await,
-                JobKind::SetUp => self.set_up(job, To::Done).await,
+            // Of the job as it is now: a step can change what it says of itself.
+            let may_need_admin = job.phase == Phase::Back && may_need_admin(job);
+            let tried = match self.kind(job.system).await {
+                Ok(Kind::Proxmox) => self.on_proxmox(job).await,
+                // Nothing is called without knowing where.
+                Err(error) => Err(error),
             };
-            match is_back {
+            match may_need_admin {
                 true => going_back(job, tried).await,
                 false => tried,
             }
@@ -118,6 +111,13 @@ impl MachineWork {
         &self.0
     }
 
+    /// Where the system's machine is. Without a machine there is nothing anywhere, and the
+    /// steps find that out themselves, as those for a Proxmox always did.
+    async fn kind(&self, system: SystemId) -> Result<Kind, StepError> {
+        let found = platforms::kind_of(&self.0.pool, system).await;
+        Ok(found.map_err(internal)?.unwrap_or(Kind::Proxmox))
+    }
+
     /// The job's machine, as the database has it now.
     pub async fn machine(&self, system: SystemId) -> Result<Machine, StepError> {
         let machine = super::find(&self.0.pool, system).await.map_err(internal)?;
@@ -138,8 +138,8 @@ impl MachineWork {
     }
 
     /// The credential that the VM has enrolled with, other than `except`. If
-    /// there is none yet, sees to it that the VM has a good token, and is to be
-    /// called again a little later; it fails if that takes too long.
+    /// there is none yet, sees to it with `deliver` that the VM has a good token, and
+    /// is to be called again a little later; it fails if that takes too long.
     ///
     /// The credential may be a pending one, and the machine may enrol once more
     /// after this, with a token that was on its way. Whoever verifies the machine
@@ -151,7 +151,7 @@ impl MachineWork {
         &self,
         job: &mut Running,
         except: Option<CredentialId>,
-        new_data: bool,
+        deliver: impl AsyncFnOnce(&mut Running) -> Result<(), StepError>,
     ) -> Result<Option<CredentialId>, StepError> {
         let found = systems::enrolled(&self.0.pool, job.system, except).await;
         if let Some((credential, _)) = found.map_err(internal)? {
@@ -169,7 +169,7 @@ impl MachineWork {
         }
         let delivered: Option<DateTime<Utc>> = noted(job, "delivered");
         if delivered.is_none_or(|at| since(at) >= timing.token) {
-            self.deliver(job, except, new_data).await?;
+            deliver(job).await?;
         }
         Ok(None)
     }
@@ -195,6 +195,14 @@ impl MachineWork {
         }
         tracing::debug!("job {}: not up yet: {reason}", job.id.0);
         Ok(false)
+    }
+}
+
+/// Jobs for snapshots and updates never need an admin to end: see [`snapshot`].
+fn may_need_admin(job: &Job) -> bool {
+    match job.kind {
+        JobKind::Snapshot | JobKind::DropSnapshot | JobKind::Restore | JobKind::Update => false,
+        _ => !update::comes_before_set_up(job),
     }
 }
 
