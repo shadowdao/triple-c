@@ -257,8 +257,8 @@ async fn a_new_connection_is_closed_at_first() {
 fn only_the_services_own_work_goes_behind_it() {
     const OWN: &[&str] = &[
         "hub.rs",
-        "machines/create.rs",
-        "machines/rebuild.rs",
+        "machines/on_proxmox/create.rs",
+        "machines/on_proxmox/rebuild.rs",
         "machines/set_up.rs",
         "machines/update.rs",
         "reports.rs",
