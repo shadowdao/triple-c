@@ -535,6 +535,19 @@ fn queued(service: SocketAddr) -> (usize, usize) {
     (number(to_send), number(unread))
 }
 
+/// Waits until the kernel holds something of what `which` says. A machine that is busy may
+/// not run the service for longer than a test waits otherwise.
+async fn until_queued(service: SocketAddr, which: fn((usize, usize)) -> usize) {
+    let something = async {
+        while which(queued(service)) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), something)
+        .await
+        .expect("nothing waits");
+}
+
 /// Without a limit it would be 4 MiB: as long as the client reads, the kernel
 /// makes more and more room.
 #[tokio::test(flavor = "multi_thread")]
@@ -561,22 +574,26 @@ async fn little_waits_for_a_client_that_stops_reading() {
     while read < 64 * MIB {
         read += client.read(&mut piece).await.unwrap();
     }
+    until_queued(address, |(to_send, _)| to_send).await;
+    // So that more could come.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let (to_send, _) = queued(address);
-    assert!((1..=SOCKET).contains(&to_send), "{} KiB", to_send / 1024);
+    assert!(to_send <= SOCKET, "{} KiB", to_send / 1024);
     server.abort();
 }
 
 /// The same, the other way round.
 #[tokio::test(flavor = "multi_thread")]
 async fn little_waits_for_a_handler_that_stops_reading() {
-    let take = post(async |mut body: Body| {
+    let (stops, mut stopped) = mpsc::channel(1);
+    let take = post(async move |mut body: Body| {
         let mut taken = 0;
         while taken < 64 * MIB {
             let frame = body.frame().await.unwrap().unwrap();
             taken += frame.data_ref().unwrap().len();
         }
+        stops.send(()).await.unwrap();
         std::future::pending::<()>().await
     });
     let (listener, address) = listener().await;
@@ -594,16 +611,25 @@ async fn little_waits_for_a_handler_that_stops_reading() {
 
     let piece = [b'x'; 64 * 1024];
     let half_a_second = Duration::from_millis(500);
-    while let Ok(written) = tokio::time::timeout(half_a_second, client.write(&piece)).await {
-        written.unwrap();
-    }
+    let fill = async {
+        let mut has_stopped = false;
+        loop {
+            has_stopped = has_stopped || stopped.try_recv().is_ok();
+            match tokio::time::timeout(half_a_second, client.write(&piece)).await {
+                Ok(written) => drop(written.unwrap()),
+                // Before that the handler was only slow.
+                Err(_) if has_stopped => break,
+                Err(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), fill)
+        .await
+        .expect("the handler did not get what it takes");
+    until_queued(address, |(_, unread)| unread).await;
 
     let (_, unread) = queued(address);
-    assert!(
-        (1..=2 * SOCKET_BUFFER).contains(&unread),
-        "{} KiB",
-        unread / 1024
-    );
+    assert!(unread <= 2 * SOCKET_BUFFER, "{} KiB", unread / 1024);
     server.abort();
 }
 
