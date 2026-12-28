@@ -1,6 +1,6 @@
 //! Finishing a real sign-in: OpenBao's `bao login -method=oidc`, with OpenBao as
-//! the provider too, and finding the listener of `claude auth login`, without an
-//! account. Through the service's code and the real agent.
+//! the provider too, and finding the listener of `claude auth login`, also by the page
+//! that it asks for, without an account. Through the service's code and the real agent.
 //!
 //! It runs in a container of the workspace image with a `bao` in it, that is
 //! thrown away afterwards, and refuses to where `TCW_DISPOSABLE` is not set:
@@ -20,11 +20,14 @@ use std::time::Duration;
 
 use triple_c_web::agent::{AgentClient, ExecSpec};
 use triple_c_web::finishing::{self, Address, Problem};
+use triple_c_web::injection::Injected;
+use triple_c_web::terminals::{self, Kind, TerminalId};
+use uuid::Uuid;
 
 mod common;
 
-use common::connect;
 use common::machine::AGENT_TOKEN;
+use common::{connect, pages};
 
 /// Everything in it is made up, and gone with the container.
 const PROVIDER: &str = r#"
@@ -179,4 +182,81 @@ async fn the_listener_of_claude_is_found_and_answers() {
     assert_eq!(answer.status, 400);
     assert!(!answer.text.is_empty());
     says(&client, "tmux -L sign-in kill-server").await;
+}
+
+/// From the program's wish to its listener: the page is asked to open the address
+/// that `claude` prints nowhere, and what the provider would send back arrives. The
+/// code is made up, so nobody is signed in.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a container of the workspace image, see the top of the file"]
+async fn claude_asks_the_page_for_an_address_that_ends_on_the_system() {
+    assert_disposable();
+    let (client, _live) = connect(AGENT_TOKEN).await;
+    // As the service puts it there. The agent is no root here, and the image lets its
+    // user be one.
+    let put = r#"sudo env TRIPLE_C_OPEN="$OPEN" /bin/sh -c "$PUT" triple-c-pages && head -c 60 "$(command -v xdg-open)""#;
+    let spec = ExecSpec {
+        cmd: ["bash", "-c", put].map(String::from).to_vec(),
+        user: "claude".into(),
+        working_dir: None,
+        env: vec![
+            format!(
+                "OPEN={}",
+                include_str!("../../server/src/pages/open.sh").trim_end()
+            ),
+            format!("PUT={}", include_str!("../../server/src/pages/put.sh")),
+        ],
+    };
+    let done = client.exec(&spec, 1 << 20).await.unwrap();
+    let head = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert!(head.contains("triple-c-open: stands in"), "{head}");
+
+    let id = TerminalId(Uuid::new_v4());
+    let mut given = Injected::default();
+    // As the image has it. The agent of these tests passes on little.
+    let browser = "BROWSER=/usr/local/bin/triple-c-open";
+    given.env.push(browser.to_owned().into());
+    given.env.push("HOME=/tmp".to_owned().into());
+    let created = terminals::create(&client, id, Kind::Bash, "work", &given).await;
+    created.unwrap();
+    let tmux = format!("tmux -L triple-c-{}", id.0);
+    let attach = ExecSpec {
+        cmd: ["bash", "-c", &format!("exec {tmux} attach-session")]
+            .map(String::from)
+            .to_vec(),
+        user: "claude".into(),
+        working_dir: None,
+        env: vec!["TERM=xterm-256color".into()],
+    };
+    let mut page = client.attach(&attach, 200, 50).await.unwrap();
+    says(
+        &client,
+        &format!("{tmux} send-keys 'claude auth login' Enter"),
+    )
+    .await;
+    let (asked, shown) = pages(&mut page, 1, Duration::from_secs(20)).await;
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    let [asked] = &asked[..] else {
+        panic!("it asked for {asked:?}:\n{shown}");
+    };
+    // Its own state and challenge are nobody's business, also here.
+    println!("claude asks for {}", asked.split('?').next().unwrap());
+    assert!(asked.starts_with("https://"));
+    let end = asked
+        .split(['?', '&'])
+        .find_map(|pair| pair.strip_prefix("redirect_uri="))
+        .unwrap();
+    let port = end
+        .strip_prefix("http%3A%2F%2Flocalhost%3A")
+        .and_then(|rest| rest.strip_suffix("%2Fcallback"))
+        .unwrap_or_else(|| panic!("it ends at {end}"));
+
+    let address = format!("http://localhost:{port}/callback?code=fake&state=fake");
+    let address = Address::parse(&address).unwrap();
+    let found = finishing::listeners(&client).await.unwrap();
+    let answer = finishing::finish(&client, &address, &found).await.unwrap();
+    println!("claude answered {}: {}", answer.status, answer.text);
+    assert_eq!(answer.status, 400);
+    assert!(!answer.text.is_empty());
+    terminals::end(&client, id).await.unwrap();
 }

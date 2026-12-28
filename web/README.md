@@ -1846,6 +1846,32 @@ is told after it. Only a test that somebody sends is sent at once.
 A restart of the service drops those that wait. So look at the page if it matters. The log names the push
 service and its answer, never a device.
 
+### Pages that programs open
+
+A system has no browser. When a program there wants to open a page (`claude auth login`, `gh`, `aws sso login`,
+whatever runs `xdg-open` or `$BROWSER`, also when Claude runs it), the page with its terminal offers it to you: it
+names the terminal, the system and the host, and shows the whole address if you ask. "Open" opens it in a new tab
+of your browser, "Dismiss" takes the offer away. By the keyboard, Ctrl+Shift+Up and then Tab lead to it.
+
+- **Nothing opens by itself.** Any program there, and Claude too, can ask for any page, and your browser may be
+  signed in there. Look at the host before you press. What a terminal only prints, a log for example, asks for nothing.
+- Only `http` and `https` are offered, without a user name or password in the address, and up to 8192 characters. The
+  program is told if an address is not offered for one of these. A host in other letters is shown as `xn--…`.
+- An address of the system itself, such as `http://localhost:3000`, cannot be opened from your browser. The offer
+  leads to its [ports](#web-ports) instead, if there are web ports.
+- Each page that has the terminal open at that moment offers it, once. It is not offered again after a reload or by a
+  page that comes later. If nobody has the terminal open, the program is told the address to open by hand. At most
+  three are offered at a time: of more, the last ones.
+- The service passes the address on like all that a terminal shows. It does not log or store it.
+- It works in the terminals of this service, not in a tmux or a container that you start inside one. There the
+  address is printed.
+
+The service puts its stand-in for a browser on a system whenever a terminal is opened there, as
+`/usr/local/bin/triple-c-open`, to which the image leads `$BROWSER` and the usual names. So **a system from before
+this has it once you open one new terminal on it**, in the terminals that were open already too. Nothing has to be
+rebuilt. A file of your own in that place stays, and so does a `BROWSER` of your own. If `DISPLAY` or
+`WAYLAND_DISPLAY` is set, an installed Firefox or Chromium, or a relative of theirs, is started instead.
+
 ### Finish a sign-in
 
 Some programs sign in through the browser and wait for it on their own machine: `bao login -method=oidc`
@@ -1854,6 +1880,11 @@ cannot reach that, and ends at a page that it cannot open. Copy the whole addres
 "Finish a sign-in" at the system or in its terminal, and paste it. The service calls the address on the
 system, once, and shows what the program answered. Whether you are signed in is said in the program's
 terminal: `bao` answers in the same way when it refuses.
+
+`claude auth login` prints an address that ends with a code to paste, and asks to open another one, which ends at the
+system. You get that one as an [offer in its terminal](#pages-that-programs-open). It says that the sign-in ends at the
+system, and once you have pressed "Open" it has "Finish a sign-in" too. If you have the browser extension, press "Wait
+for a sign-in" in it before "Open".
 
 - Only `http` to `localhost`, `127.0.0.1` or `[::1]` is called, on a port where something listens, and
   only for the owner of the system. Nothing of your browser goes with it, and no redirect is followed.

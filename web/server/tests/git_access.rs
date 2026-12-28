@@ -53,8 +53,9 @@ async fn git_tokens_are_in_no_argument() {
         let each = tmux.commands.iter().zip(&tmux.environments);
         let mut order = Vec::new();
         for ((user, command), env) in each {
-            let is_of_settings = command.contains(&"triple-c-settings".into());
-            assert_eq!(user, if is_of_settings { "root" } else { "claude" });
+            let is_of_root = ["triple-c-settings", "triple-c-pages"];
+            let is_of_root = is_of_root.contains(&&**command.last().unwrap());
+            assert_eq!(user, if is_of_root { "root" } else { "claude" });
             assert!(!command.join(" ").contains(MARKER), "{command:?}");
             if env.join(" ").contains(MARKER) {
                 order.push("git");
