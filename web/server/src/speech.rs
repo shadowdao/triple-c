@@ -17,6 +17,11 @@ use crate::reports::State;
 
 /// The longest piece, in characters.
 pub const PIECE: usize = 900;
+/// The same for a voice that takes a while for each: the first one, and any.
+const FIRST_SHORT: usize = 60;
+const SHORT_PIECE: usize = 250;
+/// No less is cut off before a comma.
+const LEAST: usize = 20;
 /// The longest name in an announcement, in characters.
 const MAX_NAME: usize = 60;
 const CODE_IS_HERE: &str = "Here is code.";
@@ -116,6 +121,64 @@ pub fn of(answer: &str) -> Vec<String> {
         };
     }
     spoken.pieces()
+}
+
+/// The pieces of [`of`] made shorter, for the voice of our own server. It needs up to half of the
+/// time that a piece is heard to make it. So the first is short, to be heard soon, and none is
+/// much longer than the one before, while which it is made.
+pub fn shorter(pieces: &[String]) -> Vec<String> {
+    let mut shorter = Vec::new();
+    let mut most = FIRST_SHORT;
+    let mut piece = String::new();
+    let mut close = |piece: &mut String, most: &mut usize| {
+        let length = piece.chars().count();
+        *most = (length * 3 / 2).clamp(FIRST_SHORT, SHORT_PIECE);
+        shorter.push(std::mem::take(piece));
+    };
+    for sentence in pieces.iter().flat_map(|piece| sentences(piece)) {
+        let mut rest = sentence;
+        while !rest.is_empty() {
+            let used = piece.chars().count();
+            if used > 0 {
+                if used + 1 + rest.chars().count() <= most {
+                    piece.push(' ');
+                    piece.push_str(rest);
+                    break;
+                }
+                close(&mut piece, &mut most);
+                continue;
+            }
+            let at = clause(rest, most);
+            piece.push_str(rest[..at].trim_end());
+            rest = rest[at..].trim_start();
+        }
+    }
+    if !piece.is_empty() {
+        close(&mut piece, &mut most);
+    }
+    shorter
+}
+
+/// Where to cut a sentence that is alone in its piece: after a comma or the like, so that it
+/// still sounds right. Rather a bit later than between two words.
+fn clause(sentence: &str, most: usize) -> usize {
+    let Some((most, _)) = sentence.char_indices().nth(most) else {
+        return sentence.len();
+    };
+    let end = sentence.char_indices().nth(SHORT_PIECE);
+    let end = end.map_or(sentence.len(), |(end, _)| end);
+    let least = sentence.char_indices().nth(LEAST);
+    let least = least.map_or(0, |(least, _)| least);
+    let commas = sentence[..end].match_indices([',', ';', ':']);
+    let ends = commas.map(|(at, sign)| at + sign.len());
+    let ends = ends.filter(|at| *at >= least && sentence[*at..].starts_with(' '));
+    let (before, after): (Vec<usize>, Vec<usize>) = ends.partition(|at| *at <= most);
+    let blank = || sentence[..end].rfind(' ').filter(|at| *at > 0);
+    match (before.last(), after.first()) {
+        (Some(at), _) | (None, Some(at)) => *at,
+        (None, None) if end == sentence.len() => end,
+        (None, None) => blank().unwrap_or(end),
+    }
 }
 
 /// What is not read because of what was said before it.

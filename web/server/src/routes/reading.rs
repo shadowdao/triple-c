@@ -24,9 +24,9 @@ use crate::error::ApiError;
 use crate::readings::What;
 use crate::reports::{self, Seen};
 use crate::systems::{self, SystemId};
-use crate::voice::services::Telling;
+use crate::voice::services::{Open, Telling};
 use crate::voice::speak::Trouble;
-use crate::voice::{self, counts, ServiceVoice};
+use crate::voice::{self, counts, own, Rule, ServiceVoice};
 use crate::{settings, speech, AppState};
 
 /// How many announcements are said one by one.
@@ -50,6 +50,13 @@ pub(super) async fn may_read(state: &AppState, user: Uuid) -> Result<(), ApiErro
     }
 }
 
+/// What applies to somebody, with the own voice only if there is one.
+pub(super) async fn rule_here(state: &AppState, user: Uuid) -> Result<Rule, ApiError> {
+    let mut rule = voice::rule_of(&state.pool, user).await?;
+    rule.own_voice &= state.voices.own().is_some();
+    Ok(rule)
+}
+
 /// Whose voice reads something to a person.
 enum Mouth {
     /// The device's.
@@ -66,25 +73,29 @@ enum Mouth {
 /// The person is asked nothing for this, and nothing is counted yet. It takes two seconds at
 /// most: the device can read, and somebody waits for that.
 async fn mouth(state: &AppState, user: Uuid, on_device: bool) -> Result<Mouth, ApiError> {
-    let chosen = voice::speak(&state.pool, user).await?.service;
-    let Some(chosen) = chosen.filter(|_| !on_device) else {
+    if on_device {
+        return Ok(Mouth::Device);
+    }
+    let speak = voice::speak(&state.pool, user).await?;
+    let rule = rule_here(state, user).await?;
+    let Some((chosen, is_chosen)) = speak.by_service(rule.own_voice) else {
         return Ok(Mouth::Device);
     };
-    let rule = voice::rule_of(&state.pool, user).await?;
     let open = counts::usable(&state.pool, &rule, chosen.service).await?;
     let Some(open) = open else {
         return Ok(Mouth::Gone);
     };
     let told = counts::confirmed(&state.pool, user).await?;
-    if !told.contains(&open.service.told) {
+    if !open.is_own() && !told.contains(&open.service.told) {
         return Ok(Mouth::Untold(open.service.telling()));
     }
     // It was in the list when it was chosen, and may have gone with an account.
     let voices = &state.voices;
     let has = voices.has_soon(&open, &state.sealer, &chosen.voice).await?;
     Ok(match has {
-        Ok(true) => Mouth::Service(chosen, open.service.name),
-        Ok(false) => Mouth::Gone,
+        // If nobody has chosen it, another voice of our own does too.
+        Ok(has) if has || !is_chosen => Mouth::Service(chosen, open.service.name),
+        Ok(_) => Mouth::Gone,
         Err(trouble) => Mouth::Trouble(trouble, open.service.name),
     })
 }
@@ -114,8 +125,7 @@ pub(super) fn of_service(
 }
 
 /// What the device reads because `service` does not, and why.
-fn in_its_place(texts: &[String], trouble: Trouble, service: &str) -> Json<Value> {
-    let instead = trouble.as_str();
+fn in_its_place(texts: &[String], instead: &str, service: &str) -> Json<Value> {
     Json(json!({ "texts": texts, "why": null, "instead": instead, "service": service }))
 }
 
@@ -166,12 +176,32 @@ pub async fn answer(
         return Ok(reading(&[], Some("code")));
     }
     Ok(match mouth {
+        Mouth::Service(voice, name) if voice.service == own::ID => {
+            let what = What::Answer(Some(system));
+            let voices = &state.voices;
+            let list = voices.voices_soon(&Open::own(), &state.sealer).await?;
+            let fits = match list {
+                Ok(list) => own::voice_for(&list, &voice.voice, &texts).ok_or("language"),
+                Err(trouble) => Err(trouble.as_str()),
+            };
+            match fits {
+                Ok(fits) => {
+                    let voice = ServiceVoice {
+                        voice: fits,
+                        ..voice
+                    };
+                    let pieces = speech::shorter(&texts);
+                    of_service(&state, user.id, what, voice, &name, &pieces)
+                }
+                Err(why) => in_its_place(&texts, why, &name),
+            }
+        }
         Mouth::Service(voice, name) => {
             let what = What::Answer(Some(system));
             of_service(&state, user.id, what, voice, &name, &texts)
         }
         Mouth::Gone => Json(json!({ "texts": texts, "why": null, "instead": "gone" })),
-        Mouth::Trouble(trouble, name) => in_its_place(&texts, trouble, &name),
+        Mouth::Trouble(trouble, name) => in_its_place(&texts, trouble.as_str(), &name),
         _ => reading(&texts, None),
     })
 }
@@ -255,7 +285,7 @@ pub async fn announce(
         Mouth::Service(voice, name) => {
             of_service(&state, user.id, What::News, voice, &name, &texts)
         }
-        Mouth::Trouble(trouble, name) => in_its_place(&texts, trouble, &name),
+        Mouth::Trouble(trouble, name) => in_its_place(&texts, trouble.as_str(), &name),
         _ => reading(&texts, None),
     })
 }

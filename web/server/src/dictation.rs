@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use hyper::body::{Frame, SizeHint};
-use reqwest::{header, redirect};
+use reqwest::{header, Method};
 use serde::Deserialize;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
@@ -22,6 +22,7 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::containers::{whole, Container, Secret};
 use crate::memory::{Each, Minutely, MOST_DICTATIONS};
 
 /// Of samples in a second: 16 kHz, one channel, 16 bits.
@@ -37,10 +38,8 @@ pub const PIECE: usize = 64 * 1024;
 const MOST_WAITING: usize = 8;
 /// How many refusals can wait for the rest of what they refuse.
 const MOST_RESTS: usize = 4;
-/// The most that is read of an answer, and of the text in it.
-const MOST_ANSWER: usize = 64 * 1024;
+/// The most that is taken of a text.
 const MOST_TEXT: usize = 32 * 1024;
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long things take. The defaults, except in tests.
 #[derive(Clone, Copy)]
@@ -69,8 +68,7 @@ impl Default for DictationTiming {
 
 /// The container, and who may use it now.
 pub struct Dictation {
-    client: reqwest::Client,
-    url: Url,
+    container: Container,
     pub(crate) timing: DictationTiming,
     /// Those who have a place and those who wait for one.
     line: Arc<Semaphore>,
@@ -111,23 +109,20 @@ pub(crate) struct Health {
     pub model: Option<String>,
     /// From before it named its model. It does not notice either when nobody waits.
     pub is_old: bool,
+    pub secret: Secret,
 }
 
 impl Dictation {
-    pub fn new(url: &Url, timing: DictationTiming) -> Result<Dictation> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            // What is said goes there and nowhere else.
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .referer(false)
-            // Each has a connection of its own, which ends with it.
-            .pool_max_idle_per_host(0)
-            .build()
-            .context("cannot set up dictation")?;
+    /// Asked with `token`, if the container has a secret, and known by `ca`, if it has a
+    /// certificate of an authority of one's own.
+    pub fn new(
+        url: &Url,
+        token: Option<&Zeroizing<String>>,
+        ca: Option<&str>,
+        timing: DictationTiming,
+    ) -> Result<Dictation> {
         Ok(Dictation {
-            client,
-            url: url.clone(),
+            container: Container::new(url, token, ca).context("cannot set up dictation")?,
             timing,
             line: Arc::new(Semaphore::new(MOST_DICTATIONS + MOST_WAITING)),
             places: Arc::new(Semaphore::new(MOST_DICTATIONS)),
@@ -171,10 +166,9 @@ impl Dictation {
         language: Option<Language>,
         pieces: mpsc::Receiver<Bytes>,
     ) -> impl Future<Output = Result<Said, Trouble>> + Send + 'static {
-        let mut url = self.url.clone();
-        url.set_path("/transcribe");
         let (kind, form) = Form::new(length, language, pieces);
-        let request = self.client.post(url).header(header::CONTENT_TYPE, kind);
+        let request = self.container.request(Method::POST, "/transcribe");
+        let request = request.header(header::CONTENT_TYPE, kind);
         let request = request.body(reqwest::Body::wrap(form));
         async move {
             // An error can quote nothing but the address.
@@ -182,7 +176,7 @@ impl Dictation {
             if answer.status() != reqwest::StatusCode::OK {
                 return Err(Trouble::Refused(answer.status().as_u16()));
             }
-            let answer = whole(answer).await?;
+            let answer = whole(answer).await.map_err(|_| Trouble::Broken)?;
             let said: Said = serde_json::from_slice(&answer).map_err(|_| Trouble::Broken)?;
             match said.text.len() <= MOST_TEXT {
                 true => Ok(said),
@@ -198,40 +192,19 @@ impl Dictation {
         }
     }
 
-    pub(crate) async fn health(&self) -> Option<Health> {
-        #[derive(Deserialize)]
-        struct Answer {
-            status: String,
-            model: Option<String>,
-        }
+    /// Where the container is, for admins.
+    pub(crate) fn address(&self) -> String {
+        self.container.address()
+    }
 
-        let mut url = self.url.clone();
-        url.set_path("/health");
-        let answer = async {
-            let answer = self.client.get(url).send().await.ok()?;
-            let answer = answer.error_for_status().ok()?;
-            whole(answer).await.ok()
-        };
-        let answer = timeout(HEALTH_TIMEOUT, answer).await.ok()??;
-        let answer: Answer = serde_json::from_slice(&answer).ok()?;
-        let is_name = |name: &String| name.len() <= 100 && !name.contains(char::is_control);
-        (answer.status == "ok").then(|| Health {
-            is_old: answer.model.is_none(),
-            model: answer.model.filter(is_name),
+    pub(crate) async fn health(&self) -> Option<Health> {
+        let health = self.container.health().await?;
+        Some(Health {
+            is_old: !health.names_a_model(),
+            model: health.model().map(str::to_owned),
+            secret: self.container.secret(&health),
         })
     }
-}
-
-/// An answer, if it is not too long.
-async fn whole(mut answer: reqwest::Response) -> Result<Zeroizing<Vec<u8>>, Trouble> {
-    let mut whole = Zeroizing::new(Vec::with_capacity(MOST_ANSWER));
-    while let Some(piece) = answer.chunk().await.map_err(|_| Trouble::Broken)? {
-        if whole.len() + piece.len() > MOST_ANSWER {
-            return Err(Trouble::Broken);
-        }
-        whole.extend_from_slice(&piece);
-    }
-    Ok(whole)
 }
 
 /// What the container reads: a form with a WAV file, whose samples are still to come.

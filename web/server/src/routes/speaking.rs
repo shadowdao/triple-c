@@ -19,14 +19,14 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::extract::{ApiJson, Id};
-use super::reading::{may_read, not_told, of_service};
+use super::reading::{may_read, not_told, of_service, rule_here};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::readings::What;
 use crate::voice::counts::{self, No};
 use crate::voice::services::Telling;
 use crate::voice::speak::{is_voice, Trouble, SOUND};
-use crate::voice::{self, ServiceVoice};
+use crate::voice::ServiceVoice;
 use crate::{settings, AppState};
 
 /// What a voice is tried with.
@@ -67,7 +67,9 @@ pub async fn sound(
 ) -> Result<Response, ApiError> {
     state.activity_limit.speak(user.id, Instant::now())?;
     check(&state, user.id, reading).await?;
-    let place = state.voices.place(user.id).await;
+    let service = state.kept_readings.service(user.id, reading);
+    let service = service.ok_or(ApiError::NotFound)?;
+    let place = state.voices.place(service, user.id).await;
     let place = place.map_err(|_| ApiError::Voice(StatusCode::SERVICE_UNAVAILABLE, "busy"))?;
     // After waiting.
     check(&state, user.id, reading).await?;
@@ -138,7 +140,7 @@ pub async fn voices(
     user: CurrentUser,
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
-    let rule = voice::rule_of(&state.pool, user.id).await?;
+    let rule = rule_here(&state, user.id).await?;
     let open = counts::usable(&state.pool, &rule, id).await?;
     let open = open.ok_or(ApiError::NotFound)?;
     state.activity_limit.speak(user.id, Instant::now())?;
@@ -182,11 +184,11 @@ pub async fn try_out(
     }
     state.activity_limit.speak(user.id, Instant::now())?;
     may_read(&state, user.id).await?;
-    let rule = voice::rule_of(&state.pool, user.id).await?;
+    let rule = rule_here(&state, user.id).await?;
     let open = counts::usable(&state.pool, &rule, wanted.service).await?;
     let open = open.ok_or(ApiError::NotFound)?;
     let told = counts::confirmed(&state.pool, user.id).await?;
-    if !told.contains(&open.service.told) {
+    if !open.is_own() && !told.contains(&open.service.told) {
         return Ok(not_told(&open.service.telling()));
     }
     let voices = &state.voices;

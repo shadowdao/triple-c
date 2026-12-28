@@ -1,0 +1,438 @@
+//! Reading aloud with the voice of this installation's own server: who hears it without
+//! choosing anything, what happens without it, and what admins see of its container.
+
+use std::sync::Arc;
+
+use axum::http::{Method, Response, StatusCode};
+use serde_json::{json, Value};
+use triple_c_web::routes::router;
+use triple_c_web::voice::own;
+use triple_c_web::voice::speak::{Clients, SpeakTiming};
+use uuid::Uuid;
+
+mod common;
+
+use common::https::Https;
+use common::machine::until;
+use common::terminals::Setup;
+use common::tts::{Tts, TOKEN};
+use common::{add_user, Client, Reply};
+
+const MINE: &str = "/api/me/voice";
+const ADMIN: &str = "/api/admin/voice";
+const TRY: &str = "/api/voice/try";
+const ENGLISH: &str = "I have fixed the error that made the test fail. The server waits now \
+    until the answer is complete, and all of the tests pass.";
+const SPANISH: &str = "He corregido el error que hac\u{ed}a fallar la prueba. Ahora el servidor \
+    espera hasta que la respuesta est\u{e1} completa, y todas las pruebas pasan.";
+const GERMAN: &str = "Ich habe den Fehler behoben, wegen dem der Test fehlschlug. Der Server \
+    wartet jetzt, bis die Antwort vollst\u{e4}ndig ist, und alle Tests laufen durch.";
+
+struct World {
+    setup: Setup,
+    tts: Tts,
+    ann: Client,
+    admin: Client,
+    terminal: Uuid,
+}
+
+impl World {
+    /// Nobody has set or chosen anything.
+    async fn new() -> World {
+        World::with(None).await
+    }
+
+    /// This service has the secret `token`.
+    async fn with(token: Option<&str>) -> World {
+        let tts = Tts::start().await;
+        let sts = common::aws::to_nobody().into();
+        let clients = Clients::new(SpeakTiming::default(), sts, None).unwrap();
+        let clients = Arc::new(clients.with_own(Some(tts.own(token))));
+        let mut setup = Setup::empty(|state| state.voices = clients).await;
+        let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
+        (setup.system, setup.machine) = (system, Some(machine));
+        let root = add_user(&setup.pool, "root", true, &[]).await;
+        let (ann, admin) = (setup.ann().await, setup.client(root).await);
+        World {
+            setup,
+            tts,
+            ann,
+            admin,
+            terminal: Uuid::new_v4(),
+        }
+    }
+
+    async fn posts(&self, path: &str, body: Value) -> Reply {
+        self.ann.send(Method::POST, path, Some(body)).await
+    }
+
+    async fn reads(&self, answer: &str) -> Value {
+        self.reads_as(answer, json!({})).await
+    }
+
+    async fn reads_as(&self, answer: &str, how: Value) -> Value {
+        {
+            let mut tmux = self.setup.fake.tmux();
+            let terminal = self.terminal.to_string();
+            tmux.answers.insert(terminal, answer.into());
+        }
+        let (system, terminal) = (self.setup.system.0, self.terminal);
+        let path = format!("/api/systems/{system}/terminals/{terminal}/reading");
+        let reply = self.posts(&path, how).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()
+    }
+
+    async fn piece(&self, reading: &Value, number: usize) -> Reply {
+        let id = reading["id"].as_str().unwrap();
+        let path = format!("/api/voice/readings/{id}/{number}");
+        self.posts(&path, json!({})).await
+    }
+
+    /// The voices that have spoken since this was asked last.
+    async fn hears(&self, answer: &str) -> String {
+        let read = self.reads(answer).await;
+        let before = self.tts.spoken().len();
+        let first = self.piece(&read, 0).await;
+        assert_eq!(first.status, StatusCode::OK, "{read} {}", first.text());
+        self.tts.spoken()[before].voice.clone()
+    }
+
+    async fn chooses(&self, speak: Value) -> Reply {
+        let mut all = json!({ "voice": null, "states": ["done"] });
+        for (name, value) in speak.as_object().unwrap() {
+            all[name] = value.clone();
+        }
+        self.ann
+            .send(Method::PUT, MINE, Some(json!({ "speak": all })))
+            .await
+    }
+
+    async fn rule(&self, parts: Value) {
+        let mut body = json!({ "dictation": false });
+        for (name, value) in parts.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        let path = "/api/admin/voice/everybody";
+        let reply = self.admin.send(Method::PUT, path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    }
+
+    async fn state(&self) -> Value {
+        self.admin.get(ADMIN).await.json()["own"].clone()
+    }
+
+    async fn finish(self) {
+        self.setup.finish().await;
+    }
+}
+
+fn of_own(voice: &str) -> Value {
+    json!({ "service": own::ID, "voice": voice })
+}
+
+fn trouble(reply: &Reply) -> (u16, String) {
+    let code = reply.json()["code"].as_str().unwrap_or_default().to_owned();
+    (reply.status.as_u16(), code)
+}
+
+#[tokio::test]
+async fn whoever_has_chosen_nothing_hears_the_own_voice_and_is_asked_nothing() {
+    let world = World::new().await;
+    let read = world.reads(ENGLISH).await;
+    assert_eq!(read["why"], Value::Null);
+    assert_eq!(read["service"], own::NAME);
+    // In short pieces, so that the first is there soon.
+    assert_eq!(read["pieces"], 3);
+    for number in 0..3 {
+        let piece = world.piece(&read, number).await;
+        assert_eq!(piece.status, StatusCode::OK, "{}", piece.text());
+        assert_eq!(piece.headers["content-type"], "audio/mpeg");
+    }
+    let spoken = world.tts.spoken();
+    let texts: Vec<&str> = spoken.iter().map(|one| one.text.as_str()).collect();
+    assert_eq!(texts.join(" "), ENGLISH);
+    assert!(spoken.iter().all(|one| one.voice == own::VOICE));
+    let mine = world.ann.get(MINE).await.json();
+    let own = json!({ "service": own::ID, "name": own::NAME, "voice": own::VOICE });
+    assert_eq!(mine["own"], own);
+    // It is none of those that cost, and nothing was counted.
+    assert_eq!(mine["services"], json!([]));
+    assert_eq!(mine["characters"]["used"], 0);
+    let used = world.admin.get("/api/admin/voice/use").await.json();
+    assert_eq!(used, json!([]));
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn whoever_has_chosen_something_keeps_it() {
+    let world = World::new().await;
+    let device = json!({ "texts": [ENGLISH], "why": null });
+    let of_device = json!({ "voice": { "name": "Samantha", "language": "en-US" } });
+    for speak in [of_device, json!({ "on_device": true })] {
+        let chosen = world.chooses(speak).await;
+        assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.text());
+        assert_eq!(world.reads(ENGLISH).await, device);
+    }
+    assert_eq!(world.tts.lists(), 0);
+    // Another one of this server.
+    let chosen = world
+        .chooses(json!({ "service": of_own("af_alloy") }))
+        .await;
+    assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.text());
+    assert_eq!(world.hears(ENGLISH).await, "af_alloy");
+    // One reading by the device, whatever was chosen.
+    let on_device = json!({ "on_device": true });
+    assert_eq!(world.reads_as(ENGLISH, on_device).await, device);
+    for wrong in ["am_nobody", "../x", ""] {
+        let reply = world.chooses(json!({ "service": of_own(wrong) })).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{wrong}");
+    }
+    // Back to nothing.
+    world.chooses(json!({})).await;
+    assert_eq!(world.hears(ENGLISH).await, own::VOICE);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn an_answer_in_another_language_has_a_voice_of_that_or_goes_to_the_device() {
+    let world = World::new().await;
+    assert_eq!(world.hears(SPANISH).await, "ef_dora");
+    let read = world.reads(GERMAN).await;
+    let expected = json!({ "texts": [GERMAN], "why": null, "instead": "language",
+                           "service": own::NAME });
+    assert_eq!(read, expected);
+    // Of another container, which has not the usual voice.
+    let world = {
+        world.finish().await;
+        World::new().await
+    };
+    let only = json!({ "voices": [{ "id": "bf_emma", "name": "Emma", "language": "en-GB" }] });
+    world.tts.has_voices(only);
+    assert_eq!(world.hears(ENGLISH).await, "bf_emma");
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn when_it_does_not_speak_the_device_does_and_says_why() {
+    let world = World::new().await;
+    let read = world.reads(ENGLISH).await;
+    for (status, expected) in [(503, (503, "busy")), (500, (502, "refused"))] {
+        world.tts.refuses(Some(status));
+        let (status, code) = trouble(&world.piece(&read, 0).await);
+        assert_eq!((status, code.as_str()), expected);
+    }
+    let path = format!(
+        "/api/voice/readings/{}/1/texts",
+        read["id"].as_str().unwrap()
+    );
+    let rest = world.posts(&path, json!({})).await.json();
+    let rest: Vec<String> = serde_json::from_value(rest["texts"].clone()).unwrap();
+    assert_eq!(rest.len(), 2);
+    assert!(ENGLISH.ends_with(&rest.join(" ")), "{rest:?}");
+    world.finish().await;
+
+    // The container asks for a secret that this service has not.
+    let world = World::new().await;
+    world.tts.asks_for(Some(TOKEN));
+    let read = world.reads(ENGLISH).await;
+    let expected = json!({ "texts": [ENGLISH], "why": null, "instead": "key_refused",
+                           "service": own::NAME });
+    assert_eq!(read, expected);
+    assert_eq!(world.tts.spoken(), []);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_shared_secret_lets_this_service_in() {
+    let world = World::with(Some(TOKEN)).await;
+    world.tts.asks_for(Some(TOKEN));
+    assert_eq!(world.hears(ENGLISH).await, own::VOICE);
+    assert_eq!(world.state().await["secret"], "good");
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn who_leaves_or_is_forbidden_uses_nothing_of_it() {
+    let world = World::new().await;
+    // Whoever goes away is not worked for any more.
+    let read = world.reads(ENGLISH).await;
+    world.tts.answers(false);
+    {
+        let piece = world.piece(&read, 0);
+        tokio::pin!(piece);
+        let working = until(|| world.tts.working() == 1);
+        tokio::select! {
+            piece = &mut piece => panic!("{}", piece.text()),
+            () = working => {}
+        }
+    }
+    until(|| (world.tts.working(), world.tts.left()) == (0, 1)).await;
+    world.tts.answers(true);
+
+    world.rule(json!({ "own_voice": false })).await;
+    let piece = world.piece(&read, 0).await;
+    assert_eq!(trouble(&piece), (409, "gone".into()));
+    let device = json!({ "texts": [ENGLISH], "why": null });
+    assert_eq!(world.reads(ENGLISH).await, device);
+    assert_eq!(world.ann.get(MINE).await.json()["own"], Value::Null);
+    let tried = world.posts(TRY, of_own(own::VOICE)).await;
+    assert_eq!(tried.status, StatusCode::NOT_FOUND);
+    let list = format!("/api/voice/services/{}/voices", own::ID);
+    assert_eq!(world.ann.get(&list).await.status, StatusCode::NOT_FOUND);
+    // A page from before there was this does not know of it, and leaves it as it is.
+    world.rule(json!({ "reading": true })).await;
+    assert_eq!(world.reads(ENGLISH).await, device);
+
+    world.rule(json!({ "own_voice": true })).await;
+    assert_eq!(world.hears(ENGLISH).await, own::VOICE);
+    let voices = world.ann.get(&list).await.json();
+    assert_eq!(voices["voices"].as_array().unwrap().len(), 3);
+    let tried = world.posts(TRY, of_own("af_alloy")).await.json();
+    assert_eq!(world.piece(&tried, 0).await.status, StatusCode::OK);
+    world.rule(json!({ "reading": false })).await;
+    assert_eq!(world.piece(&tried, 0).await.status, StatusCode::FORBIDDEN);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn one_piece_at_a_time_for_each_person() {
+    let world = World::new().await;
+    let read = world.reads(ENGLISH).await;
+    world.tts.answers(false);
+    let both = async { tokio::join!(world.piece(&read, 0), world.piece(&read, 1)) };
+    let let_go = async {
+        until(|| world.tts.working() == 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(world.tts.spoken().len(), 1);
+        world.tts.answers(true);
+    };
+    let ((one, other), ()) = tokio::join!(both, let_go);
+    assert_eq!((one.status, other.status), (StatusCode::OK, StatusCode::OK));
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn admins_see_what_it_is_connected_to_and_what_is_wrong() {
+    let world = World::new().await;
+    let state = world.state().await;
+    let expected = json!({
+        "is_set_up": true, "id": own::ID, "address": world.tts.url, "answers": true,
+        "model": "kokoro", "is_old": false, "secret": "none", "at_once": 1, "threads": 2,
+    });
+    assert_eq!(state, expected);
+    world.tts.asks_for(Some(TOKEN));
+    assert_eq!(world.state().await["secret"], "wrong");
+    let test = format!("{ADMIN}/services/{}/test", own::ID);
+    let tested = async || world.admin.send(Method::POST, &test, None).await.json();
+    let refused = json!({ "voices": null, "trouble": "key_refused", "why": null });
+    assert_eq!(tested().await, refused);
+    world.tts.asks_for(None);
+    let works = json!({ "voices": 3, "has_more": false, "trouble": null, "why": null });
+    assert_eq!(tested().await, works);
+    assert_eq!(world.tts.spoken().len(), 1);
+    // Another version, whose requests are others, and something that is no such container.
+    world
+        .tts
+        .says_of_itself(json!({ "status": "ok", "model": "kokoro", "api": 2 }));
+    assert_eq!(world.state().await["is_old"], true);
+    world
+        .tts
+        .says_of_itself(json!({ "it": "is something else" }));
+    let state = world.state().await;
+    assert_eq!(
+        (&state["answers"], &state["secret"]),
+        (&json!(false), &Value::Null)
+    );
+    // Nobody but admins.
+    assert_eq!(world.ann.get(ADMIN).await.status, StatusCode::FORBIDDEN);
+    let reply = world.ann.send(Method::POST, &test, None).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    // It is no service that can be changed or removed.
+    let path = format!("{ADMIN}/services/{}", own::ID);
+    let reply = world.admin.send(Method::DELETE, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let body = json!({ "kind": "own", "name": "Mine", "region": "", "model": "",
+                       "no_logging": false });
+    let services = format!("{ADMIN}/services");
+    let reply = world.admin.send(Method::POST, &services, Some(body)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    world.finish().await;
+
+    // And one that is there, though this service has a secret and it asks for none.
+    let world = World::with(Some(TOKEN)).await;
+    assert_eq!(world.state().await["secret"], "not_asked");
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn without_a_container_all_is_as_before() {
+    let setup = Setup::new().await;
+    let ann = setup.ann().await;
+    assert_eq!(ann.get(MINE).await.json()["own"], Value::Null);
+    let tried = ann.send(Method::POST, TRY, Some(of_own(own::VOICE))).await;
+    assert_eq!(tried.status, StatusCode::NOT_FOUND);
+    let root = add_user(&setup.pool, "root", true, &[]).await;
+    let root = setup.client(root).await;
+    let shown = root.get(ADMIN).await.json();
+    assert_eq!(shown["own"], json!({ "is_set_up": false }));
+    assert_eq!(shown["everybody"]["own_voice"], true);
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn the_environment_says_where_it_is() {
+    let pool = common::test_db().await;
+    let tts = Tts::start().await;
+    tts.asks_for(Some(TOKEN));
+    let vars = [
+        ("TCW_SPEECH_URL", tts.url.as_str()),
+        ("TCW_SPEECH_TOKEN", TOKEN),
+    ];
+    let service = router(common::state_with(pool.clone(), &vars));
+    let root = add_user(&pool, "root", true, &[]).await;
+    let root = Client::signed_in(&service, &pool, root).await;
+    let own = &root.get(ADMIN).await.json()["own"];
+    assert_eq!(
+        (&own["is_set_up"], &own["secret"]),
+        (&json!(true), &json!("good"))
+    );
+    assert_eq!(
+        root.get(MINE).await.json()["own"]["service"],
+        json!(own::ID)
+    );
+    common::drop_test_db(pool).await;
+}
+
+/// On another machine, with a certificate of an authority of one's own: no other is taken.
+#[tokio::test]
+async fn only_the_authority_that_is_named_is_trusted() {
+    let pool = common::test_db().await;
+    let root = add_user(&pool, "root", true, &[]).await;
+    let (https, other) = (Https::listen().await, Https::listen().await);
+    let (url, ca) = (https.url.to_string(), https.ca.clone());
+    https.serve(
+        || false,
+        async |_| {
+            let health = json!({ "status": "ok", "model": "kokoro", "api": 1, "token": "none" });
+            Ok(Response::new(health.to_string().into()))
+        },
+    );
+    for (ca, is_trusted) in [
+        (Some(ca), true),
+        (Some(other.ca.clone()), false),
+        (None, false),
+    ] {
+        let mut vars = vec![
+            ("TCW_SPEECH_URL", url.as_str()),
+            ("TCW_DICTATION_URL", &url),
+        ];
+        vars.extend(ca.as_deref().map(|ca| ("TCW_VOICE_CA", ca)));
+        let service = router(common::state_with(pool.clone(), &vars));
+        let root = Client::signed_in(&service, &pool, root).await;
+        let shown = root.get(ADMIN).await.json();
+        assert_eq!(shown["own"]["answers"], is_trusted);
+        assert_eq!(shown["answers"], is_trusted);
+    }
+    common::drop_test_db(pool).await;
+}

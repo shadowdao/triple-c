@@ -23,6 +23,7 @@ use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 use uuid::Uuid;
 
 use super::extract::{check_text, parameters, present, ApiJson, Seen};
+use super::reading::rule_here;
 use super::speaking::in_trouble;
 use super::systems::{check_version, version};
 use super::teams::MAX_GROUP;
@@ -34,7 +35,7 @@ use crate::dictation::{
 };
 use crate::error::ApiError;
 use crate::voice::speak::is_voice;
-use crate::voice::{self, counts, services, Announced, Rule, ServiceVoice, Speak};
+use crate::voice::{self, counts, own, services, Announced, Rule, ServiceVoice, Speak};
 use crate::{limits, message, users, AppState};
 
 type Text = Result<Said, Trouble>;
@@ -251,7 +252,7 @@ pub async fn mine(
 ) -> Result<Json<Value>, ApiError> {
     let device = parameters(query).remove("device");
     let device = device.and_then(|device| Uuid::parse_str(&device).ok());
-    let rule = voice::rule_of(&state.pool, user.id).await?;
+    let rule = rule_here(&state, user.id).await?;
     let language = voice::language(&state.pool, user.id).await?;
     let speaks = match voice::speaker(&state.pool, user.id).await? {
         None => "nowhere",
@@ -266,6 +267,10 @@ pub async fn mine(
         "speak": voice::speak(&state.pool, user.id).await?,
         "speaks": speaks,
         "services": may_use(&state, user.id, &rule).await?,
+        // Beside them: nobody has to be told of it, and it counts nothing.
+        "own": (rule.reading && rule.own_voice).then(|| {
+            json!({ "service": own::ID, "name": own::NAME, "voice": own::VOICE })
+        }),
         "characters": {
             "used": counts::used(&state.pool, user.id, Utc::now()).await?,
             "limit": rule.speak_characters,
@@ -301,7 +306,7 @@ async fn check_voice(state: &AppState, user: Uuid, chosen: &ServiceVoice) -> Res
     if voice::speak(&state.pool, user).await?.service.as_ref() == Some(chosen) {
         return Ok(());
     }
-    let rule = voice::rule_of(&state.pool, user).await?;
+    let rule = rule_here(state, user).await?;
     let open = counts::usable(&state.pool, &rule, chosen.service).await?;
     let open = open.ok_or_else(wrong)?;
     let voices = &state.voices;
@@ -379,12 +384,35 @@ pub async fn choose(
     ))
 }
 
-/// The container as it is now, the rules, and the groups that users have, to choose from.
-pub async fn show(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let health = match &state.dictation {
-        Some(dictation) => dictation.health().await,
-        None => None,
+/// How the container that reads aloud is, for admins.
+async fn own_voice(state: &AppState) -> Value {
+    let Some(own) = state.voices.own() else {
+        return json!({ "is_set_up": false });
     };
+    let health = own.health().await;
+    let health = health.as_ref();
+    json!({
+        "is_set_up": true,
+        "id": own::ID,
+        "address": own.address(),
+        "answers": health.is_some(),
+        "model": health.and_then(|health| health.model.as_ref()),
+        "is_old": health.is_some_and(|health| health.is_old),
+        "secret": health.map(|health| health.secret),
+        "at_once": health.and_then(|health| health.at_once),
+        "threads": health.and_then(|health| health.threads),
+    })
+}
+
+/// The containers as they are now, the rules, and the groups that users have, to choose from.
+pub async fn show(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let of_dictation = async {
+        match &state.dictation {
+            Some(dictation) => dictation.health().await,
+            None => None,
+        }
+    };
+    let (health, own_voice) = tokio::join!(of_dictation, own_voice(&state));
     let groups = limits::groups(&state.pool).await?.into_iter();
     // An admin has named some of them there.
     let names: HashMap<_, _> = groups
@@ -412,6 +440,9 @@ pub async fn show(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         "answers": health.is_some(),
         "model": health.as_ref().and_then(|health| health.model.as_ref()),
         "is_old": health.as_ref().is_some_and(|health| health.is_old),
+        "address": state.dictation.as_ref().map(|dictation| dictation.address()),
+        "secret": health.as_ref().map(|health| health.secret),
+        "own": own_voice,
         "everybody": everybody,
         "groups": groups,
         "services": all.iter().map(shown).collect::<Vec<_>>(),
@@ -441,6 +472,8 @@ pub struct Fields {
     services: Option<Option<BTreeSet<Uuid>>>,
     #[serde(default, deserialize_with = "present")]
     speak_characters: Option<i32>,
+    #[serde(default, deserialize_with = "present")]
+    own_voice: Option<bool>,
     version: Option<String>,
 }
 
@@ -488,6 +521,7 @@ fn with(old: Option<&Rule>, new: Fields) -> Result<Rule, ApiError> {
         service_voices: false,
         services: None,
         speak_characters: voice::CHARACTERS,
+        own_voice: true,
     };
     let old = old.unwrap_or(&at_first).clone();
     let rule = Rule {
@@ -496,6 +530,7 @@ fn with(old: Option<&Rule>, new: Fields) -> Result<Rule, ApiError> {
         service_voices: new.service_voices.unwrap_or(old.service_voices),
         services: new.services.unwrap_or(old.services),
         speak_characters: new.speak_characters.unwrap_or(old.speak_characters),
+        own_voice: new.own_voice.unwrap_or(old.own_voice),
     };
     if !(0..=MOST_CHARACTERS).contains(&rule.speak_characters) {
         let reason = format!("speak_characters must be 0 to {MOST_CHARACTERS}");

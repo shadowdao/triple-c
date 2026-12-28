@@ -17,6 +17,7 @@ use crate::dictation::Language;
 use crate::reports::State;
 
 pub mod counts;
+pub mod own;
 pub mod services;
 pub mod speak;
 
@@ -35,6 +36,9 @@ pub struct Rule {
     pub services: Option<BTreeSet<Uuid>>,
     /// How many characters each person may have spoken there in a month. 0 for no limit.
     pub speak_characters: i32,
+    /// Whether they may be read by the voice of this installation's own server, which none of
+    /// the three before is about.
+    pub own_voice: bool,
 }
 
 #[derive(FromRow)]
@@ -45,6 +49,7 @@ struct Row {
     service_voices: bool,
     services: Option<Vec<Uuid>>,
     speak_characters: i32,
+    own_voice: bool,
 }
 
 impl Row {
@@ -55,6 +60,7 @@ impl Row {
             service_voices: self.service_voices,
             services: self.services.map(BTreeSet::from_iter),
             speak_characters: self.speak_characters,
+            own_voice: self.own_voice,
         };
         (self.oidc_group, rule)
     }
@@ -63,6 +69,9 @@ impl Row {
 impl Rule {
     /// Whether voices of this service may be used.
     pub fn has(&self, service: Uuid) -> bool {
+        if service == own::ID {
+            return self.own_voice;
+        }
         let is_in = |all: &BTreeSet<Uuid>| all.contains(&service);
         self.service_voices && self.services.as_ref().is_none_or(is_in)
     }
@@ -81,6 +90,7 @@ impl Rule {
                 (0, one) | (one, 0) => one,
                 (one, other) => one.min(other),
             },
+            own_voice: self.own_voice && other.own_voice,
         }
     }
 }
@@ -146,11 +156,12 @@ pub async fn save(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO voice_rules
-             (oidc_group, dictation, reading, service_voices, services, speak_characters)
-         VALUES ($1, $2, $3, $4, $5, $6)
+             (oidc_group, dictation, reading, service_voices, services, speak_characters,
+              own_voice)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (oidc_group) DO UPDATE
          SET dictation = $2, reading = $3, service_voices = $4, services = $5,
-             speak_characters = $6",
+             speak_characters = $6, own_voice = $7",
     )
     .bind(group)
     .bind(rule.dictation)
@@ -158,6 +169,7 @@ pub async fn save(
     .bind(rule.service_voices)
     .bind(rule.services.as_ref().map(Vec::from_iter))
     .bind(rule.speak_characters)
+    .bind(rule.own_voice)
     .execute(&mut **tx)
     .await
     .context("cannot save who may dictate")?;
@@ -206,7 +218,7 @@ pub async fn choose_language(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Speak {
-    /// `None` for the one that the browser takes by itself.
+    /// `None` for the one that the browser takes by itself, or if nothing was chosen.
     #[serde(deserialize_with = "Option::deserialize")]
     pub voice: Option<DeviceVoice>,
     /// Which states are announced.
@@ -214,6 +226,22 @@ pub struct Speak {
     /// A voice of a voice service instead. That of the device is for when it cannot be had.
     #[serde(default)]
     pub service: Option<ServiceVoice>,
+    /// The device is to speak, with whatever voice its browser takes. Without this and without
+    /// a voice nothing was chosen, and [`own`] speaks if there is one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_device: bool,
+}
+
+impl Speak {
+    /// The voice of a voice service that is to speak, and whether it was chosen.
+    pub fn by_service(self, has_own: bool) -> Option<(ServiceVoice, bool)> {
+        let has_chosen = self.voice.is_some() || self.on_device;
+        match self.service {
+            Some(chosen) => Some((chosen, true)),
+            None if has_own && !has_chosen => Some((ServiceVoice::own(), false)),
+            None => None,
+        }
+    }
 }
 
 /// A voice of a voice service.
@@ -223,6 +251,16 @@ pub struct ServiceVoice {
     pub service: Uuid,
     /// What it is called there.
     pub voice: String,
+}
+
+impl ServiceVoice {
+    /// What speaks if nothing was chosen.
+    pub fn own() -> ServiceVoice {
+        ServiceVoice {
+            service: own::ID,
+            voice: own::VOICE.into(),
+        }
+    }
 }
 
 /// One of a browser's voices. Another device may have none of that name.
@@ -262,6 +300,7 @@ impl Default for Speak {
             voice: None,
             states: Announced::ALL.into(),
             service: None,
+            on_device: false,
         }
     }
 }

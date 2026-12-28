@@ -604,3 +604,51 @@ fn tests_pass_and_code_is_changed() {
         assert_eq!(spoken(answer), answer);
     }
 }
+
+/// Joined they are what was there. None is long, and none is much longer than the one before,
+/// or whoever listens would wait for it.
+#[test]
+fn for_our_own_voice_the_pieces_are_short_and_the_first_is_shortest() {
+    let lengths = |pieces: &[String]| -> Vec<usize> {
+        pieces.iter().map(|one| one.chars().count()).collect()
+    };
+    let sentence = "This is one of the sentences that Claude writes about a test. ";
+    let long = of(&sentence.repeat(40));
+    assert!(long.iter().any(|piece| piece.chars().count() > 800));
+    let short = shorter(&long);
+    assert_eq!(short.join(" "), long.join(" "));
+    assert!(short.iter().all(|piece| piece.ends_with('.')), "{short:?}");
+    let lengths_of_it = lengths(&short);
+    assert_eq!(lengths_of_it[0], 61);
+    assert!(lengths_of_it.iter().all(|one| *one <= 250));
+    for two in lengths_of_it.windows(2) {
+        assert!(two[1] <= (two[0] * 3 / 2).max(61), "{lengths_of_it:?}");
+    }
+    // Shorter sentences are taken together more and more.
+    let list = lengths(&shorter(&of(&"All of it is well. ".repeat(80))));
+    assert_eq!(list[..6], [56, 75, 94, 132, 189, 246], "{list:?}");
+
+    let shorter = |text: &str| shorter(&[text.to_owned()]);
+    // Short sentences are said together.
+    assert_eq!(
+        shorter("Done. It works. All good."),
+        ["Done. It works. All good."]
+    );
+    // A long one is cut after a comma, but not after its first word.
+    assert_eq!(
+        shorter(
+            "So, I have changed the parser, which reads empty lines now, and the test for it, \
+             which no longer waits for 1,000 seconds."
+        ),
+        [
+            "So, I have changed the parser, which reads empty lines now,",
+            "and the test for it, which no longer waits for 1,000 seconds."
+        ]
+    );
+    // Without one near it stays whole, as long as it is not too long.
+    let whole = "word ".repeat(40) + "end, and then some more.";
+    assert_eq!(lengths(&shorter(&whole)), [204, 19]);
+    assert_eq!(lengths(&shorter(&"word ".repeat(80))), [249, 149]);
+    assert_eq!(lengths(&shorter(&"\u{6f22}".repeat(300))), [250, 50]);
+    assert!(super::shorter(&[]).is_empty());
+}

@@ -22,10 +22,13 @@ use url::Url;
 use uuid::Uuid;
 
 use super::counts::Begun;
+use super::own::{self, Own};
 use super::services::{Kind, Means, Open};
 use crate::aws::{Refusal, Sts};
 use crate::crypto::Sealer;
-use crate::memory::{Minutely, NoPlace, Places, Taken, MOST_SOUND, MOST_SPEAKING};
+use crate::memory::{
+    Minutely, NoPlace, Places, Taken, MOST_OWN_SPEAKING, MOST_SOUND, MOST_SPEAKING,
+};
 
 /// The most of an answer that is read, where it is no sound.
 const MOST_ANSWER: usize = MOST_SOUND;
@@ -191,8 +194,11 @@ struct Known {
 pub struct Clients {
     client: reqwest::Client,
     access: polly::Access,
+    own: Option<Own>,
     pub(crate) timing: SpeakTiming,
     places: Places,
+    /// Apart, so that nobody who listens to this server waits for others, nor they for them.
+    own_places: Places,
     /// By service and its version.
     lists: Mutex<HashMap<(Uuid, i32), Known>>,
     /// Told whenever a service was asked for its list.
@@ -203,7 +209,9 @@ pub struct Clients {
 /// Whether this can be the ID of a voice, which is put into a path.
 pub fn is_voice(id: &str) -> bool {
     (1..=MAX_VOICE).contains(&id.len())
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
 impl Clients {
@@ -233,18 +241,33 @@ impl Clients {
         Ok(Clients {
             client: client.build().context("cannot set up voice services")?,
             access: polly::Access::new(sts),
+            own: None,
             timing,
             places: Places::new(MOST_SPEAKING, 1),
+            own_places: Places::new(MOST_OWN_SPEAKING, 1),
             lists: Mutex::default(),
             news: watch::Sender::default(),
             troubles: Minutely::default(),
         })
     }
 
-    /// Leave for `user` to have one piece spoken, until it is dropped.
-    pub(crate) async fn place(&self, user: Uuid) -> Result<Taken, NoPlace> {
+    /// With the voice of this installation's own server, if it has one.
+    pub fn with_own(self, own: Option<Own>) -> Clients {
+        Clients { own, ..self }
+    }
+
+    pub(crate) fn own(&self) -> Option<&Own> {
+        self.own.as_ref()
+    }
+
+    /// Leave for `user` to have one piece spoken by `service`, until it is dropped.
+    pub(crate) async fn place(&self, service: Uuid, user: Uuid) -> Result<Taken, NoPlace> {
         let end = Instant::now() + self.timing.queue;
-        self.places.of(user).wait_until(end).await
+        let places = match service == own::ID {
+            true => &self.own_places,
+            false => &self.places,
+        };
+        places.of(user).wait_until(end).await
     }
 
     /// The sound of `text`, whose characters were counted. `voice` is one of [`is_voice`].
@@ -312,6 +335,10 @@ impl Clients {
         let answer = match means {
             Means::Key(key) => self.sound_of_elevenlabs(open, key, voice, text, end).await,
             Means::Aws(on) => self.sound_of_polly(open, on, voice, text, end).await,
+            Means::Own => {
+                let own = self.own.as_ref().ok_or(Trouble::NotReached)?;
+                own.sound(voice, text, end).await
+            }
         }?;
         let kind = answer.headers().get(header::CONTENT_TYPE);
         let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
@@ -421,7 +448,7 @@ impl Clients {
         let clients = self.clone();
         tokio::spawn(async move {
             // For itself: whoever waits for it can have something read meanwhile.
-            let found = match clients.place(open.service.id).await {
+            let found = match clients.place(open.service.id, open.service.id).await {
                 Ok(_place) => clients.list(&open, &means).await,
                 Err(_) => Err(Trouble::Busy),
             };
@@ -463,7 +490,7 @@ impl Clients {
 
     /// The same for a reading, which must not wait long: an old list is good enough, and a
     /// service that gave none, or was silent on a piece, is not asked again at once.
-    async fn voices_soon(
+    pub(crate) async fn voices_soon(
         self: &Arc<Self>,
         open: &Open,
         sealer: &Sealer,
@@ -540,6 +567,10 @@ impl Clients {
         match means {
             Means::Key(key) => self.list_of_elevenlabs(open, key).await,
             Means::Aws(on) => self.list_of_polly(open, on).await,
+            Means::Own => {
+                let own = self.own.as_ref().ok_or(Trouble::NotReached)?;
+                own.list(Instant::now() + self.timing.first).await
+            }
         }
     }
 
@@ -728,5 +759,20 @@ mod tests {
         let clients = Clients::new(SpeakTiming::default(), sts.into(), None).unwrap();
         let error = clients.client.get("http://127.0.0.1:1").send().await;
         assert!(error.unwrap_err().is_builder());
+    }
+
+    /// Nobody who listens to this server waits for those of voice services, nor they for them.
+    #[tokio::test(start_paused = true)]
+    async fn the_own_voice_has_places_of_its_own() {
+        let sts = Sts::new(None, None).unwrap();
+        let clients = Clients::new(SpeakTiming::default(), sts.into(), None).unwrap();
+        let other = Uuid::new_v4();
+        let mut taken = Vec::new();
+        for (service, most) in [(other, MOST_SPEAKING), (own::ID, MOST_OWN_SPEAKING)] {
+            for _ in 0..most {
+                taken.push(clients.place(service, Uuid::new_v4()).await.ok().unwrap());
+            }
+            assert!(clients.place(service, Uuid::new_v4()).await.is_err());
+        }
     }
 }

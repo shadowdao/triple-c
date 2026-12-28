@@ -11,6 +11,7 @@ use sqlx::{PgExecutor, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::own;
 use crate::aws::{AccessKey, Region, RoleArn, Signs};
 use crate::backends::{self, KeyChange};
 use crate::crypto::Sealer;
@@ -29,6 +30,8 @@ pub enum Kind {
     Elevenlabs,
     /// Of Amazon Web Services.
     Polly,
+    /// That of this installation, which is in no database: see [`own`].
+    Own,
 }
 
 impl Kind {
@@ -36,6 +39,7 @@ impl Kind {
         match self {
             Kind::Elevenlabs => "elevenlabs",
             Kind::Polly => "polly",
+            Kind::Own => "own",
         }
     }
 
@@ -49,6 +53,8 @@ impl Kind {
             (Kind::Elevenlabs, "in") => "api.in.residency.elevenlabs.io",
             (Kind::Elevenlabs, "sg") => "api.sg.residency.elevenlabs.io",
             (Kind::Elevenlabs, _) => return None,
+            // It is where the environment says. So no request can make one.
+            (Kind::Own, _) => return None,
         };
         Some(host.into())
     }
@@ -64,7 +70,7 @@ impl Kind {
     fn check_key(self, key: &str) -> Result<(), ApiError> {
         backends::check_key(key)?;
         match self {
-            Kind::Elevenlabs => Ok(()),
+            Kind::Elevenlabs | Kind::Own => Ok(()),
             Kind::Polly => backends::check_access_key(key),
         }
     }
@@ -97,7 +103,7 @@ impl Fields {
                 return invalid("role_arn is only for Amazon Polly")
             }
             Kind::Elevenlabs => return backends::check_model("model", &self.model),
-            Kind::Polly => {}
+            Kind::Polly | Kind::Own => {}
         }
         if !ENGINES.contains(&&*self.model) {
             return invalid("model must be neural or generative, the engines of Amazon Polly");
@@ -119,7 +125,7 @@ impl Fields {
     fn need_key(&self, has_key: bool) -> Result<(), ApiError> {
         match self.kind {
             _ if has_key => Ok(()),
-            Kind::Elevenlabs => invalid("key is required"),
+            Kind::Elevenlabs | Kind::Own => invalid("key is required"),
             Kind::Polly if self.role_arn.is_none() => {
                 invalid("key or role_arn is required for Amazon Polly")
             }
@@ -204,6 +210,8 @@ pub enum Means {
     Key(Zeroizing<String>),
     /// Temporary credentials that are made with this.
     Aws(OnAws),
+    /// What the environment says.
+    Own,
 }
 
 pub struct OnAws {
@@ -220,6 +228,29 @@ pub struct Open {
 }
 
 impl Open {
+    /// That of this installation.
+    pub fn own() -> Open {
+        Open {
+            service: Service {
+                id: own::ID,
+                kind: Kind::Own,
+                name: own::NAME.into(),
+                region: String::new(),
+                model: String::new(),
+                no_logging: true,
+                role_arn: None,
+                has_key: false,
+                version: 0,
+                told: own::ID,
+            },
+            sealed: None,
+        }
+    }
+
+    pub fn is_own(&self) -> bool {
+        self.service.kind == Kind::Own
+    }
+
     /// An error names the service by its id alone.
     pub fn means(&self, sealer: &Sealer) -> Result<Means> {
         let Service {
@@ -229,6 +260,9 @@ impl Open {
             role_arn,
             ..
         } = &self.service;
+        if self.is_own() {
+            return Ok(Means::Own);
+        }
         let key = self.key(sealer)?;
         // The database keeps it from being there without what it needs.
         let odd = || format!("voice service {id} cannot be used as it is stored");
