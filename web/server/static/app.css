@@ -733,6 +733,7 @@ main:has(#terminal:not([hidden])) #old {
 
 .why {
   color: var(--warning);
+  overflow-wrap: anywhere;
 }
 
 .problem {
