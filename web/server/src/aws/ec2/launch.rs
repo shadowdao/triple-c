@@ -22,6 +22,13 @@ pub const MOST_USER_DATA: usize = 16 * 1024;
 /// Under which name the data disk is attached.
 pub const DATA_DEVICE: &str = "/dev/sdf";
 
+/// What AWS takes anyway for a disk of the type gp3, and has in its price. The policy of the
+/// key wants to see it, or a stolen key could make disks that cost a lot.
+const DISK_IOPS: &str = "3000";
+const DISK_THROUGHPUT: &str = "125";
+/// Not on hardware of our own, which costs far more. The policy wants to see it too.
+const TENANCY: &str = "default";
+
 /// Everything but the user data, which is secret. It has nothing that is.
 ///
 /// What is noted has to come to the same request after an update of this service too: whoever
@@ -94,6 +101,7 @@ impl Launch {
         add("MetadataOptions.HttpPutResponseHopLimit", "1");
         add("MetadataOptions.HttpEndpoint", "enabled");
         add("MetadataOptions.InstanceMetadataTags", "disabled");
+        add("Placement.Tenancy", TENANCY);
         add("NetworkInterface.1.DeviceIndex", "0");
         add("NetworkInterface.1.SubnetId", self.subnet.as_str());
         add("NetworkInterface.1.SecurityGroupId.1", self.group.as_str());
@@ -107,6 +115,8 @@ impl Launch {
             add(&format!("{disk}.DeviceName"), device);
             add(&format!("{disk}.Ebs.VolumeSize"), &gib.to_string());
             add(&format!("{disk}.Ebs.VolumeType"), "gp3");
+            add(&format!("{disk}.Ebs.Iops"), DISK_IOPS);
+            add(&format!("{disk}.Ebs.Throughput"), DISK_THROUGHPUT);
             add(&format!("{disk}.Ebs.Encrypted"), "true");
             // Without it AWS keeps every disk but the first, and it goes on costing money.
             add(&format!("{disk}.Ebs.DeleteOnTermination"), "true");

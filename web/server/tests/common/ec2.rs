@@ -49,7 +49,8 @@ pub const LONG: Duration = Duration::from_secs(20);
 const VPC: &str = "vpc-1234567890abcdef0";
 const ZONE: &str = "us-west-2a";
 const NAMESPACE: &str = "http://ec2.amazonaws.com/doc/2016-11-15/";
-const POLICY: &str = include_str!("../fixtures/ec2-policy.json");
+/// A copy of `web/aws/policy.json`: a test compares them.
+pub const POLICY: &str = include_str!("../fixtures/ec2-policy.json");
 
 /// What goes wrong with one call.
 #[derive(Debug, Clone, Copy)]
@@ -203,7 +204,7 @@ fn no<T>(code: &'static str, message: impl Into<String>) -> Result<T, No> {
 }
 
 impl FakeEc2 {
-    /// With an image, a subnet and a security group, and a key with the policy of the design.
+    /// With an image, a subnet and a security group, and a key with the policy that people give it.
     pub async fn start() -> FakeEc2 {
         let https = Https::listen_as(&[&region(REGION).ec2_host()]).await;
         let known = Known {
@@ -396,7 +397,7 @@ impl FakeEc2 {
         self.lock().installation = installation;
     }
 
-    /// Another policy than that of the design, with the same words to fill in.
+    /// Another policy than [`POLICY`], with the same words to fill in.
     pub fn set_policy(&self, policy: Value) {
         self.lock().policy = policy.to_string();
     }
@@ -633,7 +634,7 @@ fn escaped(text: &str) -> String {
 type Did = (String, Option<(String, String, bool, CancellationToken)>);
 
 /// Every parameter that is taken, with `N` for each number.
-const KNOWN: [&str; 38] = [
+const KNOWN: [&str; 41] = [
     "Action",
     "Version",
     "DryRun",
@@ -654,6 +655,7 @@ const KNOWN: [&str; 38] = [
     "MetadataOptions.HttpPutResponseHopLimit",
     "MetadataOptions.HttpEndpoint",
     "MetadataOptions.InstanceMetadataTags",
+    "Placement.Tenancy",
     "NetworkInterface.N.DeviceIndex",
     "NetworkInterface.N.SubnetId",
     "NetworkInterface.N.SecurityGroupId.N",
@@ -662,6 +664,8 @@ const KNOWN: [&str; 38] = [
     "BlockDeviceMapping.N.DeviceName",
     "BlockDeviceMapping.N.Ebs.VolumeSize",
     "BlockDeviceMapping.N.Ebs.VolumeType",
+    "BlockDeviceMapping.N.Ebs.Iops",
+    "BlockDeviceMapping.N.Ebs.Throughput",
     "BlockDeviceMapping.N.Ebs.Encrypted",
     "BlockDeviceMapping.N.Ebs.DeleteOnTermination",
     "CreditSpecification.CpuCredits",
@@ -706,6 +710,8 @@ fn tags_for(asked: &Parameters, kind: &str) -> Parameters {
 struct Wanted {
     size: Option<String>,
     kind: Option<String>,
+    iops: Option<String>,
+    throughput: Option<String>,
     encrypted: Option<String>,
     goes: bool,
 }
@@ -819,7 +825,10 @@ impl State {
         let policy = self
             .policy
             .replace("INSTALLATION", &self.installation.to_string());
-        let policy = policy.replace("subnet/SUBNET", &format!("subnet/{SUBNET}"));
+        // One word stands for a list, as `web/aws/setup.sh` fills it in.
+        let subnet = format!("\"arn:aws:ec2:{REGION}:{account}:subnet/{SUBNET}\"");
+        let policy = policy.replace("\"SUBNETS\"", &subnet);
+        let policy = policy.replace("REGION", REGION);
         let policy = policy.replace("security-group/GROUP", &format!("security-group/{GROUP}"));
         let policy = policy.replace("ACCOUNT", account);
         let mut context = context.clone();
@@ -1003,6 +1012,8 @@ impl State {
             let wanted = Wanted {
                 size: of("VolumeSize"),
                 kind: of("VolumeType"),
+                iops: of("Iops"),
+                throughput: of("Throughput"),
                 encrypted: of("Encrypted"),
                 // Those beside the first stay, unless the request says otherwise.
                 goes: goes.unwrap_or(is_of_image),
@@ -1088,6 +1099,7 @@ impl State {
         for (key, name) in [
             ("ec2:InstanceType", "InstanceType"),
             ("ec2:MetadataHttpTokens", "MetadataOptions.HttpTokens"),
+            ("ec2:Tenancy", "Placement.Tenancy"),
             (
                 "ec2:MetadataHttpPutResponseHopLimit",
                 "MetadataOptions.HttpPutResponseHopLimit",
@@ -1100,6 +1112,12 @@ impl State {
             let mut volume = requested("volume");
             add(&mut volume, "ec2:VolumeType", disk.kind.as_ref());
             add(&mut volume, "ec2:VolumeSize", disk.size.as_ref());
+            add(&mut volume, "ec2:VolumeIops", disk.iops.as_ref());
+            add(
+                &mut volume,
+                "ec2:VolumeThroughput",
+                disk.throughput.as_ref(),
+            );
             let encrypted = disk.encrypted.clone().unwrap_or("false".into());
             add(&mut volume, "ec2:Encrypted", Some(&encrypted));
             may("volume", "*", &volume)?;
@@ -1376,7 +1394,7 @@ impl Machine {
     }
 }
 
-/// Whether a policy allows this, by the rules of AWS as far as that of the design uses them: a
+/// Whether a policy allows this, by the rules of AWS as far as [`POLICY`] uses them: a
 /// value in a list is enough, all conditions have to hold, and one does not hold for what is
 /// not there.
 fn allows(policy: &Value, action: &str, resource: &str, context: &Parameters) -> bool {

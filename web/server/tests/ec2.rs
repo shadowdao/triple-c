@@ -81,6 +81,7 @@ async fn an_instance_is_asked_for_with_all_that_it_needs_and_nothing_else() {
         "MetadataOptions.HttpPutResponseHopLimit": "1",
         "MetadataOptions.HttpEndpoint": "enabled",
         "MetadataOptions.InstanceMetadataTags": "disabled",
+        "Placement.Tenancy": "default",
         "NetworkInterface.1.DeviceIndex": "0",
         "NetworkInterface.1.SubnetId": SUBNET,
         "NetworkInterface.1.SecurityGroupId.1": GROUP,
@@ -94,6 +95,8 @@ async fn an_instance_is_asked_for_with_all_that_it_needs_and_nothing_else() {
         for (name, value) in [
             ("VolumeSize", "20"),
             ("VolumeType", "gp3"),
+            ("Iops", "3000"),
+            ("Throughput", "125"),
             ("Encrypted", "true"),
             ("DeleteOnTermination", "true"),
         ] {
