@@ -140,7 +140,7 @@ pub(super) async fn forget_gone(
 /// For whoever has the VM to itself and has just looked at it: a clean-up, by the
 /// `token` of its lease, or a job. Everybody who destroys or judges the VM's disks
 /// begins with this. Until then a volume in doubt is not in `machine.leftovers`.
-pub(super) async fn settle(
+pub(in crate::machines) async fn settle(
     pool: &PgPool,
     machine: &Machine,
     config: &VmConfig,
