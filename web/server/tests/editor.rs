@@ -10,6 +10,7 @@ use triple_c_web::editor::pinned::{Release, RELEASES};
 use triple_c_web::editor::{EDITOR_PORT, IDLE};
 use triple_c_web::updates::in_use::{self, Work};
 use triple_c_web::updates::UpdateTiming;
+use uuid::Uuid;
 
 mod common;
 
@@ -611,12 +612,23 @@ async fn another_account_in_the_same_browser_ends_what_the_first_had_open() {
     browser.cookies.insert(COOKIE.into(), ann.clone());
     let sessions = async || common::sign_in::count(&world.pool, "sessions").await;
     let before = sessions().await;
+    // Its notifications would go on to whoever comes next.
+    sqlx::query(
+        "INSERT INTO devices (id, user_id, session_hash, endpoint_hash, sealed, name, needs_you, ended)
+         VALUES (gen_random_uuid(), $1, $2, 'x', 'x', 'phone', true, true)",
+    )
+    .bind(world.ann)
+    .bind(Sha256::digest(&ann).to_vec())
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let devices = async || common::sign_in::count(&world.pool, "devices").await;
 
     // Whoever is refused ends nothing of somebody else's.
     provider.claim("groups", json!(["family"]));
     let reply = browser.sign_in(&provider).await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_eq!(sessions().await, before);
+    assert_eq!((sessions().await, devices().await), (before, 1));
     for (name, port) in &ports {
         assert_eq!(port.file(name).await, StatusCode::OK);
     }
@@ -626,7 +638,7 @@ async fn another_account_in_the_same_browser_ends_what_the_first_had_open() {
     assert_eq!(reply.status, StatusCode::SEE_OTHER, "{}", reply.text());
     assert_ne!(browser.cookies[COOKIE], ann);
     // One has ended and one has begun.
-    assert_eq!(sessions().await, before);
+    assert_eq!((sessions().await, devices().await), (before, 0));
     assert_eq!(
         world.client.get("/api/me").await.status,
         StatusCode::UNAUTHORIZED
@@ -723,6 +735,34 @@ async fn one_tab_too_many_is_told_so() {
     assert!(reply.text().contains("oo many tabs"), "{}", reply.text());
     // Whatever else is asked for goes on, and so do other ports.
     assert_eq!(at_editor.file(&editor).await, StatusCode::OK);
+    let reply = at_program.asks(&program, "/", "document").await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    // Of 36 that all have together. Ann has two of her own now, and nobody else is told that
+    // it is about theirs.
+    drop(taken);
+    let mut taken = Vec::new();
+    for _ in 0..3 {
+        let somebody = Uuid::new_v4();
+        for _ in 0..12 {
+            // The last one leaves no more than one.
+            if taken.len() == 34 {
+                let reply = at_editor.asks(&editor, "/", "document").await;
+                assert_eq!(reply.status, StatusCode::OK);
+            }
+            if taken.len() < 35 {
+                let room = rooms.stream(somebody, true, TEN_SECONDS).await;
+                taken.push(room.ok().unwrap());
+            }
+        }
+    }
+    let reply = at_editor.asks(&editor, "/", "document").await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    let says = reply.text();
+    assert!(
+        says.contains("he service has no room") && says.contains("an admin"),
+        "{says}"
+    );
     let reply = at_program.asks(&program, "/", "document").await;
     assert_eq!(reply.status, StatusCode::OK);
     world.finish().await;

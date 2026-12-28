@@ -303,9 +303,14 @@ impl UserPlaces {
         Ok([of_user, of_all])
     }
 
-    /// Whether the user has so many left now. Takes none, not even for a moment.
-    pub(crate) fn has(&self, count: usize) -> bool {
-        self.of_user.available_permits() >= count
+    /// Why there are not so many now, if so. Takes none, not even for a moment.
+    pub(crate) fn lacks(&self, count: usize) -> Option<NoPlace> {
+        let has = |places: &Semaphore| places.available_permits() >= count;
+        match (has(&self.of_user), has(&self.of_all)) {
+            (false, _) => Some(NoPlace::OfUser),
+            (true, false) => Some(NoPlace::AtAll),
+            (true, true) => None,
+        }
     }
 
     /// One place, as soon as there is one.

@@ -80,6 +80,9 @@ const MOST_EARLY: usize = 20;
 const FOR_EDITOR: usize = 2;
 const TOO_MANY_TABS: &str = "too many tabs of editors and other ports are open: close one of \
                              them, and load this page again";
+const NO_ROOM: &str = "the service has no room for one more editor at the moment, since many people have \
+                       tabs of ports open: close some of yours, or ask an admin, and load this page \
+                       again";
 /// How much of a WebSocket is copied at a time.
 const PIECE: usize = 8 * 1024;
 /// After how many seconds somebody may ask again who found no room.
@@ -346,11 +349,12 @@ async fn pass(
 
     // Its page would come, and then only say that it cannot connect.
     let is_page = *request.method() == Method::GET && is_whole_page(request.headers());
-    if admitted.kind == Kind::Editor
-        && is_page
-        && !rooms.may_have_lasting(admitted.owner, FOR_EDITOR)
-    {
-        return Err(Problem::later(TOO_MANY_TABS));
+    if admitted.kind == Kind::Editor && is_page {
+        match rooms.no_lasting(admitted.owner, FOR_EDITOR) {
+            Some(NoPlace::OfUser) => return Err(Problem::later(TOO_MANY_TABS)),
+            Some(NoPlace::AtAll) => return Err(Problem::later(NO_ROOM)),
+            None => {}
+        }
     }
 
     let kind = request
