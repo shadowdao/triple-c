@@ -1,0 +1,56 @@
+name: Test TTS Container
+
+# Builds the container that reads aloud for the web service, and tests it: with its real
+# model, in the image itself. It is published nowhere: whoever runs it builds it, since
+# espeak-ng and phonemizer in it are under the GPL-3.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tts-container/**"
+      - ".gitea/workflows/test-tts.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "tts-container/**"
+      - ".gitea/workflows/test-tts.yml"
+
+env:
+  TEST_NAME: triple-c-tts-test-${{ gitea.run_id }}
+
+jobs:
+  test-tts-container:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test the server
+        run: |
+          set -euo pipefail
+          docker build -t "$TEST_NAME" ./tts-container
+          docker create --name "$TEST_NAME" --user 0 --network none --memory 3g "$TEST_NAME" \
+            timeout 600 python -m unittest -v app.test_server
+          docker cp ./tts-container/test_server.py "$TEST_NAME":/app/
+          docker start -a "$TEST_NAME"
+
+      # As compose starts it: nothing can be written, and little memory.
+      - name: Start it as it is meant to run
+        run: |
+          set -euo pipefail
+          docker run -d --name "$TEST_NAME-runs" --network none --read-only \
+            --tmpfs /tmp:size=16m,exec --cap-drop ALL --security-opt no-new-privileges \
+            --memory 1500m "$TEST_NAME"
+          for _ in $(seq 60); do
+            docker exec "$TEST_NAME-runs" python /app/healthy.py && exit 0
+            sleep 2
+          done
+          docker logs "$TEST_NAME-runs"
+          exit 1
+
+      - name: Remove what was tested
+        if: always()
+        run: |
+          docker rm -f "$TEST_NAME" "$TEST_NAME-runs" || true
+          docker rmi -f "$TEST_NAME" || true
