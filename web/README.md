@@ -2189,7 +2189,8 @@ nobody has it. An editor that runs when you turn it off goes on, but nobody gets
 `GET /api/systems/{id}/editor` says how the editor of a system is, `POST` with `{"extension": false}` installs it if need be and
 starts it, and `DELETE` ends it. `POST` leaves one that is there alone, also if it does not answer. With `"end_first": true` one that does not answer is ended
 first, and with `"install_again": true` one that does not run is installed anew. `GET` has `set_up`, `allowed` and a `reason`; and if it is allowed the `address`, once there is one,
-and under `editor` its `state` (`none`, `installing`, `extension`, `starting`, `running`, `silent` if it does not answer, or `failed`, with a `problem`).
+and under `editor` its `state` (`none`, `installing`, `extension`, `starting`, `running`, `silent` if it does not answer, or `failed`, with a `problem`), `before` with an older version that is there,
+and `is_broken` if the one that is there did not start.
 
 ## Rebuild a system
 

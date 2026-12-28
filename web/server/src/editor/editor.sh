@@ -15,10 +15,10 @@ ed_amd64=$4 ed_arm64=$5
 ed_port=$6 ed_settings=$7
 # One to be installed too, or nothing.
 ed_extension=$8
-# This text.
 # `end-first`: one that does not answer goes, with all that runs in it. Without that no editor
 # is ended by opening it. `install-again`: also if it is there.
 ed_how=$9
+# This text.
 ed_self=${10}
 ed_umask=$(umask)
 umask 077
