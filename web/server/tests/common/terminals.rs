@@ -104,6 +104,10 @@ pub struct Tmux {
     pub settings: Option<String>,
     /// How writing it ends, if not well.
     pub settings_exit: Option<i64>,
+    /// The stand-in for a browser, if there is one of this service's.
+    pub browser: Option<String>,
+    /// How putting it there ends, if not well.
+    pub browser_exit: Option<i64>,
     /// How looking for a list of servers that somebody else made ends, if not with none.
     pub managed_servers: Option<i64>,
     /// Whether the agent is no root there, and so can do nothing as root.
@@ -445,6 +449,15 @@ impl Fake {
                 tmux.settings = Some(Value::from(all).to_string()).filter(|text| text != "{}");
                 return (String::new(), tmux.settings_exit.unwrap_or(0));
             }
+            ["/bin/sh", "-c", script, "triple-c-pages"] => {
+                assert!(script.contains("TRIPLE_C_OPEN"), "{script}");
+                let text = env
+                    .iter()
+                    .find_map(|pair| pair.strip_prefix("TRIPLE_C_OPEN="));
+                let code = tmux.browser_exit.unwrap_or(0);
+                tmux.browser = text.map(String::from).filter(|_| code == 0);
+                return (String::new(), code);
+            }
             _ => {}
         }
         if let ["sh", "-c", script] = words[..] {
@@ -602,7 +615,7 @@ async fn exec(
     // Only what the user of the system is not to change is done as root.
     let is_of_root = command
         .last()
-        .is_some_and(|word| word == "triple-c-settings");
+        .is_some_and(|word| word == "triple-c-settings" || word == "triple-c-pages");
     assert_eq!(user == "root", is_of_root, "{command:?}");
     if is_of_root && fake.tmux().is_not_root {
         return Err(StatusCode::FORBIDDEN);

@@ -24,6 +24,7 @@ use crate::error::ApiError;
 use crate::git_access;
 use crate::injection::{self, Choice};
 use crate::jobs::{self, Job, JobKind, Next, Running, StepError, To};
+use crate::pages;
 use crate::systems::{System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MOST_PER_SYSTEM};
 
@@ -425,6 +426,7 @@ impl MachineWork {
         let settings = given.settings.put(&agent, &mut given.env).await;
         let settings = settings.map_err(NotYet::asked)?.map(String::from);
         note(job, SETTINGS_PROBLEM, &settings);
+        pages::put(&agent).await;
         // Before its script runs, which must not run twice.
         let still = given.settings.check_still(&state.pool).await;
         still.map_err(NotYet::unsent)?;

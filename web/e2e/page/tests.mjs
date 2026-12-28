@@ -827,6 +827,32 @@ const openNote = async (page, title) => {
 };
 
 // Snapshots.
+// What a program on the system asks for: the machine shows everybody what is typed there.
+const showsAll = (page, text) => page.evaluate((text) => sendTyped(shown, encoder.encode(text)), text);
+const asksFor = (page, ...addresses) =>
+  showsAll(page, addresses.map((one) => `\x1b]7777;open;${Buffer.from(one).toString("base64")};end\x07`).join(""));
+const offersOf = (page) => page.getByRole("region", { name: "Pages that programs want to open" }).getByRole("group", { name: "A program in" });
+const hostsOf = (page) => offersOf(page).locator(".host").allTextContents();
+const comeUp = (page, ...hosts) =>
+  until(`these are offered: ${hosts}`, async () => String(await hostsOf(page)) === String(hosts));
+// And somebody has had time to read them.
+const areOffered = async (page, ...hosts) => {
+  await comeUp(page, ...hosts);
+  await until("a press counts", () => page.evaluate(() => performance.now() - offersChanged >= 500));
+};
+const encodedPage = (address) => Buffer.from(address).toString("base64");
+const hasTerminalFocus = (page) => page.evaluate(() => document.getElementById("terminal").contains(document.activeElement));
+// A terminal called `name` on a new system called `box`.
+const inTerminal = async ({ open, api, create }, name = "work") => {
+  const id = await create("box");
+  const { id: terminal } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name });
+  const at = `#terminal=${id}/${terminal}`;
+  const page = await open(at);
+  await isAttached(page);
+  return { id, at, page };
+};
+const CLAUDE = "https://claude.example/oauth/authorize?code=true&redirect_uri=http%3A%2F%2Flocalhost%3A41341%2Fcallback&state=s3cret";
+
 const snapshot = (label, minutes, state = "ready") => ({
   id: crypto.randomUUID(),
   label,
@@ -2262,7 +2288,7 @@ const TESTS = {
     check((await nameField(page).inputValue()) === "next", "the page was reloaded by itself");
 
     // Each of them can be missing.
-    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/write.js", "/dictate.js", "/aloud.js", "/manage.js", "/backends.js", "/memory.js", "/sign-in.js", "/systems.js"]) {
+    for (const name of ["/xterm.js", "/xterm-addon-fit.js", "/shell.js", "/terminal.js", "/write.js", "/dictate.js", "/aloud.js", "/manage.js", "/backends.js", "/memory.js", "/sign-in.js", "/open-page.js", "/systems.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await open();
       await broken.waitForLoadState();
@@ -2832,6 +2858,445 @@ const TESTS = {
     is({ since, latest, is_soon: true, because });
     await stays.evaluate(() => (shown.warnedAt -= 2 * 3600_000));
     await reads(stays.locator("#soon"), "this terminal ends then");
+  },
+
+  async a_page_is_offered_and_opened_by_a_press(world) {
+    const { context, way } = world;
+    const { page } = await inTerminal(world, "<b>work</b>");
+    const seen = [];
+    await context.route("https://docs.example/**", (route) => {
+      seen.push(route.request());
+      return route.fulfill({ contentType: "text/html", body: "<title>There</title>" });
+    });
+    const address = "https://docs.example/a?b=<img src=x>&c=1#d".replaceAll(" ", "%20");
+    await page.locator(".xterm-helper-textarea").focus();
+    await asksFor(page, address);
+    await areOffered(page, "docs.example");
+    const offer = offersOf(page);
+    await reads(offer, "A program in “<b>work</b>” on box wants to open a page of docs.example");
+    check(await hasTerminalFocus(page), "it took the focus");
+    check((await page.locator("#over img, #over b").count()) === 0, "it is no text");
+    await until("it is said", async () => (await page.locator("#pages-said").textContent()).includes("on box wants to open a page of docs.example"));
+    check(context.pages().length === 1 && seen.length === 0, "it opened by itself");
+
+    // The whole address only for those who ask.
+    const whole = offer.getByText("https://docs.example/a?b=%3Cimg%20src=x%3E&c=1#d", { exact: true });
+    check(!(await whole.isVisible()), "it is shown at once");
+    await offer.getByText("Whole address").click();
+    await whole.waitFor();
+
+    // By the keyboard: out of the terminal and on.
+    await page.keyboard.press("Control+Shift+ArrowUp");
+    for (let presses = 0; presses < 9; presses += 1) {
+      if (await button(offer, "Open").evaluate((one) => one === document.activeElement)) break;
+      await page.keyboard.press("Tab");
+    }
+    await isRead(page);
+    await page.evaluate(() => {
+      const open = window.open;
+      window.open = (...given) => {
+        globalThis.openedWith = given.slice(1).join(" ");
+        return open(...given);
+      };
+    });
+    const opened = context.waitForEvent("page");
+    await page.keyboard.press("Enter");
+    const there = await opened;
+    // The headers of the page see to this too. This holds without them.
+    check((await page.evaluate(() => openedWith)) === "_blank noopener,noreferrer", "it is opened in another way");
+    await there.waitForURL("https://docs.example/**");
+    check((await there.evaluate(() => window.opener)) === null, "it can reach this page");
+    check(seen[0].headers().referer === undefined, "it is told where it was opened");
+    check(seen[0].url() === "https://docs.example/a?b=%3Cimg%20src=x%3E&c=1", `another was opened: ${seen[0].url()}`);
+    await areOffered(page);
+    check(await hasTerminalFocus(page), "the terminal has not the focus");
+    check(!(await page.locator("#pages").isVisible()), "something is left of it");
+    await there.close();
+    // Nobody but the page has seen the address.
+    check(!way.asked.some((asked) => JSON.stringify(asked).includes("docs.example")), "the service was told");
+
+    // One that is dismissed is gone, and a program that tries again at once is not heard.
+    await asksFor(page, "https://other.example/", "https://other.example/");
+    await areOffered(page, "other.example");
+    await button(offersOf(page), "Dismiss").click();
+    await areOffered(page);
+    check(await hasTerminalFocus(page), "the focus is lost");
+    await asksFor(page, "https://other.example/", "https://third.example/");
+    await areOffered(page, "third.example");
+    check(context.pages().length === 1, "something was opened");
+  },
+
+  async only_pages_are_offered_and_said_as_they_are(world) {
+    const { page } = await inTerminal(world);
+    const encoded = (text) => Buffer.from(text).toString("base64");
+    const good = encoded("https://bad.example/");
+    const raw = [`open;${good}`, `open;${good};en`, `open;${good.slice(0, 8)};end`, `open;%%%;end`, `shut;${good};end`, `open;${good};end;`, "open;;end", "", `open;${Buffer.concat([Buffer.from("https://bad.example/"), Buffer.from([0xff])]).toString("base64")};end`];
+    await showsAll(page, raw.map((one) => `\x1b]7777;${one}\x07`).join(""));
+    await asksFor(
+      page,
+      "javascript:alert(1)//https://bad.example/",
+      "file:///etc/passwd",
+      "data:text/html,<script>alert(1)</script>",
+      "ftp://bad.example/",
+      "/admin",
+      "bad.example",
+      "https://",
+      "https://user@bad.example/",
+      "https://docs.example:s3cret@bad.example/",
+      "https://:s3cret@bad.example/",
+      " https://bad.example/",
+      "https://bad.example/a b",
+      "https://bad.example/\n",
+      "https://bad\t.example/",
+      "https://bad.example/\x1b[31m",
+      "https://bad.example/\u202emoc",
+      "https://bad.example/\u0085",
+      `https://bad.example/${"a".repeat(8192)}`,
+      // As it would be opened, it is shorter.
+      `https://bad.example/${"./".repeat(5000)}`,
+      // As it would be opened, it is longer.
+      `https://bad.example/${"ä".repeat(2000)}`,
+    );
+    // What came before was looked at by then.
+    const long = `${"a-long-name.".repeat(15)}evil.example`;
+    await asksFor(page, "https://xn--pple-43d.example/", `https://docs.example.${long}:8443/${"a".repeat(7900)}`);
+    await areOffered(page, "xn--pple-43d.example", `docs.example.${long}:8443`);
+    await isWithin(page, "a long name", "#over");
+    await button(offersOf(page).first(), "Dismiss").click();
+    // Other letters are not shown as if they were these.
+    await asksFor(page, "https://аррle.example/", "http://EXAMPLE.com:80\\@evil.example/");
+    await areOffered(page, `docs.example.${long}:8443`, new URL("https://аррle.example/").host, "example.com");
+  },
+
+  async an_address_of_the_system_itself_leads_to_its_ports(world) {
+    const { way, context } = world;
+    let has = true;
+    way.meddle = ({ method, path }) =>
+      method === "GET" && /^\/api\/systems\/[^/]+$/.test(path) ? (body) => JSON.stringify({ ...JSON.parse(body), has_web_ports: has }) : undefined;
+    const { id, page } = await inTerminal(world);
+    const own = ["http://localhost:3000/", "http://127.0.0.1:3000/", "http://127.1:3001/", "http://2130706433:3002/", "http://[::1]:3000/", "http://0.0.0.0:3000/", "http://app.localhost:3000/", "http://localhost.:3000/", "http://[::]:3000/", "http://[::ffff:127.0.0.1]:3000/"];
+    for (const address of own) {
+      await asksFor(page, address);
+      await areOffered(page, new URL(address).host);
+      const offer = offersOf(page);
+      await reads(offer, "wants to open an address of the system itself");
+      check((await button(offer, "Open").count()) === 0, `${address} can be opened`);
+      const link = offer.getByRole("link", { name: "open “Ports” at box" });
+      check((await link.getAttribute("href")) === `/terminal#system=${id}`, "it leads elsewhere");
+      check((await link.getAttribute("target")) === "_blank", "it takes the place of the terminal");
+      await button(offer, "Dismiss").click();
+      await areOffered(page);
+    }
+    const there = context.waitForEvent("page");
+    await asksFor(page, "http://localhost:3003/");
+    await offersOf(page).getByRole("link").click();
+    await (await there).getByText("Ports", { exact: true }).waitFor();
+    // Where nobody has set them up, no page speaks of them.
+    has = false;
+    await page.reload();
+    await isAttached(page);
+    await asksFor(page, "http://localhost:3000/");
+    await areOffered(page, "localhost:3000");
+    check((await offersOf(page).getByRole("link").count()) === 0, "it speaks of ports");
+    // These only look like it.
+    await asksFor(page, "http://localhost.example/", "http://127.example/");
+    await areOffered(page, "localhost:3000", "localhost.example", "127.example");
+    check((await button(offersOf(page), "Open").count()) === 2, "they cannot be opened");
+  },
+
+  async a_flood_of_pages_is_a_few_offers(world) {
+    const { page, at } = await inTerminal(world);
+    const { open } = world;
+    await asksFor(page, "https://a.example/");
+    await areOffered(page, "a.example");
+    // Whoever is about to press does not get another one under the pointer.
+    await isRead(page);
+    const place = await button(offersOf(page), "Open").boundingBox();
+    await page.mouse.move(place.x + 5, place.y + 5);
+    const flood = Array.from({ length: 200 }, (_, number) => `https://n${number}.example/`);
+    await asksFor(page, ...flood);
+    await areOffered(page, "a.example", "n198.example", "n199.example").catch(async () => {
+      throw new Error(`offered: ${await hostsOf(page)}`);
+    });
+    await asksFor(page, ...flood.map((one) => one.replace("//n", "//m")));
+    await pause(1500);
+    check((await hostsOf(page)).includes("n199.example"), "they change faster than one can read");
+    check((await page.evaluate(() => comingOffers.length)) === 3, "it grows");
+    await until("the last ones have their turn", async () => String(await hostsOf(page)) === "a.example,m198.example,m199.example", 15_000);
+    // Those that wait go with the terminal, and are not of the next one.
+    await page.evaluate((hash) => (location.hash = hash), "#settings");
+    await isAt(page, "Settings");
+    await pause(300);
+    check(!(await page.locator("#pages").isVisible()) && (await page.locator("#pages *").count()) === 0, "they are still offered");
+    check((await page.evaluate(() => comingOffers.length + offers.length + offersTimer)) === 0, "some wait");
+    const again = await open(at);
+    await isAttached(again);
+    await pause(1500);
+    check((await offersOf(again).count()) === 0, "they came up again");
+  },
+
+  // tmux takes ESC ] and the like out of what a program prints. The characters U+0080 to
+  // U+009F it passes on as text, at once and to a page that comes later, and xterm.js would
+  // take them for the same sequences.
+  async what_a_terminal_only_prints_is_no_sequence(world) {
+    const { page } = await inTerminal(world);
+    const bad = encodedPage("https://bad.example/");
+    const isOn = () => page.evaluate(() => ({ ...shown.term.modes, screen: shown.term.buffer.active.type }));
+    const modes = JSON.stringify(await isOn());
+    const text = () => page.evaluate(() => {
+      const { active } = shown.term.buffer;
+      return Array.from({ length: active.length }, (_, line) => active.getLine(line).translateToString(true)).join("\n");
+    });
+    const typed = await page.evaluate(() => {
+      globalThis.answers = [];
+      shown.term.onData((text) => answers.push(text));
+      // What waits is drawn as it is.
+      return shown.term.buffer.active.length > 0;
+    });
+    check(typed, "there is no terminal");
+    // As tmux 3.6 gave it to a page that was there, and to one that came later.
+    const now = `hello \b \u009d7777;open;${bad};end\x1b[1mx\x1b(B\x1b[m bye\r\n`;
+    const later = `\x1b[?25l\x1b[Hhello \u009d7777;open;${bad};end\x1b[1mx\x1b(B\x1b[m bye\x1b[K\r\n\x1b[K\r\n\x1b[?25h`;
+    await showsAll(page, now);
+    await showsAll(page, later);
+    // With each end that such a sequence can have.
+    for (const end of ["\x07", "\u009c", "\x1b\\"]) await showsAll(page, `\u009d7777;open;${bad};end${end}\r\n`);
+    // The others: colours, modes, questions that xterm.js answers as if somebody had typed it,
+    // links, and what hides all that follows.
+    await showsAll(page, "a\u009b31mb\u009b?2004hc\u009b?1000hd\u009b?1049he\u009b2Jf\u009b5ng\u009bch\r\n");
+    await showsAll(page, "i\u0090$qm\u009cj\u009d10;?\u009ck\u009d8;;https://bad.example/\u009cl\u0098m\u009en\u009fo\u0084p\u0085q\u008dr\u0088s\r\n");
+    await asksFor(page, "https://good.example/");
+    await areOffered(page, "good.example");
+    check(!(await page.locator("#pages").innerText()).includes("bad.example"), "a text raised an offer");
+    const shownText = await text();
+    for (const line of [`hello 7777;open;${bad};endx bye`, "a31mb?2004hc?1000hd?1049he2Jf5ngch", "i$qmj10;?k8;;https://bad.example/lmnopqrs"]) check(shownText.includes(line), `it is not shown as text: ${line}\n${shownText}`);
+    check(JSON.stringify(await isOn()) === modes, `it changed modes: ${JSON.stringify(await isOn())}`);
+    check((await page.evaluate(() => String(answers))) === "", "it was answered");
+
+    // Whatever comes in pieces, down to single bytes, is the same.
+    await page.evaluate(() => {
+      const { onmessage } = shown.socket;
+      shown.socket.onmessage = ({ data }) => {
+        if (typeof data === "string") return onmessage({ data });
+        for (const byte of new Uint8Array(data)) onmessage({ data: Uint8Array.of(byte).buffer });
+      };
+    });
+    await button(offersOf(page), "Dismiss").click();
+    await areOffered(page);
+    await showsAll(page, `t\u009d7777;open;${bad};end\x07u\u009b31mv\r\n`);
+    // Their bytes have such ones in them, and none of them is one.
+    const others = "\u00a0\u00c0é ñ Â\u00a9 ÂÂ \u041f\u0440\u0438\u0432\u0435\u0442 ┌─┐│└┘█ € 日本 😀 e\u0301";
+    await showsAll(page, `${others}|\x1b[32mgreen\x1b[m\r\n`);
+    await asksFor(page, "https://next.example/");
+    await areOffered(page, "next.example");
+    const pieces = await text();
+    for (const line of [`t7777;open;${bad};endu31mv`, `${others}|green`]) check(pieces.includes(line), `in pieces it is something else: ${line}\n${pieces}`);
+    // All of it was confirmed, so the service goes on sending.
+    check(await page.evaluate(() => shown.works), "the terminal is not attached");
+  },
+
+  async an_offer_with_the_focus_stays_and_gives_it_back(world) {
+    const { page } = await inTerminal(world);
+    const flood = (letter) => Array.from({ length: 20 }, (_, number) => `https://${letter}${number}.example/`);
+    const dismiss = (at) => button(offersOf(page).nth(at), "Dismiss");
+    await page.mouse.move(0, 0);
+    await asksFor(page, "https://a.example/", "https://b.example/");
+    await areOffered(page, "a.example", "b.example");
+    await dismiss(0).focus();
+    await asksFor(page, ...flood("n"));
+    await areOffered(page, "a.example", "n18.example", "n19.example");
+    check(await dismiss(0).evaluate((one) => one === document.activeElement), "it lost the focus");
+    // Somebody is at two, and only one can stay: the keyboard is then the terminal's.
+    await dismiss(1).hover();
+    await page.evaluate(() => (nextOffers = -Infinity));
+    await asksFor(page, ...flood("m"));
+    await areOffered(page, "n18.example", "m18.example", "m19.example");
+    check(await hasTerminalFocus(page), "the focus is nowhere");
+  },
+
+  async an_offer_belongs_to_its_terminal(world) {
+    const { api } = world;
+    const { id, page } = await inTerminal(world);
+    const { id: second } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "second" });
+    await asksFor(page, "https://a.example/");
+    await comeUp(page, "a.example");
+    await asksFor(page, "https://b.example/");
+    await until("it waits", () => page.evaluate(() => comingOffers.length === 1));
+    // And one is not even drawn when they go to the other.
+    await page.evaluate(([late, hash]) => {
+      shown.term.write(`\x1b]7777;open;${late};end\x07`);
+      go(hash);
+    }, [encodedPage("https://late.example/"), `#terminal=${id}/${second}`]);
+    await isAt(page, "second");
+    await isAttached(page);
+    await asksFor(page, "https://c.example/");
+    await areOffered(page, "c.example");
+    await reads(offersOf(page), "A program in “second”");
+  },
+
+  async no_more_is_read_or_kept_of_offers_than_needed(world) {
+    const { page } = await inTerminal(world);
+    await page.evaluate(() => {
+      const { atob } = window;
+      globalThis.longest = 0;
+      window.atob = (text) => {
+        longest = Math.max(longest, text.length);
+        return atob(text);
+      };
+    });
+    await asksFor(page, `https://long.example/${"a".repeat(60_000)}`, "https://a.example/", "https://b.example/", "https://c.example/");
+    await areOffered(page, "a.example", "b.example", "c.example");
+    const longest = await page.evaluate(() => longest);
+    check(longest > 0 && longest < 1000, `${longest} characters were read`);
+    for (const next of ["b.example,c.example", "c.example", ""]) {
+      await button(offersOf(page).first(), "Dismiss").click();
+      await areOffered(page, ...next.split(",").filter(Boolean));
+    }
+    await asksFor(page, "https://d.example/");
+    await areOffered(page, "d.example");
+    await button(offersOf(page), "Dismiss").click();
+    await areOffered(page);
+    check((await page.evaluate(() => answeredOffers.length)) <= 3, "it keeps them all");
+  },
+
+  async a_press_that_comes_too_soon_opens_no_page(world) {
+    const { context } = world;
+    const { page } = await inTerminal(world);
+    await isRead(page);
+    // The page has been there for a while, and this has not.
+    await page.evaluate(() => new MutationObserver((_, all) => {
+      const open = document.querySelector("#pages button");
+      if (open) all.disconnect(), open.click();
+    }).observe(document.getElementById("pages"), { childList: true, subtree: true }));
+    await asksFor(page, "https://a.example/");
+    await comeUp(page, "a.example");
+    await sees(page, "That click came too soon");
+    await areOffered(page, "a.example");
+    // The first goes, and the next one is where it was.
+    await asksFor(page, "https://b.example/");
+    await areOffered(page, "a.example", "b.example");
+    await isRead(page);
+    const dismiss = await button(offersOf(page).first(), "Dismiss").boundingBox();
+    const open = await button(offersOf(page).first(), "Open").boundingBox();
+    await page.mouse.click(dismiss.x + 5, dismiss.y + 5);
+    await page.mouse.click(open.x + 5, open.y + 5);
+    await sees(page, "That click came too soon");
+    await areOffered(page, "b.example");
+    check(context.pages().length === 1, "it was opened");
+  },
+
+  async a_press_that_comes_too_soon_answers_no_offer(world) {
+    const { page } = await inTerminal(world);
+    await isRead(page);
+    const pressAtOnce = (name) => page.evaluate((name) => new MutationObserver((_, all) => {
+      const one = [...document.querySelectorAll("#pages button")].find((one) => one.textContent === name);
+      if (one) all.disconnect(), one.click();
+    }).observe(document.getElementById("pages"), { childList: true, subtree: true }), name);
+    await pressAtOnce("Dismiss");
+    await asksFor(page, CLAUDE);
+    await comeUp(page, "claude.example");
+    await sees(page, "That click came too soon");
+    await areOffered(page, "claude.example");
+    // Another button takes the place of "Open", and gets the second click of a double one.
+    const offer = offersOf(page);
+    await isRead(page);
+    await pressAtOnce("Finish a sign-in");
+    await button(offer, "Open").focus();
+    await page.keyboard.press("Enter");
+    const finish = button(offer, "Finish a sign-in");
+    await finish.waitFor();
+    await sees(page, "That click came too soon");
+    check((await dialog(page).count()) === 0 || !(await dialog(page).isVisible()), "a sign-in was begun");
+    check(await finish.evaluate((one) => one === document.activeElement), "the keyboard has lost its place");
+    await areOffered(page, "claude.example");
+    await page.keyboard.press("Enter");
+    await dialog(page).getByRole("heading", { name: "Finish a sign-in on box" }).waitFor();
+  },
+
+  async each_page_that_is_attached_offers_it_once(world) {
+    const { open } = world;
+    const { page, at } = await inTerminal(world);
+    const other = await open(at);
+    await isAttached(other);
+    await asksFor(page, "https://a.example/");
+    await areOffered(page, "a.example");
+    await areOffered(other, "a.example");
+    // Attached again, nothing comes up again, and what was offered is still there.
+    await button(offersOf(other), "Dismiss").click();
+    await other.evaluate(() => shown.socket.close());
+    await until("it is attached again", () => other.evaluate(() => !shown.works));
+    await isAttached(other);
+    const late = await open(at);
+    await isAttached(late);
+    await pause(1500);
+    await areOffered(page, "a.example");
+    await areOffered(other);
+    await areOffered(late);
+
+    // One that waits for its turn goes with the terminal.
+    await asksFor(late, "https://b.example/");
+    await comeUp(late, "b.example");
+    await asksFor(late, "https://c.example/");
+    await until("it waits", () => late.evaluate(() => comingOffers.length === 1));
+    await late.evaluate(() => (location.hash = "#settings"));
+    await isAt(late, "Settings");
+    await pause(1500);
+    check((await late.locator("#pages *").count()) === 0, "it came up elsewhere");
+  },
+
+  async a_sign_in_that_ends_on_the_system_is_finished_from_its_offer(world) {
+    const { context, way } = world;
+    const { id, page } = await inTerminal(world);
+    await context.route("https://claude.example/**", (route) => route.fulfill({ contentType: "text/html", body: "There" }));
+    await asksFor(page, CLAUDE);
+    await areOffered(page, "claude.example");
+    const offer = offersOf(page);
+    await reads(offer, "This sign-in ends at an address that only the system can reach.");
+    await reads(offer, "press “Wait for a sign-in” in it before you open the page");
+    check((await button(offer, "Finish a sign-in").count()) === 0, "it can be finished before it began");
+    await inPictures(page, "offer-sign-in");
+    await isWithin(page, "the offer", "#over");
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    const there = await opened;
+    await there.waitForURL(CLAUDE);
+    await there.close();
+    await reads(offer, "copy the whole address of that page and finish it here");
+    check(!(await offer.textContent()).includes("Wait for a sign-in"), "it is too late for that");
+    await inPictures(page, "offer-opened");
+    // The same page again is this one.
+    await asksFor(page, CLAUDE);
+    await pause(1500);
+    await areOffered(page, "claude.example");
+    await button(offer, "Finish a sign-in").click();
+    await dialog(page).getByRole("heading", { name: "Finish a sign-in on box" }).waitFor();
+    await areOffered(page);
+    await dialog(page).getByLabel("Address", { exact: true }).fill("http://[::1]:41369/callback?code=s3cret");
+    await isRead(page);
+    await page.keyboard.press("Enter");
+    await sees(page, "Invalid state parameter").catch(async () => {
+      throw new Error(await dialog(page).innerText());
+    });
+    check(sent(way)[0].path === `/api/systems/${id}/sign-in`, "it was sent elsewhere");
+    await button(dialog(page), "Close").click();
+    await until("the terminal has the focus", () => hasTerminalFocus(page));
+
+    // Others end elsewhere, and are pages like all.
+    for (const end of ["https://localhost.example/", "nonsense", "http://192.0.2.1/"]) {
+      await asksFor(page, `https://claude.example/?redirect_uri=${encodeURIComponent(end)}`);
+      await areOffered(page, "claude.example");
+      check(!(await offer.textContent()).includes("This sign-in ends"), `${end} is taken for the system`);
+      await button(offer, "Dismiss").click();
+      await areOffered(page);
+    }
+    for (const end of ["http://127.0.0.1:1/", "http://[::1]:1/cb", "http://localhost:1"]) {
+      await asksFor(page, `https://claude.example/?redirect_uri=x&redirect_uri=${encodeURIComponent(end)}`);
+      await areOffered(page, "claude.example");
+      await reads(offer, "This sign-in ends at an address that only the system can reach.");
+      await button(offer, "Dismiss").click();
+      await areOffered(page);
+    }
   },
 
   async people_choose_when_their_systems_are_updated({ open, way, api }) {
@@ -12146,6 +12611,7 @@ const OPEN_TABS = new Set([
   "a_new_terminal_gets_the_tab_that_was_opened_for_it",
   "without_tabs_a_terminal_is_shown_in_the_page",
   "an_address_that_is_brought_waits_for_a_click",
+  "a_page_is_offered_and_opened_by_a_press", "a_sign_in_that_ends_on_the_system_is_finished_from_its_offer",
 ]);
 const name = process.argv[2];
 const run = TESTS[name];

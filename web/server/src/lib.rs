@@ -39,6 +39,7 @@ pub mod machines;
 pub mod memory;
 pub mod message;
 pub mod notes;
+pub mod pages;
 pub mod pictures;
 pub mod platforms;
 pub mod ports;
