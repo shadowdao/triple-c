@@ -548,7 +548,6 @@ const MANY_TRIES = 5;
 // When they were, also those of a form that was left.
 let savedAt = [];
 
-const SIGNED_OUT = "you are not signed in any more";
 const OTHER_WINDOW = "This was changed meanwhile, in another window or on another device.";
 
 // Saves each of `fields` when it is changed, one request after the other. `first` is what
@@ -630,7 +629,7 @@ function saveOnChange(form, path, first, { mine, read, onSaved = () => {} }) {
     try {
       const now = await read();
       if (now && isHere()) take(now);
-      return now ? null : { message: SIGNED_OUT, isSignedOut: true };
+      return now ? null : { message: whyNobody(), isSignedOut: true };
     } catch ({ message }) {
       return { message };
     }
@@ -723,7 +722,7 @@ function saveOnChange(form, path, first, { mine, read, onSaved = () => {} }) {
       sending = new Map();
       if (!isHere()) return;
       if (answer === null) {
-        for (const [own, value] of sent) fail(own, value, { message: SIGNED_OUT, isSignedOut: true });
+        for (const [own, value] of sent) fail(own, value, { message: whyNobody(), isSignedOut: true });
         return;
       }
       found = { ...found, settings };

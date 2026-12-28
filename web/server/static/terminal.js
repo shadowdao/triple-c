@@ -304,7 +304,10 @@ async function checkSession(mine) {
     const signal = AbortSignal.timeout(LONGEST_CHECK);
     const response = await fetch("/api/me", { cache: "no-store", signal, headers: asMyself() });
     if (shown !== mine) return;
-    if (response.status === 401) return signedOut(before);
+    if (response.status === 401) {
+      const isAnother = await saysAnother(response);
+      return shown === mine ? signedOut(before, isAnother) : undefined;
+    }
     if (response.ok) mine.failures += 1;
     // Nobody has said yet that there is such a terminal, and a page is not told why it
     // cannot attach.
@@ -366,9 +369,14 @@ window.addEventListener("focus", () => (arrivals += 1));
 const ANOTHER =
   "Somebody else is signed in now, in another tab. This page is still of the account from before, and nothing of it goes to the other.";
 
+// The same where somebody has just done something.
+let isAnotherHere = false;
+const whyNobody = () => (isAnotherHere ? "somebody else is signed in now" : "you are not signed in any more");
+
 // `before` is what `arrivals` was when this was asked. Whoever came since may have signed in
 // in another window meanwhile, and does not come again: what looks then has to look now.
 function signedOut(before = arrivals, isAnother = false) {
+  isAnotherHere = isAnother;
   say(isAnother ? ANOTHER : "You are not signed in.", "stop");
   element("sign-in").hidden = false;
   if (arrivals !== before) window.dispatchEvent(new Event("cameback"));
@@ -376,7 +384,7 @@ function signedOut(before = arrivals, isAnother = false) {
 
 // Says it where somebody has just done something, which may be in a dialog or
 // far from the notice. In a new tab, or what they have typed would be lost.
-function askToSignIn(place, what = "This was not done: you are not signed in any more. What you have entered stays here.") {
+function askToSignIn(place, what = `This was not done: ${whyNobody()}. What you have entered stays here.`) {
   place.textContent = `${what} `;
   const link = added(place, "a", "Sign in in a new tab");
   link.href = element("sign-in").href;
@@ -585,6 +593,9 @@ function isForAnother(response) {
   return whose !== null && whose !== pageOf;
 }
 
+// Of a refusal: whether that is why.
+const saysAnother = async (response) => (await response.json().catch(() => null))?.code === "other_account";
+
 async function ask(path, options = {}) {
   const signal = AbortSignal.timeout(options.method ? LONGEST_CHANGE : LONGEST_LOOK);
   const before = arrivals;
@@ -594,8 +605,7 @@ async function ask(path, options = {}) {
   });
   checkVersion(response);
   if (isForAnother(response) || response.status === 401) {
-    const { code } = response.status === 401 ? await response.json().catch(() => ({})) : { code: "other_account" };
-    signedOut(before, code === "other_account");
+    signedOut(before, response.status !== 401 || (await saysAnother(response)));
     return null;
   }
   // Signed in again, in another tab.

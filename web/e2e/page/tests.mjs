@@ -7513,17 +7513,24 @@ const TESTS = {
     await sees(page, "Somebody else is signed in now, in another tab.");
     await until("it is over", async () => !(await howOf(page, "instructions").innerText()).includes("Saving…"));
     await button(howOf(page, "instructions"), "Try again").click();
-    await until("it is said again", async () => (await saidAt(page, "instructions")).includes("not signed in any more"));
+    await until("it is said again", async () => (await saidAt(page, "instructions")).includes("This was not saved: somebody else is signed in now."));
     await effort.selectOption("Low");
-    await saysAt(page, "effort", "This was not saved: you are not signed in any more.");
+    await saysAt(page, "effort", "This was not saved: somebody else is signed in now.");
     check((await chosenIn(effort)) === "High", "what the other one has is shown");
     // Other forms of the page.
     await button(variable, "Add").click();
-    await sees(variable, "This was not done: you are not signed in any more.");
+    await sees(variable, "This was not done: somebody else is signed in now.");
     await announced.click();
-    await sees(aloud, "This was not done: you are not signed in any more.");
+    await sees(aloud, "This was not done: somebody else is signed in now.");
     check((await all()) === before, `the other account has ${await all()}`);
-    // A terminal does not go on for somebody else.
+    // Nor does the overview show whose agents they are.
+    const looks = way.asked.length;
+    await lookNow(aloud);
+    const answers = way.asked.slice(looks).filter(({ path }) => path === "/api/agents").map(({ status }) => status);
+    check(answers.length > 0 && answers.every((status) => status === 401), `the agents of the other: ${answers}`);
+    // A terminal does not go on for somebody else, and says who is there.
+    await terminal.evaluate(() => checkSession(shown));
+    await sees(terminal, "Somebody else is signed in now, in another tab.");
     await terminal.evaluate(() => {
       signedOut();
       const notice = document.getElementById("sign-in");
@@ -7595,6 +7602,25 @@ const TESTS = {
     check(last < changed.findLastIndex(([method]) => method === "POST"), "the terminal was asked for first");
     const now = await mineNow(api, path);
     check(now.permission_mode === "default" && now.effort === "high", JSON.stringify(now));
+
+    // Whoever leaves while the page still looks what is saved now gets none.
+    const other = await open(settingsOf(id));
+    await sees(other, ALL_MINE);
+    const reads = () => way.asked.filter((one) => one.method === "GET" && one.path === path && one.status).length;
+    const read = reads();
+    await button(other, "New terminal").click();
+    await nameField(other).fill("two");
+    await until("the form knows what is set", () => reads() > read);
+    const before = made();
+    const answers = held(way, path);
+    await listOf(other.locator("[data-setting=permission_mode]"), "Permission mode").selectOption("Plan");
+    await other.evaluate(() => document.querySelector(".new-terminal").requestSubmit());
+    await until("it is saved, and the page looks", () => answers.waiting() === 1);
+    await other.evaluate(() => go("#backends"));
+    answers.go();
+    await pause(1000);
+    check((await mineNow(api, path)).permission_mode === "plan", "it is not saved");
+    check(made() === before, "it was created after somebody had left");
   },
 
   async the_way_back_is_no_longer_after_settings_were_saved({ way, api, open }) {

@@ -556,10 +556,27 @@ async fn a_page_of_one_account_is_no_use_with_the_session_of_another() {
     assert_eq!(client.get("/api/me/settings").await.json(), mine);
     assert_eq!(save(bob).await, StatusCode::NO_CONTENT);
 
-    // An answer that is a refusal says it too, and nobody else is told an account.
-    let reply = client.get("/api/me/settings/none").await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    // A refusal names the caller's own account too, and never the owner's.
+    let system = add_system(&pool, ann, "box").await;
+    let cat = add_user(&pool, "cat", false, &[]).await;
+    let cats = Client::signed_in(&router, &pool, cat).await;
+    for (client, own) in [(&client, bob), (&cats, cat)] {
+        for path in [
+            format!("/api/systems/{}", system.0),
+            any_url("/api/systems/{id}"),
+        ] {
+            let reply = client.get(&path).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND);
+            let told: Vec<_> = reply.headers.get_all("x-account").iter().collect();
+            assert_eq!(told, [&*own.to_string()], "{path}");
+        }
+    }
+    // Who is not let in at all is told none.
+    let reply = cats.get("/api/users").await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(!reply.headers.contains_key("x-account"));
     let reply = Client::anonymous(&router).get("/api/me").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     assert!(!reply.headers.contains_key("x-account"));
     common::drop_test_db(pool).await;
 }
