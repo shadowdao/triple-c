@@ -5,6 +5,15 @@ use triple_c_web::jobs::JobKind;
 
 mod common;
 
+/// All that can be taken back without a backup. The next one changes what emergencies have
+/// made, so it comes after them in each order, and nothing goes back behind it.
+fn before_aws_systems() -> sqlx::migrate::Migrator {
+    let mut all = sqlx::migrate!();
+    let older = all.migrations.iter().filter(|one| one.version < 34);
+    all.migrations = older.cloned().collect::<Vec<_>>().into();
+    all
+}
+
 #[tokio::test]
 async fn a_refused_password_is_not_quoted() {
     const PASSWORD: &str = "s3cret-db-password";
@@ -337,7 +346,7 @@ async fn the_way_back_from_snapshots() {
 async fn snapshots_come_after_preferences_and_go_without_them() {
     let pool = common::test_db().await;
     empty(&pool).await;
-    let mut older = sqlx::migrate!();
+    let mut older = before_aws_systems();
     let others = older.migrations.iter();
     // Emergencies are newer than both, and look at what snapshots have added.
     let others = others.filter(|one| !["snapshots", "emergencies"].contains(&&*one.description));
@@ -360,7 +369,7 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
     };
     assert_eq!(there().await, (false, true));
     for _ in 0..2 {
-        sqlx::migrate!().run(&pool).await.unwrap();
+        before_aws_systems().run(&pool).await.unwrap();
         assert_eq!(there().await, (true, true));
         for newer in [
             common::before_emergencies(),
@@ -383,7 +392,7 @@ async fn snapshots_come_after_preferences_and_go_without_them() {
 async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_back() {
     let pool = common::test_db().await;
     empty(&pool).await;
-    let mut older = sqlx::migrate!();
+    let mut older = before_aws_systems();
     let others = older.migrations.iter();
     let others = others.filter(|one| !["updates", "emergencies"].contains(&&*one.description));
     older.migrations = others.cloned().collect::<Vec<_>>().into();
@@ -432,7 +441,7 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
     let windows = || sqlx::query_scalar::<_, i64>(windows).fetch_one(&pool);
     let before = rows().await;
     for _ in 0..2 {
-        sqlx::migrate!().run(&pool).await.unwrap();
+        before_aws_systems().run(&pool).await.unwrap();
         assert_ne!(there().await.unwrap(), 0);
         assert_eq!(rows().await, before);
         run(&common::before_emergencies()).await.unwrap();
@@ -464,7 +473,7 @@ async fn updates_come_after_preferences_and_the_newest_migration_can_be_taken_ba
         older.run(&pool).await.unwrap();
     }
     // Also in one go, on top of everything that is there.
-    sqlx::migrate!().run(&pool).await.unwrap();
+    before_aws_systems().run(&pool).await.unwrap();
     assert_eq!(windows().await.unwrap(), 0);
     run(
         "INSERT INTO update_windows (id, days, starts, minutes, zone)
@@ -545,7 +554,8 @@ async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
 /// own voice needs dictation, and emergencies need updates. The editor needs none of them.
 #[tokio::test]
 async fn the_newest_migrations_give_the_same_in_each_order() {
-    const NEWEST: [i64; 12] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
+    // Systems at AWS change what emergencies have made, and come after all of these.
+    const NEWEST: [i64; 13] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 34];
     const ORDERS: &[&[&[i64]]] = &[
         // Most likely that of the service that runs.
         &[
@@ -730,7 +740,10 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     let back = readme.split('`').find(|code| code.starts_with(start));
     let back = back.expect("the README says how to go back");
     sqlx::raw_sql(back).execute(pool).await.unwrap();
-    let mut before = sqlx::migrate!();
+    let mut before = match gone.contains(&"emergencies") {
+        true => before_aws_systems(),
+        false => sqlx::migrate!(),
+    };
     let others = before.migrations.iter();
     let others = others.filter(|one| !gone.contains(&&*one.description));
     before.migrations = others.cloned().collect::<Vec<_>>().into();
@@ -963,6 +976,8 @@ async fn the_way_back_from_rules_for_backends() {
         .find(|code| code.starts_with("DROP TABLE backend_rule_backends"))
         .expect("the README says how to go back");
     let pool = common::test_db().await;
+    empty(&pool).await;
+    before_aws_systems().run(&pool).await.unwrap();
     run(&pool, BEFORE_BEDROCK).await.unwrap();
     run(
         &pool,
@@ -1003,7 +1018,7 @@ async fn the_way_back_from_rules_for_backends() {
     let left = sqlx::query_scalar::<_, String>("SELECT name FROM api_tokens");
     assert_eq!(left.fetch_all(&pool).await.unwrap(), ["backends"]);
     // The version before starts, and the next one has the tables again.
-    let mut before = sqlx::migrate!();
+    let mut before = before_aws_systems();
     let others = before.migrations.iter();
     let later = [
         "backend rules",
@@ -1016,7 +1031,7 @@ async fn the_way_back_from_rules_for_backends() {
     before.migrations = others.cloned().collect::<Vec<_>>().into();
     before.run(&pool).await.unwrap();
     run(&pool, &common::before_bedrock()).await.unwrap();
-    sqlx::migrate!().run(&pool).await.unwrap();
+    before_aws_systems().run(&pool).await.unwrap();
     let rules = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM backend_rules");
     assert_eq!(rules.fetch_one(&pool).await.unwrap(), 0);
     common::drop_test_db(pool).await;
@@ -1051,7 +1066,7 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     let pool = common::test_db().await;
     empty(&pool).await;
     let without = async |gone: &[&str]| {
-        let mut some = sqlx::migrate!();
+        let mut some = before_aws_systems();
         let others = some.migrations.iter();
         let others = others.filter(|one| !gone.contains(&&*one.description));
         some.migrations = others.cloned().collect::<Vec<_>>().into();
@@ -1111,7 +1126,7 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     without(&[&voice[..], &["updates", "backend rules", "emergencies"]].concat()).await;
     without(&["updates", "emergencies"]).await;
     without(&["emergencies"]).await;
-    sqlx::migrate!().run(&pool).await.unwrap();
+    before_aws_systems().run(&pool).await.unwrap();
     assert_eq!((kept(is_open).await, kept(allowed).await), (1, 7));
     assert_eq!(kept("SELECT count(*) FROM voice_rules").await, 1);
 
@@ -1160,7 +1175,7 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     gone.push("preferences");
     go_back(&pool, "DROP TABLE preferences;", &gone).await;
 
-    sqlx::migrate!().run(&pool).await.unwrap();
+    before_aws_systems().run(&pool).await.unwrap();
     assert_eq!(kept(is_open).await, 0);
     common::drop_test_db(pool).await;
 }
@@ -1171,7 +1186,7 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
 async fn emergencies_change_nothing_that_was_set_and_can_be_taken_back() {
     let pool = common::test_db().await;
     empty(&pool).await;
-    let mut older = sqlx::migrate!();
+    let mut older = before_aws_systems();
     let others = older.migrations.iter();
     let others = others.filter(|one| one.description != "emergencies");
     older.migrations = others.cloned().collect::<Vec<_>>().into();
@@ -1194,7 +1209,7 @@ async fn emergencies_change_nothing_that_was_set_and_can_be_taken_back() {
     let of_all = || sqlx::query_scalar::<_, String>(of_all).fetch_one(&pool);
     let older_shape = shape(&pool).await;
     for _ in 0..2 {
-        sqlx::migrate!().run(&pool).await.unwrap();
+        before_aws_systems().run(&pool).await.unwrap();
         assert_eq!(of_all().await.unwrap(), "127|03:00:00|120|f");
         // One that has failed waits its days to the end, and one that had no network does not.
         let paused = "SELECT count(*), count(*) FILTER (WHERE paused_by = 'workspace'

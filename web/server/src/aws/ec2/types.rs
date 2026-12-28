@@ -138,6 +138,11 @@ impl InstanceState {
         Ok(InstanceState::of(&name))
     }
 
+    /// Whether it does not run, or not for long any more.
+    pub fn is_off(self) -> bool {
+        matches!(self, InstanceState::Stopping | InstanceState::Stopped) || self.is_ended()
+    }
+
     /// Whether it is terminated or will be. There is no way back.
     pub fn is_ended(self) -> bool {
         matches!(

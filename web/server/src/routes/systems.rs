@@ -27,7 +27,7 @@ use crate::jobs::{self, Finished, Job, JobKind};
 use crate::limits;
 use crate::machines::set_up::{self, Last, Repo, SetUp};
 use crate::machines::{self, leftover, update, Machine, Needs, Power, SystemState, Wanted};
-use crate::platforms;
+use crate::platforms::{self, Kind};
 use crate::reconcile::request_stop;
 use crate::secrets::{Scope, SecretView};
 use crate::snapshots;
@@ -57,8 +57,9 @@ pub async fn show(
     shown["setup"] = set_up;
     shown["snapshots"] = super::snapshots::of(&state, &user, system.id).await?;
     shown["updates"] = super::updates::of(&state, &system).await?;
+    let kind = platforms::kind_of(&state.pool, system.id).await?;
     // Only one with a machine can be rebuilt.
-    if !shown["platform"].is_null() {
+    if kind.is_some_and(|kind| kind.can().rebuild) {
         shown["rebuild_warning"] = machines::rebuild::WARNING.into();
     }
     Ok(Json(shown))
@@ -127,6 +128,17 @@ async fn describe(
         if state.config.ports_domain.is_some() {
             shown["has_web_ports"] = true.into();
         }
+        if let Some(machine) = machine {
+            // Where all of it can be done, nothing is said.
+            let can = machine.kind.can();
+            if !(can.rebuild && can.snapshots && can.updates) {
+                shown["can"] = json!({
+                    "rebuild": can.rebuild,
+                    "snapshots": can.snapshots,
+                    "updates": can.updates,
+                });
+            }
+        }
         shown
     });
     Ok(each.collect())
@@ -157,7 +169,9 @@ fn is_lost(state: &AppState, machine: &Machine) -> bool {
     let is_out_of_sight = || {
         let seen = state.seen.of(machine.platform);
         let mut machines = seen.out_of_sight.iter().chain(&seen.without_tags);
+        let mut at_aws = seen.unseen_instances.iter().chain(&seen.untagged_instances);
         machines.any(|seen| seen.system == machine.system.0)
+            || at_aws.any(|seen| seen.system == machine.system.0)
     };
     // Of a machine that was ready once, only a deletion that failed says that it
     // has failed.
@@ -203,7 +217,7 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
             true if job.kind == JobKind::Rebuild => {
                 Some(machines::rebuild::stuck(error.as_deref()))
             }
-            true => Some(machines::work::left(error.as_deref())),
+            true => Some(machines::work::left_by(job)),
             false => error,
         };
     }
@@ -215,7 +229,11 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     }
     let failed = last.filter(|last| last.has_failed);
     let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
-    let missing = || "its machine is no longer in Proxmox".to_owned();
+    let is_at_aws = machine.is_some_and(|machine| machine.kind == Kind::Aws);
+    let missing = || match is_at_aws {
+        true => "its machine was ended at AWS, and all that was on it is gone".to_owned(),
+        false => "its machine is no longer in Proxmox".to_owned(),
+    };
     if machine.is_some_and(|machine| machine.restore_unfinished) {
         if is_missing {
             return Some(missing());
@@ -716,9 +734,11 @@ pub async fn start(
     let machine = machines::find(&mut *tx, system.id).await?;
     let machine = machine.ok_or_else(no_machine)?;
     if machine.data_ready && machine.failure.is_some() {
-        return Err(ApiError::Conflict(
-            "this system cannot be started as it is; it can be rebuilt, or deleted".into(),
-        ));
+        let text = match machine.kind.can().rebuild {
+            true => "this system cannot be started as it is; it can be rebuilt, or deleted",
+            false => "this system cannot be started as it is; it can only be deleted",
+        };
+        return Err(ApiError::Conflict(text.into()));
     }
     if !machine.data_ready {
         return Err(ApiError::Conflict(
@@ -970,7 +990,7 @@ async fn delete_system(
 }
 
 /// Removes what the database has of a system that could not be deleted, and
-/// touches nothing in Proxmox. Its VM may be left, or its VMID may be somebody
+/// touches nothing in Proxmox or at AWS. Its VM may be left, or its VMID may be somebody
 /// else's by now, so the answer says where to look.
 pub async fn forget(
     State(state): State<AppState>,
@@ -992,11 +1012,18 @@ pub async fn forget(
     });
     let may = machines::may_be_forgotten(&mut tx, system.id, is_away).await?;
     may.map_err(ApiError::Conflict)?;
-    let left = json!({
+    let mut left = json!({
         "platform": machine.map(|machine| &machine.platform_name),
         "vmid": machine.and_then(|machine| machine.vmid).map(|vmid| vmid.get()),
         "address": machine.and_then(|machine| machine.address),
     });
+    let is_at_aws = machine.is_some_and(|machine| machine.kind == Kind::Aws);
+    if is_at_aws {
+        let instance = machine.and_then(|machine| machine.instance.as_ref());
+        left["instance_id"] = json!(instance.map(|instance| instance.as_str()));
+        // By this it is still found if its ID was never learnt.
+        left["launch"] = json!(machine.and_then(|machine| machine.launch_job));
+    }
     systems::delete(&mut tx, system.id).await?;
     let entry = Entry {
         actor: admin.into(),
@@ -1011,12 +1038,21 @@ pub async fn forget(
         .await
         .context("cannot forget a system")?;
     let mut told = left;
-    told["message"] = "the system is forgotten, and nothing was changed in Proxmox. Its machine \
+    told["message"] = match is_at_aws {
+        true => {
+            "the system is forgotten, and nothing was changed at AWS. Its machine may still be \
+             there, and costs money until somebody ends it: look for it in the AWS console. While \
+             it carries this service's tags, it is also shown with its platform"
+        }
+        false => {
+            "the system is forgotten, and nothing was changed in Proxmox. Its machine \
                        may still be there, with this VMID and address, and another system can get \
                        the address now. It may also disappear by itself, if Proxmox was asked to \
                        remove it before. What has the VMID may also be somebody else's: look whose \
                        it is before you do anything to it"
-        .into();
+        }
+    }
+    .into();
     Ok(Json(told))
 }
 
@@ -1051,7 +1087,7 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
         });
         let machine = machines.get(&id);
         let does = does(&state.hub, id, machine, jobs.get(&id), now);
-        json!({
+        let mut shown = json!({
             "id": id.0,
             "name": system.name.clone(),
             "owner": { "id": system.owner_id, "label": system.owner_label() },
@@ -1069,7 +1105,13 @@ pub async fn list_all(State(state): State<AppState>) -> Result<Json<Value>, ApiE
             // `null` unless a snapshot has left one.
             "lock": machine.and_then(|machine| machine.seen_lock.as_ref()),
             "error": error(machine, jobs.get(&id), finished.get(&id)),
-        })
+        });
+        if let Some(machine) = machine.filter(|machine| machine.kind == Kind::Aws) {
+            shown["instance_id"] = json!(machine.instance.as_ref().map(|one| one.as_str()));
+            // It has none, but may have a machine all the same.
+            shown["is_made"] = machine.is_made().into();
+        }
+        shown
     });
     Ok(Json(each.collect()))
 }

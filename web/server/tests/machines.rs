@@ -11,6 +11,7 @@ use triple_c_web::activity::Actor;
 use triple_c_web::error::ApiError;
 use triple_c_web::jobs::{Job, JobId, JobKind, Phase};
 use triple_c_web::machines::{self, Machine, Needs, Power, SystemState, Wanted};
+use triple_c_web::platforms::Kind;
 use triple_c_web::platforms::{self, Addressing, Platform, ProxmoxPlatform, Size};
 use triple_c_web::proxmox::BridgeName;
 use triple_c_web::systems::{self, SystemId};
@@ -28,11 +29,15 @@ fn machine(power: Option<Power>, since: DateTime<Utc>) -> Machine {
         system: SystemId(Uuid::nil()),
         platform: Uuid::nil(),
         platform_name: "Home".into(),
+        kind: Kind::Proxmox,
         cores: 2,
         memory_mib: 4096,
         data_gib: 20,
         image: "registry.example.com/workspace:1".into(),
         vmid: Some(vmid(8200)),
+        instance: None,
+        instance_type: None,
+        launch_job: None,
         address: None,
         os_volume: None,
         data_volume: None,

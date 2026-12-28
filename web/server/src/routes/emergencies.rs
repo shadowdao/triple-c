@@ -219,7 +219,13 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     .await
     .context("cannot list the emergencies")?;
     let over: Vec<Value> = over.iter().map(about).collect();
-    Ok(Json(json!({ "open": shown, "over": over })))
+    let mut all = json!({ "open": shown, "over": over });
+    // So that no admin thinks that these are covered.
+    let left_out = emergency::left_out(&state.pool).await?;
+    if left_out > 0 {
+        all["left_out"] = left_out.into();
+    }
+    Ok(Json(all))
 }
 
 #[derive(Deserialize)]

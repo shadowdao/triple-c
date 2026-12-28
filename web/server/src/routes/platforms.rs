@@ -16,7 +16,7 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgExecutor, Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -70,6 +70,11 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             shown["unknown_guests"] = json!(seen.unknown_guests);
             shown["out_of_sight"] = json!(seen.out_of_sight);
             shown["without_tags"] = json!(seen.without_tags);
+            if platform.kind() == Kind::Aws {
+                shown["unknown_instances"] = json!(seen.unknown_instances);
+                shown["unseen_instances"] = json!(seen.unseen_instances);
+                shown["untagged_instances"] = json!(seen.untagged_instances);
+            }
             shown
         })
         .collect();
@@ -484,13 +489,14 @@ pub async fn check(
 
     let connect_url = platforms::connect_url(&state, &asked);
     let mut account = None;
+    let sizes = sizes_of(&state.pool, id).await?;
     let findings = match asked.of_kind() {
         OfKind::Proxmox(asked) => {
             let proxmox = platforms::client(&state, &asked)?;
             platforms::check(&proxmox, &asked, state.installation, &connect_url).await
         }
         OfKind::Aws(asked) => {
-            let checked = check_at_aws(&state, &asked, &connect_url).await?;
+            let checked = check_at_aws(&state, &asked, &sizes, &connect_url).await?;
             account = checked.account;
             checked.findings
         }
@@ -507,7 +513,9 @@ pub async fn check(
         api_reachable: asked.api_reachable,
         ..now.clone()
     };
-    if same != asked {
+    // At AWS the sizes are checked too.
+    let has_same_sizes = now.kind() == Kind::Proxmox || sizes_of(&mut *tx, id).await? == sizes;
+    if same != asked || !has_same_sizes {
         return Err(ApiError::Conflict(
             "the platform was changed during the check; check it again".into(),
         ));
@@ -525,22 +533,27 @@ pub async fn check(
     Ok(Json(json!(checked.findings)))
 }
 
+async fn sizes_of(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Vec<Size>, ApiError> {
+    let mut sizes = platforms::sizes(db, Chooses::Everything).await?;
+    sizes.retain(|size| size.platform_id == platform);
+    Ok(sizes)
+}
+
 async fn check_at_aws(
     state: &AppState,
     platform: &AwsPlatform,
+    sizes: &[Size],
     connect_url: &Url,
 ) -> Result<Checked, ApiError> {
     let who = platforms::aws::who(state, platform)?;
     let ec2 = platforms::aws::ec2(state, &platform.place.region, who.clone())?;
-    let mut sizes = platforms::sizes(&state.pool, Chooses::Everything).await?;
-    sizes.retain(|size| size.platform_id == platform.id);
     let asks = Asks {
         sts: &state.sts,
         ec2: &ec2,
         who: &who,
     };
     let installation = state.installation;
-    Ok(platforms::aws::check::check(asks, platform, &sizes, installation, connect_url).await)
+    Ok(platforms::aws::check::check(asks, platform, sizes, installation, connect_url).await)
 }
 
 #[derive(Deserialize)]
@@ -624,6 +637,9 @@ pub async fn create_size(
         }
     }
     platforms::insert_size(&mut tx, &size).await?;
+    if platform.kind() == Kind::Aws {
+        platforms::forget_check(&mut tx, platform_id).await?;
+    }
     let entry = size_entry(admin, "create_size", &size, &platform);
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context(context)?;
@@ -702,8 +718,8 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
         OfKind::Proxmox(platform) => {
             json!({ "kind": "proxmox", "ca": platform.ca, "has_token": true })
         }
-        // Until this is gone, the page does not offer to open it.
-        OfKind::Aws(_) => json!({ "not_yet": platforms::aws::NOT_YET }),
+        // It has nothing that its settings do not show.
+        OfKind::Aws(_) => json!({}),
     };
     for more in [more, of_kind] {
         if let (Value::Object(shown), Value::Object(more)) = (&mut shown, more) {

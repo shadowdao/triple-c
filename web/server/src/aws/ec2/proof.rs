@@ -134,6 +134,14 @@ impl Ec2 {
     }
 }
 
+impl ExpectedInstance {
+    /// What a list says of the instance: [`Ec2::prove`] without the question. It proves nothing
+    /// that could be acted on.
+    pub fn is(&self, instance: &Instance) -> Result<(), NotOurs> {
+        refusal(instance, self).map_or(Ok(()), Err)
+    }
+}
+
 /// Why it is not `expected`, if it is not.
 fn refusal(instance: &Instance, expected: &ExpectedInstance) -> Option<NotOurs> {
     let foreign = |reason| Some(NotOurs::Foreign(reason));
@@ -153,10 +161,8 @@ fn refusal(instance: &Instance, expected: &ExpectedInstance) -> Option<NotOurs> 
         [_, Some(false), _] => foreign("its tags name another installation"),
         [_, _, Some(false)] => foreign("its tags name another system"),
         [Some(false), _, _] => foreign("it does not carry this service's tags"),
-        // Somebody has given it others.
-        [None, None, None] if !instance.tags.is_empty() => {
-            foreign("it does not carry this service's tags")
-        }
+        // Also if it has others: `Name` is ours too, and AWS does not say in which order they
+        // come and go.
         _ => Some(NotOurs::Untagged(instance.state)),
     }
 }
@@ -209,14 +215,13 @@ mod tests {
             let foreign = NotOurs::Foreign(says);
             assert_eq!(refusal(&other, &expected), Some(foreign), "{key}");
         }
-        // None at all is not the same as those of somebody else.
+        // None of the three is not the same as those of somebody else.
         let mut other = ours.clone();
         other.tags.clear();
         other.state = InstanceState::Terminated;
         let untagged = NotOurs::Untagged(InstanceState::Terminated);
+        assert_eq!(refusal(&other, &expected), Some(untagged.clone()));
+        other.tags.insert("Name".into(), "tc-00000000".into());
         assert_eq!(refusal(&other, &expected), Some(untagged));
-        other.tags.insert("Name".into(), "database".into());
-        let foreign = NotOurs::Foreign("it does not carry this service's tags");
-        assert_eq!(refusal(&other, &expected), Some(foreign));
     }
 }

@@ -199,7 +199,7 @@ pub fn hit(site: &Site, before: usize, at: At) -> Option<String> {
     Some(kind(&site.proxmox.calls()[number - 1]))
 }
 
-pub fn pairs<T: Copy>(calls: Vec<At>, how: &[T]) -> Vec<(At, T)> {
+pub fn pairs<A: Copy, T: Copy>(calls: Vec<A>, how: &[T]) -> Vec<(A, T)> {
     let each = calls.into_iter();
     let each = each.flat_map(|call| how.iter().map(move |how| (call, *how)));
     each.collect()

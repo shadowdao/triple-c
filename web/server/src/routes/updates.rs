@@ -41,6 +41,9 @@ pub(super) async fn of(state: &AppState, of: &System) -> Result<Value, ApiError>
     let Some(machine) = machines::find(&state.pool, system).await? else {
         return Ok(Value::Null);
     };
+    if !machine.kind.can().updates {
+        return Ok(Value::Null);
+    }
     // The job first: one that ends in between has then left its result.
     let job = jobs::unfinished(&state.pool, system).await?;
     let job = job.filter(|job| job.kind == JobKind::Update);

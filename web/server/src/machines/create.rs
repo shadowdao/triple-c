@@ -1,5 +1,7 @@
 //! Makes the machine of a new system, and says what became of it if that fails. The VM is
-//! made in [`super::on_proxmox`].
+//! made in [`super::on_proxmox`], and the instance in [`super::on_ec2`].
+
+use std::time::Duration;
 
 use anyhow::Context;
 use chrono::Utc;
@@ -7,16 +9,44 @@ use sqlx::{Postgres, Transaction};
 
 use super::work::{internal, left, MachineWork, Tried};
 use super::Power;
-use crate::jobs::{Next, Running, To};
+use crate::jobs::{Job, Next, Phase, Running, To};
 use crate::systems::{self, CredentialId};
 
-/// What going back leaves in Proxmox.
+// The steps that every platform has. Each has others in between.
+pub(super) const RESERVE: &str = "reserve";
+pub(super) const START: &str = "start";
+pub(super) const ENROL: &str = "enrol";
+pub(super) const VERIFY: &str = "verify";
+/// Going back.
+pub(super) const REMOVE: &str = "remove";
+
+pub(super) fn first(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Forward => RESERVE,
+        Phase::Back => REMOVE,
+    }
+}
+
+pub(super) fn limit(job: &Job) -> Option<Duration> {
+    let minutes = |minutes: u64| Some(Duration::from_secs(60 * minutes));
+    match job.step.as_str() {
+        REMOVE => None,
+        // The image is pulled then.
+        VERIFY => minutes(20),
+        _ => minutes(10),
+    }
+}
+
+/// What going back leaves on the platform.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Left {
     /// Somebody else may have the VMID and the address.
     Nothing,
     /// A VM that was not seen to be gone, and whether it was seen to be off.
     Vm { is_off: bool },
+    /// AWS never said whether it has made a machine, and shows none. The row keeps the job
+    /// that has asked for it.
+    Maybe,
 }
 
 impl MachineWork {
@@ -67,6 +97,15 @@ impl MachineWork {
                 reason.unwrap_or("the machine could not be made").into(),
                 None,
             ),
+            Left::Maybe => (
+                format!(
+                    "{}; AWS may have made a machine all the same, which costs money, and shows \
+                     none so far: an administrator has to look at AWS, or to delete this system, \
+                     which looks for it once more",
+                    reason.unwrap_or("the machine could not be made")
+                ),
+                None,
+            ),
             Left::Vm { is_off } => (left(reason), is_off.then_some(Power::Stopped)),
         };
         let mut tx = self.begin().await?;
@@ -76,6 +115,8 @@ impl MachineWork {
             "UPDATE machines SET failure = $2, wanted = 'stopped', power = $4,
                  power_since = CASE WHEN $4 IS NULL THEN NULL ELSE now() END,
                  vmid = CASE WHEN $3 THEN NULL ELSE vmid END,
+                 instance_id = CASE WHEN $3 THEN NULL ELSE instance_id END,
+                 launch_job = CASE WHEN $3 THEN NULL ELSE launch_job END,
                  address = CASE WHEN $3 THEN NULL ELSE address END,
                  os_volume = CASE WHEN $3 THEN NULL ELSE os_volume END,
                  data_volume = CASE WHEN $3 THEN NULL ELSE data_volume END

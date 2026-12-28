@@ -170,7 +170,7 @@ async fn look_with(
         unknown_guests: unknown,
         out_of_sight,
         without_tags,
-        away: None,
+        ..Seen::default()
     })
 }
 

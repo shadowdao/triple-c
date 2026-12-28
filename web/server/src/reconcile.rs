@@ -1,7 +1,7 @@
 //! Keeps what the database says of machines true: once a minute it asks each
 //! platform what it has. It also stops the systems of blocked users.
 //!
-//! It changes nothing at Proxmox, and **removes nothing anywhere**: a machine
+//! It changes nothing at Proxmox or AWS, and **removes nothing anywhere**: a machine
 //! that is gone keeps its row, and a guest that nobody here knows is only shown
 //! to admins.
 //!
@@ -30,6 +30,7 @@ use crate::proxmox::NodeName;
 use crate::systems::{self, System};
 use crate::{users, AppState};
 
+mod aws;
 mod proxmox;
 
 const EVERY: Duration = Duration::from_secs(60);
@@ -59,6 +60,15 @@ pub struct Seen {
     /// The platform's node, if only that is out of reach: the rest of its
     /// cluster still answers.
     pub unreachable_node: Option<NodeName>,
+    /// What runs or is off at AWS with this installation's tag, and no system has.
+    pub unknown_instances: Vec<UnknownInstance>,
+    /// Machines that AWS does not show. They may be gone.
+    pub unseen_instances: Vec<UnseenInstance>,
+    /// Machines that AWS shows without all of their tags.
+    pub untagged_instances: Vec<UnseenInstance>,
+    /// By system, what [`aws`] remembers from one look to the next.
+    #[serde(skip)]
+    unseen: HashMap<Uuid, Unseen>,
     /// Since when, and until which look, Proxmox or the platform's node gave no
     /// answer at all to a question that is not about one guest.
     #[serde(skip)]
@@ -84,6 +94,30 @@ pub struct Unknown {
 pub struct OutOfSight {
     pub system: Uuid,
     pub vmid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnknownInstance {
+    pub instance: String,
+    pub name: Option<String>,
+    pub is_running: bool,
+    /// Why, if it is known what it was made for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnseenInstance {
+    pub system: Uuid,
+    pub instance: String,
+}
+
+/// For how long AWS has not shown a machine. A restart of the service forgets it, and then it
+/// takes longer until the machine counts as gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unseen {
+    since: Instant,
+    looks: u32,
 }
 
 /// The last look at each platform, since the service was started.
@@ -157,8 +191,7 @@ pub async fn once(state: &AppState) {
 async fn look(state: &AppState, platform: &Platform) {
     match platform.of_kind() {
         OfKind::Proxmox(platform) => proxmox::look(state, &platform).await,
-        // There is nothing of ours yet.
-        OfKind::Aws(_) => {}
+        OfKind::Aws(platform) => aws::look(state, &platform).await,
     }
 }
 
@@ -205,7 +238,7 @@ async fn stop_blocked(state: &AppState) -> Result<()> {
                       WHERE a.action = 'unblock' AND a.target_id = u.id
                           AND a.at > now() - make_interval(secs => $2)))
          ) failed
-         WHERE u.blocked AND m.vmid IS NOT NULL
+         WHERE u.blocked AND (m.vmid IS NOT NULL OR m.instance_id IS NOT NULL)
              AND (m.wanted = 'running' OR m.power = 'running')
              -- A set-up is no reason to wait: see `set_up::is_for`.
              AND NOT EXISTS (SELECT 1 FROM jobs j

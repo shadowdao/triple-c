@@ -23,6 +23,7 @@ pub mod aws_signature;
 pub mod browser;
 pub mod by_hand;
 pub mod cases;
+pub mod cloud;
 pub mod creation;
 pub mod docker;
 pub mod ec2;
