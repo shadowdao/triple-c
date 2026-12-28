@@ -217,6 +217,18 @@ mod tests {
     }
 
     #[test]
+    fn a_key_opens_only_as_that_of_its_platform() {
+        let sealer = Sealer::new(&[7; 32]);
+        let id = Uuid::new_v4();
+        let key = SealedKey::seal(&sealer, id, "AKIAFAKE:fake");
+        let opens = |context: &str| sealer.open(context, key.sealed()).is_ok();
+        assert!(opens(&format!("platform:{id}:aws")));
+        // That of the token of a Proxmox.
+        assert!(!opens(&format!("platform:{id}")));
+        assert!(!opens(&context(Uuid::new_v4())));
+    }
+
+    #[test]
     fn an_image_is_described_and_as_large_as_the_script_makes_it() {
         let script = include_str!("../../../aws/build-image.sh");
         let version = check::TEMPLATE_VERSION;

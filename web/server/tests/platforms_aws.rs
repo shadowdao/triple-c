@@ -327,7 +327,11 @@ async fn kind_and_region_never_change() {
     let mut other = platforms::find_for_update(&mut tx, id).await.unwrap();
     other.id = at_home;
     other.name = "Third".into();
-    assert!(platforms::save(&mut tx, &other).await.is_err());
+    let refused = platforms::save(&mut tx, &other).await.unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("another kind"),
+        "{refused:?}"
+    );
     drop(tx);
     assert_eq!(setup.shown(at_home).await, before[0]);
     setup.finish().await;

@@ -1410,6 +1410,7 @@ async fn platforms_from_before_aws_stay_what_they_are() {
         "UPDATE platforms SET node = NULL WHERE kind = 'proxmox'",
         "UPDATE platforms SET sealed = NULL WHERE kind = 'proxmox'",
         "UPDATE platforms SET region = 'us-west-2' WHERE kind = 'proxmox'",
+        "UPDATE platforms SET admins_only = true WHERE kind = 'proxmox'",
         "UPDATE platforms SET kind = 'aws' WHERE kind = 'proxmox'",
         "UPDATE platforms SET kind = 'other'",
         "UPDATE platforms SET subnets = NULL WHERE kind = 'aws'",
