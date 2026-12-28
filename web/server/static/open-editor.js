@@ -9,6 +9,8 @@
   const EVERY = 1000;
   // A system that is busy may miss some.
   const MOST_FAILURES = 5;
+  // How long this page waits for an editor that is there and does not answer.
+  const PATIENCE = 60 * 1000;
   // In MiB. With less, a system may end programs to save itself.
   const LITTLE_MEMORY = 1024;
   const WAITING = "editor";
@@ -36,6 +38,8 @@
   let asked = null;
   // What was not as it should be when it was opened. It is said before the page goes.
   let problems = [];
+  // Since when the editor has not answered, if it does not.
+  let silentSince = null;
   // What was begun before the last click is dropped.
   let turn = 0;
 
@@ -84,8 +88,8 @@
   function addHome(className) {
     addLink("Show my systems", "/terminal", className);
   }
-  function addButton(text, onClick) {
-    const button = addChoice("button", text, "primary");
+  function addButton(text, onClick, className = "primary") {
+    const button = addChoice("button", text, className);
     button.type = "button";
     button.addEventListener("click", () => {
       if (isTooSoon(button)) return;
@@ -126,14 +130,17 @@
     return { failed: typeof answer?.error === "string" ? answer.error : why, isPassing: status === 0 || status >= 500 };
   }
 
-  function sayWhyNot(why) {
+  function sayWhyNot(why, isBroken = false) {
     say(`The editor cannot be opened now: ${why}${/[.!?]$/.test(why) ? "" : "."}`);
     addButton("Try again", start);
+    // Its files can be damaged, which starting it again does not change.
+    if (isBroken) addButton("Install it again", () => open({ install_again: true }), "");
     addHome();
   }
 
   // Once it was not installed: it takes room, and a while.
-  function offer({ size, problem, memory }, system) {
+  function offer({ size, problem, memory, before }, system) {
+    if (before) return offerNew(size, problem, memory, system);
     say(
       ...(problem ? [`${sentence(problem)}`] : []),
       `The editor is VS Code in this browser, for the files on ${system}. It is not installed there yet: that takes a download of ${inMegabytes(size)} MB and about 600 MB of its disk.`,
@@ -143,8 +150,38 @@
       "Install Claude's extension too",
       "It takes about 340 MB more. The Claude in it is not one of the terminals here: it is not in the overview, and sends no notifications. You can also install it later, in the editor.",
     );
-    addButton(problem ? "Try again" : "Install the editor", () => open(box.checked));
+    addButton(problem ? "Try again" : "Install the editor", () => open({ extension: box.checked }));
     addHome();
+  }
+  function offerNew(size, problem, memory, system) {
+    say(
+      ...(problem ? [sentence(problem)] : []),
+      `There is a new version of the editor for ${system}. It takes a download of ${inMegabytes(size)} MB. Your settings and extensions stay, and the version before goes once the new one runs.`,
+      ...aboutMemory(memory),
+    );
+    addButton(problem ? "Try again" : "Install the new version", () => open());
+    addHome();
+  }
+
+  // It is there, with whatever runs in its terminals, so nothing here ends it by itself.
+  function wait() {
+    silentSince ??= Date.now();
+    if (Date.now() - silentSince < PATIENCE) {
+      say("The editor does not answer at the moment: the system may be busy. This page waits, and goes on by itself once it answers.");
+      return true;
+    }
+    say(
+      "The editor still does not answer.",
+      "You can go on waiting, or end it and start it anew. That ends the programs in its terminals, also a Claude that works there. What was typed and not saved is in its open tabs only: do not reload them.",
+    );
+    addButton("Go on waiting", () => {
+      silentSince = null;
+      say("One moment.");
+      follow();
+    });
+    addButton("End it and start anew", () => open({ end_first: true }), "");
+    addHome();
+    return false;
   }
 
   const aboutMemory = (memory) =>
@@ -152,11 +189,12 @@
       ? [`This system has only ${memory} MB of memory left, and the editor needs 400 to 1000 MB. If there is too little, the system ends programs, which can be a Claude that works.`]
       : [];
 
-  async function open(extension) {
+  async function open({ extension = false, ...how } = {}) {
     turn += 1;
     asked = { extension };
+    silentSince = null;
     say(DOES.get("starting"));
-    const answer = await ask("POST", { extension });
+    const answer = await ask("POST", { extension, ...how });
     if (!answer) return;
     if (answer.failed) return sayWhyNot(answer.failed);
     problems = [answer.git_problem, answer.backend_problem, answer.settings_problem].filter(Boolean).map(sentence);
@@ -205,6 +243,8 @@
       addButton("Go on to the editor", () => goOn(address));
       return false;
     }
+    if (editor.state === "silent") return wait();
+    silentSince = null;
     if (DOES.has(editor.state)) {
       say(DOES.get(editor.state));
       const progress = element("progress");
@@ -218,24 +258,25 @@
       return false;
     }
     if (asked) {
-      sayWhyNot(editor.problem ?? "it has ended");
+      sayWhyNot(editor.problem ?? "it has ended", editor.is_broken);
       return false;
     }
     // One that runs without an address was opened by somebody who had the system before.
     const about = editor.state === "running" ? [] : aboutMemory(editor.memory);
     if (about.length > 0) {
       say(...about);
-      addButton("Start the editor", () => open(false));
+      addButton("Start the editor", () => open());
       addHome();
       return false;
     }
-    open(false);
+    open();
     return false;
   }
 
   function start() {
     isSignedOut = false;
     asked = null;
+    silentSince = null;
     problems = [];
     if (!id) {
       say("There is no editor to open here. Choose “Open editor” at one of your systems.");

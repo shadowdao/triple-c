@@ -2,7 +2,7 @@
 
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
-use triple_c_web::editor::on_system::{command, Do};
+use triple_c_web::editor::on_system::{command, Do, How};
 use triple_c_web::editor::pinned::RELEASES;
 use triple_c_web::hub::Registration;
 use triple_c_web::settings::Values;
@@ -167,7 +167,7 @@ async fn it_is_given_what_a_shell_is_and_only_when_it_is_opened() {
             assert!(commands.any(|word| word == name), "{name}");
         }
         let from = Url::parse("https://github.com/coder/code-server/releases/download").unwrap();
-        let expected = command(Do::Open { extension: false }, &RELEASES[0], &from, 27901);
+        let expected = command(Do::Open(How::default()), &RELEASES[0], &from, 27901);
         assert_eq!(opens, expected);
     }
     editor.world.finish().await;
@@ -198,6 +198,86 @@ async fn whoever_may_not_have_it_is_told_why_and_can_still_end_it() {
     let reply = editor.does(OPEN, Some(json!({}))).await;
     assert!(reply.status.is_client_error());
     assert_eq!(editor.asked(), ["stop"]);
+    editor.world.finish().await;
+}
+
+/// Opened before that: it goes on for up to an hour, and only its owner can end it.
+#[tokio::test]
+async fn one_that_still_runs_is_said_to_whoever_may_not_have_it_any_more() {
+    let editor = Editor::new().await;
+    editor.world.open_editor().await;
+    editor.prints("state running\nversion 4.151.0\n");
+    editor.world.editor_is(None, false).await;
+    let look = editor.shows().await;
+    assert_eq!(look["allowed"], false);
+    assert_eq!(look["editor"], json!({ "state": "running" }));
+    assert_eq!(look["address"], Value::Null);
+    // The reason is said also if the system says nothing.
+    editor.fake.tmux().editor.1 = 3;
+    let look = editor.shows().await;
+    assert_eq!(look["reason"], "the editor is turned off by an admin");
+    assert_eq!(look["editor"], Value::Null);
+    editor.world.finish().await;
+}
+
+/// An editor can have a Claude in its terminals.
+#[tokio::test]
+async fn one_that_does_not_answer_is_ended_only_with_a_word_for_that() {
+    let editor = Editor::new().await;
+    editor.prints("state silent\ninstalled\nbefore 4.150.0\n");
+    let look = editor.shows().await;
+    assert_eq!(look["editor"]["state"], "silent");
+    assert_eq!(look["editor"]["before"], "4.150.0");
+    for body in [
+        json!({}),
+        json!({ "end_first": true }),
+        json!({ "install_again": true, "extension": true }),
+    ] {
+        let reply = editor.does(OPEN, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    }
+    assert_eq!(
+        editor.asked(),
+        [
+            "look",
+            "open",
+            "open end-first",
+            "open Anthropic.claude-code install-again"
+        ]
+    );
+    editor.world.finish().await;
+}
+
+#[tokio::test]
+async fn whoever_else_holds_its_folder_is_said() {
+    let editor = Editor::new().await;
+    editor.fake.tmux().editor.1 = 4;
+    let reply = editor.does(OPEN, Some(json!({}))).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert!(reply.text().contains("still runs"), "{}", reply.text());
+    let failed = ("open_editor".to_owned(), "failed".to_owned());
+    assert_eq!(editor.activity().await, [failed]);
+    editor.world.finish().await;
+}
+
+/// The log must know of every one that somebody has started. But one that was there before is in
+/// it, and somebody may work in it.
+#[tokio::test]
+async fn only_what_was_just_begun_ends_if_the_log_cannot_be_written() {
+    let editor = Editor::new().await;
+    sqlx::query("ALTER TABLE activity ADD CHECK (action <> 'open_editor') NOT VALID")
+        .execute(&editor.world.pool)
+        .await
+        .unwrap();
+    for (printed, asked) in [
+        ("", vec!["open"]),
+        ("begun\n", vec!["open", "open", "stop"]),
+    ] {
+        editor.prints(printed);
+        let reply = editor.does(OPEN, Some(json!({}))).await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(editor.asked(), asked);
+    }
     editor.world.finish().await;
 }
 

@@ -3,6 +3,7 @@
 #   look    says how it is, in lines of `name value`
 #   open    sees to it that it runs, and ends before that is done
 #   work    the part of `open` that takes its time
+#   begin   becomes the editor, in the folder that it is to show
 #   stop    ends it, and an installation too
 #
 # What is in the environment is the user's and goes on to the editor. So nothing for this
@@ -15,7 +16,10 @@ ed_port=$6 ed_settings=$7
 # One to be installed too, or nothing.
 ed_extension=$8
 # This text.
-ed_self=$9
+# `end-first`: one that does not answer goes, with all that runs in it. Without that no editor
+# is ended by opening it. `install-again`: also if it is there.
+ed_how=$9
+ed_self=${10}
 ed_umask=$(umask)
 umask 077
 ed_home=$HOME/.local/share/triple-c/editor
@@ -23,9 +27,14 @@ ed_program=$ed_home/$ed_version
 ed_part=$ed_home/$ed_version.tar.gz.part
 # The archive, what is in it, and room to work.
 NEEDS_KB=1572864
+# In whatever this script has installed, once all of it is there.
+MARK=.triple-c-installed
 
-say() { printf '%s\n' "$1" > "$ed_home/state.new" && mv -f "$ed_home/state.new" "$ed_home/state"; }
+# Whole or not at all, also for whoever reads it just then.
+put() { printf '%s\n' "$2" > "$ed_home/$1.$$" && mv -f "$ed_home/$1.$$" "$ed_home/$1"; }
+say() { put state "$1"; }
 fail() { say "failed $1"; exit 1; }
+wants() { case " $ed_how " in *" $1 "*) ;; *) return 1 ;; esac; }
 answers() { curl -q -fsS -m 3 --noproxy '*' -o /dev/null "http://127.0.0.1:$ed_port/healthz" 2> /dev/null; }
 is_taken() {
   grep -qsE "^ *[0-9]+: [0-9A-F]+:$(printf '%04X' "$ed_port") [0-9A-F]+:0000 0A " \
@@ -35,7 +44,7 @@ size_of_part() { stat -c %s "$ed_part" 2> /dev/null || echo 0; }
 
 # When a process began. No later one with its number has that too.
 began() { sed 's/.*) //' "/proc/$1/stat" 2> /dev/null | cut -d ' ' -f 20; }
-note() { printf '%s %s %s\n' "$2" "$(began "$2")" "$ed_version" > "$ed_home/$1"; }
+note() { put "$1" "$2 $(began "$2") $ed_version"; }
 # Whether the process that `note` wrote down as `$1` is there: then `ed_pid` is its number.
 is_there() {
   ed_pid='' ed_began='' ed_runs=''
@@ -52,29 +61,52 @@ end() {
     sleep 0.5
   done
   kill -s KILL -- "-$ed_pid" 2> /dev/null
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    is_there "$1" || return 0
+    sleep 0.2
+  done
+}
+
+# Whether this folder is one that this script has installed.
+is_ours() { [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/$MARK" ]; }
+is_installed() { is_ours "$ed_program" && [ -x "$ed_program/bin/code-server" ]; }
+is_version() { printf '%s\n' "$1" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; }
+# A folder of ours, under a name that never counts: half of it may be gone by then.
+remove() {
+  rm -rf "$1.gone.new"
+  mv -T "$1" "$1.gone.new" && rm -rf "$1.gone.new"
 }
 
 how() {
   ed_state=none
   if is_there editor && answers; then
     ed_state=running
-  elif [ -r "$ed_home/state" ]; then
-    read -r ed_state < "$ed_home/state"
-    case $ed_state in
-      failed*) ;;
-      installing | extension | starting) is_there worker || ed_state=none ;;
-      *) ed_state=none ;;
-    esac
+    return
   fi
+  is_there editor && ed_state=silent
+  [ -r "$ed_home/state" ] || return 0
+  read -r ed_said < "$ed_home/state"
+  case $ed_said in
+    failed*) [ "$ed_state" = silent ] || ed_state=$ed_said ;;
+    installing | extension | starting) ! is_there worker || ed_state=$ed_said ;;
+  esac
 }
 look() {
   how
   # The worker can have said how it ended just between two of these steps.
   [ "$ed_state" != none ] || how
-  [ "$ed_state" != running ] || printf 'version %s\n' "$ed_runs"
+  if [ "$ed_state" = running ]; then
+    is_there editor
+    printf 'version %s\n' "$ed_runs"
+  fi
   printf 'state %s\n' "$ed_state"
   [ "$ed_state" != installing ] || printf 'bytes %s\n' "$(size_of_part)"
-  [ ! -x "$ed_program/bin/code-server" ] || echo 'installed 1'
+  ! is_installed || echo 'installed 1'
+  for ed_other in "$ed_home"/[0-9]*; do
+    if [ "$ed_other" != "$ed_program" ] && is_version "${ed_other##*/}" && is_ours "$ed_other"; then
+      printf 'before %s\n' "${ed_other##*/}"
+    fi
+  done
   [ ! -e "$ed_home/no-extension" ] || echo 'no-extension 1'
   awk '$1 == "MemAvailable:" { print "memory", int($2 / 1024) }' /proc/meminfo
 }
@@ -86,12 +118,30 @@ download() {
     sleep "$ed_wait"
     [ "$(size_of_part)" -lt "$ed_size" ] || return 0
     curl -q -fsSL --proto '=https' --connect-timeout 20 --speed-limit 1024 --speed-time 30 \
-      -C - -o "$ed_part" "$1" && return 0
-    case $? in 5 | 6 | 7 | 28 | 35 | 60) ed_why=reach ;; *) ed_why=download ;; esac
+      --globoff --max-filesize "$ed_size" -C - -o "$ed_part" "$1" && return 0
+    case $? in
+      5 | 6 | 7 | 28 | 35 | 60) ed_why=reach ;;
+      # Nothing could be written: what is there would keep the disk full.
+      23) rm -f "$ed_part"; ed_why=space; return 1 ;;
+      # This server cannot go on with a file: all of it, then.
+      33) rm -f "$ed_part"; ed_why=download ;;
+      # It is larger than it can be.
+      63) rm -f "$ed_part"; ed_why=sum; return 1 ;;
+      *) ed_why=download ;;
+    esac
   done
   return 1
 }
 is_right() { printf '%s  %s\n' "$ed_sum" "$ed_part" | sha256sum -c --status 2> /dev/null; }
+
+# Nothing may be where it goes. What is not ours stays, under another name.
+make_room() {
+  if is_ours "$ed_program"; then
+    remove "$ed_program"
+  elif [ -e "$ed_program" ] || [ -L "$ed_program" ]; then
+    mv -T "$ed_program" "$ed_program.aside-$(date +%s)"
+  fi
+}
 
 install() {
   case $(uname -m) in
@@ -114,10 +164,41 @@ install() {
   fi
   is_right || { rm -f "$ed_part"; fail sum; }
   rm -rf "$ed_program.new"
+  # The mark comes last, once the disk has all the rest: the system can stop at any time.
   mkdir "$ed_program.new" &&
     tar -xzf "$ed_part" -C "$ed_program.new" --strip-components 1 --no-same-owner &&
-    mv "$ed_program.new" "$ed_program" || { rm -rf "$ed_program.new"; fail unpack; }
+    sync -f "$ed_program.new" &&
+    : > "$ed_program.new/$MARK" &&
+    make_room &&
+    mv -T "$ed_program.new" "$ed_program" || { rm -rf "$ed_program.new"; fail unpack; }
   rm -f "$ed_part"
+}
+
+# `timeout --foreground` ends only what it has started itself, but leaves that in the group of
+# this process, which "stop" ends as a whole. This ends the rest of the group.
+end_rest() {
+  for ed_one in /proc/[0-9]*; do
+    { read -r ed_stat < "$ed_one/stat"; } 2> /dev/null || continue
+    # shellcheck disable=SC2086
+    set -- ${ed_stat##*) }
+    [ "${3:-}" != "$$" ] || [ "$ed_one" = "/proc/$$" ] || kill -s KILL "${ed_one#/proc/}" 2> /dev/null
+  done
+}
+
+# The versions before, and what is left of them. Not a link, and nothing that is not ours.
+clean() {
+  for ed_other in "$ed_home"/[0-9]*; do
+    ed_name=${ed_other##*/}
+    if [ -L "$ed_other" ] || [ "$ed_other" = "$ed_program" ]; then
+      continue
+    fi
+    case $ed_name in
+      *.tar.gz.part) ! is_version "${ed_name%.tar.gz.part}" || rm -f "$ed_other" ;;
+      *.gone.new) ! is_version "${ed_name%.gone.new}" || rm -rf "$ed_other" ;;
+      *.new) ! is_version "${ed_name%.new}" || rm -rf "$ed_other" ;;
+      *) if is_version "$ed_name" && is_ours "$ed_other"; then remove "$ed_other"; fi ;;
+    esac
+  done
 }
 
 run() {
@@ -133,62 +214,85 @@ run() {
   unset CODE_SERVER_IDLE_TIMEOUT_SECONDS CODE_SERVER_RECONNECTION_GRACE_TIME VSCODE_OPTIONS
   unset CODE_SERVER_HOST PORT VSCODE_IPC_HOOK_CLI
   cd /workspace 2> /dev/null || cd || :
-  umask "$ed_umask"
+  : > "$ed_home/log"
   if [ -n "$ed_extension" ]; then
     say extension
     rm -f "$ed_home/no-extension"
-    timeout 300 "$ed_program/bin/code-server" --config "$ed_home/config.yaml" \
-      --install-extension "$ed_extension" || : > "$ed_home/no-extension"
+    umask "$ed_umask"
+    timeout --foreground -k 10 300 "$ed_program/bin/code-server" --config "$ed_home/config.yaml" \
+      --install-extension "$ed_extension" 9>&- || : > "$ed_home/no-extension"
+    umask 077
+    end_rest
   fi
   say starting
-  # In a session of its own, which ends as a whole.
-  setsid "$ed_program/bin/code-server" --auth none --bind-addr "127.0.0.1:$ed_port" \
-    --config "$ed_home/config.yaml" --disable-telemetry --disable-update-check --disable-proxy \
-    --idle-timeout-seconds 3600 --reconnection-grace-time 3600 "$PWD" \
-    < /dev/null > "$ed_home/log" 2>&1 9>&- &
-  note editor "$!"
+  umask "$ed_umask"
+  # In a session of its own, which ends as a whole. It writes down its number itself, before it
+  # is the editor, and has the lock until then: so there is none that nobody knows of.
+  setsid sh -c "$ed_self" triple-c-editor begin "$ed_version" "$ed_url" "$ed_amd64" \
+    "$ed_arm64" "$ed_port" "$ed_settings" "$ed_extension" "$ed_how" "$ed_self" \
+    < /dev/null > "$ed_home/log" 2>&1 &
+  ed_started=$!
+  umask 077
   ed_tries=0
   while [ "$ed_tries" -lt 120 ]; do
-    is_there editor || fail start
-    if answers; then
+    if is_there editor && answers; then
       say running
-      # The versions before, and what is left of them.
-      for ed_other in "$ed_home"/[0-9]*; do
-        [ "$ed_other" = "$ed_program" ] || rm -rf "$ed_other"
-      done
+      clean
       return
     fi
+    kill -s 0 "$ed_started" 2> /dev/null || fail start
     ed_tries=$((ed_tries + 1))
     sleep 0.5
   done
-  end editor
-  fail start
+  # It may still come. Whoever does not want to wait can end it.
 }
 
 case $ed_do in
   look) look ;;
   open)
     mkdir -p "$ed_home" && exec 9> "$ed_home/lock" || exit 3
-    # Somebody else sees to it.
-    flock -n 9 || exit 0
-    if is_there editor && answers; then exit 0; fi
+    ed_tries=0
+    until flock -n 9; do
+      # Somebody else sees to it. If not, it may be just before or after that.
+      ! is_there worker || exit 0
+      [ "$ed_tries" -lt 15 ] || exit 4
+      ed_tries=$((ed_tries + 1))
+      sleep 0.2
+    done
+    if is_there editor; then
+      if ! wants end-first || answers; then exit 0; fi
+    fi
     say starting || exit 3
     # It keeps the lock, and goes on once this command has ended.
     umask "$ed_umask"
     setsid sh -c "$ed_self" triple-c-editor work "$ed_version" "$ed_url" "$ed_amd64" \
-      "$ed_arm64" "$ed_port" "$ed_settings" "$ed_extension" "$ed_self" \
+      "$ed_arm64" "$ed_port" "$ed_settings" "$ed_extension" "$ed_how" "$ed_self" \
       < /dev/null > "$ed_home/work.log" 2>&1 &
+    umask 077
     note worker "$!"
+    echo begun
     ;;
   work)
-    # One that does not answer any more is in the way.
-    end editor
-    [ -x "$ed_program/bin/code-server" ] || install
+    note worker "$$"
+    ! wants end-first || end editor
+    if wants install-again || ! is_installed; then install; fi
     run
+    ;;
+  begin)
+    note editor "$$" || exit 1
+    umask "$ed_umask"
+    exec "$ed_program/bin/code-server" --auth none --bind-addr "127.0.0.1:$ed_port" \
+      --config "$ed_home/config.yaml" --disable-telemetry --disable-update-check --disable-proxy \
+      --idle-timeout-seconds 3600 --reconnection-grace-time 3600 "$PWD" 9>&-
     ;;
   stop)
     [ -d "$ed_home" ] || exit 0
-    end worker
+    exec 9> "$ed_home/lock" || exit 3
+    # Who is just about to start something has the lock until its number is written down.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      end worker
+      ! flock -w 1 9 || break
+    done
     end editor
     say none
     ;;

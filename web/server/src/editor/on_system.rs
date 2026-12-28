@@ -38,16 +38,44 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Do {
     Look,
-    Open { extension: bool },
+    Open(How),
     Stop,
+}
+
+/// How it is to be opened. Not one of these ends an editor that answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct How {
+    /// Whether Claude's extension is to be installed too.
+    pub extension: bool,
+    /// Whether one that is there and does not answer is to be ended first, with all that runs in
+    /// it. Without this it is left alone.
+    pub end_first: bool,
+    /// Whether it is to be installed again, though it is there.
+    pub install_again: bool,
+}
+
+/// What opening has done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// It was begun just now.
+    Begun,
+    /// One was there already, or on its way.
+    WasThere,
 }
 
 /// The command for it. Everybody on the system can read all of it.
 pub fn command(what: Do, release: &Release, from: &Url, port: u16) -> Vec<String> {
-    let (word, extension) = match what {
-        Do::Look => ("look", ""),
-        Do::Open { extension } => ("open", if extension { EXTENSION } else { "" }),
-        Do::Stop => ("stop", ""),
+    let (word, how) = match what {
+        Do::Look => ("look", How::default()),
+        Do::Open(how) => ("open", how),
+        Do::Stop => ("stop", How::default()),
+    };
+    let extension = if how.extension { EXTENSION } else { "" };
+    let how = match (how.end_first, how.install_again) {
+        (false, false) => "",
+        (true, false) => "end-first",
+        (false, true) => "install-again",
+        (true, true) => "end-first install-again",
     };
     let archive = |archive: &Archive| format!("{} {}", archive.sha256, archive.size);
     [
@@ -63,6 +91,7 @@ pub fn command(what: Do, release: &Release, from: &Url, port: u16) -> Vec<String
         &port.to_string(),
         SETTINGS,
         extension,
+        how,
         SCRIPT,
     ]
     .map(String::from)
@@ -80,6 +109,8 @@ pub enum State {
     Extension,
     Starting,
     Running,
+    /// It is there and does not answer: the system may be busy. Its terminals are there too.
+    Silent,
     Failed,
 }
 
@@ -94,6 +125,10 @@ pub struct Look {
     pub bytes: Option<u64>,
     /// Whether the one that would be started is there already.
     pub installed: bool,
+    /// Another version that is there, from before.
+    pub before: Option<String>,
+    /// Whether the one that is there did not start, so that installing it again may help.
+    pub is_broken: bool,
     /// Whether Claude's extension was asked for and could not be had.
     pub extension_failed: bool,
     /// How much memory the system has left, in MiB.
@@ -111,11 +146,16 @@ impl Look {
     /// Reads what the script printed. Whatever makes no sense is left out.
     pub fn read(printed: &str) -> Look {
         let mut look = Look::default();
+        let version = |value: &str| is_version(value).then(|| value.into());
         for line in printed.lines() {
             let (name, value) = line.split_once(' ').unwrap_or((line, ""));
             match name {
-                "state" => (look.state, look.problem) = read_state(value),
-                "version" => look.version = is_version(value).then(|| value.into()),
+                "state" => {
+                    (look.state, look.problem) = read_state(value);
+                    look.is_broken = value == "failed start";
+                }
+                "version" => look.version = version(value),
+                "before" => look.before = version(value),
                 "bytes" => look.bytes = value.parse().ok(),
                 "installed" => look.installed = true,
                 "no-extension" => look.extension_failed = true,
@@ -138,6 +178,7 @@ fn read_state(text: &str) -> (State, Option<&'static str>) {
         "extension" => State::Extension,
         "starting" => State::Starting,
         "running" => State::Running,
+        "silent" => State::Silent,
         _ => match text.strip_prefix("failed") {
             Some(why) => return (State::Failed, Some(problem(why.trim()))),
             None => State::None,
@@ -183,18 +224,24 @@ pub async fn look(agent: &AgentClient, release: &Release, from: &Url) -> Result<
     }
 }
 
+/// Whether something of an editor holds its folder, which nobody knows about.
+const HELD: i64 = 4;
+
 /// Sees to it that it runs, with `env` in its environment if it does not yet. That takes its
-/// time: ask [`look`].
+/// time: ask [`look`]. `None` if something else there is in the way.
 pub async fn open(
     agent: &AgentClient,
     release: &Release,
     from: &Url,
-    extension: bool,
+    how: How,
     env: &[Zeroizing<String>],
-) -> Result<(), AgentError> {
-    let command = command(Do::Open { extension }, release, from, EDITOR_PORT);
-    match terminals::run(agent, command, env).await?.exit_code {
-        0 => Ok(()),
+) -> Result<Option<Opened>, AgentError> {
+    let command = command(Do::Open(how), release, from, EDITOR_PORT);
+    let done = terminals::run(agent, command, env).await?;
+    match done.exit_code {
+        0 if done.stdout.starts_with(b"begun") => Ok(Some(Opened::Begun)),
+        0 => Ok(Some(Opened::WasThere)),
+        HELD => Ok(None),
         _ => Err(AgentError::NotStarted),
     }
 }

@@ -1039,6 +1039,8 @@ at_ports! {
     the_way_in_clears_what_an_editor_left
     the_editor_is_installed_after_a_click_and_opens
     an_editor_that_is_there_opens_by_itself
+    an_editor_that_does_not_answer_is_ended_only_by_a_click
+    a_new_version_and_a_broken_one_are_offered
     what_goes_wrong_with_an_editor_is_said_in_its_tab
     an_editor_opens_after_signing_in_again
     an_admin_says_who_may_use_the_editor

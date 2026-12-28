@@ -7,6 +7,10 @@
 const RUNS =
   "The editor runs. It ends an hour after its last tab is closed, with the programs in its terminals. If a tab of it says that it has lost its connection, do not reload that tab: open the editor here once more, and the tab goes on by itself.";
 
+const SILENT = "The editor runs and does not answer at the moment: the system may be busy. Opening it waits for it.";
+const STILL_RUNS =
+  "It still runs, with the programs in its terminals, but nobody can open it. It ends an hour after its last tab was closed, or with “Stop editor”.";
+
 // Adds it to the place of a system. Returns what shows it if it `isThere`.
 function addEditor(place, { id, name }) {
   const path = `/api/systems/${encodeURIComponent(id)}/editor`;
@@ -52,11 +56,12 @@ function addEditor(place, { id, name }) {
     if (listing !== mine || number !== looks || !found) return;
     link.hidden = !found.allowed;
     const doing = found.editor?.state ?? "none";
-    const isOn = ["running", "installing", "extension", "starting"].includes(doing);
+    const isOn = ["running", "silent", "installing", "extension", "starting"].includes(doing);
     if (!isOn && stop === document.activeElement) link.focus();
     stop.hidden = !isOn;
-    const isBeginning = isOn && doing !== "running";
-    setText(state, !found.allowed ? sentence(found.reason) : isBeginning ? "The editor is being opened." : isOn ? RUNS : "");
+    const isThereNow = doing === "running" || doing === "silent";
+    const said = { running: RUNS, silent: SILENT }[doing] ?? (isOn ? "The editor is being opened." : "");
+    setText(state, found.allowed ? said : `${sentence(found.reason)}${isThereNow ? ` ${STILL_RUNS}` : ""}`);
   };
   const comeBack = () => {
     // Gone with its system.

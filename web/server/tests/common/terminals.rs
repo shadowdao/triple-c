@@ -460,9 +460,12 @@ impl Fake {
                 tmux.browser = text.map(String::from).filter(|_| code == 0);
                 return (String::new(), code);
             }
-            ["/bin/sh", "-c", script, "triple-c-editor", word, .., extension, itself] => {
+            ["/bin/sh", "-c", script, "triple-c-editor", word, .., extension, how, itself] => {
                 assert!(script.contains("code-server") && script == itself);
-                let asked = format!("{word} {extension}").trim_end().to_owned();
+                let asked = [word, extension, how].map(str::to_owned);
+                let asked: Vec<String> =
+                    asked.into_iter().filter(|part| !part.is_empty()).collect();
+                let asked = asked.join(" ");
                 tmux.editor.2.push(asked);
                 return (tmux.editor.0.clone(), tmux.editor.1);
             }

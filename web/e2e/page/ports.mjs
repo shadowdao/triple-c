@@ -1271,6 +1271,74 @@ const TESTS = {
     check((await editorSays()).filter((asked) => asked === "open").length === 2, "it was not started by itself once");
   },
 
+  async an_editor_that_does_not_answer_is_ended_only_by_a_click({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state silent\ninstalled\nmemory 200\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    await sees(page, "The editor runs and does not answer at the moment");
+    check(await page.getByRole("button", { name: "Stop editor of box" }).isVisible(), "it cannot be stopped");
+    const quick = async (tab) => {
+      await tab.clock.install();
+      await tab.reload();
+      await sees(tab, "The editor does not answer at the moment: the system may be busy.");
+    };
+    // A minute, or a little more.
+    const wait = async (tab) => {
+      for (let second = 0; second < 63; second += 1) {
+        await tab.clock.fastForward(1000);
+        await pause(20);
+      }
+    };
+    let tab = await openEditor(context, page);
+    await quick(tab);
+    await shootAll(tab, "editor-silent");
+    check((await tab.getByRole("button", { name: "End it and start anew" }).count()) === 0, "it is offered at once");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 200\n");
+    await tab.clock.runFor(2000);
+    await isIn(tab);
+    await tab.close();
+
+    await editorSays("state silent\ninstalled\nmemory 200\n");
+    tab = await openEditor(context, page);
+    const before = (await editorSays()).length;
+    await quick(tab);
+    await wait(tab);
+    await sees(tab, "That ends the programs in its terminals, also a Claude that works there.");
+    await shootAll(tab, "editor-still-silent");
+    await tab.setViewportSize({ width: 320, height: 700 });
+    await fits(tab, 320);
+    await press(tab, "Go on waiting");
+    await sees(tab, "This page waits, and goes on by itself once it answers.");
+    check((await editorSays()).slice(before).every((asked) => asked === "look"), "it was opened without a click");
+    await wait(tab);
+    await editorSays("state starting\ninstalled\nmemory 200\n");
+    await press(tab, "End it and start anew");
+    await until("it is ended", async () => (await editorSays()).includes("open end-first"));
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 200\n");
+    await tab.clock.runFor(2000);
+    await isIn(tab);
+  },
+
+  async a_new_version_and_a_broken_one_are_offered({ context, create }) {
+    await program(EDITOR, app);
+    await create("box");
+    await editorSays("state none\nbefore 4.150.0\nmemory 3000\n");
+    const page = await open(context, `${SERVICE}/terminal`);
+    const tab = await openEditor(context, page);
+    await sees(tab, "There is a new version of the editor for box. It takes a download of 224 MB.");
+    check((await tab.getByRole("checkbox").count()) === 0, "extensions stay, so none is offered");
+    await shootAll(tab, "editor-new-version");
+    await editorSays("state failed start\ninstalled\nmemory 3000\n");
+    await press(tab, "Install the new version");
+    await sees(tab, "The editor cannot be opened now: the editor did not start");
+    await shootAll(tab, "editor-broken");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
+    await press(tab, "Install it again");
+    await isIn(tab);
+    check((await editorSays()).includes("open install-again"), "it was only started again");
+  },
+
   async what_goes_wrong_with_an_editor_is_said_in_its_tab({ context, another, create }) {
     await program(EDITOR, app);
     const box = await create("box");
@@ -1327,6 +1395,9 @@ const TESTS = {
     await db("UPDATE users SET is_admin = true WHERE email <> 'bob@example.com'");
     const list = await open(context, `${SERVICE}/terminal`);
     await sees(list, "The editor runs.");
+    const opened = await openEditor(context, list);
+    await isIn(opened);
+    await opened.close();
     const page = await open(context, `${SERVICE}/admin#settings`);
     await sees(page, "Everybody may use it, except where a group may not.");
     await press(page, "Forbid the editor for everybody");
@@ -1335,6 +1406,14 @@ const TESTS = {
     await setHidden(list, true);
     await setHidden(list, false);
     await sees(list, "The editor is turned off by an admin.");
+    // It was opened before, so it can still be ended.
+    await sees(list, "It still runs, with the programs in its terminals, but nobody can open it.");
+    await press(list, "Stop editor of box");
+    await editorSays("state none\ninstalled\nmemory 3000\n");
+    await press(list, "Stop it");
+    await until("it is over", async () => (await list.getByText("It still runs").count()) === 0);
+    check((await editorSays()).includes("stop"), "it was not stopped");
+    await editorSays("state running\nversion 4.151.0\ninstalled\nmemory 3000\n");
     check((await list.getByRole("link", { name: "Open editor of box" }).count()) === 0, "it is offered");
     await shootAll(list, "editor-forbidden", 700);
     const [{ id }] = await db("SELECT id FROM systems");
