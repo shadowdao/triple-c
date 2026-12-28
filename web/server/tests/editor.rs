@@ -565,3 +565,45 @@ async fn an_open_editor_is_in_use_by_a_name_of_its_own() {
     }
     world.finish().await;
 }
+
+/// VS Code itself would only say that it cannot connect.
+#[tokio::test]
+async fn one_tab_too_many_is_told_so() {
+    let world = World::new().await;
+    let fake = Fake::default();
+    let _machine = world.connects(&fake);
+    for port in [3000, EDITOR_PORT] {
+        fake.listen(
+            false,
+            port,
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nthere\n",
+        );
+    }
+    let (editor, program) = (world.open_editor().await, world.open(3000).await);
+    let at_editor = world.let_in(&editor).await;
+    let at_program = world.let_in(&program).await;
+    // Of 12 that a person has, and a tab of the editor needs two.
+    let rooms = world.state.hub.ports();
+    let mut taken = Vec::new();
+    for _ in 0..10 {
+        let room = rooms.stream(world.ann, true, TEN_SECONDS).await;
+        taken.push(room.ok().unwrap());
+    }
+    let reply = at_editor.asks(&editor, "/", "document").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    taken.push(
+        rooms
+            .stream(world.ann, true, TEN_SECONDS)
+            .await
+            .ok()
+            .unwrap(),
+    );
+    let reply = at_editor.asks(&editor, "/", "document").await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(reply.text().contains("oo many tabs"), "{}", reply.text());
+    // Whatever else is asked for goes on, and so do other ports.
+    assert_eq!(at_editor.file(&editor).await, StatusCode::OK);
+    let reply = at_program.asks(&program, "/", "document").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    world.finish().await;
+}

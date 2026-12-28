@@ -275,6 +275,11 @@ impl PortRooms {
         })))
     }
 
+    /// Whether the limit for each user leaves `owner` `count` more lasting streams.
+    pub fn may_have_lasting(&self, owner: Uuid, count: usize) -> bool {
+        self.0.lasting.of(owner).has(count)
+    }
+
     fn refuse(&self, why: NoPlace, what: &str) -> NoPlace {
         if why == NoPlace::AtAll {
             self.0.full.note(what);

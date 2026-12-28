@@ -303,6 +303,11 @@ impl UserPlaces {
         Ok([of_user, of_all])
     }
 
+    /// Whether the user has so many left now. Takes none, not even for a moment.
+    pub(crate) fn has(&self, count: usize) -> bool {
+        self.of_user.available_permits() >= count
+    }
+
     /// One place, as soon as there is one.
     pub(crate) async fn wait(&self) -> Option<Taken> {
         let of_user = self.of_user.clone().acquire_owned().await.ok()?;
