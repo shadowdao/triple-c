@@ -113,7 +113,7 @@ func (*platformsData) Schema(_ context.Context, _ datasource.SchemaRequest, resp
 	resp.Schema = schema.Schema{
 		Description: "All platforms and the sizes that systems on them can have.",
 		Attributes: map[string]schema.Attribute{"platforms": listOf(map[string]schema.Attribute{
-			"id": aText, "name": aText, "enabled": aFlag, "sizes": listOf(map[string]schema.Attribute{
+			"id": aText, "name": aText, "kind": aText, "enabled": aFlag, "sizes": listOf(map[string]schema.Attribute{
 				"id": aText, "name": aText, "cores": aNumber, "memory_mib": aNumber, "data_gib": aNumber,
 			}),
 		})},
@@ -136,6 +136,7 @@ func (d *platformsData) Read(ctx context.Context, _ datasource.ReadRequest, resp
 	type platform struct {
 		ID      string `tfsdk:"id"`
 		Name    string `tfsdk:"name"`
+		Kind    string `tfsdk:"kind"`
 		Enabled bool   `tfsdk:"enabled"`
 		Sizes   []size `tfsdk:"sizes"`
 	}
@@ -147,7 +148,7 @@ func (d *platformsData) Read(ctx context.Context, _ datasource.ReadRequest, resp
 		for _, s := range p.Sizes {
 			sizes = append(sizes, size(s))
 		}
-		shown.Platforms = append(shown.Platforms, platform{p.ID, p.Name, p.Enabled, sizes})
+		shown.Platforms = append(shown.Platforms, platform{p.ID, p.Name, p.Kind, p.Enabled, sizes})
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, shown)...)
 }
