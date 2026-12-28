@@ -4,7 +4,7 @@
 //! Whatever changes a platform, or what is on it, locks its row: after the
 //! user's, and before a system's.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
@@ -13,13 +13,16 @@ use sqlx::{FromRow, PgExecutor, PgPool, Postgres, Row, Transaction};
 use url::Url;
 use uuid::Uuid;
 
+use crate::aws::ec2::{AccountId, SubnetId};
 use crate::error::ApiError;
 use crate::machines;
 use crate::systems::SystemId;
 use crate::AppState;
 
+pub mod aws;
 mod proxmox;
 
+pub use aws::{AwsPlace, SealedKey};
 pub use proxmox::check::{
     check, FOR_SNAPSHOTS, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE,
 };
@@ -33,6 +36,7 @@ pub const MAX_SIZES: i64 = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Proxmox,
+    Aws,
 }
 
 /// What people can ask of a system there, besides creating, starting, stopping and
@@ -45,6 +49,19 @@ pub struct Can {
 }
 
 impl Kind {
+    /// As the database and the API have it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Kind::Proxmox => "proxmox",
+            Kind::Aws => "aws",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Kind> {
+        let all = [Kind::Proxmox, Kind::Aws];
+        all.into_iter().find(|kind| kind.as_str() == text)
+    }
+
     pub const fn can(self) -> Can {
         match self {
             Kind::Proxmox => Can {
@@ -52,29 +69,41 @@ impl Kind {
                 snapshots: true,
                 updates: true,
             },
+            Kind::Aws => Can {
+                rebuild: false,
+                snapshots: false,
+                updates: false,
+            },
         }
     }
 }
 
 /// Where the systems of a platform are, and how to get there.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// There are few of them, and none is kept.
+#[allow(clippy::large_enum_variant)]
 pub enum Place {
     Proxmox(ProxmoxPlace),
+    Aws(AwsPlace),
 }
 
 impl Place {
     pub fn kind(&self) -> Kind {
         match self {
             Place::Proxmox(_) => Kind::Proxmox,
+            Place::Aws(_) => Kind::Aws,
         }
     }
 }
 
+/// `P` is what is known of its place: of any kind, or of the one that some code is for. That
+/// code takes a [`ProxmoxPlatform`], so that it cannot be given another one: see
+/// [`Platform::of_kind`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Platform {
+pub struct Platform<P = Place> {
     pub id: Uuid,
     pub name: String,
-    pub place: Place,
+    pub place: P,
     /// The workspace image that new and rebuilt systems run.
     pub image: String,
     /// See [`connect_url`].
@@ -95,6 +124,81 @@ pub struct Platform {
     pub created_at: DateTime<Utc>,
 }
 
+pub type ProxmoxPlatform = Platform<ProxmoxPlace>;
+pub type AwsPlatform = Platform<AwsPlace>;
+
+/// A platform by its kind, for whoever has to do something else with each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum OfKind {
+    Proxmox(ProxmoxPlatform),
+    Aws(AwsPlatform),
+}
+
+impl<P> Platform<P> {
+    /// The same platform, with another way to say where it is.
+    fn at<Q>(self, place: Q) -> Platform<Q> {
+        Platform {
+            id: self.id,
+            name: self.name,
+            place,
+            image: self.image,
+            connect_url: self.connect_url,
+            connect_ca: self.connect_ca,
+            max_running_cores: self.max_running_cores,
+            max_running_memory_mib: self.max_running_memory_mib,
+            max_data_gib: self.max_data_gib,
+            enabled: self.enabled,
+            checked_at: self.checked_at,
+            findings: self.findings,
+            api_reachable: self.api_reachable,
+            created_at: self.created_at,
+        }
+    }
+}
+
+impl Platform {
+    pub fn kind(&self) -> Kind {
+        self.place.kind()
+    }
+
+    pub fn of_kind(&self) -> OfKind {
+        match self.place.clone() {
+            Place::Proxmox(place) => OfKind::Proxmox(self.clone().at(place)),
+            Place::Aws(place) => OfKind::Aws(self.clone().at(place)),
+        }
+    }
+
+    /// For code that is only reached for a Proxmox. Should it be reached for another, this
+    /// fails, and nothing is called.
+    pub fn on_proxmox(&self) -> Result<ProxmoxPlatform> {
+        match self.of_kind() {
+            OfKind::Proxmox(platform) => Ok(platform),
+            OfKind::Aws(platform) => bail!("platform {} is no Proxmox", platform.id),
+        }
+    }
+}
+
+impl From<ProxmoxPlatform> for Platform {
+    fn from(platform: ProxmoxPlatform) -> Platform {
+        let place = Place::Proxmox(platform.place.clone());
+        platform.at(place)
+    }
+}
+
+impl From<AwsPlatform> for Platform {
+    fn from(platform: AwsPlatform) -> Platform {
+        let place = Place::Aws(platform.place.clone());
+        platform.at(place)
+    }
+}
+
+/// What the row says that it is. An unknown word is an error and never a Proxmox.
+fn kind_in(row: &PgRow) -> sqlx::Result<Kind> {
+    let kind: String = row.try_get("kind")?;
+    Kind::parse(&kind).ok_or_else(|| sqlx::Error::Decode("an unknown kind of platform".into()))
+}
+
 impl<'r> FromRow<'r, PgRow> for Platform {
     fn from_row(row: &'r PgRow) -> sqlx::Result<Platform> {
         fn checked<T, E>(result: Result<T, E>) -> sqlx::Result<T>
@@ -109,8 +213,10 @@ impl<'r> FromRow<'r, PgRow> for Platform {
         Ok(Platform {
             id: row.try_get("id")?,
             name: text("name")?,
-            // There is no other kind yet.
-            place: Place::Proxmox(ProxmoxPlace::from_row(row)?),
+            place: match kind_in(row)? {
+                Kind::Proxmox => Place::Proxmox(ProxmoxPlace::from_row(row)?),
+                Kind::Aws => Place::Aws(AwsPlace::from_row(row)?),
+            },
             image: text("image")?,
             connect_url: checked(connect_url.map(|url| Url::parse(&url)).transpose())?,
             connect_ca: row.try_get("connect_ca")?,
@@ -150,6 +256,8 @@ pub struct Size {
     pub cores: i32,
     pub memory_mib: i32,
     pub data_gib: i32,
+    /// At AWS the type of machine, from which cores and memory follow; `None` elsewhere.
+    pub instance_type: Option<String>,
 }
 
 /// What marks this installation's guests: it stays the same for as long as the
@@ -163,7 +271,7 @@ pub async fn installation(pool: &PgPool) -> Result<Uuid> {
 
 /// Where the connectors of a platform's systems call: what the platform says,
 /// or else the service's public URL.
-pub fn connect_url(state: &AppState, platform: &Platform) -> Url {
+pub fn connect_url<P>(state: &AppState, platform: &Platform<P>) -> Url {
     if let Some(url) = &platform.connect_url {
         return url.clone();
     }
@@ -226,16 +334,16 @@ pub async fn of_system(pool: &PgPool, system: SystemId) -> Result<Option<Platfor
 
 /// What the platform of a system's machine is made of. `None` if it has no machine.
 pub async fn kind_of(db: impl PgExecutor<'_>, system: SystemId) -> Result<Option<Kind>> {
-    let found: Option<Uuid> = sqlx::query_scalar(
-        "SELECT p.id FROM machines m JOIN platforms p ON p.id = m.platform_id
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT p.kind FROM machines m JOIN platforms p ON p.id = m.platform_id
          WHERE m.system_id = $1",
     )
     .bind(system)
     .fetch_optional(db)
     .await
     .context("cannot look up what a system's platform is")?;
-    // There is no other kind yet.
-    Ok(found.map(|_| Kind::Proxmox))
+    let known = |kind: String| Kind::parse(&kind).context("an unknown kind of platform");
+    found.map(known).transpose()
 }
 
 /// As [`find`]. The row stays locked until `tx` ends.
@@ -259,16 +367,17 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Platform>> {
         .context("cannot list platforms")
 }
 
-/// Creates or changes a platform: all but its ID and when it was created. Fails
+/// Creates or changes a platform: all but its ID, its kind and when it was created. Fails
 /// as a conflict if another one has the name.
 pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Result<(), ApiError> {
-    sqlx::query(
-        "INSERT INTO platforms (id, created_at,
-             name, url, ca, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
-             vmid_last, network, image, connect_url, connect_ca, max_running_cores,
-             max_running_memory_mib, enabled, checked_at, findings, api_reachable, max_data_gib)
+    let query = sqlx::query(
+        "INSERT INTO platforms (id, created_at, kind, name, image, connect_url, connect_ca,
+             max_running_cores, max_running_memory_mib, enabled, checked_at, findings,
+             api_reachable, max_data_gib, sealed,
+             url, ca, node, pool, storage, bridge, template_vmid, vmid_first, vmid_last, network,
+             region, account, image_id, subnets, security_group, max_systems, admins_only)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                 $19, $20, $21, $22, $23, $24)
+                 $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
          ON CONFLICT (id) DO UPDATE SET
              name = excluded.name, url = excluded.url, ca = excluded.ca,
              sealed = excluded.sealed, node = excluded.node, pool = excluded.pool,
@@ -280,22 +389,16 @@ pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Re
              max_running_memory_mib = excluded.max_running_memory_mib,
              enabled = excluded.enabled, checked_at = excluded.checked_at,
              findings = excluded.findings, api_reachable = excluded.api_reachable,
-             max_data_gib = excluded.max_data_gib",
+             max_data_gib = excluded.max_data_gib,
+             region = excluded.region, account = excluded.account, image_id = excluded.image_id,
+             subnets = excluded.subnets, security_group = excluded.security_group,
+             max_systems = excluded.max_systems, admins_only = excluded.admins_only
+         WHERE platforms.kind = excluded.kind",
     )
     .bind(platform.id)
     .bind(platform.created_at)
+    .bind(platform.kind().as_str())
     .bind(&platform.name)
-    .bind(platform.url.as_str())
-    .bind(&platform.ca)
-    .bind(platform.token.sealed())
-    .bind(platform.node.as_str())
-    .bind(&platform.pool)
-    .bind(platform.storage.as_str())
-    .bind(platform.bridge.as_str())
-    .bind(platform.template_vmid.as_i32())
-    .bind(platform.vmid_first.as_i32())
-    .bind(platform.vmid_last.as_i32())
-    .bind(Json(platform.network.fields()))
     .bind(&platform.image)
     .bind(platform.connect_url.as_ref().map(Url::as_str))
     .bind(&platform.connect_ca)
@@ -305,11 +408,59 @@ pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Re
     .bind(platform.checked_at)
     .bind(Json(&platform.findings))
     .bind(platform.api_reachable)
-    .bind(platform.max_data_gib)
-    .execute(&mut **tx)
-    .await
-    .map_err(|error| refused(error, "cannot save a platform"))?;
+    .bind(platform.max_data_gib);
+    let query = match &platform.place {
+        Place::Proxmox(place) => query
+            .bind(Some(place.token.sealed()))
+            .bind(Some(place.url.as_str()))
+            .bind(&place.ca)
+            .bind(Some(place.node.as_str()))
+            .bind(Some(&place.pool))
+            .bind(Some(place.storage.as_str()))
+            .bind(Some(place.bridge.as_str()))
+            .bind(Some(place.template_vmid.as_i32()))
+            .bind(Some(place.vmid_first.as_i32()))
+            .bind(Some(place.vmid_last.as_i32()))
+            .bind(Some(Json(place.network.fields())))
+            // What only one of AWS has.
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<Vec<&str>>)
+            .bind(None::<&str>)
+            .bind(None::<i32>)
+            .bind(false),
+        Place::Aws(place) => query
+            .bind(place.key.as_ref().map(SealedKey::sealed))
+            // What only a Proxmox has.
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(None::<i32>)
+            .bind(None::<i32>)
+            .bind(None::<i32>)
+            .bind(None::<Json<NetworkFields>>)
+            .bind(Some(place.region.as_str()))
+            .bind(place.account.as_ref().map(AccountId::as_str))
+            .bind(Some(place.image_id.as_str()))
+            .bind(Some(ids(&place.subnets)))
+            .bind(Some(place.group.as_str()))
+            .bind(Some(place.max_systems))
+            .bind(place.admins_only),
+    };
+    let saved = query.execute(&mut **tx).await;
+    let saved = saved.map_err(|error| refused(error, "cannot save a platform"))?;
+    if saved.rows_affected() != 1 {
+        return Err(anyhow!("a platform cannot become one of another kind").into());
+    }
     Ok(())
+}
+
+fn ids(subnets: &[SubnetId]) -> Vec<&str> {
+    subnets.iter().map(SubnetId::as_str).collect()
 }
 
 /// The platform's sizes go with it. Fails as a conflict if a system is on it.
@@ -332,27 +483,49 @@ pub async fn systems(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<i64
         .context("cannot count a platform's systems")
 }
 
-/// The sizes of all platforms, or only of those that are enabled, by name.
-pub async fn sizes(pool: &PgPool, only_enabled: bool) -> Result<Vec<Size>> {
+/// For whom sizes are looked up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chooses {
+    /// Somebody who wants a system: only what is open to them.
+    User { is_admin: bool },
+    /// Whoever looks after the platforms.
+    Everything,
+}
+
+impl Chooses {
+    /// Whether only platforms that are open count, and whether those for admins do.
+    fn sees(self) -> (bool, bool) {
+        match self {
+            Chooses::User { is_admin } => (true, is_admin),
+            Chooses::Everything => (false, true),
+        }
+    }
+}
+
+/// The sizes of all platforms that count for `chooses`, by name.
+pub async fn sizes(pool: &PgPool, chooses: Chooses) -> Result<Vec<Size>> {
+    let (only_enabled, also_for_admins) = chooses.sees();
     sqlx::query_as(
         "SELECT s.* FROM sizes s JOIN platforms p ON p.id = s.platform_id
-         WHERE p.enabled OR NOT $1
+         WHERE (p.enabled OR NOT $1) AND (NOT p.admins_only OR $2)
          ORDER BY p.name, s.cores, s.memory_mib, s.name",
     )
     .bind(only_enabled)
+    .bind(also_for_admins)
     .fetch_all(pool)
     .await
     .context("cannot list sizes")
 }
 
-/// A size of a platform that is enabled. Lock that platform's row and call this
+/// A size of a platform that is open to this user. Lock that platform's row and call this
 /// again before anything depends on it.
-pub async fn find_size(db: impl PgExecutor<'_>, id: Uuid) -> Result<Option<Size>> {
+pub async fn find_size(db: impl PgExecutor<'_>, id: Uuid, is_admin: bool) -> Result<Option<Size>> {
     sqlx::query_as(
         "SELECT s.* FROM sizes s JOIN platforms p ON p.id = s.platform_id
-         WHERE s.id = $1 AND p.enabled",
+         WHERE s.id = $1 AND p.enabled AND (NOT p.admins_only OR $2)",
     )
     .bind(id)
+    .bind(is_admin)
     .fetch_optional(db)
     .await
     .context("cannot look up a size")
@@ -372,8 +545,8 @@ pub async fn insert_size(tx: &mut Transaction<'_, Postgres>, size: &Size) -> Res
         )));
     }
     sqlx::query(
-        "INSERT INTO sizes (id, platform_id, name, cores, memory_mib, data_gib)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO sizes (id, platform_id, name, cores, memory_mib, data_gib, instance_type)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(size.id)
     .bind(size.platform_id)
@@ -381,6 +554,7 @@ pub async fn insert_size(tx: &mut Transaction<'_, Postgres>, size: &Size) -> Res
     .bind(size.cores)
     .bind(size.memory_mib)
     .bind(size.data_gib)
+    .bind(&size.instance_type)
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot create a size"))?;

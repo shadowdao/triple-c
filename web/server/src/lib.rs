@@ -149,6 +149,8 @@ pub struct AppState {
     pub reports: Arc<reports::Reports>,
     /// Asks AWS for temporary credentials.
     pub sts: Arc<aws::Sts>,
+    /// Where EC2 is instead of at AWS. Only for tests.
+    pub ec2_elsewhere: Option<aws::Elsewhere>,
     /// Those that terminals got last.
     pub sessions: Arc<bedrock::Sessions>,
     /// For terminals that ask for them.
@@ -229,6 +231,7 @@ impl AppState {
             seen: Arc::default(),
             reports: Arc::default(),
             sts,
+            ec2_elsewhere: None,
             sessions: Arc::default(),
             aws_limit: Arc::default(),
             push,

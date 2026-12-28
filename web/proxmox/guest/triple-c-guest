@@ -33,6 +33,14 @@ MAY_FORMAT = "/run/triple-c/may-format"
 PRODUCT_UUID = "/sys/class/dmi/id/product_uuid"
 # The slot of the disk in Proxmox, scsi1. It stays the same, unlike sdb.
 DISK = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+# On EC2 no name stays the same: nvme0n1 and nvme1n1 can change places at a start.
+VENDOR = "/sys/class/dmi/id/sys_vendor"
+EC2 = "Amazon EC2"
+# The storage of the host, which some machines have too, is another model.
+EBS = "Amazon Elastic Block Store"
+BLOCK = "/sys/block"
+BLOCK_NUMBERS = "/sys/dev/block"
+DEVICES = "/dev"
 LABEL = "tc-data"
 DATA = "/data"
 OURS = DATA + "/.triple-c"
@@ -249,12 +257,52 @@ def data():
 
 def find_disk():
     deadline = time.monotonic() + DISK_SECONDS
-    while not os.path.exists(DISK):
+    is_ec2 = (read(VENDOR) or b"").decode(errors="replace").strip() == EC2
+    while True:
+        if os.path.exists(DISK):
+            disk, trouble = DISK, None
+        elif is_ec2:
+            disk, trouble = find_ebs_disk()
+        else:
+            disk, trouble = None, "there is no data disk"
+        if disk:
+            # Everything from here on is about this very device.
+            return os.path.realpath(disk)
         if time.monotonic() > deadline:
-            raise Stop("there is no data disk")
+            raise Stop(trouble)
         time.sleep(0.2)
-    # Everything from here on is about this very device.
-    return os.path.realpath(DISK)
+
+
+def find_ebs_disk():
+    """The one EBS disk that does not carry `/`, or `None` and why there is none
+    that is surely it."""
+    disks = set()
+    for name in os.listdir(BLOCK):
+        model = read(f"{BLOCK}/{name}/device/model") or b""
+        if re.fullmatch(r"nvme\d+n\d+", name) and model.decode(errors="replace").strip() == EBS:
+            disks.add(name)
+    root = disk_of_root()
+    if root not in disks:
+        return None, "it is not clear which disk carries the system"
+    others = disks - {root}
+    if not others:
+        return None, "there is no data disk"
+    if len(others) > 1:
+        return None, "there is more than one disk that could be the data disk"
+    disk = f"{DEVICES}/{others.pop()}"
+    return (disk, None) if os.path.exists(disk) else (None, "there is no data disk")
+
+
+def disk_of_root():
+    """The name of the disk whose partition, or which itself, is mounted at `/`."""
+    number = os.stat("/").st_dev
+    link = f"{BLOCK_NUMBERS}/{os.major(number)}:{os.minor(number)}"
+    path = os.path.realpath(link)
+    if not os.path.exists(path):
+        return None
+    if os.path.exists(path + "/partition"):
+        path = os.path.dirname(path)
+    return os.path.basename(path)
 
 
 def prepare(disk):

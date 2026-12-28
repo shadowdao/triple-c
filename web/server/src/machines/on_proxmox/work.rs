@@ -17,7 +17,7 @@ use crate::machines::work::{
     failed, forget, internal, note, noted, shut_out, waited, MachineWork, Off,
 };
 use crate::machines::Machine;
-use crate::platforms::{self, Platform};
+use crate::platforms::{self, ProxmoxPlatform};
 use crate::proxmox::{
     Expected, Marks, NotOurs, Owned, Power, Proxmox, PveError, TaskState, Upid, VmConfig, Vmid,
     VolumeId, MAX_FILE,
@@ -69,12 +69,18 @@ pub enum Unused<'a> {
 }
 
 impl MachineWork {
-    pub fn proxmox(&self, platform: &Platform) -> Result<Proxmox, StepError> {
+    pub async fn platform(&self, machine: &Machine) -> Result<ProxmoxPlatform, StepError> {
+        let platform = platforms::find(&self.0.pool, machine.platform).await;
+        let platform = platform.map_err(internal)?;
+        platform.on_proxmox().map_err(internal)
+    }
+
+    pub fn proxmox(&self, platform: &ProxmoxPlatform) -> Result<Proxmox, StepError> {
         platforms::client(&self.0, platform).map_err(internal)
     }
 
     /// What a guest must be to be this machine.
-    pub fn expected(&self, machine: &Machine, platform: &Platform, vmid: Vmid) -> Expected {
+    pub fn expected(&self, machine: &Machine, platform: &ProxmoxPlatform, vmid: Vmid) -> Expected {
         Expected {
             installation: self.0.installation,
             system: machine.system,

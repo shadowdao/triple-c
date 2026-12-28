@@ -1609,3 +1609,12 @@ export interface CacheClearReport {
   items: CacheClearItem[];
   freed_bytes: number;
 }
+
+/** What a finished "Back up container" reports. */
+export interface BackupOutcome {
+  bytes: number;
+  /** Files and folders that vanished or could not be read. */
+  skipped: number;
+  /** Configuration files left out because their keys could not be removed. */
+  unsanitized: string[];
+}

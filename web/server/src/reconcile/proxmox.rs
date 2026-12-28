@@ -11,7 +11,7 @@ use super::{is_saved, save, OutOfSight, Seen, Unknown};
 use crate::error::ApiError;
 use crate::jobs;
 use crate::machines::{self, Machine, Power};
-use crate::platforms::{self, Platform};
+use crate::platforms::{self, ProxmoxPlatform};
 use crate::proxmox::{self, Listed, Number, Proxmox, PveError, Vmid};
 use crate::systems::SystemId;
 use crate::AppState;
@@ -38,7 +38,7 @@ impl From<anyhow::Error> for Failed {
     }
 }
 
-pub(super) async fn look(state: &AppState, platform: &Platform) {
+pub(super) async fn look(state: &AppState, platform: &ProxmoxPlatform) {
     let looked = match platforms::client(state, platform) {
         Ok(proxmox) => look_with(state, platform, &proxmox).await,
         Err(ApiError::Internal(cause)) => Err(cause.into()),
@@ -83,7 +83,7 @@ pub(super) async fn look(state: &AppState, platform: &Platform) {
 /// saved by then is true all the same.
 async fn look_with(
     state: &AppState,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     proxmox: &Proxmox,
 ) -> Result<Seen, Failed> {
     let pool = &state.pool;
@@ -175,7 +175,7 @@ async fn look_with(
 }
 
 /// Whether this can be a clone that never got its tags.
-fn may_be_left(platform: &Platform, guest: &Listed) -> bool {
+fn may_be_left(platform: &ProxmoxPlatform, guest: &Listed) -> bool {
     let is_marked = guest.tags.iter().any(|tag| proxmox::is_mark(tag));
     let vmids = platform.vmid_first.get()..=platform.vmid_last.get();
     !is_marked
@@ -195,7 +195,7 @@ struct Known {
 }
 
 impl Known {
-    async fn now(state: &AppState, platform: &Platform) -> Result<Known> {
+    async fn now(state: &AppState, platform: &ProxmoxPlatform) -> Result<Known> {
         let systems: Vec<(SystemId, Option<i32>, Option<String>)> = sqlx::query_as(
             "SELECT s.id, m.vmid, p.url FROM systems s
              LEFT JOIN machines m ON m.system_id = s.id

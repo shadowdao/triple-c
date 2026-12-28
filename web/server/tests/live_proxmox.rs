@@ -201,7 +201,7 @@ use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::jobs::{JobTiming, Phase};
 use triple_c_web::machines::{self, leftover, MachineTiming, MachineWork};
-use triple_c_web::platforms::{self, Platform, REQUIRED_ON_POOL};
+use triple_c_web::platforms::{self, ProxmoxPlatform, REQUIRED_ON_POOL};
 use triple_c_web::proxmox::{
     self, ApiToken, Change, Expected, Force, Marks, NodeName, NotOurs, Number, Owned, Power,
     Proxmox, PveError, TaskState, Upid, Vmid, VolumeId,
@@ -364,7 +364,7 @@ impl Given {
 struct Live {
     setup: Setup,
     gate: Gate,
-    platform: Platform,
+    platform: ProxmoxPlatform,
     proxmox: Proxmox,
     size: Uuid,
     timing: JobTiming,
@@ -388,6 +388,7 @@ impl Live {
         println!("the check says {}", found.text());
         assert_eq!(found.status, StatusCode::OK);
         let platform = platforms::find(&setup.pool, platform).await.unwrap();
+        let platform = platform.on_proxmox().unwrap();
         let probe = (platform.vmid_last.get() + 1, SystemId(Uuid::new_v4()));
         let has_error = platform.findings.iter();
         let has_error = has_error.map(|finding| finding.level);

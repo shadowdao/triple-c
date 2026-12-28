@@ -1,7 +1,7 @@
 "use strict";
 
 // The page for admins: the platforms, one of them with its settings and sizes
-// (#platform=ID, #platform=new), what users may have (#limits, #limits=ID,
+// (#platform=ID, #platform=new; what is only at AWS is in platform-aws.js), what users may have (#limits, #limits=ID,
 // #limits-group=GROUP), the backends for everybody and for teams (#backends,
 // #backend=ID, #new-backend=WHOSE), the systems of everybody (#all-systems), and
 // API tokens (#tokens, #new-token). The settings for Claude Code (#settings) are
@@ -78,6 +78,9 @@ const FIELDS = new Map([
   ["max_snapshots", "Snapshots for each system"],
   ["memory_mib", "Memory in MiB"],
   ["data_gib", "Disk in GB"],
+  ["image_id", "Image"],
+  ["security_group", "Security group"],
+  ["instance_type", "Machine"],
 ]);
 
 const NO_ADMIN = "you are not an administrator any more, and only they can do this";
@@ -371,7 +374,8 @@ function addSave(form, title, save, failed, onSaved, onError = () => {}, askFirs
 // Platforms
 
 function settingsOf(platform) {
-  return Object.fromEntries(Object.entries(platform).filter(([name]) => !NO_SETTINGS.has(name)));
+  const isSetting = (name) => !NO_SETTINGS.has(name) && !(isAtAws(platform) && NO_SETTINGS_AT_AWS.has(name));
+  return Object.fromEntries(Object.entries(platform).filter(([name]) => isSetting(name)));
 }
 
 const pathOf = (id) => `/api/platforms/${encodeURIComponent(id)}`;
@@ -395,7 +399,7 @@ function countOf(platform, level) {
   return platform.findings.filter((finding) => finding.level === level).length;
 }
 
-// Asks Proxmox whether systems could work there. What it finds is with the
+// Asks Proxmox or AWS whether systems could work there. What it finds is with the
 // platform afterwards.
 async function check(id, name) {
   if (checks.get(id)?.isRunning) return;
@@ -479,7 +483,7 @@ function addAttention(place, title, found) {
 function addFindings(place, platform, state) {
   const { checked_at, findings } = platform;
   if (state?.isRunning) {
-    added(place, "p", "Asking Proxmox whether systems can work there. This can take up to a minute.", "none");
+    added(place, "p", `Asking ${isAtAws(platform) ? "AWS" : "Proxmox"} whether systems can work there. This can take up to a minute.`, "none");
     return;
   }
   if (state?.error) added(place, "p", `The check did not work: ${state.error}.`, "problem");
@@ -514,20 +518,23 @@ function addFindings(place, platform, state) {
 }
 
 function addPlatform(place, platform, systems, state, isInList) {
-  const { id, name, node, pool, enabled, sizes, in_use, unreachable_since } = platform;
+  const { id, name, enabled, sizes, in_use, unreachable_since, not_yet } = platform;
   const section = added(place, "section", "", "system");
   const about = added(section, "div", "", "about");
   added(about, "h2", isInList ? name : "State");
   added(about, "p", enabled ? "Open to users" : "Closed", "state").dataset.state = enabled ? "running" : "stopped";
-  added(about, "p", `Node ${node}, pool ${pool}.`, "seen");
+  added(about, "p", placeInWords(platform), "seen");
+  if (not_yet) added(about, "p", sentence(not_yet), "seen");
   const actions = added(about, "div", "", "actions");
   const button = addKeyed(actions, state?.isRunning ? "Checking" : "Check", "", `check:${id}`, () => {
     if (!isTooSoon(button)) check(id, name);
   });
   button.ariaLabel = `${button.textContent} ${name}`;
   if (state?.isRunning) button.ariaDisabled = "true";
-  const change = addKeyed(actions, enabled ? "Close" : "Open to users", "", `open:${id}`, () => setOpen(platform));
-  change.ariaLabel = enabled ? `Close ${name}` : `Open ${name} to users`;
+  if (!not_yet) {
+    const change = addKeyed(actions, enabled ? "Close" : "Open to users", "", `open:${id}`, () => setOpen(platform));
+    change.ariaLabel = enabled ? `Close ${name}` : `Open ${name} to users`;
+  }
   if (isInList) {
     const link = added(actions, "a", "Settings and sizes", "button");
     link.href = `#platform=${encodeURIComponent(id)}`;
@@ -538,7 +545,7 @@ function addPlatform(place, platform, systems, state, isInList) {
   const side = added(section, "div", "", "fields");
   const { max_running_cores, max_running_memory_mib, max_data_gib } = platform;
   const isFull = (used, most) => most !== null && used >= most;
-  addFacts(side, [
+  const facts = () => [
     ["Systems", String(in_use.systems)],
     ["Running cores", `${in_use.running_cores} of ${max_running_cores}`, isFull(in_use.running_cores, max_running_cores)],
     [
@@ -551,10 +558,11 @@ function addPlatform(place, platform, systems, state, isInList) {
       max_data_gib === null ? `${in_use.data_gib} GB, no limit` : `${in_use.data_gib} GB of ${max_data_gib} GB`,
       isFull(in_use.data_gib, max_data_gib),
     ],
-  ]);
+  ];
+  addFacts(side, isAtAws(platform) ? factsAtAws(platform) : facts());
   if (sizes.length === 0) added(side, "p", "It has no sizes, so users cannot create systems on it.", "why");
   else if (isInList) added(side, "p", `Sizes: ${sizes.map((size) => size.name).join(", ")}.`, "seen");
-  if (!unreachable_since) added(side, "p", "Proxmox: no trouble is known.", "seen");
+  if (!unreachable_since && !isAtAws(platform)) added(side, "p", "Proxmox: no trouble is known.", "seen");
   addAttention(side, "This needs a look", attentionOf(platform, systems));
   addFindings(side, platform, state);
 }
@@ -613,7 +621,7 @@ function showPlatforms() {
       if (platforms.length === 0) {
         const none = added(area, "section", "", "no-systems");
         added(none, "h2", "There are no platforms yet");
-        added(none, "p", "A platform is one node of a Proxmox cluster where systems can run, with a pool, a storage, a bridge and a template. Prepare them in Proxmox first, with an API token.");
+        added(none, "p", "A platform is one node of a Proxmox cluster where systems can run, with a pool, a storage, a bridge and a template. Prepare them in Proxmox first, with an API token. It can also be a part of an account at AWS.");
       }
       for (const platform of platforms) addPlatform(area, platform, systems, states[platform.id], true);
     });
@@ -828,24 +836,37 @@ function addPlatformFields(form, platform) {
   });
   // Whether a list that has something would be empty then.
   const isUnblocking = () => (network.blocked ?? BLOCKED).length > 0 && wordsOf(blocked.value).length === 0;
-  return { settings, token, keep, name, enabled, isUnblocking };
+  const secret = {
+    inputs: [token],
+    keep,
+    word: "API token",
+    kept: "one",
+    hasNone: !platform,
+    isUnused: () => false,
+    put: (whole) => (whole.token = token.value.trim()),
+  };
+  return { settings, secret, name, enabled, isUnblocking };
 }
 
 // The form with its button. `send` sends the settings that it is given, and which
 // ones they were made from. With `isTokenLost` a token was entered before, and
-// it is not known to be the platform's.
-function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = false) {
+// it is not known to be the platform's. `about` is what the service says of those at AWS, for
+// one of them. "Token" is here whatever the service signs in with.
+function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = false, about = null) {
   let from = platform;
   const form = added(place, "form", "", "parts");
-  const { settings, token, keep, name, enabled, isUnblocking } = addPlatformFields(form, platform);
+  const { settings, secret, name, enabled, isUnblocking } = about ? addAwsPlatformFields(form, platform, about) : addPlatformFields(form, platform);
+  const { inputs, keep, word } = secret;
+  const isTyped = () => inputs.some((input) => input.value !== "");
   let hadToken = false;
-  const withoutToken = `The API token is not kept here: enter it again${platform ? ", or choose to keep the present one" : ""}.`;
+  const withoutToken = `The ${word} is not kept here: enter it again${secret.hasNone ? "" : `, or choose to keep the present ${secret.kept}`}.`;
   // Whether what was sent from here may be what is saved now.
   let mayBeOurs = false;
   // Without the token that was meant, saving must not look as if it were taken.
   const showNeed = () => {
-    keep.parentElement.hidden = !platform || !isTokenLost;
-    token.required = !platform || (isTokenLost && !keep.checked);
+    keep.parentElement.hidden = secret.hasNone || !isTokenLost;
+    const isNeeded = secret.hasNone || (isTokenLost && !keep.checked) || (inputs.length > 1 && isTyped());
+    for (const input of inputs) input.required = isNeeded && !secret.isUnused();
   };
   const loseToken = () => {
     isTokenLost = true;
@@ -854,17 +875,20 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
   };
   showNeed();
   keep.addEventListener("change", showNeed);
-  token.addEventListener("input", () => {
-    keep.checked = false;
-    showNeed();
-  });
-  token.addEventListener("emptied", loseToken);
+  secret.choice?.addEventListener("chosen", showNeed);
+  for (const input of inputs) {
+    input.addEventListener("input", () => {
+      keep.checked = false;
+      showNeed();
+    });
+    input.addEventListener("emptied", loseToken);
+  }
   // The token goes out once, whatever comes of it, and is nowhere here then.
   const withToken = () => {
     const whole = settings();
-    hadToken = token.value !== "";
-    if (hadToken) whole.token = token.value.trim();
-    token.value = "";
+    hadToken = isTyped();
+    if (hadToken) secret.put(whole);
+    for (const input of inputs) input.value = "";
     return whole;
   };
   const save = () => {
@@ -925,7 +949,7 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
     if (!parts.problem.textContent.includes(withoutToken)) parts.problem.append(` ${withoutToken}`);
   });
   end.append(parts.problem, parts.done, parts.button);
-  added(end, "p", "It is checked at once. A check changes nothing in Proxmox.", "hint");
+  added(end, "p", `It is checked at once. A check changes nothing ${about ? "at AWS" : "in Proxmox"}.`, "hint");
   const value = entered(form);
   const first = value();
   const remember = watch(form, value);
@@ -956,7 +980,40 @@ function showNewPlatform() {
       await go(`#platform=${encodeURIComponent(made.id)}`, true);
       checkAnew(made.id, made.name);
     };
-    addPlatformForm(place, null, send, onSaved).name.focus();
+    const what = addPart(place, "Where systems run", "This cannot change later.");
+    const kinds = added(what, "fieldset", "", "choices");
+    added(kinds, "legend", "Kind of platform", "title");
+    const problem = addProblem(what);
+    // Both stay, with what was entered.
+    const forms = new Map();
+    const addKind = (kind, title, text, load) => {
+      const input = addChoice(kinds, "radio", title, text);
+      input.name = "kind";
+      input.addEventListener("change", async () => {
+        problem.textContent = "";
+        for (const [other, part] of forms) part.hidden = other !== kind;
+        if (forms.has(kind)) return;
+        const part = added(place, "div", "");
+        forms.set(kind, part);
+        try {
+          const about = await load();
+          if (about) addPlatformForm(part, null, send, onSaved, undefined, false, about.types && about);
+          else askToSignIn(problem);
+        } catch (error) {
+          forms.delete(kind);
+          part.remove();
+          input.checked = false;
+          problem.textContent = `This cannot be shown: ${error.message}. Choose it again.`;
+        }
+      });
+      return input;
+    };
+    const first = addKind("proxmox", "Proxmox", "A node of your own, with a pool, a storage, a bridge and a template.", async () => ({}));
+    addKind("aws", "AWS", "Machines that Amazon rents out by the hour, in an account of yours.", aboutAws);
+    first.checked = true;
+    const part = added(place, "div", "");
+    forms.set("proxmox", part);
+    addPlatformForm(part, null, send, onSaved).name.focus();
     return () => {};
   };
   // What it gives is not needed here, but only admins get it.
@@ -964,16 +1021,20 @@ function showNewPlatform() {
 }
 
 function showPlatform(id) {
+  let about = null;
   const load = async () => {
     const found = await askAll("/api/platforms", "/api/admin/systems");
     if (!found) return null;
     const [platforms, systems] = found;
-    return { platform: platforms.find((one) => one.id === id) ?? null, systems: namesOf(systems) };
+    const platform = platforms.find((one) => one.id === id) ?? null;
+    about ??= isAtAws(platform) ? await aboutAws() : null;
+    if (isAtAws(platform) && !about) return null;
+    return { platform, systems: namesOf(systems) };
   };
   const draw = (place, { platform }, mine) => {
     if (!platform) return showGonePlatform;
     const showState = addArea(place, (area, now, systems, state) => addPlatform(area, now, systems, state, false));
-    const sizes = addSizesPart(place, id);
+    const sizes = addSizesPart(place, id, about);
     const settings = added(place, "div", "");
     const showEnd = addArea(place, addDeletion);
     let form = null;
@@ -997,7 +1058,7 @@ function showPlatform(id) {
         } else sayUnread(form.done, () => loadSaved(false));
         checkAnew(id, current.found.platform.name);
       };
-      form = addPlatformForm(settings, now, send, onSaved, loadSaved, isTokenLost);
+      form = addPlatformForm(settings, now, send, onSaved, loadSaved, isTokenLost, about);
       return form;
     };
     addForm(platform);
@@ -1010,7 +1071,7 @@ function showPlatform(id) {
       }
       showState(now, systems, checks.get(id));
       sizes(now.sizes);
-      showEnd(id, now.name, now.in_use.systems);
+      showEnd(id, now.name, now.in_use.systems, now.kind, now.signs_in_with);
     };
   };
   return showView("Platform", "#platforms", load, draw);
@@ -1028,8 +1089,11 @@ function showGonePlatform() {
   added(element("systems"), "p", "It was deleted, or the address is wrong.", "gone");
 }
 
-function addDeletion(place, id, name, systems) {
-  const part = addPart(place, "Delete", "Removes the platform and its sizes from this service, and the API token with it. Nothing is changed in Proxmox.");
+function addDeletion(place, id, name, systems, kind, signsInWith) {
+  const [secret, stays] = isAtAws({ kind })
+    ? [signsInWith === "key" ? "the access key" : "", "Nothing is changed at AWS: the network, the image, the user and its key stay there. The image goes on costing up to $1 a month."]
+    : ["the API token", "Nothing is changed in Proxmox: the pool, the template and the token stay there."];
+  const part = addPart(place, "Delete", `Removes the platform and its sizes from this service${secret && `, and ${secret} with it`}. Nothing is changed ${isAtAws({ kind }) ? "at AWS" : "in Proxmox"}.`);
   if (systems > 0) {
     added(part, "p", `It has ${count(systems, "system")}. Delete or forget ${systems === 1 ? "it" : "them"} first, under "All systems".`, "none");
     return;
@@ -1037,7 +1101,7 @@ function addDeletion(place, id, name, systems) {
   addKeyed(part, "Delete this platform", "danger", "delete", () =>
     confirmFirst({
       title: `Delete ${name}?`,
-      texts: ["Its settings, its sizes and the API token are gone for good. Nothing is changed in Proxmox: the pool, the template and the token stay there."],
+      texts: [`${inARow(["Its settings", "its sizes", secret].filter(Boolean))} are gone for good. ${stays}`],
       action: "Delete it",
       doing: "Deleting",
       isDanger: true,
@@ -1052,7 +1116,8 @@ function addDeletion(place, id, name, systems) {
 
 // Sizes
 
-function addSizesPart(place, id) {
+// `about` is what the service says of platforms at AWS, for one of them.
+function addSizesPart(place, id, about) {
   const part = addPart(place, "Sizes", [
     "What users choose from when they create a system here.",
     "A size cannot be changed, only deleted and added anew. Systems that have it stay as they are.",
@@ -1065,7 +1130,7 @@ function addSizesPart(place, id) {
       const row = added(rows, "li", "", "row");
       const words = added(row, "div", "");
       added(words, "span", size.name, "title");
-      added(words, "span", `${sizeInWords(size)}.`, "seen");
+      added(words, "span", `${sizeInWords(size)}${size.instance_type ? `, as ${size.instance_type}` : ""}.`, "seen");
       const remove = addKeyed(row, "Delete", "", `size:${size.id}`, () => deleteSize(size));
       remove.ariaLabel = `Delete the size ${size.name}`;
     }
@@ -1073,17 +1138,8 @@ function addSizesPart(place, id) {
   const form = added(part, "form", "", "fields");
   added(form, "h3", "Add a size");
   const fields = addPair(form);
-  const name = addInput(fields, "Name", "", "", { maxLength: 100 });
-  const cores = addNumber(fields, "Processor cores", "", "", 1, { max: 512 });
-  const memory = addNumber(fields, "Memory in MiB", "", "At least 1024, which are 1 GB.", 1024, { max: 4 * 1024 * 1024 });
-  const data = addNumber(fields, "Disk in GB", "", "For the home folder and /workspace.", 1, { max: 64 * 1024 });
-  const save = () =>
-    changeAsAdmin("POST", `${pathOf(id)}/sizes`, {
-      name: name.value,
-      cores: Number(cores.value),
-      memory_mib: Number(memory.value),
-      data_gib: Number(data.value),
-    });
+  const { name, read } = about ? addAwsSizeFields(fields, about) : addSizeFields(fields);
+  const save = () => changeAsAdmin("POST", `${pathOf(id)}/sizes`, read());
   const { button, done } = addSave(form, "Add size", save, "The size was not added", async () => {
     form.reset();
     done.textContent = "Added.";
@@ -1093,6 +1149,20 @@ function addSizesPart(place, id) {
   button.className = "";
   watch(form, entered(form));
   return show;
+}
+
+function addSizeFields(place) {
+  const name = addInput(place, "Name", "", "", { maxLength: 100 });
+  const cores = addNumber(place, "Processor cores", "", "", 1, { max: 512 });
+  const memory = addNumber(place, "Memory in MiB", "", "At least 1024, which are 1 GB.", 1024, { max: 4 * 1024 * 1024 });
+  const data = addNumber(place, "Disk in GB", "", "For the home folder and /workspace.", 1, { max: 64 * 1024 });
+  const read = () => ({
+    name: name.value,
+    cores: Number(cores.value),
+    memory_mib: Number(memory.value),
+    data_gib: Number(data.value),
+  });
+  return { name, read };
 }
 
 function deleteSize({ id, name }) {
@@ -1958,6 +2028,7 @@ const canRun =
   typeof element === "function" && typeof confirmFirst === "function" && typeof addBackends === "function" &&
   typeof addSharedSettings === "function" && typeof showSharedVariables === "function" &&
   typeof showAllNumbers === "function" && typeof showUpdates === "function" && typeof showBackendRules === "function" &&
-  typeof showVoice === "function" && typeof addEditorRules === "function" && typeof addGroupChoice === "function";
+  typeof showVoice === "function" && typeof addEditorRules === "function" && typeof addGroupChoice === "function" &&
+  typeof addAwsPlatformFields === "function";
 if (canRun) showPart();
 if (canRun && element("account").dataset.isReady) element("broken").remove();

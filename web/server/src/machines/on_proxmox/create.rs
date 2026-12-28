@@ -30,7 +30,7 @@ use crate::machines::work::{
     failed, forget, internal, is_enough, note, noted, run, shut_out, waited, MachineWork, Tried,
 };
 use crate::machines::{self, Machine};
-use crate::platforms::{Addressing, Platform};
+use crate::platforms::{Addressing, ProxmoxPlatform};
 use crate::proxmox::{
     self, Change, IpConfig, Marks, NotOurs, Number, Proxmox, PveError, TaskState, Upid, VmConfig,
     Vmid, VolumeId,
@@ -205,7 +205,7 @@ impl MachineWork {
         &self,
         job: &mut Running,
         machine: &Machine,
-        platform: &Platform,
+        platform: &ProxmoxPlatform,
         vmid: Vmid,
     ) -> Result<Clone, StepError> {
         let proxmox = self.proxmox(platform)?;
@@ -234,7 +234,7 @@ impl MachineWork {
     async fn is_cloning(
         &self,
         job: &mut Running,
-        platform: &Platform,
+        platform: &ProxmoxPlatform,
         proxmox: &Proxmox,
     ) -> Result<bool, StepError> {
         let node = &platform.node;
@@ -270,7 +270,7 @@ impl MachineWork {
     async fn ask_for_clone(
         &self,
         job: &mut Running,
-        platform: &Platform,
+        platform: &ProxmoxPlatform,
         proxmox: &Proxmox,
         vmid: Vmid,
     ) -> Result<(), StepError> {
@@ -311,7 +311,7 @@ impl MachineWork {
     }
 
     /// Lets go of a VMID that something else has, and takes another.
-    async fn give_up(&self, job: &mut Running, platform: &Platform, vmid: Vmid) -> Tried {
+    async fn give_up(&self, job: &mut Running, platform: &ProxmoxPlatform, vmid: Vmid) -> Tried {
         let name = &platform.name;
         if noted(job, ASKED) == Some(vmid.as_i32()) {
             // Not for a mistake of the moment: a good clone would be left there.
@@ -603,7 +603,7 @@ impl MachineWork {
     /// was not seen to be gone, so nobody else gets its VMID or its address, and
     /// the row keeps its disks. It also counts for what may run at a time, if it
     /// was not off when it was last seen.
-    async fn leave(&self, job: &mut Running, platform: &Platform, vmid: Vmid) -> Tried {
+    async fn leave(&self, job: &mut Running, platform: &ProxmoxPlatform, vmid: Vmid) -> Tried {
         tracing::error!(
             "platform {:?}: VMID {vmid} was made for system {}, but cannot be proven to be \
              this service's as it is now, so it was left alone: look at it in Proxmox",
@@ -659,7 +659,7 @@ fn has_no_odd_disk(machine: &Machine, config: &VmConfig) -> Result<(), StepError
 /// All settings of a new VM but its tags and disks.
 fn settings(
     machine: &Machine,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     config: &VmConfig,
 ) -> Result<Vec<Change>, String> {
     let net0 = config.net0.as_ref();
@@ -715,7 +715,7 @@ async fn save_volumes(
 /// Whether the workspace can connect to the Proxmox API, which it should not.
 /// `None` if that cannot be told. The owner could falsify it, so it only
 /// informs the admin.
-async fn reaches_proxmox(agent: &AgentClient, platform: &Platform) -> Option<bool> {
+async fn reaches_proxmox(agent: &AgentClient, platform: &ProxmoxPlatform) -> Option<bool> {
     let host = platform.url.host()?.to_string();
     let host = host.trim_matches(['[', ']']);
     let port = platform.url.port_or_known_default()?.to_string();

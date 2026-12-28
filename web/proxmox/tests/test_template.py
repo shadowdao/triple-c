@@ -444,7 +444,7 @@ class TemplateTest(unittest.TestCase):
         copied = copied.replace("\\\n", " ").split()
         self.assertEqual(sorted(copied), sorted([
             "proxmox/build-template.sh", "proxmox/ubuntu-cloud-image-key.asc", "proxmox/guest",
-            "connector/triple-c-connect.service", "connector/dist/triple-c-connector"]))
+            "proxmox/image", "connector/triple-c-connect.service", "connector/dist/triple-c-connector"]))
 
     def test_old_disks_of_that_number_are_left_alone(self):
         self.assertEqual(self.build(BAD="volumes"), 1)

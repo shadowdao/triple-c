@@ -12,7 +12,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{SubsecRound, Utc};
 use reqwest::Certificate;
-use serde::Deserialize;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use url::Url;
@@ -27,11 +29,15 @@ use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::limits;
 use crate::machines::{self, By};
+use crate::platforms::aws::check::{Asks, Checked};
 use crate::platforms::{
-    self, Network, NetworkFields, Place, Platform, ProxmoxPlace, SealedToken, Size,
+    self, AwsPlatform, Chooses, Kind, Network, NetworkFields, OfKind, Place, Platform,
+    ProxmoxPlace, ProxmoxPlatform, SealedKey, SealedToken, Size,
 };
 use crate::proxmox::{ApiToken, Malformed, Proxmox, Vmid};
 use crate::AppState;
+
+pub mod aws;
 
 /// The most bytes of a CA certificate. Two of them must fit, with all else
 /// that a new system is told, into what the guest agent takes for one file.
@@ -40,7 +46,7 @@ const MAX_URL: usize = 500;
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let platforms = platforms::list(&state.pool).await?;
-    let sizes = platforms::sizes(&state.pool, false).await?;
+    let sizes = platforms::sizes(&state.pool, Chooses::Everything).await?;
     let mut in_use = HashMap::new();
     for platform in &platforms {
         let taken = machines::taken(&state.pool, By::Platform(platform.id)).await?;
@@ -70,11 +76,48 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     Ok(Json(platforms.into()))
 }
 
+/// A platform as somebody wants it. Without a kind it is a Proxmox, as all were before there
+/// was another.
+pub enum Given {
+    Proxmox(Box<Fields>),
+    Aws(Box<aws::Fields>),
+}
+
+impl<'de> Deserialize<'de> for Given {
+    fn deserialize<D: Deserializer<'de>>(body: D) -> Result<Given, D::Error> {
+        #[derive(Deserialize)]
+        struct Which {
+            kind: Option<String>,
+        }
+        // Not as a `Value`, which would leave copies of the secrets in memory.
+        let body = <&RawValue>::deserialize(body)?.get();
+        let which: Which = serde_json::from_str(body).map_err(D::Error::custom)?;
+        match which.kind.as_deref() {
+            None | Some("proxmox") => serde_json::from_str(body).map(Given::Proxmox),
+            Some("aws") => serde_json::from_str(body).map(Given::Aws),
+            Some(_) => return Err(D::Error::custom("an unknown kind")),
+        }
+        .map_err(D::Error::custom)
+    }
+}
+
+impl Given {
+    fn version(&self) -> Option<&str> {
+        match self {
+            Given::Proxmox(fields) => fields.version.as_deref(),
+            Given::Aws(fields) => fields.version.as_deref(),
+        }
+    }
+}
+
 /// Unknown fields are refused: a misspelled one that may be left out would
 /// otherwise be lost.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fields {
+    /// Which has led here, if there is one.
+    #[serde(rename = "kind")]
+    _kind: Option<String>,
     name: String,
     url: String,
     ca: Option<String>,
@@ -112,8 +155,8 @@ impl Fields {
         self,
         sealer: &Sealer,
         id: Uuid,
-        old: Option<&Platform>,
-    ) -> Result<Platform, ApiError> {
+        old: Option<&ProxmoxPlatform>,
+    ) -> Result<ProxmoxPlatform, ApiError> {
         let url = origin(&self.url)?;
         check_ca("ca", self.ca.as_deref())?;
         check_ca("connect_ca", self.connect_ca.as_deref())?;
@@ -141,7 +184,7 @@ impl Fields {
         let platform = Platform {
             id,
             name: name(&self.name)?,
-            place: Place::Proxmox(ProxmoxPlace {
+            place: ProxmoxPlace {
                 url,
                 ca: self.ca,
                 token,
@@ -153,7 +196,7 @@ impl Fields {
                 vmid_first: Vmid::new(self.vmid_first).map_err(field("vmid_first"))?,
                 vmid_last: Vmid::new(self.vmid_last).map_err(field("vmid_last"))?,
                 network: Network::new(self.network).map_err(invalid)?,
-            }),
+            },
             image: self.image,
             connect_url: self.connect_url.as_deref().map(connect_url).transpose()?,
             connect_ca: self.connect_ca,
@@ -265,12 +308,16 @@ fn check_image(image: &str) -> Result<(), ApiError> {
 pub async fn create(
     State(state): State<AppState>,
     admin: Principal,
-    ApiJson(fields): ApiJson<Fields>,
+    ApiJson(given): ApiJson<Given>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    if fields.version.is_some() {
+    if given.version().is_some() {
         return Err(invalid("a new platform has no version yet"));
     }
-    let platform = fields.into_platform(&state.sealer, Uuid::new_v4(), None)?;
+    let (sealer, id) = (&state.sealer, Uuid::new_v4());
+    let platform = match given {
+        Given::Proxmox(fields) => Platform::from(fields.into_platform(sealer, id, None)?),
+        Given::Aws(fields) => Platform::from(fields.into_platform(sealer, id, None)?),
+    };
     let context = "cannot create a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
@@ -288,7 +335,12 @@ async fn check_addresses(
     tx: &mut Transaction<'_, Postgres>,
     platform: &Platform,
 ) -> Result<(), ApiError> {
-    match platforms::shares_addresses(tx, platform).await? {
+    let platform = match platform.of_kind() {
+        OfKind::Proxmox(platform) => platform,
+        // It gives them itself.
+        OfKind::Aws(_) => return Ok(()),
+    };
+    match platforms::shares_addresses(tx, &platform).await? {
         Some(other) => Err(ApiError::Conflict(format!(
             "the platform {other:?} gives out some of these addresses on the same bridge"
         ))),
@@ -303,7 +355,7 @@ pub async fn update(
     State(state): State<AppState>,
     admin: Principal,
     Id(id): Id,
-    ApiJson(fields): ApiJson<Fields>,
+    ApiJson(given): ApiJson<Given>,
 ) -> Result<StatusCode, ApiError> {
     let context = "cannot change a platform";
     let mut tx = state.pool.begin().await.context(context)?;
@@ -315,41 +367,81 @@ pub async fn update(
         }
         Ok(old) => old,
     };
-    if let Some(given) = &fields.version {
+    if let Some(given) = given.version() {
         check_version(given, &version_of(&old))?;
     }
-    let token_changed = fields.token.is_some();
-    let new = fields.into_platform(&state.sealer, id, Some(&old))?;
+    let (new, change) = match (old.of_kind(), given) {
+        (OfKind::Proxmox(old), Given::Proxmox(fields)) => {
+            let token_changed = fields.token.is_some();
+            let new = fields.into_platform(&state.sealer, id, Some(&old))?;
+            let change = Change::of(&old, &new, token_changed);
+            (Platform::from(new), change)
+        }
+        (OfKind::Aws(old), Given::Aws(fields)) => {
+            let new = fields.into_platform(&state.sealer, id, Some(&old))?;
+            let change = Change::at_aws(new.place.key != old.place.key);
+            (Platform::from(new), change)
+        }
+        (OfKind::Proxmox(_), Given::Aws(_)) | (OfKind::Aws(_), Given::Proxmox(_)) => {
+            return Err(invalid(
+                "the kind of a platform cannot change: add another platform",
+            ));
+        }
+    };
     if version_of(&new) == version_of(&old) {
         return Ok(StatusCode::NO_CONTENT);
     }
     state.activity_limit.change(admin.id(), Instant::now())?;
-    let is_elsewhere = old.url.host() != new.url.host()
-        || old.node != new.node
-        || old.pool != new.pool
-        || old.storage != new.storage
-        || old.bridge != new.bridge;
     // Their guests and disks would still be where they were, and their addresses
     // in the old network.
-    if is_elsewhere && platforms::systems(&mut tx, id).await? > 0 {
-        return Err(ApiError::Conflict(
-            "this platform has systems, so the host of its url, its node, its pool, its \
-             storage and its bridge cannot change"
-                .into(),
-        ));
+    if let Some(refusal) = change.is_elsewhere {
+        if platforms::systems(&mut tx, id).await? > 0 {
+            return Err(ApiError::Conflict(refusal.into()));
+        }
     }
     check_addresses(&mut tx, &new).await?;
     platforms::save(&mut tx, &new).await?;
-    let detail = json!({
-        "old": values(&old),
-        "new": values(&new),
-        "token_changed": token_changed,
-        "ca_changed": old.ca != new.ca,
-        "connect_ca_changed": old.connect_ca != new.connect_ca,
-    });
+    let mut detail = change.secrets;
+    detail["old"] = values(&old);
+    detail["new"] = values(&new);
+    detail["connect_ca_changed"] = json!(old.connect_ca != new.connect_ca);
     activity::record(&mut tx, entry(admin, "update_platform", &new, detail)).await?;
     tx.commit().await.context(context)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What a change of a platform is, besides what its values say.
+struct Change {
+    /// Why it cannot be made as long as there are systems.
+    is_elsewhere: Option<&'static str>,
+    /// Which of what no entry shows was changed.
+    secrets: Value,
+}
+
+impl Change {
+    fn of(old: &ProxmoxPlatform, new: &ProxmoxPlatform, token_changed: bool) -> Change {
+        let is_elsewhere = old.url.host() != new.url.host()
+            || old.node != new.node
+            || old.pool != new.pool
+            || old.storage != new.storage
+            || old.bridge != new.bridge;
+        Change {
+            is_elsewhere: is_elsewhere.then_some(
+                "this platform has systems, so the host of its url, its node, its pool, its \
+                 storage and its bridge cannot change",
+            ),
+            secrets: json!({ "token_changed": token_changed, "ca_changed": old.ca != new.ca }),
+        }
+    }
+
+    /// Region and account never change there, and the next system is made with whatever else
+    /// the platform has then.
+    fn at_aws(key_changed: bool) -> Change {
+        Change {
+            is_elsewhere: None,
+            secrets: json!({ "key_changed": key_changed }),
+        }
+    }
 }
 
 pub async fn delete(
@@ -376,7 +468,7 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Asks Proxmox whether systems could work there, and keeps the answer. That
+/// Asks Proxmox or AWS whether systems could work there, and keeps the answer. That
 /// takes a while, in which nothing is locked.
 pub async fn check(
     State(state): State<AppState>,
@@ -390,9 +482,19 @@ pub async fn check(
     let asked = platforms::find(&mut *tx, id).await?;
     tx.commit().await.context(context)?;
 
-    let proxmox = platforms::client(&state, &asked)?;
     let connect_url = platforms::connect_url(&state, &asked);
-    let findings = platforms::check(&proxmox, &asked, state.installation, &connect_url).await;
+    let mut account = None;
+    let findings = match asked.of_kind() {
+        OfKind::Proxmox(asked) => {
+            let proxmox = platforms::client(&state, &asked)?;
+            platforms::check(&proxmox, &asked, state.installation, &connect_url).await
+        }
+        OfKind::Aws(asked) => {
+            let checked = check_at_aws(&state, &asked, &connect_url).await?;
+            account = checked.account;
+            checked.findings
+        }
+    };
 
     let mut tx = state.pool.begin().await.context(context)?;
     authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
@@ -410,23 +512,66 @@ pub async fn check(
             "the platform was changed during the check; check it again".into(),
         ));
     }
-    let checked = Platform {
+    let mut checked = Platform {
         checked_at: Some(Utc::now()),
         findings,
         ..now
     };
+    if let (Place::Aws(place), Some(account)) = (&mut checked.place, account) {
+        place.account = Some(account);
+    }
     platforms::save(&mut tx, &checked).await?;
     tx.commit().await.context(context)?;
     Ok(Json(json!(checked.findings)))
+}
+
+async fn check_at_aws(
+    state: &AppState,
+    platform: &AwsPlatform,
+    connect_url: &Url,
+) -> Result<Checked, ApiError> {
+    let who = platforms::aws::who(state, platform)?;
+    let ec2 = platforms::aws::ec2(state, &platform.place.region, who.clone())?;
+    let mut sizes = platforms::sizes(&state.pool, Chooses::Everything).await?;
+    sizes.retain(|size| size.platform_id == platform.id);
+    let asks = Asks {
+        sts: &state.sts,
+        ec2: &ec2,
+        who: &who,
+    };
+    let installation = state.installation;
+    Ok(platforms::aws::check::check(asks, platform, &sizes, installation, connect_url).await)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SizeFields {
     name: String,
-    cores: i32,
-    memory_mib: i32,
+    /// These two only at a Proxmox.
+    cores: Option<i32>,
+    memory_mib: Option<i32>,
     data_gib: i32,
+    /// Only at AWS.
+    instance_type: Option<String>,
+}
+
+impl SizeFields {
+    /// Cores and memory, given or by the type.
+    fn machine(&self) -> Result<(i32, i32), ApiError> {
+        match (&self.instance_type, self.cores, self.memory_mib) {
+            (None, Some(cores), Some(memory_mib)) => Ok((cores, memory_mib)),
+            (Some(given), None, None) => {
+                let one = aws::checked_type(given)?;
+                Ok((one.cores, one.memory_mib))
+            }
+            (Some(_), ..) => Err(invalid(
+                "with instance_type there are no cores and no memory_mib: they follow from it",
+            )),
+            (None, ..) => Err(invalid(
+                "a field of the body is missing, unknown or of the wrong type",
+            )),
+        }
+    }
 }
 
 pub async fn create_size(
@@ -435,20 +580,26 @@ pub async fn create_size(
     Id(platform_id): Id,
     ApiJson(fields): ApiJson<SizeFields>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (cores, memory_mib) = fields.machine()?;
     let size = Size {
         id: Uuid::new_v4(),
         platform_id,
         name: name(&fields.name)?,
-        cores: fields.cores,
-        memory_mib: fields.memory_mib,
+        cores,
+        memory_mib,
         data_gib: fields.data_gib,
+        instance_type: fields.instance_type,
+    };
+    let most_data = match size.instance_type {
+        Some(_) => platforms::aws::MOST_DATA_GIB,
+        None => 64 * 1024,
     };
     // The most is what is certainly a mistake. A workspace image does not run in
     // less than the least.
     for (field, value, least, most) in [
         ("cores", size.cores, 1, 512),
         ("memory_mib", size.memory_mib, 1024, 4 * 1024 * 1024),
-        ("data_gib", size.data_gib, 1, 64 * 1024),
+        ("data_gib", size.data_gib, 1, most_data),
     ] {
         if !(least..=most).contains(&value) {
             return Err(ApiError::Invalid(format!(
@@ -461,6 +612,17 @@ pub async fn create_size(
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
     state.activity_limit.change(admin.id(), Instant::now())?;
     let platform = platforms::find_for_update(&mut tx, platform_id).await?;
+    match (platform.kind(), &size.instance_type) {
+        (Kind::Proxmox, None) | (Kind::Aws, Some(_)) => {}
+        (Kind::Proxmox, Some(_)) => {
+            return Err(invalid("instance_type is only for a platform at AWS"));
+        }
+        (Kind::Aws, None) => {
+            return Err(invalid(
+                "a size of a platform at AWS has an instance_type instead of cores and memory_mib",
+            ));
+        }
+    }
     platforms::insert_size(&mut tx, &size).await?;
     let entry = size_entry(admin, "create_size", &size, &platform);
     activity::record(&mut tx, entry).await?;
@@ -493,27 +655,34 @@ pub async fn sizes(
     State(state): State<AppState>,
     user: Principal,
 ) -> Result<Json<Value>, ApiError> {
-    let sizes = match user.user_id() {
-        Some(user) => {
-            let limits = limits::of(&state.pool, user).await?;
-            let mut sizes = platforms::sizes(&state.pool, true).await?;
+    let sizes = match user {
+        Principal::User(user) => {
+            let limits = limits::of(&state.pool, user.id).await?;
+            let chooses = Chooses::User {
+                is_admin: user.is_admin,
+            };
+            let mut sizes = platforms::sizes(&state.pool, chooses).await?;
             sizes.retain(|size| limits.allows(size.id));
             sizes
         }
-        None => platforms::sizes(&state.pool, false).await?,
+        Principal::Token(_) => platforms::sizes(&state.pool, Chooses::Everything).await?,
     };
     Ok(Json(sizes.iter().map(shown_size).collect()))
 }
 
 fn shown_size(size: &Size) -> Value {
-    json!({
+    let mut shown = json!({
         "id": size.id,
         "platform": size.platform_id,
         "name": size.name,
         "cores": size.cores,
         "memory_mib": size.memory_mib,
         "data_gib": size.data_gib,
-    })
+    });
+    if let Some(instance_type) = &size.instance_type {
+        shown["instance_type"] = json!(instance_type);
+    }
+    shown
 }
 
 fn shown(platform: &Platform, sizes: &[Size]) -> Value {
@@ -521,8 +690,6 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
     let mut shown = values(platform);
     let more = json!({
         "id": platform.id,
-        "ca": platform.ca,
-        "has_token": true,
         "connect_ca": platform.connect_ca,
         "checked_at": platform.checked_at,
         "findings": platform.findings,
@@ -531,8 +698,17 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
         "version": version_of(platform),
         "sizes": sizes.map(shown_size).collect::<Vec<_>>(),
     });
-    if let (Value::Object(shown), Value::Object(more)) = (&mut shown, more) {
-        shown.extend(more);
+    let of_kind = match platform.of_kind() {
+        OfKind::Proxmox(platform) => {
+            json!({ "kind": "proxmox", "ca": platform.ca, "has_token": true })
+        }
+        // Until this is gone, the page does not offer to open it.
+        OfKind::Aws(_) => json!({ "not_yet": platforms::aws::NOT_YET }),
+    };
+    for more in [more, of_kind] {
+        if let (Value::Object(shown), Value::Object(more)) = (&mut shown, more) {
+            shown.extend(more);
+        }
     }
     shown
 }
@@ -540,12 +716,25 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
 /// Names the settings, with the token as it is stored: nobody is shown that, but
 /// another one is another state.
 fn version_of(platform: &Platform) -> String {
-    let (ca, connect_ca) = (&platform.ca, &platform.connect_ca);
-    version(&(values(platform), ca, connect_ca, platform.token.sealed()))
+    let (values, connect_ca) = (values(platform), &platform.connect_ca);
+    match platform.of_kind() {
+        OfKind::Proxmox(platform) => {
+            version(&(values, &platform.ca, connect_ca, platform.token.sealed()))
+        }
+        // What a check has learnt is no setting.
+        OfKind::Aws(platform) => {
+            let key = platform.place.key.as_ref().map(SealedKey::sealed);
+            version(&(aws::settings(&platform), key))
+        }
+    }
 }
 
 /// What an activity entry says a platform was.
 fn values(platform: &Platform) -> Value {
+    let platform = match platform.of_kind() {
+        OfKind::Proxmox(platform) => platform,
+        OfKind::Aws(platform) => return aws::values(&platform),
+    };
     json!({
         "name": platform.name,
         "url": platform.url,
@@ -581,6 +770,15 @@ fn entry(admin: Principal, action: &'static str, platform: &Platform, detail: Va
 }
 
 fn size_entry(admin: Principal, action: &'static str, size: &Size, platform: &Platform) -> Entry {
+    let mut detail = json!({
+        "platform": platform.name,
+        "cores": size.cores,
+        "memory_mib": size.memory_mib,
+        "data_gib": size.data_gib,
+    });
+    if let Some(instance_type) = &size.instance_type {
+        detail["instance_type"] = json!(instance_type);
+    }
     Entry {
         actor: admin.into(),
         action,
@@ -590,11 +788,6 @@ fn size_entry(admin: Principal, action: &'static str, size: &Size, platform: &Pl
             label: size.name.clone(),
         }),
         result: Outcome::Ok,
-        detail: json!({
-            "platform": platform.name,
-            "cores": size.cores,
-            "memory_mib": size.memory_mib,
-            "data_gib": size.data_gib,
-        }),
+        detail,
     }
 }

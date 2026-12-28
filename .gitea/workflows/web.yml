@@ -2,9 +2,9 @@ name: Web Service
 
 # Format, lint and test the web service (web/server), the connector
 # (web/connector), the crate they share (web/mux) and the tests with the real
-# in-container agent (web/e2e), test what sets up Proxmox (web/proxmox), and
-# build the service's image (web/Dockerfile) and the connector's static binary
-# (web/connector/Dockerfile). Neither is published. The tests run against a real
+# in-container agent (web/e2e), test what sets up Proxmox (web/proxmox) and AWS
+# (web/aws), and build the service's image (web/Dockerfile) and the connector's
+# static binary (web/connector/Dockerfile). Neither is published. The tests run against a real
 # PostgreSQL, started here as a throwaway container, and those of what a
 # terminal is given in a container of their own. The page is tested in a headless
 # Chromium, which is fetched into a directory that is removed, and so is the
@@ -292,8 +292,8 @@ jobs:
             docker rm -f -v "$PG_NAME" || true
           fi
 
-  # The script that builds the VM template, and the programs in the VM, with
-  # stand-ins for Proxmox and Docker.
+  # The scripts that build the VM template and the image for AWS, and the programs in
+  # the VM, with stand-ins for Proxmox, AWS and Docker.
   proxmox:
     runs-on: ubuntu-latest
     steps:
@@ -305,10 +305,13 @@ jobs:
         run: |
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            --no-upgrade python3 shellcheck systemd e2fsprogs util-linux diffutils gpg jq openssh-client
+            --no-upgrade python3 python3-jmespath shellcheck systemd e2fsprogs util-linux diffutils gpg jq openssh-client
 
       - name: Test
         run: web/proxmox/tests/run.sh
+
+      - name: Test what makes the image and the account for AWS
+        run: web/aws/tests/run.sh
 
       - name: Test what updates a VM
         run: web/updates/tests/run.sh

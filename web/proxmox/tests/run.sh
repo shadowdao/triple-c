@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 
 export PYTHONDONTWRITEBYTECODE=1
 bash -n build-template.sh
-shellcheck build-template.sh tests/run.sh
+shellcheck -x build-template.sh tests/run.sh
+shellcheck -e SC2016 image/*.sh
 python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' guest/triple-c-guest
 
 # The units, with programs that exist here and Docker's own unit left out.

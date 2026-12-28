@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind};
 use crate::limits;
-use crate::platforms::{self, Addressing, Platform, Size};
+use crate::platforms::{self, Addressing, OfKind, Platform, Size};
 use crate::proxmox::{Vmid, VolumeId};
 use crate::systems::{self, SystemId};
 use crate::users;
@@ -354,10 +354,14 @@ pub async fn add(
     platform: &Platform,
     size: &Size,
 ) -> Result<(), ApiError> {
+    let platform = match platform.of_kind() {
+        OfKind::Proxmox(platform) => platform,
+        OfKind::Aws(_) => return Err(ApiError::Conflict(platforms::aws::NOT_YET.into())),
+    };
     let address = match &platform.network.addressing {
         Addressing::Dhcp => None,
         Addressing::Static(range) => {
-            let others = platforms::neighbours(tx, platform).await?;
+            let others = platforms::neighbours(tx, &platform).await?;
             let mut all: Vec<Uuid> = others.iter().map(|other| other.id).collect();
             all.push(platform.id);
             let taken: Vec<String> = sqlx::query_scalar(

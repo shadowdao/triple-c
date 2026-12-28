@@ -207,6 +207,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/platform-aws.js",
+            Access::Public,
+            get(page::platform_aws_script),
+        ),
+        route(
+            Method::GET,
             "/manage.js",
             Access::Public,
             get(page::manage_script),
@@ -1520,6 +1526,22 @@ pub fn table() -> Vec<Route> {
                 "/api/platforms",
                 Access::Admin,
                 post(platforms::create),
+            )
+        },
+        // Both are for the form of the page: no program needs them, so no token has them.
+        route(
+            Method::GET,
+            "/api/platforms/aws",
+            Access::Admin,
+            get(platforms::aws::about),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/platforms/aws/offers",
+                Access::Admin,
+                post(platforms::aws::offers),
             )
         },
         Route {

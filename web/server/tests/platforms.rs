@@ -167,7 +167,7 @@ async fn a_platform_never_shows_its_token() {
         assert!(!text.contains(secret), "{text}");
     }
     // It is there all the same.
-    let proxmox = platforms::client(&setup.state, &platform).unwrap();
+    let proxmox = platforms::client(&setup.state, &platform.on_proxmox().unwrap()).unwrap();
     assert!(proxmox.version().await.is_ok());
     setup.finish().await;
 }
@@ -220,7 +220,10 @@ async fn a_sealed_token_opens_for_its_own_platform_only() {
 
     for (id, opens) in [(first, true), (second, false)] {
         let platform = platforms::find(&setup.pool, id).await.unwrap();
-        assert_eq!(platforms::client(&setup.state, &platform).is_ok(), opens);
+        assert_eq!(
+            platforms::client(&setup.state, &platform.on_proxmox().unwrap()).is_ok(),
+            opens
+        );
     }
     setup.finish().await;
 }
@@ -258,7 +261,7 @@ async fn another_url_needs_the_token_again() {
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
     let platform = platforms::find(&setup.pool, id).await.unwrap();
     assert_eq!(platform.image, "image:2");
-    let proxmox = platforms::client(&setup.state, &platform).unwrap();
+    let proxmox = platforms::client(&setup.state, &platform.on_proxmox().unwrap()).unwrap();
     assert!(proxmox.version().await.is_ok());
 
     let mut moved = with(fields, "url", json!(elsewhere.url));
@@ -267,7 +270,7 @@ async fn another_url_needs_the_token_again() {
     let another = with(kept, "token", json!(OTHER_TOKEN));
     assert_eq!(setup.put(id, another).await.status, StatusCode::NO_CONTENT);
     let platform = platforms::find(&setup.pool, id).await.unwrap();
-    let proxmox = platforms::client(&setup.state, &platform).unwrap();
+    let proxmox = platforms::client(&setup.state, &platform.on_proxmox().unwrap()).unwrap();
     assert!(
         proxmox.version().await.is_err(),
         "the old token is still used"
@@ -1149,7 +1152,7 @@ async fn a_check_of_settings_that_changed_is_not_kept() {
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
     let platform = platforms::find(&setup.pool, id).await.unwrap();
     assert_eq!(platform.checked_at, None);
-    assert_eq!(platform.bridge.as_str(), "vmbr1");
+    assert_eq!(platform.on_proxmox().unwrap().bridge.as_str(), "vmbr1");
     setup.finish().await;
 }
 
@@ -1266,6 +1269,7 @@ async fn a_platform_in_use_stays() {
         cores: 1,
         memory_mib: 2048,
         data_gib: 1,
+        instance_type: None,
     };
     let platform = platforms::find(&setup.pool, id).await.unwrap();
     let mut tx = setup.pool.begin().await.unwrap();
@@ -1314,6 +1318,7 @@ async fn a_platform_in_use_stays() {
         );
     }
     let platform = platforms::find(&setup.pool, id).await.unwrap();
+    let platform = platform.on_proxmox().unwrap();
     assert_eq!((platform.node.as_str(), &*platform.pool), (NODE, POOL));
 
     sqlx::query("DELETE FROM machines")

@@ -10,7 +10,7 @@ use sqlx::{FromRow, Postgres, Row, Transaction};
 use url::Url;
 use uuid::Uuid;
 
-use super::{Network, NetworkFields, Place, Platform};
+use super::{Network, NetworkFields, Platform, ProxmoxPlatform};
 use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::proxmox::{ApiToken, BridgeName, NodeName, Proxmox, StorageId, Vmid};
@@ -89,27 +89,24 @@ impl<'r> FromRow<'r, PgRow> for ProxmoxPlace {
     }
 }
 
-/// The code for Proxmox reads `platform.node` and the like. **This holds only while there is
-/// no other place**: with a second one it does not compile, and each user has to say then
-/// which platform it is about.
-impl Deref for Platform {
+/// The code for Proxmox reads `platform.node` and the like. Only a platform that is known to be
+/// one has these: a [`Platform`] of any kind does not.
+impl Deref for ProxmoxPlatform {
     type Target = ProxmoxPlace;
 
     fn deref(&self) -> &ProxmoxPlace {
-        let Place::Proxmox(place) = &self.place;
-        place
+        &self.place
     }
 }
 
-impl DerefMut for Platform {
+impl DerefMut for ProxmoxPlatform {
     fn deref_mut(&mut self) -> &mut ProxmoxPlace {
-        let Place::Proxmox(place) = &mut self.place;
-        place
+        &mut self.place
     }
 }
 
 /// The Proxmox of a platform. Nothing is asked of it yet.
-pub fn client(state: &AppState, platform: &Platform) -> Result<Proxmox, ApiError> {
+pub fn client(state: &AppState, platform: &ProxmoxPlatform) -> Result<Proxmox, ApiError> {
     let id = platform.id;
     let opened = state
         .sealer
@@ -129,14 +126,14 @@ pub fn client(state: &AppState, platform: &Platform) -> Result<Proxmox, ApiError
 /// calling this. Lock the platform's row before, and nothing of others after.
 pub async fn neighbours(
     tx: &mut Transaction<'_, Postgres>,
-    platform: &Platform,
-) -> Result<Vec<Platform>> {
+    platform: &ProxmoxPlatform,
+) -> Result<Vec<ProxmoxPlatform>> {
     let context = "cannot compare platforms";
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('platform addresses'))")
         .execute(&mut **tx)
         .await
         .context(context)?;
-    let mut others: Vec<Platform> =
+    let others: Vec<Platform> =
         sqlx::query_as("SELECT * FROM platforms WHERE node = $1 AND bridge = $2 AND id <> $3")
             .bind(platform.node.as_str())
             .bind(platform.bridge.as_str())
@@ -144,6 +141,8 @@ pub async fn neighbours(
             .fetch_all(&mut **tx)
             .await
             .context(context)?;
+    let others: Result<Vec<_>> = others.iter().map(Platform::on_proxmox).collect();
+    let mut others = others?;
     others.retain(|other| other.url.host() == platform.url.host());
     Ok(others)
 }
@@ -153,7 +152,7 @@ pub async fn neighbours(
 /// [`crate::machines::add`] leaves those out.
 pub async fn shares_addresses(
     tx: &mut Transaction<'_, Postgres>,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
 ) -> Result<Option<String>> {
     let others = neighbours(tx, platform).await?;
     let same = others
