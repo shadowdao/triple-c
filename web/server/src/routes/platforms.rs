@@ -28,7 +28,8 @@ use crate::error::ApiError;
 use crate::limits;
 use crate::machines::{self, By};
 use crate::platforms::{
-    self, Network, NetworkFields, Place, Platform, ProxmoxPlace, SealedToken, Size,
+    self, Network, NetworkFields, OfKind, Platform, ProxmoxPlace, ProxmoxPlatform, SealedToken,
+    Size,
 };
 use crate::proxmox::{ApiToken, Malformed, Proxmox, Vmid};
 use crate::AppState;
@@ -112,8 +113,8 @@ impl Fields {
         self,
         sealer: &Sealer,
         id: Uuid,
-        old: Option<&Platform>,
-    ) -> Result<Platform, ApiError> {
+        old: Option<&ProxmoxPlatform>,
+    ) -> Result<ProxmoxPlatform, ApiError> {
         let url = origin(&self.url)?;
         check_ca("ca", self.ca.as_deref())?;
         check_ca("connect_ca", self.connect_ca.as_deref())?;
@@ -141,7 +142,7 @@ impl Fields {
         let platform = Platform {
             id,
             name: name(&self.name)?,
-            place: Place::Proxmox(ProxmoxPlace {
+            place: ProxmoxPlace {
                 url,
                 ca: self.ca,
                 token,
@@ -153,7 +154,7 @@ impl Fields {
                 vmid_first: Vmid::new(self.vmid_first).map_err(field("vmid_first"))?,
                 vmid_last: Vmid::new(self.vmid_last).map_err(field("vmid_last"))?,
                 network: Network::new(self.network).map_err(invalid)?,
-            }),
+            },
             image: self.image,
             connect_url: self.connect_url.as_deref().map(connect_url).transpose()?,
             connect_ca: self.connect_ca,
@@ -271,6 +272,7 @@ pub async fn create(
         return Err(invalid("a new platform has no version yet"));
     }
     let platform = fields.into_platform(&state.sealer, Uuid::new_v4(), None)?;
+    let platform = Platform::from(platform);
     let context = "cannot create a platform";
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
@@ -288,7 +290,8 @@ async fn check_addresses(
     tx: &mut Transaction<'_, Postgres>,
     platform: &Platform,
 ) -> Result<(), ApiError> {
-    match platforms::shares_addresses(tx, platform).await? {
+    let OfKind::Proxmox(platform) = platform.of_kind();
+    match platforms::shares_addresses(tx, &platform).await? {
         Some(other) => Err(ApiError::Conflict(format!(
             "the platform {other:?} gives out some of these addresses on the same bridge"
         ))),
@@ -318,38 +321,59 @@ pub async fn update(
     if let Some(given) = &fields.version {
         check_version(given, &version_of(&old))?;
     }
-    let token_changed = fields.token.is_some();
-    let new = fields.into_platform(&state.sealer, id, Some(&old))?;
+    let (new, change) = match old.of_kind() {
+        OfKind::Proxmox(old) => {
+            let token_changed = fields.token.is_some();
+            let new = fields.into_platform(&state.sealer, id, Some(&old))?;
+            let change = Change::of(&old, &new, token_changed);
+            (Platform::from(new), change)
+        }
+    };
     if version_of(&new) == version_of(&old) {
         return Ok(StatusCode::NO_CONTENT);
     }
     state.activity_limit.change(admin.id(), Instant::now())?;
-    let is_elsewhere = old.url.host() != new.url.host()
-        || old.node != new.node
-        || old.pool != new.pool
-        || old.storage != new.storage
-        || old.bridge != new.bridge;
     // Their guests and disks would still be where they were, and their addresses
     // in the old network.
-    if is_elsewhere && platforms::systems(&mut tx, id).await? > 0 {
-        return Err(ApiError::Conflict(
-            "this platform has systems, so the host of its url, its node, its pool, its \
-             storage and its bridge cannot change"
-                .into(),
-        ));
+    if let Some(refusal) = change.is_elsewhere {
+        if platforms::systems(&mut tx, id).await? > 0 {
+            return Err(ApiError::Conflict(refusal.into()));
+        }
     }
     check_addresses(&mut tx, &new).await?;
     platforms::save(&mut tx, &new).await?;
-    let detail = json!({
-        "old": values(&old),
-        "new": values(&new),
-        "token_changed": token_changed,
-        "ca_changed": old.ca != new.ca,
-        "connect_ca_changed": old.connect_ca != new.connect_ca,
-    });
+    let mut detail = change.secrets;
+    detail["old"] = values(&old);
+    detail["new"] = values(&new);
+    detail["connect_ca_changed"] = json!(old.connect_ca != new.connect_ca);
     activity::record(&mut tx, entry(admin, "update_platform", &new, detail)).await?;
     tx.commit().await.context(context)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What a change of a platform is, besides what its values say.
+struct Change {
+    /// Why it cannot be made as long as there are systems.
+    is_elsewhere: Option<&'static str>,
+    /// Which of what no entry shows was changed.
+    secrets: Value,
+}
+
+impl Change {
+    fn of(old: &ProxmoxPlatform, new: &ProxmoxPlatform, token_changed: bool) -> Change {
+        let is_elsewhere = old.url.host() != new.url.host()
+            || old.node != new.node
+            || old.pool != new.pool
+            || old.storage != new.storage
+            || old.bridge != new.bridge;
+        Change {
+            is_elsewhere: is_elsewhere.then_some(
+                "this platform has systems, so the host of its url, its node, its pool, its \
+                 storage and its bridge cannot change",
+            ),
+            secrets: json!({ "token_changed": token_changed, "ca_changed": old.ca != new.ca }),
+        }
+    }
 }
 
 pub async fn delete(
@@ -390,9 +414,13 @@ pub async fn check(
     let asked = platforms::find(&mut *tx, id).await?;
     tx.commit().await.context(context)?;
 
-    let proxmox = platforms::client(&state, &asked)?;
     let connect_url = platforms::connect_url(&state, &asked);
-    let findings = platforms::check(&proxmox, &asked, state.installation, &connect_url).await;
+    let findings = match asked.of_kind() {
+        OfKind::Proxmox(asked) => {
+            let proxmox = platforms::client(&state, &asked)?;
+            platforms::check(&proxmox, &asked, state.installation, &connect_url).await
+        }
+    };
 
     let mut tx = state.pool.begin().await.context(context)?;
     authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
@@ -521,8 +549,6 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
     let mut shown = values(platform);
     let more = json!({
         "id": platform.id,
-        "ca": platform.ca,
-        "has_token": true,
         "connect_ca": platform.connect_ca,
         "checked_at": platform.checked_at,
         "findings": platform.findings,
@@ -531,8 +557,13 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
         "version": version_of(platform),
         "sizes": sizes.map(shown_size).collect::<Vec<_>>(),
     });
-    if let (Value::Object(shown), Value::Object(more)) = (&mut shown, more) {
-        shown.extend(more);
+    let of_kind = match platform.of_kind() {
+        OfKind::Proxmox(platform) => json!({ "ca": platform.ca, "has_token": true }),
+    };
+    for more in [more, of_kind] {
+        if let (Value::Object(shown), Value::Object(more)) = (&mut shown, more) {
+            shown.extend(more);
+        }
     }
     shown
 }
@@ -540,12 +571,17 @@ fn shown(platform: &Platform, sizes: &[Size]) -> Value {
 /// Names the settings, with the token as it is stored: nobody is shown that, but
 /// another one is another state.
 fn version_of(platform: &Platform) -> String {
-    let (ca, connect_ca) = (&platform.ca, &platform.connect_ca);
-    version(&(values(platform), ca, connect_ca, platform.token.sealed()))
+    let (values, connect_ca) = (values(platform), &platform.connect_ca);
+    match platform.of_kind() {
+        OfKind::Proxmox(platform) => {
+            version(&(values, &platform.ca, connect_ca, platform.token.sealed()))
+        }
+    }
 }
 
 /// What an activity entry says a platform was.
 fn values(platform: &Platform) -> Value {
+    let OfKind::Proxmox(platform) = platform.of_kind();
     json!({
         "name": platform.name,
         "url": platform.url,

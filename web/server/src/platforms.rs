@@ -70,11 +70,14 @@ impl Place {
     }
 }
 
+/// `P` is what is known of its place: of any kind, or of the one that some code is for. That
+/// code takes a [`ProxmoxPlatform`], so that it cannot be given another one: see
+/// [`Platform::of_kind`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Platform {
+pub struct Platform<P = Place> {
     pub id: Uuid,
     pub name: String,
-    pub place: Place,
+    pub place: P,
     /// The workspace image that new and rebuilt systems run.
     pub image: String,
     /// See [`connect_url`].
@@ -93,6 +96,63 @@ pub struct Platform {
     /// Whether a system said that it could reach the Proxmox API.
     pub api_reachable: Option<bool>,
     pub created_at: DateTime<Utc>,
+}
+
+pub type ProxmoxPlatform = Platform<ProxmoxPlace>;
+
+/// A platform by its kind, for whoever has to do something else with each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfKind {
+    Proxmox(ProxmoxPlatform),
+}
+
+impl<P> Platform<P> {
+    /// The same platform, with another way to say where it is.
+    fn at<Q>(self, place: Q) -> Platform<Q> {
+        Platform {
+            id: self.id,
+            name: self.name,
+            place,
+            image: self.image,
+            connect_url: self.connect_url,
+            connect_ca: self.connect_ca,
+            max_running_cores: self.max_running_cores,
+            max_running_memory_mib: self.max_running_memory_mib,
+            max_data_gib: self.max_data_gib,
+            enabled: self.enabled,
+            checked_at: self.checked_at,
+            findings: self.findings,
+            api_reachable: self.api_reachable,
+            created_at: self.created_at,
+        }
+    }
+}
+
+impl Platform {
+    pub fn kind(&self) -> Kind {
+        self.place.kind()
+    }
+
+    pub fn of_kind(&self) -> OfKind {
+        match self.place.clone() {
+            Place::Proxmox(place) => OfKind::Proxmox(self.clone().at(place)),
+        }
+    }
+
+    /// For code that is only reached for a Proxmox. Should it be reached for another, this
+    /// fails, and nothing is called.
+    pub fn on_proxmox(&self) -> Result<ProxmoxPlatform> {
+        match self.of_kind() {
+            OfKind::Proxmox(platform) => Ok(platform),
+        }
+    }
+}
+
+impl From<ProxmoxPlatform> for Platform {
+    fn from(platform: ProxmoxPlatform) -> Platform {
+        let place = Place::Proxmox(platform.place.clone());
+        platform.at(place)
+    }
 }
 
 impl<'r> FromRow<'r, PgRow> for Platform {
@@ -163,7 +223,7 @@ pub async fn installation(pool: &PgPool) -> Result<Uuid> {
 
 /// Where the connectors of a platform's systems call: what the platform says,
 /// or else the service's public URL.
-pub fn connect_url(state: &AppState, platform: &Platform) -> Url {
+pub fn connect_url<P>(state: &AppState, platform: &Platform<P>) -> Url {
     if let Some(url) = &platform.connect_url {
         return url.clone();
     }
@@ -262,6 +322,7 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Platform>> {
 /// Creates or changes a platform: all but its ID and when it was created. Fails
 /// as a conflict if another one has the name.
 pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Result<(), ApiError> {
+    let Place::Proxmox(place) = &platform.place;
     sqlx::query(
         "INSERT INTO platforms (id, created_at,
              name, url, ca, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
@@ -285,17 +346,17 @@ pub async fn save(tx: &mut Transaction<'_, Postgres>, platform: &Platform) -> Re
     .bind(platform.id)
     .bind(platform.created_at)
     .bind(&platform.name)
-    .bind(platform.url.as_str())
-    .bind(&platform.ca)
-    .bind(platform.token.sealed())
-    .bind(platform.node.as_str())
-    .bind(&platform.pool)
-    .bind(platform.storage.as_str())
-    .bind(platform.bridge.as_str())
-    .bind(platform.template_vmid.as_i32())
-    .bind(platform.vmid_first.as_i32())
-    .bind(platform.vmid_last.as_i32())
-    .bind(Json(platform.network.fields()))
+    .bind(place.url.as_str())
+    .bind(&place.ca)
+    .bind(place.token.sealed())
+    .bind(place.node.as_str())
+    .bind(&place.pool)
+    .bind(place.storage.as_str())
+    .bind(place.bridge.as_str())
+    .bind(place.template_vmid.as_i32())
+    .bind(place.vmid_first.as_i32())
+    .bind(place.vmid_last.as_i32())
+    .bind(Json(place.network.fields()))
     .bind(&platform.image)
     .bind(platform.connect_url.as_ref().map(Url::as_str))
     .bind(&platform.connect_ca)

@@ -23,7 +23,7 @@ use super::{delete, on_proxmox, power, rebuild, restore, snapshot, update, Machi
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, Work};
-use crate::platforms::{self, Kind, Platform};
+use crate::platforms::{self, Kind};
 use crate::systems::{self, CredentialId, SystemId};
 use crate::AppState;
 
@@ -130,11 +130,6 @@ impl MachineWork {
         begun
             .context("cannot begin a transaction")
             .map_err(internal)
-    }
-
-    pub async fn platform(&self, machine: &Machine) -> Result<Platform, StepError> {
-        let platform = platforms::find(&self.0.pool, machine.platform).await;
-        platform.map_err(internal)
     }
 
     /// The credential that the VM has enrolled with, other than `except`. If

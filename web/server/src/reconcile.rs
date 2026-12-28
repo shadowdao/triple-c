@@ -25,7 +25,7 @@ use crate::activity::{self, Actor, Entry, Outcome};
 use crate::error::ApiError;
 use crate::jobs::{self, JobKind};
 use crate::machines::{power, set_up, update, Machine, Power};
-use crate::platforms::{self, Kind, Platform};
+use crate::platforms::{self, OfKind, Platform};
 use crate::proxmox::NodeName;
 use crate::systems::{self, System};
 use crate::{users, AppState};
@@ -155,8 +155,8 @@ pub async fn once(state: &AppState) {
 }
 
 async fn look(state: &AppState, platform: &Platform) {
-    match platform.place.kind() {
-        Kind::Proxmox => proxmox::look(state, platform).await,
+    match platform.of_kind() {
+        OfKind::Proxmox(platform) => proxmox::look(state, &platform).await,
     }
 }
 
