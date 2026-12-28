@@ -1,0 +1,34 @@
+// In the pages of the service, and only there: passes on what the page says to the
+// extension when somebody opens a sign-in. It reads nothing of the page.
+
+(() => {
+  const NAME = "triple-c-sign-in";
+  // From before an update: that one reaches nobody any more.
+  globalThis.leavePage?.();
+
+  const say = (message) => window.postMessage({ from: NAME, ...message }, location.origin);
+
+  async function hear({ source, origin, data }) {
+    // Not a frame in the page, nor whoever has opened it.
+    if (source !== window || origin !== location.origin || data?.to !== NAME) return;
+    // The permission is for the host with all its ports, and another service may
+    // have been set up meanwhile.
+    const { service } = await chrome.storage.local.get("service");
+    if (service !== origin) return;
+    const { kind, id, end, state } = data;
+    if (kind === "hello") say({ kind: "here", version: chrome.runtime.getManifest().version });
+    if (kind === "close") await chrome.runtime.sendMessage({ kind });
+    if (kind === "expect") {
+      const isExpected = await chrome.runtime.sendMessage({ kind, end, state });
+      say({ kind: "expected", id, isExpected: isExpected === true });
+    }
+  }
+
+  // It may be updated or removed while the page is open. Then the page gets no
+  // answer, and goes on without it.
+  const listen = (event) => void hear(event).catch(() => {});
+  window.addEventListener("message", listen);
+  globalThis.leavePage = () => window.removeEventListener("message", listen);
+  // The page may have asked before this was there.
+  listen({ source: window, origin: location.origin, data: { to: NAME, kind: "hello" } });
+})();

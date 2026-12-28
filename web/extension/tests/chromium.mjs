@@ -62,6 +62,15 @@ export async function startChromium({ extension, directory, options = {} }) {
       await own.page.goto(`chrome-extension://${id}/${path}`);
       return own;
     },
+    // Does something with the page at `path`, which something else has opened.
+    async inWindow(path, run) {
+      const find = () => context.pages().filter((page) => new URL(page.url()).pathname === path);
+      for (const end = Date.now() + 120_000; find().length === 0; ) {
+        if (Date.now() > end) throw new Error(`there is no page at ${path}`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      for (const page of find()) await run(tab(page));
+    },
     // Its storage answers only when the page is told `letStorageAnswer()`.
     async openSlow(path) {
       const own = await open();

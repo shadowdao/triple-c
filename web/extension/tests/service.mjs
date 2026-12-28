@@ -1,15 +1,41 @@
 // The extension with the service itself: from an address on `localhost` to the
-// answer of the program on a system. Usage: service.mjs DIRECTORY BROWSER,
+// answer of the program on a system, after its button and by itself. Usage: service.mjs DIRECTORY BROWSER,
 // started by web/server/tests/extension.rs for run.sh.
 
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import { asked, check, pause, startProxy, until } from "../../e2e/page/browser.mjs";
+import http from "node:http";
+import { asked, check, elsewhere, pause, startProxy, until } from "../../e2e/page/browser.mjs";
 import { startChromium } from "./chromium.mjs";
 import { startFirefox } from "./firefox.mjs";
 
 const MOST = 400_000;
 const SLOWEST = 120_000;
 const ADDRESS = "http://localhost:8250/callback?code=s3cret%2Fa+b&state=x==";
+
+// What a program in a terminal writes: the machine of the test shows everybody what
+// is typed there. This types it, as one more page that is attached.
+const types = (way, path, text) =>
+  new Promise((resolve, reject) => {
+    const headers = {
+      connection: "Upgrade",
+      upgrade: "websocket",
+      origin: way.origin,
+      "sec-websocket-version": "13",
+      "sec-websocket-key": randomBytes(16).toString("base64"),
+    };
+    const request = http.get(`${way.origin}${path}/attach?cols=80&rows=24`, { headers });
+    request.on("error", reject);
+    request.on("response", ({ statusCode }) => reject(new Error(`the terminal answered ${statusCode}`)));
+    request.on("upgrade", (_, socket) => {
+      const mask = randomBytes(4);
+      const bytes = Buffer.from(text).map((byte, at) => byte ^ mask[at % 4]);
+      const head = Buffer.from([0x82, 0x80 | 126, bytes.length >> 8, bytes.length & 255]);
+      socket.on("error", () => {});
+      socket.write(Buffer.concat([head, mask, bytes]));
+      resolve(() => socket.end());
+    });
+  });
 
 const [directory, which] = process.argv.slice(2);
 setTimeout(() => {
@@ -22,9 +48,17 @@ const file = fs.readdirSync(`${directory}/packages`).find((name) => name.include
 const way = await startProxy(process.env.SESSION);
 // The browser is told that the service is on this computer, as it is.
 const service = way.origin.replace("127.0.0.1", "localhost");
+// Signs in after a press, as a provider does.
+const provider = await elsewhere("provider.example", () => `<button>Sign in</button><script>
+  document.querySelector("button").onclick = () => {
+    const given = new URLSearchParams(location.search);
+    location.href = given.get("redirect_uri") + "?code=s3cret%2Fby-itself&state=" + encodeURIComponent(given.get("state"));
+  };</script>`);
 let browser;
+let leaves = () => {};
 try {
-  await asked(way).create("box");
+  const { api, create } = asked(way);
+  const id = await create("box");
   browser = await (which === "firefox" ? startFirefox : startChromium)({
     extension: `${directory}/${which}-unpacked`,
     package: `${directory}/packages/${file}`,
@@ -56,11 +90,49 @@ try {
   check(sent.length === 1 && JSON.parse(sent[0].body).address === ADDRESS, "it was changed on its way, or sent twice");
   check(!way.asked.some(({ path }) => path.includes("s3cret")), "the address was asked for");
   await has(popup, "Wait for a sign-in");
+  await tab.close();
+
+  // The same from "Open" in the terminal, without any other press for it.
+  const { id: work } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "work" });
+  const windows = () => setUp.evaluate(async () => (await chrome.windows.getAll()).length);
+  const before = await windows();
+  const terminal = await browser.open();
+  await terminal.go(`${service}/terminal#terminal=${id}/${work}`);
+  const terminals = `/api/systems/${id}/terminals/${work}`;
+  // It is there once something was written to it.
+  await until("the terminal is attached", async () => {
+    (await types(way, terminals, "x"))();
+    await pause(500);
+    return (await terminal.text()).includes("Attached.");
+  }, SLOWEST);
+  const state = "made-up-0123456789.~abc";
+  const end = "http://localhost:8250/callback";
+  const page = `${provider.origin}/authorize?redirect_uri=${encodeURIComponent(end)}&state=${encodeURIComponent(state)}`;
+  leaves = await types(way, terminals, `\x1b]7777;open;${Buffer.from(page).toString("base64")};end\x07`);
+  await has(terminal, "Your browser extension brings it there.");
+  await until("it is opened", async () => {
+    if ((await terminal.text()).includes("Sign in in the window")) return true;
+    // A press can come too soon, as above.
+    await pause(1000);
+    await terminal.click("Open").catch(() => {});
+    return false;
+  }, SLOWEST);
+  await until("a window has come", async () => (await windows()) === before + 1, SLOWEST);
+  await browser.inWindow("/authorize", (there) => there.click("Sign in"));
+  await has(terminal, "Handed to the program on box.");
+  await until("the window is closed", async () => (await windows()) === before, SLOWEST);
+  const all = way.asked.filter(({ path }) => path.endsWith("/sign-in"));
+  const handed = `${end}?code=s3cret%2Fby-itself&state=${encodeURIComponent(state)}`;
+  check(all.length === 2 && JSON.parse(all[1].body).address === handed, "it was changed on its way, or sent twice");
+  check(!way.asked.some(({ path }) => path.includes("s3cret")), "the address was asked for");
+  await until("nothing waits", () => setUp.evaluate(async () => (await chrome.declarativeNetRequest.getSessionRules()).length === 0), SLOWEST);
   console.log(`ok: ${browser.name} ${browser.version()}`);
 } catch (error) {
   console.error(error.stack);
   process.exitCode = 1;
 } finally {
+  leaves();
   await browser?.stop().catch(() => {});
+  provider.stop();
   way.stop();
 }
