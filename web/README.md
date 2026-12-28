@@ -1454,7 +1454,8 @@ account.** The token works once and for a short time, and a machine that has enr
 this service's database it is encrypted, and goes once the machine has enrolled.
 
 **One order makes one machine.** If AWS's answer is lost, the service asks again for the same one. If AWS never says whether there is one,
-the creation ends after a while and says that there may be: **delete that system**, which looks again and ends what it finds.
+the creation ends after a while and says that there may be: **delete that system**, which looks again and ends what it finds. The same
+helps if AWS has made one and does not show it: until then it counts, and costs money.
 If AWS has no room in a subnet's zone, the creation fails and says so, and the next one takes another subnet of the platform.
 
 **This needs a look**, on the page for platforms and the first page of admins:
