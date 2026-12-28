@@ -1449,7 +1449,8 @@ small part of it. So the machine needs not have all of it free, but what it has 
   at most, or `base`. Together their limits are more than the machine has: if the service ever came near its own while people dictate, the
   kernel would end one of the programs, which can be the database. `turbo` needs a larger machine.
 - **[This server's own voice](#this-servers-own-voice)** takes 0.8 to 1.2 GB more. With dictation beside it the machine should have 6 GB, or one of the
-  two stands on [another machine](#on-another-machine).
+  two stands on [another machine](#on-another-machine). If memory runs out all the same, the example has the kernel end one of these two before
+  the service or its database.
 - **With less than 4 GB** leave both off.
 
 - **Fragmentation** is memory that is free but cannot be used again or given back, because something
@@ -1677,10 +1678,13 @@ It reads to everybody who has not chosen another voice. Whoever has chosen one k
    If you have one for [dictation](#dictation), copy `TCW_SPEECH_URL` and the service `tts` from the example into it. Whoever wants no dictation takes `stt` out, with `TCW_DICTATION_URL`.
 2. In your `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals), also for what the machine has to have.
 3. Run `docker compose up -d --build`. **This fetches the voice** from GitHub into the image, about 120 MB, and compares it with the SHA-256 in the `Dockerfile`. The container itself fetches nothing, and starts in seconds.
-4. On `/admin`, under **Voice**, **Test** has it say a sentence. There it can be forbidden for everybody or for a group, and it says what is wrong: that the container is not reached, wants another secret, or is of another version.
+4. On `/admin`, under **Voice**, **Test** has it say a sentence. There it can be forbidden for everybody or for a group. A new rule for a group begins with what is set for everybody. The page also says what is wrong: that the container is not reached, wants another secret, or is of another version.
 
 **How it sounds and in what language.** At first `am_fenrir` speaks, American English. Others are under **Reading aloud**: American and British English, Spanish, French, Hindi, Italian and Brazilian Portuguese.
-If an answer is clearly in another language than the voice, the first voice that speaks it reads. If there is none, as for German, a voice of the device does, and the page says so. In doubt the voice stays.
+If an answer is clearly in another language than the voice, the first voice that speaks it reads. If there is none, as for German, a voice of the device does, and the page says so.
+That is decided by the ordinary words of the answer, without code, paths and names, and there have to be at least eight. In doubt the voice stays, so a very short answer in another language is read by the voice that you have.
+
+**A device without voices**, such as a browser on Linux often is, has everything read by this server, also if you have chosen a voice of another device, and the page says so. A chosen voice that this device does not have is in the list as that.
 
 **How fast it is.** It makes the sound in pieces, the first one short, and each while the one before is heard. The times are what it needs for a second of speech; it keeps up as long as that is well below 1:
 
@@ -1693,9 +1697,10 @@ If an answer is clearly in another language than the voice, the first voice that
 | 8, `TTS_AT_ONCE: 1` | 0.13 | 0.25 | 0.50 | 0.75 GB |
 | 8, `TTS_AT_ONCE: 2` | | 0.20 | 0.37 | 1.3 GB |
 
-- So a small server reads to one person at a time without gaps. **If more listen at once there are pauses**, or the page says that the voice is busy and offers to go on with the device. Up to 4 pieces are asked for at once, one for each person, and up to 8 wait for 10 seconds.
-- `TTS_AT_ONCE` in its environment is how many it works on at once, and `TTS_THREADS` how many processors each has: all that it may use, if that is not set. Leave both as they are below 8 processors. From there `TTS_AT_ONCE: 2` with `mem_limit: 2g` is better.
-- **Together with dictation**, on 2 processors of the fast machine and with one person who dictates all the time: dictation takes as long as alone, since it comes first. The voice needs 0.34 instead of 0.18 for a second of speech, and 0.68 for two people at once. On the small server that would be about 0.9 for one person, which is calculated and not measured: just enough, and only while somebody dictates.
+- So a small server reads to one person at a time, mostly without gaps. Numbers are long to say, so pieces with many are shorter; there can still be a pause of a second or two before one that has more of them than the piece before.
+- **If more listen at once there are pauses**, or the page says that the voice is busy and offers to go on with the device. Up to 4 pieces are asked for at once, one for each person, and up to 8 wait for 10 seconds. A piece may take 45 seconds in all. One that takes longer is given up for that listener alone: only if the container cannot be reached at all do the devices read for a minute, without asking it again.
+- `TTS_AT_ONCE` in its environment is how many it works on at once, and `TTS_THREADS` how many processors each has: all that it may use and at most 8, if that is not set. Leave both as they are below 8 processors. From there `TTS_AT_ONCE: 2` with `mem_limit: 2g` is better.
+- **Together with dictation**, on 2 processors of the fast machine and with one person who dictates all the time: dictation takes as long as alone, since it comes first. The voice needs 0.34 instead of 0.18 for a second of speech, and 0.68 for two people at once. On the small server that would be about 0.9 for one person, which is calculated and not measured: with some pauses at the beginning, until the pieces have their full length, and only while somebody dictates.
 
 **It has no way to the internet** in the example, as dictation has none, and onnxruntime's messages to Microsoft are switched off in the image. Neither texts nor sound are written to a file or a log. When somebody stops, the work for them ends within a moment.
 
@@ -1729,7 +1734,7 @@ The containers for this voice and for dictation can stand anywhere that the serv
    With a name it is `subjectAltName=DNS:tts.example.com`. For dictation the files are `certs/stt.crt` and `certs/stt.key`, made with the same authority, and the owner of the key has to be root: `sudo chown 0 certs/stt.key`. Keep `voice-ca.key` somewhere else.
    In a network that only the two machines are in, such as one of WireGuard, it can be left out: the file says which lines go, and the address of the service begins with `http`.
 4. **Start it** with `docker compose up -d --build`. A firewall should let only the service in, to port 9877, or 9876 for dictation.
-5. **Tell the service**, in a file for `web` such as `compose.voice.yml`, with `voice-ca.crt` beside it:
+5. **Tell the service**, on its own machine. In its `compose.yml`, `mem_limit` of `web` has to be `2560m`: see "Memory" under [Terminals](#terminals). Then make a file such as `compose.voice.yml` beside that, and put `voice-ca.crt` there too:
 
    ```yaml
    services:
@@ -1744,7 +1749,8 @@ The containers for this voice and for dictation can stand anywhere that the serv
        file: ./voice-ca.crt
    ```
 
-   `TCW_SPEECH_TOKEN` is the secret from above, in the `.env` of the service. For dictation it is `TCW_DICTATION_URL` and `TCW_DICTATION_TOKEN`. Then `/admin` says under **Voice** whether it is reached and lets the service in.
+   `TCW_SPEECH_TOKEN` is the secret from above, in the `.env` of the service. For dictation it is `TCW_DICTATION_URL` and `TCW_DICTATION_TOKEN`.
+   In the same `.env`, name the file, or nothing of it is used: `COMPOSE_FILE=compose.yml:compose.voice.yml`, or after the other files that stand there. Then run `docker compose up -d`, and `/admin` says under **Voice** whether it is reached and lets the service in.
 
 In AWS the instance needs a security group that lets only the service in, no role and no public address. A dictation container that was set up before there were secrets goes on without one.
 
