@@ -176,8 +176,8 @@ impl AppState {
         let dictation = config.dictation_url.as_ref();
         let dictation = dictation.map(|url| dictation::Dictation::new(url, Default::default()));
         let dictation = dictation.transpose()?.map(Arc::new);
-        let voices = voice::speak::Clients::new(Default::default(), None)?;
         let sts = Arc::new(aws::Sts::new(config.ecs_path.clone(), None)?);
+        let voices = voice::speak::Clients::new(Default::default(), sts.clone(), None)?;
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
             sealer,

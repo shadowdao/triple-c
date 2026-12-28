@@ -101,7 +101,7 @@ function askForAddress({ id, name }) {
       if (answer) {
         showAnswer(result, answer, name);
       } else {
-        problem.textContent = `The address was not given to the program on ${name}: you are not signed in any more. `;
+        problem.textContent = `The address was not given to the program on ${name}: ${whyNobody()}. `;
         const link = added(problem, "a", "Sign in in a new tab");
         link.href = element("sign-in").href;
         link.target = "_blank";

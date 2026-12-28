@@ -1344,7 +1344,8 @@ progress::-moz-progress-bar {
   font-size: var(--text-body);
 }
 
-.backend .hint {
+.backend .hint,
+.polly {
   overflow-wrap: anywhere;
 }
 
@@ -1380,6 +1381,51 @@ progress::-moz-progress-bar {
 .setting .why,
 .fixed .why {
   font-size: var(--text-small);
+}
+
+/* What is said of all parts below it, and not of those above. */
+.above-parts {
+  max-width: none;
+  margin-top: var(--space-6);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--border-color);
+}
+
+/* A setting that is saved when it is changed, and what belongs to it. */
+.own-setting {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+}
+
+/* How saving goes. What was said there once keeps its line, so that nothing moves. */
+.how,
+.how > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.how:not([data-is-used]) {
+  display: none;
+}
+
+.how[data-is-used] {
+  min-height: 1lh;
+  font-size: var(--text-small);
+}
+
+.how > p {
+  max-width: 65ch;
+}
+
+.how > :empty {
+  display: none;
 }
 
 /* The name of a time zone may be longer than a small screen is wide. */

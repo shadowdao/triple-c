@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::aws::{self, Aws};
 use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
 use common::elevenlabs::{self, ElevenLabs};
@@ -134,6 +135,24 @@ in_a_browser! {
     an_admin_sets_and_enforces_settings
     own_settings_say_where_each_value_comes_from
     a_systems_page_does_not_move_when_its_settings_come
+    a_setting_is_saved_when_it_is_changed
+    a_choice_that_is_not_saved_goes_back_and_text_stays
+    saves_of_settings_go_one_after_the_other
+    a_setting_that_was_changed_elsewhere_is_not_overwritten
+    settings_are_saved_before_somebody_leaves
+    keys_in_a_list_save_only_the_last_one
+    settings_follow_what_an_admin_decides_meanwhile
+    settings_that_save_themselves_fit_a_small_screen
+    two_changes_of_which_one_is_refused_are_told_apart
+    what_was_refused_once_can_be_tried_again
+    what_is_entered_goes_only_to_the_account_it_was_entered_in
+    a_new_terminal_waits_for_a_setting_that_is_being_saved
+    the_way_back_is_no_longer_after_settings_were_saved
+    somebody_who_leaves_goes_where_they_wanted_last
+    the_question_about_leaving_is_over_once_all_is_saved
+    nobody_waits_long_to_leave_after_many_changes
+    what_is_not_saved_yet_stays_whatever_else_happens
+    the_secrets_of_a_system_are_shown_anew_after_its_settings_were_saved
     a_permission_mode_is_chosen_for_one_terminal
     an_api_token_is_made_shown_once_and_revoked
     an_api_token_is_made_once_whatever_becomes_of_the_answer
@@ -1010,9 +1029,11 @@ async fn dictating_makes_it_silent() {
 
 /// The same where Claude has given an answer of three pieces everywhere, and everybody may
 /// use the voices of a service that is not real. `voices` is how it sounds.
-async fn browse_with_voices(name: &'static str) -> ElevenLabs {
-    let eleven = ElevenLabs::start().await;
-    let voices = eleven.clients(SpeakTiming::default());
+async fn browse_with_voices(name: &'static str) -> (ElevenLabs, Aws) {
+    let (eleven, aws) = (ElevenLabs::start().await, Aws::with_polly().await);
+    // What the page enters.
+    aws.knows(aws::ID, "fake+secret/of+nobody", None);
+    let voices = aws.voices(SpeakTiming::default(), Some(eleven.elsewhere()));
     let look = Duration::from_millis(20);
     let change = |state: &mut AppState| state.voices = voices;
     let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
@@ -1029,7 +1050,20 @@ async fn browse_with_voices(name: &'static str) -> ElevenLabs {
     site.admin.send(Method::PUT, path, Some(rule)).await;
     browse_on(&site, name).await;
     site.finish().await;
-    eleven
+    (eleven, aws)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_voice_service_on_polly_is_added_and_changed() {
+    let (_, aws) = browse_with_voices("a_voice_service_on_polly_is_added_and_changed").await;
+    let said = aws.said();
+    let said: Vec<_> = said.iter().map(|one| (&*one.host, &*one.engine)).collect();
+    let expected = [
+        ("polly.us-west-2.amazonaws.com", "neural"),
+        ("polly.eu-central-1.amazonaws.com", "generative"),
+    ];
+    assert_eq!(said, expected);
 }
 
 macro_rules! with_voices {
@@ -1037,7 +1071,7 @@ macro_rules! with_voices {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs a browser: run web/e2e/page/run.sh"]
         async fn $name() {
-            let eleven = browse_with_voices(stringify!($name)).await;
+            let (eleven, _) = browse_with_voices(stringify!($name)).await;
             // What was asked for, by its first word. The rest costs somebody something.
             let texts = eleven.texts();
             let words = texts.iter().map(|one| one.split(' ').next().unwrap());
@@ -1054,6 +1088,7 @@ with_voices! {
     another_region_is_asked_about_in_the_middle: &["First", "Second", "Third"];
     a_voice_service_says_announcements: &["This", "This"];
     a_voice_service_is_added_tried_and_removed: &["This"];
+    a_test_of_polly_says_what_is_wrong: &[];
     voice_services_are_allowed_and_limited: &[];
     a_voice_that_is_gone_says_so: &[];
     a_voice_service_that_gives_no_list_is_replaced_by_the_device: &[];

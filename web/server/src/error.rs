@@ -18,6 +18,9 @@ pub enum ApiError {
     /// program can tell it from other refusals.
     NotInArea,
     Unauthenticated,
+    /// The page that asks was opened by somebody else than who is signed in now. With a
+    /// code, so that it can say so.
+    OtherAccount,
     Invalid(String),
     Conflict(String),
     /// A terminal's backend cannot be used, for this reason. With a code, so that
@@ -62,6 +65,7 @@ impl ApiError {
         match self {
             ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
             ApiError::NotInArea => Some("not_in_area"),
+            ApiError::OtherAccount => Some("other_account"),
             ApiError::Voice(_, code) => Some(code),
             ApiError::Starting(_) => Some("starting"),
             ApiError::Absent(_) => Some("absent"),
@@ -116,6 +120,10 @@ impl IntoResponse for ApiError {
                 "this is in no area that the API token was given".into(),
             ),
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "not signed in".into()),
+            ApiError::OtherAccount => (
+                StatusCode::UNAUTHORIZED,
+                "somebody else is signed in now".into(),
+            ),
             ApiError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::BackendUnavailable(message) => (StatusCode::CONFLICT, message.into()),

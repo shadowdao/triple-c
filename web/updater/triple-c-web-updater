@@ -896,12 +896,13 @@ def passes_trial(service, config, release, seconds):
     path = f"{config['backups']}/trial.dump"
     service.dump(path)
     service.restore(path, TRIAL)
-    save(TRIAL_COMPOSE, f"services:\n  web:\n    image: {release['image']}\n", 0o644)
+    # Said here, since `run` has `--pull` only in later versions of Compose.
+    save(TRIAL_COMPOSE, f"services:\n  web:\n    image: {release['image']}\n    pull_policy: never\n", 0o644)
 
     def run():
         remove_trial()
         once(service.compose(
-            "run", "-d", "--no-deps", "--pull", "never", "--name", TRIAL_NAME, "web", "--check", TRIAL,
+            "run", "-d", "--no-deps", "--name", TRIAL_NAME, "web", "--check", TRIAL,
             last=TRIAL_COMPOSE,
         ))  # fmt: skip
 

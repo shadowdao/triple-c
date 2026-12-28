@@ -349,10 +349,11 @@ async fn only_a_clear_answer_settles_a_call() {
         next_call_after(CLONE, Some(How::Refuse(403)), CALL),
         next_call_after(CLONE, None, CALL),
     );
-    // A little of it was over when the test noticed the call.
+    // Some of it was over when the test noticed the call: 0.4 s on a busy computer.
+    let most = CALL / 2;
     let nearly = CALL - Duration::from_millis(300);
-    assert!(failed > nearly, "{failed:?}");
-    assert!(lost > nearly && garbled > nearly, "{lost:?} {garbled:?}");
+    assert!(failed > most, "{failed:?}");
+    assert!(lost > most && garbled > most, "{lost:?} {garbled:?}");
     assert!(refused < nearly && fine < nearly, "{refused:?} {fine:?}");
 
     // One that begins no task has ended with any answer of Proxmox. A proxy may give these.
@@ -361,7 +362,7 @@ async fn only_a_clear_answer_settles_a_call() {
         next_call_after(WRITE, Some(How::Refuse(500)), CALL),
         next_call_after(WRITE, Some(How::Refuse(502)), CALL),
     );
-    assert!(failed < nearly && proxys > nearly, "{failed:?} {proxys:?}");
+    assert!(failed < nearly && proxys > most, "{failed:?} {proxys:?}");
 }
 
 /// Destroying is refused a few times, and then one look goes wrong. That is no

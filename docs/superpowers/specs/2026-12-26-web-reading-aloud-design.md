@@ -178,7 +178,9 @@ The counts are in a table by person, month (UTC) and voice service: characters a
 
 ## 10. Polly and AWS
 
-A voice service of kind `aws` has what a Bedrock backend has: region, key, role, through `aws::sts::Sts`, with `polly:SynthesizeSpeech` and `polly:DescribeVoices` in the session policy. For speech one POST with JSON, signed by `aws::sign` with the service name `polly`, to `polly.REGION.amazonaws.com`. No SDK, no new dependency. **No second way to credentials.** In GovCloud the hosts have the same form; which engines a region has, AWS says when asked, and **Test** shows it.
+**Built in December 2026** as kind `polly`, with the engines neural and generative. A role alone is enough where the service itself has a role in AWS: then no key is stored. A session is for one voice service, good for an hour and only in memory, and named `TripleCVoice` at AWS, so AWS is not told who listens. `ThrottlingException` comes with status 400 and is taken as "busy".
+
+A voice service of kind `polly` has what a Bedrock backend has: region, key, role, through `aws::sts::Sts`, with `polly:SynthesizeSpeech` and `polly:DescribeVoices` in the session policy. For speech one POST with JSON, signed by `aws::sign` with the service name `polly`, to `polly.REGION.amazonaws.com`. No SDK, no new dependency. **No second way to credentials.** In GovCloud the hosts have the same form; which engines a region has, AWS says when asked, and **Test** shows it.
 
 The credentials stay in the service, in memory, for at most an hour. The session is called `TripleCVoice` (`Sts::issue` takes letters and digits only), so CloudTrail shows the installation and not the person.
 

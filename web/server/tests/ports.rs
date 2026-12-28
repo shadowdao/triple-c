@@ -965,16 +965,27 @@ async fn nobody_learns_which_names_exist() {
     // At the service, for somebody else and for an admin too.
     let root = add_user(&world.pool, "root", true, &[]).await;
     let admin = Client::signed_in(&world.router, &world.pool, root).await;
-    let mut answers = HashSet::new();
-    for client in [&bobs, &admin] {
-        for name in [NOWHERE, &closed, &anns] {
-            answers.insert(seen(ask_to_enter(client, name, &hash, "/").await, name));
+    let mut without_account = HashSet::new();
+    for (client, account) in [(&bobs, bob), (&admin, root)] {
+        let mut answers = HashSet::new();
+        for name in [NOWHERE, &closed, &anns, "no-name"] {
+            let reply = ask_to_enter(client, name, &hash, "/").await;
+            let (status, headers, text) = seen(reply, name);
+            // Each is told their own account, and never whose the name is.
+            let own = format!("x-account: {account}");
+            let (told, others): (Vec<_>, Vec<_>) = headers
+                .iter()
+                .cloned()
+                .partition(|header| header.starts_with("x-account:"));
+            assert_eq!(told, [own]);
+            without_account.insert((status, others, text.clone()));
+            answers.insert((status, headers, text));
         }
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers.iter().next().unwrap().0, StatusCode::NOT_FOUND);
     }
-    let reply = ask_to_enter(&bobs, "no-name", &hash, "/").await;
-    answers.insert(seen(reply, "no-name"));
-    assert_eq!(answers.len(), 1, "{answers:?}");
-    assert_eq!(answers.iter().next().unwrap().0, StatusCode::NOT_FOUND);
+    // Nor does an admin get another answer.
+    assert_eq!(without_account.len(), 1, "{without_account:?}");
     world.finish().await;
 }
 
@@ -1576,10 +1587,12 @@ async fn the_way_back_keeps_the_rest() {
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
     // The later migrations first.
-    for newer in [common::before_emergencies(), common::before_updates()] {
-        let newer = sqlx::raw_sql(sqlx::AssertSqlSafe(newer));
-        newer.execute(&world.pool).await.unwrap();
-    }
+    let emergencies = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()));
+    emergencies.execute(&world.pool).await.unwrap();
+    let polly = command("DELETE FROM voice_services WHERE kind = 'polly';");
+    polly.execute(&world.pool).await.unwrap();
+    let updates = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_updates()));
+    updates.execute(&world.pool).await.unwrap();
     let rules = command("DROP TABLE backend_rule_backends");
     rules.execute(&world.pool).await.unwrap();
     for newer in [common::before_bedrock(), common::before_snapshots()] {

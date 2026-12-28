@@ -1,11 +1,13 @@
 //! What this service has to do with Amazon Web Services: temporary credentials for models on
-//! Bedrock. Nothing here knows of backends, users or terminals.
+//! Bedrock and for Polly, and requests to Polly. Nothing here knows of backends, users or
+//! terminals.
 //!
 //! **No request, row or variable names a host**: each is made of a [`Region`], which is
 //! checked, or is a constant.
 
 mod own;
 mod policy;
+pub(crate) mod polly;
 mod sign;
 mod sts;
 
@@ -15,6 +17,7 @@ use zeroize::Zeroizing;
 
 pub use own::EcsPath;
 pub use policy::{session_policy, MOST as MOST_POLICY};
+pub use polly::speech_policy;
 pub(crate) use sts::Places;
 pub use sts::{Elsewhere, For, Refusal, Session, Sts, Way, CALL, MOST_CALLS};
 
@@ -84,6 +87,11 @@ impl Region {
     /// Where temporary credentials are.
     pub fn sts_host(&self) -> String {
         format!("sts.{}.amazonaws.com", self.0)
+    }
+
+    /// Where text becomes sound.
+    pub fn polly_host(&self) -> String {
+        format!("polly.{}.amazonaws.com", self.0)
     }
 }
 
@@ -170,6 +178,34 @@ impl RoleArn {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// What somebody has entered to get temporary credentials with.
+#[derive(Debug)]
+pub enum Signs {
+    Key(AccessKey),
+    KeyAndRole(AccessKey, RoleArn),
+    /// With what this service is itself at AWS.
+    Role(RoleArn),
+}
+
+impl Signs {
+    pub fn of(key: Option<AccessKey>, role: Option<RoleArn>) -> Option<Signs> {
+        Some(match (key, role) {
+            (Some(key), None) => Signs::Key(key),
+            (Some(key), Some(role)) => Signs::KeyAndRole(key, role),
+            (None, Some(role)) => Signs::Role(role),
+            (None, None) => return None,
+        })
+    }
+
+    pub fn way(&self) -> Way<'_> {
+        match self {
+            Signs::Key(key) => Way::Key(key),
+            Signs::KeyAndRole(key, role) => Way::KeyAndRole(key, role),
+            Signs::Role(role) => Way::OwnAndRole(role),
+        }
     }
 }
 

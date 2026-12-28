@@ -124,6 +124,7 @@ const SETTINGS = new Map([
 ]);
 const MOST_OF = "Most that is allowed";
 const ONLY_LATER = "A change applies to terminals that are opened after it.";
+const BY_ITSELF = "What you change here is saved by itself.";
 const FROM = new Map([
   ["everybody", "set for everybody"],
   ["limit", "because of the limit that an admin has set"],
@@ -172,28 +173,39 @@ function inTitles(text) {
 // A choice from a list. `null` is the first, called `none`.
 function addList(place, title, values, value, none) {
   const select = addField(place, title, "select");
-  const all = [[null, none], ...values];
-  // One that is saved and is not offered any more stays, until another is chosen.
-  if (!all.some(([one]) => one === value)) all.push([value, `${value}, not offered any more`]);
-  all.forEach(([one, text], index) => {
-    const option = added(select, "option", text);
-    option.value = index;
-    option.selected = one === value;
-  });
-  const choose = (wanted) => (select.value = all.findIndex(([one]) => one === wanted));
+  const all = [];
+  const offer = (one, text) => (added(select, "option", text).value = all.push([one, text]) - 1);
+  offer(null, none);
+  for (const [one, text] of values) offer(one, text);
+  const choose = (wanted) => {
+    // One that is saved and is not offered any more stays, until another is chosen.
+    if (!all.some(([one]) => one === wanted)) offer(wanted, `${wanted}, not offered any more`);
+    select.value = all.findIndex(([one]) => one === wanted);
+  };
+  choose(value);
   return { control: select, value: () => all[select.value][0], choose };
 }
 
 function addText(place, title, value, tag = "input") {
   const input = addField(place, title, tag);
-  Object.assign(input, { autocomplete: "off", spellcheck: false, value: value ?? "" });
-  // A browser writes line ends in its own way, so what nobody changed stays.
-  const first = input.value;
+  Object.assign(input, { autocomplete: "off", spellcheck: false });
+  let saved;
+  let first;
+  const choose = (wanted) => {
+    const { selectionStart, selectionEnd } = input;
+    saved = wanted;
+    input.value = wanted ?? "";
+    // A browser writes line ends in its own way, so what nobody changed stays.
+    first = input.value;
+    // Somebody may be in it.
+    if (document.activeElement === input) input.setSelectionRange(selectionStart, selectionEnd);
+  };
+  choose(value);
   const read = () => {
-    if (input.value === first) return value;
+    if (input.value === first) return saved;
     return input.value.trim() ? input.value : null;
   };
-  return { control: input, value: read };
+  return { control: input, value: read, choose };
 }
 
 // The field of a setting. `modes` are those that can be chosen.
@@ -247,12 +259,8 @@ const ABOUT_GROUPS = new Map([
   ["Instructions", "What Claude is told at the beginning of each conversation, such as how you want your code."],
 ]);
 
-// Shows one form. `found` is what the service says, and `draw` makes the fields
-// in it: it returns what gives the settings, and more for the request. `read`
-// asks again, and `show` makes the form anew from the answer.
-function addSettingsForm(place, path, found, draw, { mine, changeFor, read, show, isOnePart }) {
-  place.replaceChildren();
-  const form = added(place, "form", "", isOnePart ? "fields" : "parts");
+// Makes the parts of a form in it, and returns where the fields of each are.
+function addGroups(form, isOnePart) {
   const groups = new Map();
   for (const [title] of GROUPS) {
     if (!isOnePart) {
@@ -266,8 +274,18 @@ function addSettingsForm(place, path, found, draw, { mine, changeFor, read, show
     if (ABOUT_GROUPS.has(title)) added(where, "p", ABOUT_GROUPS.get(title), "hint");
     groups.set(title, added(where, "div", "", "fields"));
   }
-  const wanted = draw(groups);
-  const end = isOnePart ? form : added(form, "div", "", "end");
+  return groups;
+}
+
+// Shows the form for everybody, which is saved with a button: a slip there would change
+// the terminals of all at once. `found` is what the service says, and `draw` makes the
+// fields in it: it returns what gives the settings, and more for the request. `read`
+// asks again, and `show` makes the form anew from the answer.
+function addSettingsForm(place, path, found, draw, { mine, changeFor, read, show }) {
+  place.replaceChildren();
+  const form = added(place, "form", "", "parts");
+  const wanted = draw(addGroups(form, false));
+  const end = added(form, "div", "", "end");
   added(end, "p", ONLY_LATER, "hint");
   const problem = addProblem(end);
   const done = added(end, "p", "", "done");
@@ -374,20 +392,103 @@ function addFixed(place, name, { value }) {
   added(box, "p", "Enforced by an admin for everybody. It cannot be changed here.", "seen");
 }
 
-function addOwnField(place, name, { settings, effective, inherited }, here) {
-  const saved = settings[name];
-  // What was saved before the rule stays, and has no effect.
-  if (name !== "instructions" && effective[name].enforced) {
-    addFixed(place, name, effective[name]);
-    return () => saved;
+const isAlike = (one, other) => inWords(one) === inWords(other);
+
+// Below a field: how saving it goes. Returns what says it: that it is `busy`, or `text`,
+// with what can be done then: what a button is called, and what it does.
+function addHow(place) {
+  const how = added(place, "div", "", "how");
+  // Only what comes of it is read out.
+  const busy = added(how, "p", "", "seen");
+  busy.ariaHidden = "true";
+  const said = added(how, "p", "", "done");
+  said.role = "status";
+  const more = added(how, "div", "");
+  const say = ({ isBusy = false, text = "", isProblem = false, isNews = false, isSignedOut = false, theirs = null, ways = [] }) => {
+    if (isBusy || text) how.dataset.isUsed = "yes";
+    putText(busy, isBusy ? "Saving…" : "");
+    said.className = isProblem ? "problem" : isNews ? "seen" : "done";
+    if (isSignedOut) askToSignIn(said, text);
+    else putText(said, text);
+    more.replaceChildren();
+    if (theirs !== null) added(more, "div", theirs, "said");
+    if (ways.length === 0) return;
+    const actions = added(more, "div", "", "actions");
+    for (const [title, run] of ways) {
+      const button = addedButton(actions, title, "", () => isTooSoon(button) || run());
+    }
+  };
+  return { say, text: () => said.textContent };
+}
+
+// Why a value is not even sent, or "". The service says the rest.
+function whyNotWhole(name, value) {
+  if (value === null) return "";
+  if (name === "git_email" && !/^[^@]+@[^@]*[^@.\s]$/.test(value.trim())) {
+    return "an email address has something before and after its @";
   }
-  if (name === "instructions") return addOwnInstructions(place, saved, inherited, here);
+  if (["git_name", "git_email"].includes(name) && (/[<>]/.test(value) || !/[\p{L}\p{N}]/u.test(value) || [...value].length > 200)) {
+    return `"${SETTINGS.get(name).title}" must be 1 to 200 characters, with a letter or digit, and without < and >`;
+  }
+  return "";
+}
+
+// A field for an account or a system. `latest` gives what the service said last. What an
+// admin decides can change while it is shown: then it is drawn anew, once nobody is in it.
+function addOwnField(place, name, latest, here) {
+  const area = added(place, "div", "", "own-setting");
+  area.dataset.setting = name;
+  const own = { name, area, isText: !SETTINGS.get(name).values && name !== "time_zone" };
+  const rules = () => {
+    const { effective, inherited } = latest();
+    if (name === "instructions") return inherited.instructions;
+    return [effective[name].enforced, effective[name].enforced && effective[name].value, name === "permission_mode" && effective.max_permission_mode];
+  };
+  let drawnFor;
+  own.isOld = () => !isAlike(rules(), drawnFor);
+  own.draw = () => {
+    const before = own.saidLast?.() ?? {};
+    drawnFor = rules();
+    const { settings, effective, inherited } = latest();
+    const saved = settings[name];
+    area.replaceChildren();
+    // What was saved before the rule stays, and has no effect.
+    if (name !== "instructions" && effective[name].enforced) {
+      addFixed(area, name, effective[name]);
+      const nothing = () => {};
+      return Object.assign(own, { control: null, value: () => latest().settings[name], choose: nothing, show: nothing, say: nothing, isWrong: () => false, isBusy: () => false, saidLast: () => ({}) });
+    }
+    const add = name === "instructions" ? addOwnInstructions : addOwnValue;
+    const { control, value, choose, show, cell } = add(area, name, saved, { latest, inherited, here });
+    const how = addHow(cell);
+    let said = {};
+    own.say = (what = {}) => {
+      said = what;
+      how.say(what);
+      // A choice has gone back by then.
+      control.ariaInvalid = what.isProblem && own.isText ? "true" : null;
+      own.show();
+    };
+    own.isWrong = () => Boolean(said.isProblem);
+    own.isBusy = () => Boolean(said.isBusy);
+    own.saidLast = () => said;
+    // Whoever comes back to the field hears what is wrong with it.
+    own.show = () => show(said.isProblem ? how.text() : "");
+    Object.assign(own, { control, value, choose });
+    own.say(before);
+    return own;
+  };
+  return own.draw();
+}
+
+function addOwnValue(place, name, saved, { latest, here }) {
   const cell = added(place, "div", "", "fields setting");
-  const most = RANKS.indexOf(effective.max_permission_mode);
-  const field = addSettingField(cell, name, saved, "Not set here", RANKS.slice(0, most + 1));
+  const mostNow = () => RANKS.indexOf(latest().effective.max_permission_mode);
+  const field = addSettingField(cell, name, saved, "Not set here", RANKS.slice(0, mostNow() + 1));
   const say = addWords(cell, field.control);
-  const show = () => {
-    showZone();
+  const describe = () => {
+    const { inherited } = latest();
+    const most = mostNow();
     const value = field.value();
     const isMode = name === "permission_mode";
     const limit = isMode && most < RANKS.length - 1 ? `An admin allows no more than ${nameOfMode(RANKS[most])}.` : "";
@@ -409,12 +510,15 @@ function addOwnField(place, name, { settings, effective, inherited }, here) {
     return say(what, value === "bypassPermissions" && !isTooMuch);
   };
   const showZone = name === "time_zone" ? addOwnZone(cell, field, () => cell.dispatchEvent(new Event("input", { bubbles: true }))) : () => {};
-  cell.addEventListener("input", show);
-  show();
-  return field.value;
+  const show = (problem) => {
+    showZone();
+    describe();
+    if (problem) field.control.ariaDescription = joined(problem, field.control.ariaDescription);
+  };
+  return { ...field, show, cell };
 }
 
-function addOwnInstructions(place, saved, inherited, here) {
+function addOwnInstructions(place, name, saved, { inherited, here }) {
   for (const { value, source, enforced } of inherited.instructions) {
     const box = added(place, "div", "");
     const who = source === "everybody" ? "For everybody" : "From your account, for all your systems";
@@ -425,23 +529,347 @@ function addOwnInstructions(place, saved, inherited, here) {
     text.role = "region";
     text.ariaLabel = `Instructions: ${who.toLowerCase()}`;
   }
-  const field = addSettingField(place, "instructions", saved);
+  const field = addSettingField(place, name, saved);
   const isMore = inherited.instructions.length > 0;
   const hint = `For ${here}. ${isMore ? "Claude is told them after those above, which stay." : "Nobody has set others."}`;
   added(place, "p", hint, "hint");
-  field.control.ariaDescription = hint;
-  return field.value;
+  return { ...field, cell: place, show: (problem) => (field.control.ariaDescription = joined(problem, hint)) };
+}
+
+// Whoever goes through a list with the arrow keys makes a choice with each step. So one
+// counts after this long, and text after a longer pause, or when its field is left.
+const AFTER_CHOICE = 400;
+const AFTER_TYPING = 1500;
+// The service takes 30 changes a minute from a user, whatever they change. After so many
+// saves in a minute there is this long between two, which makes 25 at most.
+const MANY_SAVES = 10;
+const BETWEEN_SAVES = 4000;
+const MANY_TRIES = 5;
+// When they were, also those of a form that was left.
+let savedAt = [];
+
+const OTHER_WINDOW = "This was changed meanwhile, in another window or on another device.";
+
+// Saves each of `fields` when it is changed, one request after the other. `first` is what
+// they show. Returns what gives the latest that the service said. As long as `mine` is
+// what is shown.
+function saveOnChange(form, path, first, { mine, read, onSaved = () => {} }) {
+  let found = first;
+  let fields = [];
+  // Whether something was saved since, or may have been: then the version is another one.
+  let isStale = false;
+  // What is on its way, and what may have arrived.
+  let sending = new Map();
+  let unsure = new Map();
+  let running = null;
+  let isHurried = false;
+  let wake = () => {};
+  const isHere = () => listing === mine && form.isConnected;
+  const isChanged = (own) => !isAlike(own.value(), found.settings[own.name]);
+  const isOpen = (own) => sending.has(own) || isChanged(own);
+
+  // What may have changed for all of them.
+  const showAll = () => {
+    for (const own of fields) {
+      const isFree = !isOpen(own) && !own.area.contains(document.activeElement);
+      if (own.isOld() && isFree) own.draw();
+      else own.show();
+    }
+  };
+
+  const keepMine = (own) => {
+    own.theirs = false;
+    own.refused = null;
+    own.control.focus();
+    saveNow(own);
+  };
+  const takeTheirs = (own) => {
+    own.theirs = false;
+    own.choose(found.settings[own.name]);
+    own.say();
+    own.control.focus();
+  };
+  const sayTheirs = (own, value) => {
+    const isLong = own.name === "instructions" && value !== null;
+    const there = value === null ? "Not set." : isLong ? "" : sentence(String(valueInWords(own.name, value)));
+    own.say({
+      text: `${OTHER_WINDOW} Saved there: ${there}`.trim(),
+      isProblem: true,
+      theirs: isLong ? value : null,
+      ways: [
+        ["Use what is saved", () => takeTheirs(own)],
+        ["Save mine instead", () => keepMine(own)],
+      ],
+    });
+  };
+
+  // Puts what the service says now under what was changed here.
+  const take = (now) => {
+    const before = found;
+    const mayBeThere = unsure;
+    const values = new Map(fields.map((own) => [own, own.value()]));
+    [found, isStale, unsure] = [now, false, new Map()];
+    for (const [own, value] of values) {
+      const [was, is] = [before, now].map(({ settings }) => settings[own.name]);
+      if (isAlike(was, is)) continue;
+      const isOurs = mayBeThere.has(own) && isAlike(mayBeThere.get(own), is);
+      if (isAlike(value, is) || isAlike(value, was)) {
+        own.theirs = false;
+        own.choose(is);
+        own.say(isOurs || isAlike(value, is) ? { text: "Saved." } : { text: OTHER_WINDOW, isNews: true });
+      } else if (!isOurs) {
+        own.theirs = true;
+        sayTheirs(own, is);
+      }
+    }
+    showAll();
+  };
+  // Returns why it is not known now what is saved, or null.
+  const look = async () => {
+    try {
+      const now = await read();
+      if (now && isHere()) take(now);
+      return now ? null : { message: whyNobody(), isSignedOut: true };
+    } catch ({ message }) {
+      return { message };
+    }
+  };
+  const lookAt = async (own) => {
+    own.control.focus();
+    own.say({ isBusy: true });
+    const why = await look();
+    if (!isHere()) return;
+    if (why) sayUnsure(own, why.message);
+    else if (!isOpen(own) && !own.theirs) own.say();
+  };
+  const sayUnsure = (own, why) =>
+    own.say({
+      text: `It is not known whether this was saved: ${why}.`,
+      isProblem: true,
+      ways: [own.isText ? ["Try again", () => tryAgain(own)] : ["Look again", () => lookAt(own)]],
+    });
+  const tryAgain = (own) => {
+    own.refused = null;
+    own.control.focus();
+    saveNow(own);
+  };
+
+  // `sent` was not saved. What was changed since goes its own way.
+  const fail = (own, sent, { message, isUnknown = false, isRefused = false, isSignedOut = false }) => {
+    if (!isAlike(own.value(), sent)) return undefined;
+    if (!own.isText) own.choose(found.settings[own.name]);
+    if (isUnknown) return sayUnsure(own, message);
+    if (isRefused) own.refused = { value: sent };
+    const after = own.isText ? isSignedOut && "What you have entered stays here." : "What is saved is shown again.";
+    return own.say({
+      text: joined(whyNotSaved(message), after),
+      isProblem: true,
+      isSignedOut,
+      ways: own.isText && !isRefused ? [["Try again", () => tryAgain(own)]] : [],
+    });
+  };
+
+  const isReady = (own) => {
+    if (!own.isDue || own.theirs || !isChanged(own)) return false;
+    return !(own.refused && isAlike(own.refused.value, own.value())) && !isIncomplete(own);
+  };
+  const isIncomplete = (own) => {
+    const why = whyNotWhole(own.name, own.value());
+    if (why) own.say({ text: `This is not saved: ${why}.`, isProblem: true });
+    return why !== "";
+  };
+
+  const sleep = (time) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(resolve, time);
+      wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  const slowDown = async () => {
+    const now = performance.now();
+    savedAt = savedAt.filter((at) => now - at < 60_000);
+    if (savedAt.length < MANY_SAVES || isHurried) return;
+    await sleep(savedAt.at(-1) + BETWEEN_SAVES - now);
+  };
+  const waitFor = async (seconds, some) => {
+    for (const own of some) own.say({ text: `There were many changes in a short time. This is saved in ${seconds} seconds.`, isNews: true });
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  };
+
+  const send = async (some) => {
+    // Another may have changed the same, or this may be there already.
+    const why = isStale ? await look() : null;
+    if (!isHere()) return;
+    if (why) {
+      for (const own of some) fail(own, own.value(), why);
+      return;
+    }
+    await slowDown();
+    if (!isHere()) return;
+    const now = some.filter((own) => isChanged(own) && !own.theirs && !isIncomplete(own));
+    if (now.length === 0) return;
+    sending = new Map(now.map((own) => [own, own.value()]));
+    const sent = sending;
+    const settings = { ...found.settings, ...Object.fromEntries([...sent].map(([{ name }, value]) => [name, value])) };
+    const body = JSON.stringify({ settings, version: found.version });
+    savedAt.push(performance.now());
+    try {
+      // It goes on if the page is left. A browser takes no more than 64 KiB for that.
+      const keepalive = new Blob([body]).size < 60_000;
+      const answer = await ask(path, { method: "PUT", headers: { "content-type": "application/json" }, body, keepalive });
+      sending = new Map();
+      if (!isHere()) return;
+      if (answer === null) {
+        for (const [own, value] of sent) fail(own, value, { message: whyNobody(), isSignedOut: true });
+        return;
+      }
+      found = { ...found, settings };
+      isStale = true;
+      for (const [own, value] of sent) {
+        own.tries = 0;
+        if (isAlike(own.value(), value)) own.say({ text: "Saved." });
+        else if (own.isText) own.say();
+      }
+      // For the version, and for what applies now.
+      await look();
+      if (isHere()) onSaved();
+    } catch (error) {
+      sending = new Map();
+      if (isHere()) await afterFailure(sent, error);
+    }
+  };
+
+  const afterFailure = async (sent, error) => {
+    const { status, isOwn, isUnknown, wait } = error;
+    const again = [...sent.keys()];
+    const isTooOften = again.some((own) => (own.tries = (own.tries ?? 0) + 1) > MANY_TRIES);
+    const message = inTitles(error.message);
+    if (!isTooOften && isOwn && status === 409) {
+      isStale = true;
+      for (const own of again) own.isDue = true;
+      return;
+    }
+    if (!isTooOften && status === 429 && wait > 0) {
+      await waitFor(wait, again);
+      for (const own of again) own.isDue = true;
+      return;
+    }
+    const isRefused = isOwn && [400, 403, 413, 422].includes(status);
+    if (isRefused && again.length > 1) {
+      // One of them. The others can be saved.
+      for (const own of again) own.isDue = own.isAlone = true;
+      return;
+    }
+    for (const own of again) own.tries = 0;
+    if (isUnknown) {
+      isStale = true;
+      unsure = new Map([...unsure, ...sent]);
+      const isKnown = (await look()) === null;
+      if (!isHere()) return;
+      for (const [own, value] of sent) {
+        if (isKnown && (own.theirs || !isChanged(own))) continue;
+        fail(own, value, { message, isUnknown: !isKnown });
+      }
+      return;
+    }
+    for (const [own, value] of sent) fail(own, value, { message, isRefused });
+    // An admin may allow less than before.
+    if (status === 403) await look();
+  };
+
+  const goOn = async () => {
+    while (isHere()) {
+      const ready = fields.filter(isReady);
+      const alone = ready.find((own) => own.isAlone);
+      const next = alone ? [alone] : ready;
+      if (next.length === 0) break;
+      for (const own of next) {
+        own.isDue = own.isAlone = false;
+        own.say({ isBusy: true });
+      }
+      await send(next);
+    }
+    for (const own of fields) {
+      own.isDue = false;
+      // Nothing is left to do for it, or somebody goes on typing there.
+      if (own.isBusy() && (own.isText || !isOpen(own))) own.say();
+    }
+  };
+  const save = () => (running ??= goOn().finally(() => (running = null)));
+
+  // Now, and not after a pause.
+  const saveNow = (...some) => {
+    for (const own of some) {
+      clearTimeout(own.timer);
+      own.isNew = false;
+      own.isDue = true;
+    }
+    return save();
+  };
+  const isTyped = () => form.isConnected && fields.some(isOpen);
+  isTyped.send = async () => {
+    isHurried = true;
+    wake();
+    try {
+      // What is on its way already is not sent once more.
+      const isSent = (own) => sending.has(own) && isAlike(sending.get(own), own.value());
+      await saveNow(...fields.filter((own) => isOpen(own) && !isSent(own)));
+    } finally {
+      isHurried = false;
+    }
+  };
+  // Returns what says later how it went with all that is to be saved now: "failed", "late", or
+  // "" if it is saved. What has failed before does not count, for that was said.
+  isTyped.follow = () => {
+    const isToSave = (own) => isOpen(own) && (own.isNew || own.isDue || !own.isWrong());
+    const some = fields.filter(isToSave).map((own) => [own, own.value()]);
+    return () => {
+      const left = some.filter(([own, value]) => !isAlike(found.settings[own.name], value)).map(([own]) => own);
+      if (left.length === 0) return "";
+      return left.some(isToSave) ? "late" : "failed";
+    };
+  };
+  drafts.push(isTyped);
+
+  const add = (own) => {
+    fields.push(own);
+    const leave = () => own.isNew && isHere() && saveNow(own);
+    own.area.addEventListener("input", () => {
+      own.show();
+      clearTimeout(own.timer);
+      own.isNew = true;
+      // Whoever enters the same once more means it, and an admin may allow it by now.
+      own.refused = null;
+      own.timer = setTimeout(leave, own.isText ? AFTER_TYPING : AFTER_CHOICE);
+      if (!own.theirs) {
+        if (!isOpen(own)) own.say();
+        else if (!own.isText) own.say({ isBusy: true });
+        else if (!own.isWrong()) own.say();
+      } else if (!isChanged(own)) takeTheirs(own);
+    });
+    // When it is left, and with Enter. A list says this with each step.
+    own.area.addEventListener("change", () => own.isText && leave());
+    // Once the focus is where it goes.
+    own.area.addEventListener("focusout", () => setTimeout(() => isHere() && showAll()));
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    for (const own of fields) if (own.isNew) saveNow(own);
+  });
+  return { add, latest: () => found };
 }
 
 // The form for an account, or for a system: `here` says which.
-function addOwnSettings(place, path, found, here, more) {
-  const draw = (groups) => {
-    const values = GROUPS.flatMap(([title, names]) =>
-      names.map((name) => [name, addOwnField(groups.get(title), name, found, here)]),
-    );
-    return () => ({ settings: Object.fromEntries(values.map(([name, value]) => [name, value()])) });
-  };
-  return addSettingsForm(place, path, found, draw, more);
+function addOwnSettings(place, path, found, here, { isOnePart = false, ...more }) {
+  added(place, "p", `${BY_ITSELF} ${ONLY_LATER}`, isOnePart ? "hint" : "hint above-parts");
+  const form = added(place, "form", "", isOnePart ? "fields" : "parts");
+  const groups = addGroups(form, isOnePart);
+  const { add, latest } = saveOnChange(form, path, found, more);
+  for (const [title, names] of GROUPS) {
+    for (const name of names) add(addOwnField(groups.get(title), name, latest, here));
+  }
 }
 
 // Shows the page of the account's settings in `place`.
@@ -458,14 +886,15 @@ async function addMySettings(place, mine) {
   const area = added(place, "div", "");
   addMyWindow(place, mine);
   const read = () => ask(path);
-  const show = (found) => addOwnSettings(area, path, found, "all your systems", { mine, changeFor: change, read, show });
   const found = await read();
-  return listing === mine && found ? show(found) : null;
+  if (listing !== mine || !found) return false;
+  addOwnSettings(area, path, found, "all your systems", { mine, read });
+  return true;
 }
 
 // Those of a system, as a part of its page. `found` is what the service has said
-// of them, or the error instead. `onRead` is called when they were asked for anew.
-function addSystemSettings(place, systemPath, found, mine, onRead) {
+// of them, or the error instead. `onSaved` is called when some were saved.
+function addSystemSettings(place, systemPath, found, mine, onSaved) {
   const path = `${systemPath}/settings`;
   const part = addPart(place, "Claude Code", "How it works in the terminals of this system.");
   const other = added(part.previousElementSibling, "p", "What is not set here comes from ", "about");
@@ -476,19 +905,7 @@ function addSystemSettings(place, systemPath, found, mine, onRead) {
     added(area, "p", `The settings cannot be shown: ${found.message}.`, "problem");
     return;
   }
-  const read = async () => {
-    const now = await ask(path);
-    if (listing === mine && now) onRead();
-    return now;
-  };
-  const show = (now) => {
-    const isOpen = [...area.querySelectorAll("details")].map(({ open }) => open);
-    const more = { mine, changeFor: change, read, show, isOnePart: true };
-    const form = addOwnSettings(area, path, now, "this system", more);
-    area.querySelectorAll("details").forEach((one, index) => (one.open = isOpen[index] ?? false));
-    return form;
-  };
-  show(found);
+  addOwnSettings(area, path, found, "this system", { mine, read: () => ask(path), onSaved, isOnePart: true });
 }
 
 // For everybody

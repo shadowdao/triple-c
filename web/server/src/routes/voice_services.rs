@@ -15,10 +15,11 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::extract::{name, ApiJson, Id, Seen};
+use super::extract::{name, present, ApiJson, Id, Seen};
 use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::backends::KeyChange;
 use crate::error::ApiError;
 use crate::voice::counts;
 use crate::voice::services::{self, Fields, Kind, Service};
@@ -30,6 +31,7 @@ const TRIED: &str = "This voice service works.";
 pub(super) fn shown(service: &Service) -> Value {
     let mut shown = json!(service.fields());
     shown["id"] = json!(service.id);
+    shown["has_key"] = service.has_key.into();
     shown["version"] = service.version.to_string().into();
     shown
 }
@@ -43,8 +45,12 @@ pub struct New {
     region: String,
     model: String,
     no_logging: bool,
-    /// Needed for a new one. For one that is changed, it stays if this is left out.
-    key: Option<Zeroizing<String>>,
+    /// Of Amazon Polly alone.
+    role_arn: Option<String>,
+    /// Needed for a new one, but for Polly with a role. For one that is changed, it stays if
+    /// this is left out, and `null` removes it.
+    #[serde(default, deserialize_with = "present")]
+    key: Option<Option<Zeroizing<String>>>,
     /// The one that a change was made from.
     version: Option<String>,
 }
@@ -57,13 +63,18 @@ impl New {
             region: self.region.clone(),
             model: self.model.clone(),
             no_logging: self.no_logging,
+            role_arn: self.role_arn.clone(),
         };
         fields.check()?;
         Ok(fields)
     }
 
-    fn key(&self) -> Option<&str> {
-        self.key.as_ref().map(|key| key.as_str())
+    fn key(&self) -> KeyChange<'_> {
+        match &self.key {
+            None => KeyChange::Keep,
+            Some(None) => KeyChange::Remove,
+            Some(Some(key)) => KeyChange::Set(key),
+        }
     }
 }
 
@@ -79,9 +90,8 @@ pub async fn create(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let context = "cannot create a voice service";
     let fields = new.fields()?;
-    let key = new
-        .key()
-        .ok_or_else(|| ApiError::Invalid("key is required".into()))?;
+    let key = new.key.as_ref().and_then(|key| key.as_ref());
+    let key = key.map(|key| key.as_str());
     let mut tx = state.pool.begin().await.context(context)?;
     let admin = authorize_change(&mut tx, &admin, Access::Admin, None).await?;
     state.activity_limit.change(admin.id, Instant::now())?;
@@ -130,7 +140,7 @@ pub async fn update(
         return Ok(StatusCode::NO_CONTENT);
     }
     state.activity_limit.change(admin.id, Instant::now())?;
-    services::update(&mut tx, &state.sealer, &old, &fields, new.key()).await?;
+    services::update(&mut tx, &state.sealer, &old, &fields, &new.key()).await?;
     let detail = json!({ "old": old.fields(), "new": fields, "key_changed": new.key.is_some() });
     activity::record(&mut tx, entry(admin, "update_voice_service", &old, detail)).await?;
     tx.commit().await.context(context)?;
@@ -202,14 +212,18 @@ pub async fn test(
     let list = state.voices.voices(&open, &state.sealer).await?;
     let list = match list {
         Ok(list) => list,
-        Err(trouble) => return Ok(Json(json!({ "voices": null, "trouble": trouble.as_str() }))),
+        Err(trouble) => {
+            return Ok(Json(json!({
+                "voices": null, "trouble": trouble.as_str(), "why": trouble.why(),
+            })))
+        }
     };
     let mut trouble = None;
     if let Some(voice) = list.voices.first() {
-        let key = open.key(&state.sealer)?;
+        let means = open.means(&state.sealer)?;
         let place = state.voices.place(admin.id).await;
         let _place = place.map_err(|_| ApiError::Busy("others have answers read; try again"))?;
-        let tried = state.voices.try_out(&open, &key, &voice.id, TRIED).await;
+        let tried = state.voices.try_out(&open, &means, &voice.id, TRIED).await;
         trouble = tried.err();
     }
     if let Some(trouble) = trouble {
@@ -219,6 +233,7 @@ pub async fn test(
         "voices": list.voices.len(),
         "has_more": list.has_more,
         "trouble": trouble.map(|one| one.as_str()),
+        "why": trouble.and_then(|one| one.why()),
     })))
 }
 
@@ -231,6 +246,7 @@ pub async fn used(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         json!({
             "user_id": one.user_id,
             "user": people.get(&one.user_id),
+            "service_id": one.service_id,
             "service": one.service,
             "characters": one.characters,
             "requests": one.requests,

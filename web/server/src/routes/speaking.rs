@@ -81,9 +81,9 @@ pub async fn sound(
         No::NotTold(_) => ApiError::Voice(StatusCode::CONFLICT, "not_told"),
         No::UsedUp => ApiError::Voice(StatusCode::PAYMENT_REQUIRED, "used_up"),
     })?;
-    let key = begun.open.key(&state.sealer)?;
-    let sound = state.voices.speak(&begun, &key, &voice, &text).await;
-    drop((key, text));
+    let means = begun.open.means(&state.sealer)?;
+    let sound = state.voices.speak(&begun, &means, &voice, &text).await;
+    drop((means, text));
     let sound = match sound {
         Ok(sound) => sound,
         Err(trouble) => {

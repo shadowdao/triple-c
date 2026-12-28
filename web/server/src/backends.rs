@@ -18,7 +18,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::auth::Principal;
-use crate::aws::{self, AccessKey, NoKey, Region, RoleArn};
+use crate::aws::{self, AccessKey, NoKey, Region, RoleArn, Signs};
 use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::secrets::{self, Scope, SHARED_FOR};
@@ -237,9 +237,14 @@ pub fn check_key(key: &str) -> Result<(), ApiError> {
 /// The same for a key of this kind of backend.
 fn check_key_of(kind: Kind, key: &str) -> Result<(), ApiError> {
     check_key(key)?;
-    if kind != Kind::Bedrock {
-        return Ok(());
+    match kind {
+        Kind::Bedrock => check_access_key(key),
+        _ => Ok(()),
     }
+}
+
+/// Whether temporary credentials can be made with it.
+pub(crate) fn check_access_key(key: &str) -> Result<(), ApiError> {
     match AccessKey::parse(key) {
         Ok(_) => Ok(()),
         Err(NoKey::Temporary) => invalid(
@@ -472,20 +477,9 @@ pub struct OnAws {
     models: Vec<aws::Model>,
 }
 
-#[derive(Debug)]
-enum Signs {
-    Key(AccessKey),
-    KeyAndRole(AccessKey, RoleArn),
-    Role(RoleArn),
-}
-
 impl OnAws {
     pub fn way(&self) -> aws::Way<'_> {
-        match &self.signs {
-            Signs::Key(key) => aws::Way::Key(key),
-            Signs::KeyAndRole(key, role) => aws::Way::KeyAndRole(key, role),
-            Signs::Role(role) => aws::Way::OwnAndRole(role),
-        }
+        self.signs.way()
     }
 
     /// What the credentials may do: use the models of the backend, and nothing else.
@@ -550,12 +544,7 @@ impl Usable {
             Some(key) => Some(AccessKey::parse(&key).ok().with_context(|| odd("key"))?),
             None => None,
         };
-        let signs = match (key, role) {
-            (Some(key), None) => Signs::Key(key),
-            (Some(key), Some(role)) => Signs::KeyAndRole(key, role),
-            (None, Some(role)) => Signs::Role(role),
-            (None, None) => anyhow::bail!(odd("key")),
-        };
+        let signs = Signs::of(key, role).with_context(|| odd("key"))?;
         let models = [Some(model), small_model.as_ref()];
         let models = models.into_iter().flatten();
         let models = models.map(|model| aws::Model::parse(model, &region));
