@@ -1374,6 +1374,9 @@ and those rebuild that tag and move `:latest`, which is what installed apps pull
 - A push to `main` that touches `container/` or `stt-container/` publishes only `:edge` and
   `:<sha>`, never `:latest`. The weekly scheduled sandbox rebuild (OS security fixes) rebuilds the
   **newest release tag**, not main.
+- **GitHub gets `main`, the version tags and `linux-latest`, never working branches.**
+  `sync-github.yml` pushes them (no force, no deletes; a dry run when dispatched on another
+  branch). It replaced Gitea's push mirror, which copied every ref; do not set that up again.
 - This exists so that main can carry dormant work (a feature landing in phases) without each
   merge shipping. Until the gate, every merge to main touching `app/` released, and every merge
   touching `container/` moved `:latest`.

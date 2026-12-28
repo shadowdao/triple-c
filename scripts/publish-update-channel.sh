@@ -24,6 +24,10 @@
 # mirror run and then vanishes — which is exactly what happened to 0.4.20 and
 # 0.4.21: the release was created and both URLs verified 200 at 00:38, and the
 # 13:04 mirror deleted the tag, leaving every installed copy checking a 404.
+# (That mirror is gone since December 2026: .gitea/workflows/sync-github.yml
+# pushes main and the tags, this one among them, and deletes nothing. The tag
+# stays in Gitea all the same, so that the two agree and a mirror set up again
+# would do no harm.)
 # Versioned tags never had this problem because `create-tag` creates them in
 # Gitea first. So does this one, now, and before the GitHub release rather than
 # after, so there is no window where the two disagree.
