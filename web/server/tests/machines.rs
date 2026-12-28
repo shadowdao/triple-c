@@ -222,6 +222,7 @@ async fn add_on(tx: &mut Transaction<'_, Postgres>, owner: Uuid, on: &ProxmoxPla
         cores: 1,
         memory_mib: 2048,
         data_gib: 1,
+        instance_type: None,
     };
     machines::add(tx, system.id, &Platform::from(on.clone()), &size)
         .await

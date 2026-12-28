@@ -354,7 +354,10 @@ pub async fn add(
     platform: &Platform,
     size: &Size,
 ) -> Result<(), ApiError> {
-    let OfKind::Proxmox(platform) = platform.of_kind();
+    let platform = match platform.of_kind() {
+        OfKind::Proxmox(platform) => platform,
+        OfKind::Aws(_) => return Err(ApiError::Conflict(platforms::aws::NOT_YET.into())),
+    };
     let address = match &platform.network.addressing {
         Addressing::Dhcp => None,
         Addressing::Static(range) => {

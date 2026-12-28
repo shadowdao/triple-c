@@ -129,6 +129,9 @@ pub async fn ask(
         conflict("this system has no machine that this service made, so it cannot rebuild it")
     })?;
     let platform = platforms::find_for_update(tx, machine.platform).await?;
+    if !platform.kind().can().rebuild {
+        return Err(conflict("systems on this platform cannot be rebuilt"));
+    }
     systems::lock(tx, system.id).await?;
     set_up::go_ahead(tx, system.id).await?;
     // As it is now that nobody else can change it.

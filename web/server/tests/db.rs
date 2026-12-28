@@ -1243,8 +1243,9 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     up_to(&|version, _| version <= 28).await;
     up_to(&|version, _| version <= 29).await;
     up_to(&|version, _| version != 30 && version <= 31).await;
-    up_to(&|version, _| version != 30).await;
-    sqlx::migrate!().run(&pool).await.unwrap();
+    // From those after 32 only a backup leads back.
+    up_to(&|version, _| version != 30 && version <= 32).await;
+    up_to(&|version, _| version <= 32).await;
     // Something of each, as far as that does not have to be gone before.
     run(
         &pool,
@@ -1295,7 +1296,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
         let done = run(&pool, &back).await;
         done.unwrap_or_else(|error| panic!("{name}: {error}"));
         gone.push(migration);
-        up_to(&|_, description| !gone.contains(&description)).await;
+        up_to(&|version, description| version <= 32 && !gone.contains(&description)).await;
         let kept = "SELECT (SELECT count(*) FROM backends), (SELECT count(*) FROM systems)";
         let kept = sqlx::query_as::<_, (i64, i64)>(kept);
         assert_eq!(kept.fetch_one(&pool).await.unwrap(), (3, 1), "{name}");
@@ -1330,5 +1331,95 @@ async fn the_way_back_from_settings() {
     run(&pool, back.unwrap()).await.unwrap();
     up_to(15).await;
     sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// Whatever there was is a Proxmox, and all of it is as before.
+#[tokio::test]
+async fn platforms_from_before_aws_stay_what_they_are() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut before = sqlx::migrate!();
+    let all = before.migrations.iter().filter(|one| one.version <= 32);
+    before.migrations = all.cloned().collect::<Vec<_>>().into();
+    before.run(&pool).await.unwrap();
+    // As the version before writes them: without a word on their kind.
+    let platform = |name: &str, first: u32| {
+        format!(
+            "INSERT INTO platforms (id, name, url, ca, sealed, node, pool, storage, bridge,
+                 template_vmid, vmid_first, vmid_last, network, image, connect_url, connect_ca,
+                 max_running_cores, max_running_memory_mib, max_data_gib, enabled, checked_at,
+                 findings, api_reachable)
+             VALUES (gen_random_uuid(), '{name}', 'https://192.0.2.30:8006/', 'ca', 'x', 'pve1',
+                 'web', 'local-zfs', 'vmbr0', 9000, {first}, {first} + 99,
+                 '{{\"addressing\": \"dhcp\"}}', 'image:1', NULL, 'other', 16, 32768, 500, true,
+                 now(), '[{{\"level\": \"ok\", \"text\": \"fine\"}}]', false);"
+        )
+    };
+    run(&pool, &platform("Home", 8000)).await.unwrap();
+    run(
+        &pool,
+        "INSERT INTO sizes (id, platform_id, name, cores, memory_mib, data_gib)
+             SELECT gen_random_uuid(), id, 'Small', 2, 4096, 30 FROM platforms;
+         INSERT INTO users (id, issuer, subject) VALUES (gen_random_uuid(), 'i', 's');
+         INSERT INTO systems (id, owner_id, name) SELECT gen_random_uuid(), id, 'box' FROM users;
+         INSERT INTO machines (system_id, platform_id, cores, memory_mib, data_gib, image, vmid,
+                 os_volume, data_volume, data_ready, wanted, power, template_vmid)
+             SELECT s.id, p.id, 2, 4096, 30, 'image:1', 8001, 'os', 'data', true, 'running',
+                 'running', 9000
+             FROM systems s, platforms p;",
+    )
+    .await
+    .unwrap();
+    // Without what is new, which has to be empty.
+    let rows = async || -> Vec<serde_json::Value> {
+        let all = "SELECT to_jsonb(p) FROM platforms p UNION ALL SELECT to_jsonb(s) FROM sizes s
+                   UNION ALL SELECT to_jsonb(m) FROM machines m";
+        sqlx::query_scalar(all).fetch_all(&pool).await.unwrap()
+    };
+    let old = rows().await;
+    assert_eq!(old.len(), 3);
+
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let mut new = rows().await;
+    assert_eq!(new[0]["kind"], "proxmox");
+    assert_eq!(new[0]["admins_only"], false);
+    for (row, old) in new.iter_mut().zip(&old) {
+        let row = row.as_object_mut().unwrap();
+        row.retain(|name, value| {
+            let is_new = old.get(name).is_none();
+            let is_said = ["kind", "admins_only"].contains(&name.as_str());
+            assert!(!is_new || is_said || value.is_null(), "{name}: {value}");
+            !is_new
+        });
+    }
+    assert_eq!(new, old);
+    let platforms = triple_c_web::platforms::list(&pool).await.unwrap();
+    let place = platforms[0].clone().on_proxmox().unwrap();
+    assert_eq!((place.vmid_first.get(), &*place.pool), (8000, "web"));
+
+    // A row is wholly of one kind.
+    let aws = "INSERT INTO platforms (id, kind, name, image, max_running_cores,
+                   max_running_memory_mib, region, image_id, subnets, security_group, max_systems,
+                   enabled)
+               VALUES (gen_random_uuid(), 'aws', 'Cloud', 'image:1', 8, 32768, 'us-west-2',
+                   'ami-1234567890abcdef0', '{subnet-1234567890abcdef0}',
+                   'sg-1234567890abcdef0', 4, false);";
+    run(&pool, aws).await.unwrap();
+    for bad in [
+        "UPDATE platforms SET node = NULL WHERE kind = 'proxmox'",
+        "UPDATE platforms SET sealed = NULL WHERE kind = 'proxmox'",
+        "UPDATE platforms SET region = 'us-west-2' WHERE kind = 'proxmox'",
+        "UPDATE platforms SET kind = 'aws' WHERE kind = 'proxmox'",
+        "UPDATE platforms SET kind = 'other'",
+        "UPDATE platforms SET subnets = NULL WHERE kind = 'aws'",
+        "UPDATE platforms SET subnets = '{}' WHERE kind = 'aws'",
+        "UPDATE platforms SET node = 'pve1' WHERE kind = 'aws'",
+        "UPDATE platforms SET max_systems = 0 WHERE kind = 'aws'",
+        "UPDATE machines SET instance_id = 'i-1234567890abcdef0'",
+    ] {
+        let refused = run(&pool, bad).await.unwrap_err().to_string();
+        assert!(refused.contains("check constraint"), "{bad}: {refused}");
+    }
     common::drop_test_db(pool).await;
 }

@@ -22,7 +22,7 @@ use super::set_up::SET_UP;
 use super::{delete, on_proxmox, power, rebuild, restore, snapshot, update, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
-use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, Work};
+use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
 use crate::platforms::{self, Kind};
 use crate::systems::{self, CredentialId, SystemId};
 use crate::AppState;
@@ -85,6 +85,7 @@ impl Work for MachineWork {
             let may_need_admin = job.phase == Phase::Back && may_need_admin(job);
             let tried = match self.kind(job.system).await {
                 Ok(Kind::Proxmox) => self.on_proxmox(job).await,
+                Ok(Kind::Aws) => return on_aws(job),
                 // Nothing is called without knowing where.
                 Err(error) => Err(error),
             };
@@ -93,6 +94,15 @@ impl Work for MachineWork {
                 false => tried,
             }
         })
+    }
+}
+
+/// Nothing is made there yet, so there is nothing to go back from either: the job ends and says
+/// so, and AWS is not called.
+fn on_aws(job: &Running) -> Tried {
+    match job.phase {
+        Phase::Forward => Err(StepError::Fail(platforms::aws::NOT_YET.into())),
+        Phase::Back => Ok(To::Done.into()),
     }
 }
 

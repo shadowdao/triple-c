@@ -54,23 +54,23 @@ pub const REQUIRED_ON_STORAGE: [&str; 2] = ["Datastore.Audit", "Datastore.Alloca
 pub const REQUIRED_ON_BRIDGE: [&str; 1] = ["SDN.Use"];
 
 #[derive(Default)]
-struct Findings(Vec<Finding>);
+pub(in crate::platforms) struct Findings(pub Vec<Finding>);
 
 impl Findings {
-    fn add(&mut self, level: Level, text: impl Into<String>) {
+    pub fn add(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
         self.0.push(Finding { level, text });
     }
 
-    fn error(&mut self, text: impl Into<String>) {
+    pub fn error(&mut self, text: impl Into<String>) {
         self.add(Level::Error, text);
     }
 
-    fn warning(&mut self, text: impl Into<String>) {
+    pub fn warning(&mut self, text: impl Into<String>) {
         self.add(Level::Warning, text);
     }
 
-    fn ok(&mut self, text: impl Into<String>) {
+    pub fn ok(&mut self, text: impl Into<String>) {
         self.add(Level::Ok, text);
     }
 }
@@ -598,7 +598,7 @@ async fn network(findings: &mut Findings, platform: &ProxmoxPlatform, connect_ur
 
 /// The addresses of the URL's host, as this service sees them. None if they
 /// cannot be found.
-async fn lookup(url: &Url, port: u16) -> Vec<IpAddr> {
+pub(in crate::platforms) async fn lookup(url: &Url, port: u16) -> Vec<IpAddr> {
     // A URL of another scheme than the web's keeps an address as a name.
     let name = match url.host() {
         Some(Host::Ipv4(address)) => return vec![address.into()],

@@ -1524,6 +1524,25 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             area: Some(Area::Platforms),
+            ..route(
+                Method::GET,
+                "/api/platforms/aws",
+                Access::Admin,
+                get(platforms::aws::about),
+            )
+        },
+        Route {
+            area: Some(Area::Platforms),
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/platforms/aws/offers",
+                Access::Admin,
+                post(platforms::aws::offers),
+            )
+        },
+        Route {
+            area: Some(Area::Platforms),
             body_limit: JSON_BODY,
             ..route(
                 Method::PUT,

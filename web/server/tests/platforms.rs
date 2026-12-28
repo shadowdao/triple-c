@@ -1269,6 +1269,7 @@ async fn a_platform_in_use_stays() {
         cores: 1,
         memory_mib: 2048,
         data_gib: 1,
+        instance_type: None,
     };
     let platform = platforms::find(&setup.pool, id).await.unwrap();
     let mut tx = setup.pool.begin().await.unwrap();

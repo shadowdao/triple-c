@@ -157,6 +157,8 @@ pub async fn once(state: &AppState) {
 async fn look(state: &AppState, platform: &Platform) {
     match platform.of_kind() {
         OfKind::Proxmox(platform) => proxmox::look(state, &platform).await,
+        // There is nothing of ours yet.
+        OfKind::Aws(_) => {}
     }
 }
 
