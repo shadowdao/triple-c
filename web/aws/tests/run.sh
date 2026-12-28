@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-export PYTHONDONTWRITEBYTECODE=1
 shellcheck -x ./*.sh tests/run.sh
 
 # At the same time, since each starts very many programs: a script fails at each of its calls.
@@ -15,7 +14,7 @@ declare -A RUNS
 begin() {
   local name=$1
   shift
-  python3 -I "$@" >"$SAID/$name" 2>&1 &
+  python3 -I -B "$@" >"$SAID/$name" 2>&1 &
   RUNS[$name]=$!
 }
 begin image tests/test_image.py ImageTest
