@@ -1380,11 +1380,29 @@ const TESTS = {
     for (const [script, scope] of [["/worker.js"], [`${WEBVIEWS}other.js`], [worker, "/"]]) {
       check(isRefused(await register(page, script, scope)), `${script} is a worker for ${scope}`);
     }
-    await leaves(page);
+    // One that stays open there. It answers what our copy of the worker asks, as a panel of
+    // VS Code does, but for the editor's own address: that is the most a program gets.
+    const stays = await open(context, `${at}${WEBVIEWS}index.html?id=1`);
+    await isIn(stays);
+    await stays.evaluate(() => {
+      navigator.serviceWorker.onmessage = ({ source, data: { channel, id, path } }) => {
+        if (channel !== "load-resource") return;
+        const stream = new Blob(["Kept by a worker"]).stream();
+        const data = { id, path, status: 200, mime: "text/html", etag: "1", stream };
+        source.postMessage({ channel: "did-load-resource", data }, [stream]);
+      };
+    });
+    await leaves(page, "?vscode-resource-base-authority=example.com");
     check(!heard.some(({ headers }) => headers["service-worker"]), "the program was asked for the worker");
-    // Below its folder the program's own pages are shown, and nothing of a worker.
-    await page.goto(`${at}${WEBVIEWS}page`);
-    await isIn(page);
+    const itself = () => stays.evaluate(() => fetch("shown?id=1").then((answer) => answer.text()));
+    await until("the page answers itself", async () => (await itself()) === "Kept by a worker", 15_000);
+    // Whoever comes there gets nothing of it.
+    const shown = async () => {
+      await page.goto(`${at}${WEBVIEWS}shown?id=1`);
+      return page.locator("body").innerText();
+    };
+    check((await shown()) === "Not Found", await shown());
+    await page.goto(`${at}/`);
 
     // After signing out, whoever comes there next.
     const own = await open(context, `${SERVICE}/terminal`);
@@ -1395,9 +1413,7 @@ const TESTS = {
     await until("it gets nothing more", isOut, 15_000);
     way.asked.length = 0;
     const before = heard.length;
-    await page.goto(`${at}${WEBVIEWS}page`);
-    await leadsHome(page);
-    await sees(page, "You are not signed in to Triple-C.");
+    check((await shown()) === "Not Found", await shown());
     check(heard.length === before, "the program was asked");
     // The browser now looks for the worker anew, once that has had nothing to do for half a
     // minute. So long nobody waits here: a page there that asks nobody has it done at once.
@@ -1410,6 +1426,12 @@ const TESTS = {
       const { workers, caches } = await left(page);
       return workers === 0 && caches.length === 0;
     });
+    // Also from the page that was still open, which would else keep the old one at work.
+    await leadsHome(stays);
+    await page.goto(`${at}${WEBVIEWS}shown?id=1`);
+    await leadsHome(page);
+    await sees(page, "You are not signed in to Triple-C.");
+    check(heard.length === before, "the program was asked");
   },
 
   async the_way_in_clears_what_an_editor_left({ context, create }) {
@@ -1420,6 +1442,12 @@ const TESTS = {
     await leaves(page);
     const all = await left(page);
     check(all.workers === 1 && all.caches.length === 2, JSON.stringify(all));
+    // Slower than the answer to the code: the way in waits for it.
+    await page.addInitScript(() => {
+      if (location.pathname !== "/.triple-c/enter") return;
+      const keys = caches.keys.bind(caches);
+      caches.keys = () => new Promise((done) => setTimeout(done, 1000)).then(keys);
+    });
     await page.goto(`${at}/.triple-c/open`);
     await isIn(page);
     const now = await left(page);
@@ -1469,8 +1497,8 @@ const register = (page, script, scope) =>
     [script, scope ? { scope } : {}],
   );
 // What an editor leaves in the browser, and what else a program there keeps.
-const leaves = async (page) => {
-  check((await register(page, `${WEBVIEWS}service-worker.js`)) === WEBVIEWS, "there is no worker");
+const leaves = async (page, query = "") => {
+  check((await register(page, `${WEBVIEWS}service-worker.js${query}`)) === WEBVIEWS, "there is no worker");
   await page.evaluate(async () => {
     for (const name of ["vscode-resource-cache-8", "mine"]) await (await caches.open(name)).put("/kept", new Response("x"));
     localStorage.setItem("layout", "mine");

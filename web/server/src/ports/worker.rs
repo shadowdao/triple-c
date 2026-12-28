@@ -4,7 +4,9 @@
 //! A service worker stays in the browser and sees all requests below its folder, also those of
 //! the next person at that browser. So none comes from a program: at an editor's address the
 //! service hands out **its own copy**, at exactly the path that VS Code asks for, and does not
-//! ask what listens there. Whoever is not let in gets one that ends the worker that is there
+//! ask what listens there. With `?vscode-resource-base-authority=` of the domain of ports that
+//! copy also answers for its own address, but only what a page that is open in its folder says
+//! to that page itself: another one gets "Not Found". Whoever is not let in gets one that ends the worker that is there
 //! and what it kept, whatever the address is. Everywhere else there is none: see
 //! [`super::rules::is_service_worker`].
 

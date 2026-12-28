@@ -312,7 +312,9 @@ async fn pass(
     };
     let admitted = match state.ports.admit(state, name, headers, address).await {
         Ok(admitted) => admitted,
-        // Only if it is certain: an editor that is open needs its worker.
+        // Only if it is certain: an editor that is open needs its worker. "Too many" is not:
+        // while a signed-out tab goes on asking it can come instead of this, and the worker
+        // ends about a minute after the last of its requests.
         Err(NotAdmitted::No) if worker.is_some() => return Ok(Answered::script(worker::END)),
         Err(why) => {
             // Nobody is asked for this, so it is for whoever has to wait too.
