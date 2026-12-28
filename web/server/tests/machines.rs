@@ -11,7 +11,7 @@ use triple_c_web::activity::Actor;
 use triple_c_web::error::ApiError;
 use triple_c_web::jobs::{Job, JobId, JobKind, Phase};
 use triple_c_web::machines::{self, Machine, Needs, Power, SystemState, Wanted};
-use triple_c_web::platforms::{self, Addressing, Platform, Size};
+use triple_c_web::platforms::{self, Addressing, Platform, ProxmoxPlatform, Size};
 use triple_c_web::proxmox::BridgeName;
 use triple_c_web::systems::{self, SystemId};
 use uuid::Uuid;
@@ -158,6 +158,7 @@ async fn nobody_else_is_admitted_meanwhile() {
     let (home, ann) = (site.platform, site.setup.ann);
     let bob = add_user(site.pool(), "bob", false, &[]).await;
     let like = platforms::find(site.pool(), home).await.unwrap();
+    let like = like.on_proxmox().unwrap();
     let mut other = like.clone();
     (other.id, other.name) = (Uuid::new_v4(), "Other".into());
     save(&site, &other).await;
@@ -186,7 +187,7 @@ async fn nobody_else_is_admitted_meanwhile() {
 }
 
 /// A platform like `like` whose range is `first` to `last`.
-fn platform(like: &Platform, name: &str, first: u8, last: u8) -> Platform {
+fn platform(like: &ProxmoxPlatform, name: &str, first: u8, last: u8) -> ProxmoxPlatform {
     let mut platform = like.clone();
     platform.id = Uuid::new_v4();
     platform.name = name.into();
@@ -194,7 +195,7 @@ fn platform(like: &Platform, name: &str, first: u8, last: u8) -> Platform {
     platform
 }
 
-fn set_range(platform: &mut Platform, first: u8, last: u8) {
+fn set_range(platform: &mut ProxmoxPlatform, first: u8, last: u8) {
     let Addressing::Static(range) = &mut platform.network.addressing else {
         panic!("it has no addresses");
     };
@@ -202,14 +203,16 @@ fn set_range(platform: &mut Platform, first: u8, last: u8) {
     range.last = Ipv4Addr::new(192, 0, 2, last);
 }
 
-async fn save(site: &Site, platform: &Platform) {
+async fn save(site: &Site, platform: &ProxmoxPlatform) {
     let mut tx = site.pool().begin().await.unwrap();
-    platforms::save(&mut tx, platform).await.unwrap();
+    platforms::save(&mut tx, &Platform::from(platform.clone()))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 }
 
 /// Adds a machine on the platform, and gives its address.
-async fn add_on(tx: &mut Transaction<'_, Postgres>, owner: Uuid, on: &Platform) -> String {
+async fn add_on(tx: &mut Transaction<'_, Postgres>, owner: Uuid, on: &ProxmoxPlatform) -> String {
     let name = format!("box-{}", Uuid::new_v4().simple());
     let system = systems::create(tx, owner, &name).await.unwrap();
     let size = Size {
@@ -219,8 +222,11 @@ async fn add_on(tx: &mut Transaction<'_, Postgres>, owner: Uuid, on: &Platform) 
         cores: 1,
         memory_mib: 2048,
         data_gib: 1,
+        instance_type: None,
     };
-    machines::add(tx, system.id, on, &size).await.unwrap();
+    machines::add(tx, system.id, &Platform::from(on.clone()), &size)
+        .await
+        .unwrap();
     sqlx::query_scalar("SELECT address FROM machines WHERE system_id = $1")
         .bind(system.id)
         .fetch_one(&mut **tx)
@@ -233,7 +239,8 @@ async fn add_on(tx: &mut Transaction<'_, Postgres>, owner: Uuid, on: &Platform) 
 async fn an_address_that_a_neighbour_still_has_is_not_given_out() {
     let site = Site::with(with_addresses, |_| {}).await;
     let ann = site.setup.ann;
-    let mut first = platforms::find(site.pool(), site.platform).await.unwrap();
+    let first = platforms::find(site.pool(), site.platform).await.unwrap();
+    let mut first = first.on_proxmox().unwrap();
     set_range(&mut first, 10, 15);
     save(&site, &first).await;
     let mut tx = site.pool().begin().await.unwrap();
@@ -266,6 +273,7 @@ async fn two_neighbours_do_not_give_out_one_address_at_a_time() {
     let site = Site::with(with_addresses, |_| {}).await;
     let ann = site.setup.ann;
     let first = platforms::find(site.pool(), site.platform).await.unwrap();
+    let first = first.on_proxmox().unwrap();
     // Nobody can save this, so whoever adds must see to it alone.
     let one = platform(&first, "One", 10, 15);
     let two = platform(&first, "Two", 10, 15);

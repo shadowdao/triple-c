@@ -882,7 +882,7 @@ are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the p
 Admins have a link **Admin** at the top of the page, which leads to `/admin`. It has eleven parts:
 
 - **Platforms**: how each is set up and used, whether Proxmox answers, what the last check found, and
-  what needs a look. Platforms and their sizes are added, changed and deleted here.
+  what needs a look. One can also be [at AWS](#a-platform-at-aws). Platforms and their sizes are added, changed and deleted here.
 - **Teams**: the groups that share backends, variables and notes, how many people are in each, and who manages it.
 - **Limits**: what users may have, for everybody, for the members of a group and for one user.
 - **Backends**: those [for everybody and for teams](#backends-ollama-litellm-and-amazon-bedrock).
@@ -917,7 +917,7 @@ session. An admin gives the token areas, each to read only or to change too:
 | `backends` | Backends for everybody and of teams |
 | `backend_rules` | [Which backends everybody, groups and users may use](#only-these-backends) |
 | `secrets` | Secrets for everybody and of teams. Values can be set and never read, also visible ones |
-| `platforms` | Platforms and sizes, and so what new and rebuilt systems run |
+| `platforms` | Platforms and sizes, and so what new and rebuilt systems run, also those at AWS |
 | `users` | List users. Block them and end their sessions, but never an admin's, and unblock nobody |
 | `activity` | Read the activity log, with all that is in it about people |
 
@@ -936,7 +936,8 @@ themselves. What is not in a token's areas is refused with status 403 and
   can neither read nor make rules, but it can remove a backend that a rule names, and then nobody may have any left either. The rules say which users and groups they are for by ID, without email addresses.
 - `platforms` reaches people's own things. Its `image` is what runs in new **and in rebuilt** systems, with
   the owner's files, their own secrets and the shared ones. Its `connect_url` says where systems connect
-  to, and they send the token there that lets them in. It also decides what systems can reach.
+  to, and they send the token there that lets them in. It also decides what systems can reach. Whoever has
+  it to change can also have this service sign in to AWS with a key that they bring, or with the role that it has there.
 - `activity` shows people's email and IP addresses, the groups of teams, and the addresses of backends,
   also of users' own.
 - `users` shows everybody's email address and groups. A token cannot block or sign out an admin,
@@ -1365,6 +1366,67 @@ the answer is 409 and nothing is changed.
 `-X DELETE` on `/api/platforms/ID` or `/api/sizes/ID` removes one. A platform that has systems cannot
 be removed. How much each user may have, and a platform in all, is under
 [What each user may have](#what-each-user-may-have).
+
+### A platform at AWS
+
+**Systems on AWS come with the next version.** Until then a platform at AWS can be added, checked and given sizes,
+so that all is ready. It cannot be opened to users, and nobody can create a system on it, admins neither.
+
+**It costs money by the hour.** For each system AWS charges about $0.10 for every hour that it runs, with 2 cores and 8 GB of
+memory. That is about $75 a month if it is never stopped. A stopped one still costs its disks, about $3 to $6 a month. What is
+sent to the internet can cost more. These are prices of `us-west-2` in 2026. A platform without systems costs up to $1 a
+month, for the image.
+
+First prepare the account as described in [Setting up AWS](aws/README.md): a network, an image, and a user or role for this
+service. `setup.sh access` asks for the ID of this installation, which the form shows. Then, on the page:
+
+1. **Admin > Platforms > Add a platform**, and choose **AWS**. Enter the region, and how this service signs in: with an access
+   key of the user that `setup.sh access` has made, or with the role that this service has if it runs in AWS itself. The key is
+   stored encrypted and never shown again.
+2. **Look up what is there** lists the image, the security group and the subnets that have the tag of the scripts, and fills in
+   what is still empty. They can also be typed.
+3. Say how many systems may run at once, 4 at first, and whether only admins may use them, as it is at first.
+4. The service asks AWS at once whether it may make systems there, makes nothing, and says what is wrong and what to
+   do. It is a dry run of what the next version will send, for each size and subnet, so check again after you have added
+   sizes. A dry run looks at the permissions: whether the quotas of the account and AWS itself have room for a system
+   shows only when one is made.
+5. Add **sizes**: one of the four machines that the policy allows, `m7i-flex.large`, `c7i-flex.large`, `t3.large` and `t3.medium`, with a disk of 1
+   to 50 GB. An account on the free plan of AWS can only have the first two.
+
+What to know:
+
+- **The first check learns the account**, and the page shows its number. A later check that finds another one says so and asks
+  nothing more. For another account or region add another platform.
+- **If AWS suddenly refuses everything**, the public address of this service may have changed: a key made with `--from` is good
+  only from there. Run `setup.sh access` again with the new one.
+- Systems call this service from the internet. So the name in its public URL, or in `connect_url`, has to lead to a public address.
+- To go back to the user's key after the role, or to change it, enter the new one. The old one is forgotten here, and has to be
+  deleted in AWS by you.
+
+Through the API, `POST /api/platforms` takes this. `"key": null` is the role of this service; a `PUT` without `key` keeps what there is.
+`max_systems` is 4 and `admins_only` is `true` if they are left out. A body without `kind` is a Proxmox. The kind and the region cannot change.
+
+```json
+{
+  "kind": "aws",
+  "name": "Cloud",
+  "region": "us-west-2",
+  "key": "ACCESS_KEY_ID:SECRET_ACCESS_KEY",
+  "image_id": "ami-1234567890abcdef0",
+  "subnets": ["subnet-1234567890abcdef0", "subnet-1234567890abcdef1"],
+  "security_group": "sg-1234567890abcdef0",
+  "max_systems": 4,
+  "admins_only": true,
+  "image": "ghcr.io/shadowdao/triple-c-sandbox:latest",
+  "connect_url": null,
+  "max_data_gib": null
+}
+```
+
+A size has `name`, `instance_type` and `data_gib`; its cores and memory follow from the type. `GET /api/platforms/aws` gives the ID of
+the installation and the types, and `POST /api/platforms/aws/offers` with `region` and `key` what there is to choose from; both are only for a
+session, not for a token. With
+[Terraform](terraform/README.md) platforms can only be read, and of one at AWS it gives the name and sizes, not the kind.
 
 ### What is kept, and what is lost
 
@@ -3229,6 +3291,10 @@ backup does not know, and after that a newer version does not start.
 line get the older source and run `docker compose up -d --build`. The older image alone is not enough:
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
+
+**To go back to the version from before platforms at AWS**, only a backup from before the update helps, also if there is
+none at AWS: that version does not start on the newer database, and there is no way to take the change back. The same is
+so for every version before it: the ways below begin only once a database is restored that does not have the change.
 
 **If you go back by more than one of the ways in this file**, take the newest first: emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only

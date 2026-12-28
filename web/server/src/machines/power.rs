@@ -11,23 +11,20 @@ use std::time::Duration;
 use anyhow::Context;
 use sqlx::{Postgres, Transaction};
 
-use super::work::{failed, internal, note, noted, MachineWork, Off, Tried, Unused};
-use super::{Machine, Power, Wanted};
+use super::work::{internal, noted, MachineWork, Tried};
+use super::{Power, Wanted};
 use crate::auth::terminal;
 use crate::jobs::{Job, Next, Phase, Running, StepError, To};
 use crate::ports;
-use crate::proxmox::Marks;
 use crate::systems::{self, SystemId};
 use crate::updates::door;
 
-const PROVE: &str = "prove";
-const START: &str = "start";
-const STOP: &str = "stop";
+pub(super) const PROVE: &str = "prove";
+pub(super) const START: &str = "start";
+pub(super) const STOP: &str = "stop";
 /// Going back.
-const END: &str = "end";
+pub(super) const END: &str = "end";
 
-/// Whether this job has started the VM already.
-const STARTED: &str = "started";
 /// Whether Proxmox may have been asked to start the VM, with or without an
 /// answer. Noted by [`MachineWork::runs`].
 pub(super) const START_CALLED: &str = "start called";
@@ -50,33 +47,7 @@ pub(super) fn limit(job: &Job) -> Option<Duration> {
     (job.step != END).then_some(Duration::from_secs(10 * 60))
 }
 
-/// What shows that a VM is this system's. One that a failed creation left may
-/// not have got its tags.
-pub(super) fn marks(machine: &Machine) -> Marks {
-    match machine.data_ready {
-        true => Marks::Tags,
-        false => Marks::TagsOrDescription,
-    }
-}
-
 impl MachineWork {
-    pub(super) async fn start_system(&self, job: &mut Running) -> Tried {
-        match job.step.as_str() {
-            PROVE => self.may_start(job).await,
-            START => self.turn_on(job).await,
-            END => self.end_start(job).await,
-            step => Err(StepError::Fail(format!("there is no step \"{step}\""))),
-        }
-    }
-
-    pub(super) async fn stop_system(&self, job: &mut Running) -> Tried {
-        match job.step.as_str() {
-            STOP => self.turn_off(job).await,
-            END => Ok(self.end()),
-            step => Err(StepError::Fail(format!("there is no step \"{step}\""))),
-        }
-    }
-
     /// Nothing has changed at Proxmox but perhaps the power, which the next
     /// look at the platform finds out.
     pub(super) fn end(&self) -> Next {
@@ -89,7 +60,7 @@ impl MachineWork {
 
     /// Without a call the VM does what it did before, which nobody may be able to
     /// see now. After one, only Proxmox can say whether it runs.
-    async fn end_start(&self, job: &mut Running) -> Tried {
+    pub(super) async fn end_start(&self, job: &mut Running) -> Tried {
         if noted(job, START_CALLED) == Some(true) {
             return Ok(self.end());
         }
@@ -109,58 +80,6 @@ impl MachineWork {
         Ok(Next {
             tx: Some(tx),
             ..self.end()
-        })
-    }
-
-    async fn may_start(&self, job: &mut Running) -> Tried {
-        let machine = self.machine(job.system).await?;
-        if !machine.data_ready {
-            return Err(StepError::Fail("the system was never ready".into()));
-        }
-        self.look(job, &machine, Marks::Tags).await?;
-        Ok(To::Step(START).into())
-    }
-
-    /// Done once Proxmox says that it runs. Its connector then calls by itself,
-    /// with the credential that it has.
-    async fn turn_on(&self, job: &mut Running) -> Tried {
-        let machine = self.machine(job.system).await?;
-        let os = machine.os_volume.as_ref();
-        let os = os.ok_or_else(|| StepError::Fail("the machine has no OS disk".into()))?;
-        if self.runs(job, &machine, os, Unused::Any).await? {
-            let tx = self.saved(job.system, Power::Running).await?;
-            return Ok(Next {
-                tx: Some(tx),
-                ..To::Done.into()
-            });
-        }
-        // It was off, and was started just now, so look once more. One that is
-        // off again each time is not started for ever.
-        if noted(job, STARTED) == Some(true) {
-            let reason = "the machine was started, but turned off again";
-            return Err(failed(job, reason.into()).await);
-        }
-        note(job, STARTED, &true);
-        Ok(To::Again(Duration::ZERO).into())
-    }
-
-    async fn turn_off(&self, job: &mut Running) -> Tried {
-        let machine = self.machine(job.system).await?;
-        if machine.vmid.is_none() {
-            return Ok(To::Done.into());
-        }
-        let how = Off::Gently(self.state().machine_timing.shutdown);
-        if self.power_off(job, &machine, marks(&machine), how).await? {
-            // Whether it is off shows at the next look.
-            return Ok(To::Again(Duration::ZERO).into());
-        }
-        let tx = self.saved(job.system, Power::Stopped).await?;
-        // The machine did not say goodbye if its plug was pulled.
-        let (hub, system) = (self.state().hub.clone(), job.system);
-        Ok(Next {
-            to: To::Done,
-            tx: Some(tx),
-            after: Some(Box::new(move || hub.disconnect_system(system))),
         })
     }
 

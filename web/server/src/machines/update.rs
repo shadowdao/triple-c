@@ -29,15 +29,10 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::set_up::{self, SET_UP};
-use super::snapshot::BUSY;
-use super::work::{
-    forget, internal, is_enough, note, noted, waited, MachineWork, Off, Tried, Unused,
-};
-use super::Machine;
+use super::work::{forget, internal, note, noted, waited, MachineWork, Tried};
 use crate::auth;
 use crate::error::ApiError;
 use crate::jobs::{self, Job, JobKind, JobTiming, Next, Phase, Running, StepError, To};
-use crate::proxmox::{Marks, NotOurs, Power};
 use crate::snapshots::CUT_OFF;
 use crate::systems::{CredentialId, SystemId};
 use crate::terminals;
@@ -95,8 +90,6 @@ const LEFT: &str = "left";
 const STAYED: &str = "stayed";
 /// The kit did not know the run when it was asked last.
 const UNKNOWN: &str = "unknown";
-/// How often in a row Proxmox had no such VM.
-const MISSING: &str = "missing";
 
 const fn minutes(minutes: u64) -> Duration {
     Duration::from_secs(60 * minutes)
@@ -501,14 +494,7 @@ impl MachineWork {
         if blocked != Some(false) {
             return fail(BLOCKED);
         }
-        // While Proxmox has it locked, it could not be switched off and on.
-        let proven = match self.look_for_long(job, &machine).await {
-            Err(StepError::Fail(reason)) if reason == BUSY => {
-                return Err(StepError::Fail(format!("Nothing was changed. {reason}")))
-            }
-            proven => proven?,
-        };
-        if self.power(job, &proven).await? != Power::Running {
+        if !self.is_on(job, &machine).await? {
             return fail(IS_OFF);
         }
         if why(job) == Why::Start {
@@ -946,32 +932,9 @@ impl MachineWork {
         }
     }
 
-    /// Whether Proxmox says for certain, some times in a row, that there is no such VM. Then
-    /// nothing can be installing in it.
-    async fn is_gone(&self, job: &mut Running, machine: &Machine) -> Result<bool, StepError> {
-        // An error here would forget since when it is silent.
-        let Ok(place) = self.place(machine).await else {
-            return Ok(false);
-        };
-        match place.proxmox.prove(&place.expected, Marks::Tags).await {
-            Err(NotOurs::Gone) => is_enough(job, MISSING).await,
-            _ => {
-                forget(job, MISSING);
-                Ok(false)
-            }
-        }
-    }
-
     fn has_no_machine(&self, job: &mut Running) -> Tried {
         note(job, FAILURE, &Failure::Gone);
         go(job, OPEN)
-    }
-
-    /// Whether the VM itself gives a sign, whatever is with its connection. `None` if nobody
-    /// can say.
-    async fn answers(&self, job: &mut Running, machine: &Machine) -> Option<bool> {
-        let proven = self.prove(job, machine, Marks::Tags).await.ok()?;
-        proven.proxmox.agent_ping(&proven.owned).await.ok()
     }
 
     /// The kit repairs what was cut off when the VM starts, and the kernel from before is
@@ -984,23 +947,11 @@ impl MachineWork {
             // An error of what follows would forget it, and it would be switched off again.
             job.save().await?;
         }
-        let os = machine.os_volume.as_ref();
-        let os = os.ok_or_else(|| StepError::Fail("the machine has no OS disk".into()))?;
-        self.runs(job, &machine, os, Unused::Any).await?;
+        self.is_switched_on(job, &machine).await?;
         note(job, SWITCHED, &true);
         let spent: Duration = noted(job, SPENT).unwrap_or_default();
         note(job, SPENT, &spent.min(WHOLE - AFTER));
         go(job, WAIT)
-    }
-
-    async fn is_switched_off(&self, job: &mut Running, machine: &Machine) -> Result<(), StepError> {
-        let how = Off::Gently(self.state().machine_timing.shutdown);
-        while self.power_off(job, machine, Marks::Tags, how).await? {
-            // Whether it is off shows at the next look.
-        }
-        // It did not say goodbye if its plug was pulled.
-        self.state().hub.disconnect_system(job.system);
-        Ok(())
     }
 
     /// Only with the VM off is it certain that nothing goes on.

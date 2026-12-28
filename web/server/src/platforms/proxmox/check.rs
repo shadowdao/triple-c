@@ -9,7 +9,8 @@ use futures_util::{stream, StreamExt};
 use url::{Host, Url};
 use uuid::Uuid;
 
-use super::{Addressing, Finding, Level, Platform};
+use super::network::Addressing;
+use crate::platforms::{Finding, Level, ProxmoxPlatform};
 use crate::proxmox::{
     Bridge, BridgeName, Listed, Net0, Number, Permissions, Proxmox, PveError, VmConfig, Vmid,
 };
@@ -53,23 +54,23 @@ pub const REQUIRED_ON_STORAGE: [&str; 2] = ["Datastore.Audit", "Datastore.Alloca
 pub const REQUIRED_ON_BRIDGE: [&str; 1] = ["SDN.Use"];
 
 #[derive(Default)]
-struct Findings(Vec<Finding>);
+pub(in crate::platforms) struct Findings(pub Vec<Finding>);
 
 impl Findings {
-    fn add(&mut self, level: Level, text: impl Into<String>) {
+    pub fn add(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
         self.0.push(Finding { level, text });
     }
 
-    fn error(&mut self, text: impl Into<String>) {
+    pub fn error(&mut self, text: impl Into<String>) {
         self.add(Level::Error, text);
     }
 
-    fn warning(&mut self, text: impl Into<String>) {
+    pub fn warning(&mut self, text: impl Into<String>) {
         self.add(Level::Warning, text);
     }
 
-    fn ok(&mut self, text: impl Into<String>) {
+    pub fn ok(&mut self, text: impl Into<String>) {
         self.add(Level::Ok, text);
     }
 }
@@ -77,7 +78,7 @@ impl Findings {
 /// `connect_url` is where the platform's systems will call.
 pub async fn check(
     proxmox: &Proxmox,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     installation: Uuid,
     connect_url: &Url,
 ) -> Vec<Finding> {
@@ -93,7 +94,7 @@ pub async fn check(
 
 async fn look(
     proxmox: &Proxmox,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     installation: Uuid,
     connect_url: &Url,
 ) -> Vec<Finding> {
@@ -141,7 +142,7 @@ async fn look(
 async fn privileges(
     findings: &mut Findings,
     proxmox: &Proxmox,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     template: Option<&VmConfig>,
 ) {
     let pool = format!("/pool/{}", platform.pool);
@@ -255,7 +256,7 @@ fn bridge_path(kind: &Bridge, bridge: &BridgeName, card: Option<&Net0>) -> Optio
 async fn privileges_elsewhere(
     findings: &mut Findings,
     proxmox: &Proxmox,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     guests: &[Listed],
 ) {
     let permissions = match proxmox.permissions().await {
@@ -290,7 +291,7 @@ async fn privileges_elsewhere(
 /// paths of their own, and what the token may do there comes from the pool.
 fn with_vm_privileges(
     permissions: &Permissions,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     guests: &[Listed],
 ) -> Vec<String> {
     let pool = format!("/pool/{}", platform.pool);
@@ -310,7 +311,7 @@ fn with_vm_privileges(
 async fn template(
     findings: &mut Findings,
     proxmox: &Proxmox,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     guests: &[Listed],
 ) -> Option<VmConfig> {
     let vmid = platform.template_vmid;
@@ -433,7 +434,7 @@ fn is_ours(guest: &Listed, installation: Uuid) -> bool {
 async fn numbers(
     findings: &mut Findings,
     proxmox: &Proxmox,
-    platform: &Platform,
+    platform: &ProxmoxPlatform,
     installation: Uuid,
     guests: &[Listed],
 ) {
@@ -502,7 +503,12 @@ async fn numbers(
     }
 }
 
-fn others(findings: &mut Findings, platform: &Platform, installation: Uuid, guests: &[Listed]) {
+fn others(
+    findings: &mut Findings,
+    platform: &ProxmoxPlatform,
+    installation: Uuid,
+    guests: &[Listed],
+) {
     let others: Vec<String> = guests
         .iter()
         .filter(|guest| guest.pool.as_ref() == Some(&platform.pool))
@@ -518,7 +524,7 @@ fn others(findings: &mut Findings, platform: &Platform, installation: Uuid, gues
     }
 }
 
-async fn storage(findings: &mut Findings, proxmox: &Proxmox, platform: &Platform) {
+async fn storage(findings: &mut Findings, proxmox: &Proxmox, platform: &ProxmoxPlatform) {
     let (node, storage) = (&platform.node, &platform.storage);
     match proxmox.storage(node, storage).await {
         Ok(state) if !state.is_active => {
@@ -533,7 +539,7 @@ async fn storage(findings: &mut Findings, proxmox: &Proxmox, platform: &Platform
 }
 
 /// What systems will and will not reach.
-async fn network(findings: &mut Findings, platform: &Platform, connect_url: &Url) {
+async fn network(findings: &mut Findings, platform: &ProxmoxPlatform, connect_url: &Url) {
     let port = connect_url.port_or_known_default().unwrap_or(443);
     let host = connect_url.host_str().unwrap_or_default();
     let addresses = lookup(connect_url, port).await;
@@ -592,7 +598,7 @@ async fn network(findings: &mut Findings, platform: &Platform, connect_url: &Url
 
 /// The addresses of the URL's host, as this service sees them. None if they
 /// cannot be found.
-async fn lookup(url: &Url, port: u16) -> Vec<IpAddr> {
+pub(in crate::platforms) async fn lookup(url: &Url, port: u16) -> Vec<IpAddr> {
     // A URL of another scheme than the web's keeps an address as a name.
     let name = match url.host() {
         Some(Host::Ipv4(address)) => return vec![address.into()],

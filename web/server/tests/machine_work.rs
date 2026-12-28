@@ -147,7 +147,10 @@ async fn a_machine_starts_with_the_disks_that_its_job_expects() {
     let storage = platforms::find(site.pool(), site.platform)
         .await
         .unwrap()
-        .storage;
+        .on_proxmox()
+        .unwrap()
+        .storage
+        .clone();
     let replaces: Box<Step> = Box::new(move |work, job| {
         let change = Change::OsFromTemplate {
             storage: storage.clone(),

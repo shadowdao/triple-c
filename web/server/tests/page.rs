@@ -43,6 +43,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/aloud.js", "text/javascript; charset=utf-8"),
         ("/capture.js", "text/javascript; charset=utf-8"),
         ("/voice-admin.js", "text/javascript; charset=utf-8"),
+        ("/platform-aws.js", "text/javascript; charset=utf-8"),
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/updates.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
@@ -179,6 +180,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/aloud.js",
         "/capture.js",
         "/voice-admin.js",
+        "/platform-aws.js",
         "/manage.js",
         "/updates.js",
         "/backends.js",
@@ -299,14 +301,17 @@ async fn the_page_has_words_for_every_state_and_step() {
     ] {
         assert!(has(state.as_str()), "{}", state.as_str());
     }
-    let steps = steps(include_str!("../src/machines/create.rs"), "const ASKED");
+    let steps = steps(
+        include_str!("../src/machines/on_proxmox/create.rs"),
+        "const ASKED",
+    );
     assert_eq!(steps.len(), 9, "{steps:?}");
     for step in steps {
         assert!(has(step), "{step}");
     }
     // It says which step of how many this is, so these are in their order.
     let steps = self::steps(
-        include_str!("../src/machines/rebuild.rs"),
+        include_str!("../src/machines/on_proxmox/rebuild.rs"),
         "// What is noted",
     );
     let named = |map: &str| -> Vec<&str> {
@@ -674,6 +679,7 @@ async fn the_admin_page_has_its_scripts_and_nothing_inline() {
         "/teams.js",
         "/voice-admin.js",
         "/editor-admin.js",
+        "/platform-aws.js",
         "/admin.js",
     ];
     assert_eq!(page.matches("<script").count(), scripts.len());

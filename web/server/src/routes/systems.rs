@@ -283,12 +283,12 @@ pub async fn create(
     let unknown = || ApiError::Invalid("there is no such size".into());
     // One that is kept from the user is the same to them.
     let limits = limits::of(&mut *tx, user.id).await?;
-    let size = platforms::find_size(&mut *tx, new.size_id).await?;
+    let size = platforms::find_size(&mut *tx, new.size_id, user.is_admin).await?;
     let size = size.filter(|size| limits.allows(size.id));
     let size = size.ok_or_else(unknown)?;
     let platform = platforms::find_for_update(&mut tx, size.platform_id).await?;
     // As it is now that nobody else can change the platform or its sizes.
-    let size = platforms::find_size(&mut *tx, new.size_id).await?;
+    let size = platforms::find_size(&mut *tx, new.size_id, user.is_admin).await?;
     let size = size.ok_or_else(unknown)?;
     let needs = Needs {
         new_system: true,
@@ -841,7 +841,7 @@ async fn stop_system(
     state.activity_limit.change(user.id, Instant::now())?;
     systems::lock(&mut tx, system.id).await?;
     let machine = machines::find(&mut *tx, system.id).await?;
-    if machine.is_none_or(|machine| machine.vmid.is_none()) {
+    if machine.is_none_or(|machine| !machine.is_made()) {
         return Err(no_machine());
     }
     if if_updating == IfUpdating::Warn {

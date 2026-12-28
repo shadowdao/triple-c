@@ -20,23 +20,23 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind};
 use crate::limits;
-use crate::platforms::{self, Addressing, Platform, Size};
+use crate::platforms::{self, Addressing, OfKind, Platform, Size};
 use crate::proxmox::{Vmid, VolumeId};
 use crate::systems::{self, SystemId};
 use crate::users;
 
 mod create;
 mod delete;
-pub mod leftover;
+mod on_proxmox;
 pub(crate) mod power;
-pub mod rebuild;
-pub(crate) mod restore;
 pub mod set_up;
-mod snapshot;
 pub(crate) mod update;
 pub mod work;
 
 pub(crate) use delete::may_be_forgotten;
+pub(crate) use on_proxmox::restore;
+use on_proxmox::snapshot;
+pub use on_proxmox::{leftover, rebuild};
 pub use work::MachineWork;
 
 /// How long a machine that was started has to connect.
@@ -96,6 +96,13 @@ pub struct Machine {
     /// The `name` of a lock that a snapshot has left at Proxmox, and when that was seen
     /// first (`at`). For an admin.
     pub seen_lock: Option<Value>,
+}
+
+impl Machine {
+    /// Whether there is, or may be, something at its platform.
+    pub fn is_made(&self) -> bool {
+        self.vmid.is_some()
+    }
 }
 
 impl<'r> FromRow<'r, PgRow> for Machine {
@@ -347,10 +354,14 @@ pub async fn add(
     platform: &Platform,
     size: &Size,
 ) -> Result<(), ApiError> {
+    let platform = match platform.of_kind() {
+        OfKind::Proxmox(platform) => platform,
+        OfKind::Aws(_) => return Err(ApiError::Conflict(platforms::aws::NOT_YET.into())),
+    };
     let address = match &platform.network.addressing {
         Addressing::Dhcp => None,
         Addressing::Static(range) => {
-            let others = platforms::neighbours(tx, platform).await?;
+            let others = platforms::neighbours(tx, &platform).await?;
             let mut all: Vec<Uuid> = others.iter().map(|other| other.id).collect();
             all.push(platform.id);
             let taken: Vec<String> = sqlx::query_scalar(

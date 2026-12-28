@@ -18,6 +18,7 @@ use crate::editor::IDLE;
 use crate::error::ApiError;
 use crate::jobs::{self, JobId, JobKind};
 use crate::machines::{self, set_up, Power, Wanted};
+use crate::platforms;
 use crate::snapshots;
 use crate::systems::{self, System, SystemId};
 use facts::{Facts, Outcome, Said};
@@ -592,6 +593,10 @@ pub async fn ask_update(
              yourself, as you set it up.",
         );
     };
+    let kind = platforms::kind_of(&mut **tx, system.id).await?;
+    if kind.is_some_and(|kind| !kind.can().updates) {
+        return conflict("This service does not update systems on this platform.");
+    }
     if machine.restore_unfinished {
         return Err(snapshots::not_whole(tx, system.id).await?);
     }

@@ -1,7 +1,7 @@
 //! Who this service is at AWS: the role of its ECS task, or of the EC2 instance that it runs on.
 //!
-//! It is asked for only by a backend that has no key, and never leaves this service: with it
-//! others are asked for, which can do less.
+//! It is asked for only by what has no key, and never leaves this service. For a backend others
+//! are asked for with it, which can do less; machines on EC2 are made with it directly.
 
 use std::fmt;
 use std::net::SocketAddr;

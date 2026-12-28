@@ -69,7 +69,7 @@ needed:
 ```bash
 docker build -f connector/Dockerfile --output connector/dist .
 tar -cf - proxmox/build-template.sh proxmox/ubuntu-cloud-image-key.asc proxmox/guest \
-    connector/triple-c-connect.service connector/dist/triple-c-connector |
+    proxmox/image connector/triple-c-connect.service connector/dist/triple-c-connector |
   ssh root@NODE 'mkdir -p /root/triple-c && tar -xf - --no-same-owner -C /root/triple-c'
 ```
 

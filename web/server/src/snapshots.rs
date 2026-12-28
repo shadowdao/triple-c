@@ -176,7 +176,10 @@ async fn machine_of(
     let machine = machines::find(&mut **tx, system.id).await?;
     let platform = machine.ok_or_else(none)?.platform;
     // In this order everywhere.
-    platforms::find_for_update(tx, platform).await?;
+    let platform = platforms::find_for_update(tx, platform).await?;
+    if !platform.kind().can().snapshots {
+        return Err(conflict("Systems on this platform cannot have snapshots."));
+    }
     systems::lock(tx, system.id).await?;
     let machine = machines::find(&mut **tx, system.id).await?;
     machine.ok_or(ApiError::NotFound)

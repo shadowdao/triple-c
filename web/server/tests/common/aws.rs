@@ -1,6 +1,5 @@
 //! AWS inside the test process: temporary credentials (STS), and what tells a program on ECS or
-//! EC2 who it is. **It checks signatures by itself,
-//! with code of its own**, or both would make the same mistake.
+//! EC2 who it is. **It checks signatures by itself**: see `aws_signature.rs`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -12,12 +11,12 @@ use axum::http::{header, request::Parts, HeaderMap, Method, Request, Response, S
 use axum::Router;
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use triple_c_web::aws::{AccessKey, EcsPath, Elsewhere, For, Region, Sts};
 use uuid::Uuid;
 
+use super::aws_signature::authorization_of;
 use super::https::Https;
 use super::polly::Polly;
 
@@ -148,6 +147,8 @@ struct Inside {
     lasts: Option<TimeDelta>,
     /// How long what it gives is good, if not as long as asked for.
     gives_for: Option<TimeDelta>,
+    /// Which access keys are of the root user.
+    roots: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -243,6 +244,13 @@ impl Aws {
             policy: None,
         };
         self.lock().keys.insert(id.into(), known);
+    }
+
+    /// The secret and the session token of what it knows, and whether that has expired.
+    pub fn known(&self, id: &str) -> Option<(String, Option<String>, bool)> {
+        let inside = self.lock();
+        let known = inside.keys.get(id)?;
+        Some((known.secret.clone(), known.token.clone(), known.is_expired))
     }
 
     pub fn next(&self, answers: impl IntoIterator<Item = Answer>) {
@@ -487,6 +495,9 @@ impl Aws {
                  Check your AWS Secret Access Key and signing method.",
             );
         }
+        if parameters["Action"] == "GetCallerIdentity" {
+            return Answer::Text(200, who_is(&id, inside.roots.contains(&id)));
+        }
         inside.given += 1;
         let given = Known {
             secret: format!("{GIVEN_SECRET}{}", inside.given),
@@ -516,7 +527,35 @@ impl Aws {
     }
 }
 
+/// In AWS's own form. A key of [`FakeEc2::key_in`](super::ec2::FakeEc2::key_in) has the account
+/// in its ID, and all others are of one account.
+fn who_is(id: &str, is_root: bool) -> String {
+    let account = id.strip_prefix("AKIAFAKE").filter(|rest| {
+        let mut digits = rest.bytes();
+        rest.len() == 12 && digits.all(|byte| byte.is_ascii_digit())
+    });
+    let account = account.unwrap_or("123456789012");
+    let arn = match id {
+        _ if is_root => format!("arn:aws:iam::{account}:root"),
+        id if id.starts_with("ASIA") => {
+            format!("arn:aws:sts::{account}:assumed-role/fake-service/i-1234567890abcdef0")
+        }
+        _ => format!("arn:aws:iam::{account}:user/triple-c-web"),
+    };
+    format!(
+        "<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\n  \
+         <GetCallerIdentityResult>\n  <Arn>{arn}</Arn>\n    <UserId>AIDAFAKE</UserId>\n    \
+         <Account>{account}</Account>\n  </GetCallerIdentityResult>\n  <ResponseMetadata>\n    \
+         <RequestId>fake</RequestId>\n  </ResponseMetadata>\n</GetCallerIdentityResponse>\n"
+    )
+}
+
 impl Aws {
+    /// This access key is of the root user of its account.
+    pub fn is_root(&self, id: &str) {
+        self.lock().roots.push(id.into());
+    }
+
     /// Who signed a request without a form, and what they may do, or how AWS says no.
     pub fn signer(
         &self,
@@ -545,63 +584,6 @@ impl Aws {
             false => Err("InvalidSignatureException"),
         }
     }
-}
-
-fn hash(bytes: &[u8]) -> String {
-    let hash = Sha256::digest(bytes);
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// HMAC as RFC 2104 writes it down.
-fn mac(key: &[u8], text: &[u8]) -> Vec<u8> {
-    let mut block = [0; 64];
-    match key.len() > 64 {
-        true => block[..32].copy_from_slice(&Sha256::digest(key)),
-        false => block[..key.len()].copy_from_slice(key),
-    }
-    let inner = Sha256::digest([&block.map(|byte| byte ^ 0x36)[..], text].concat());
-    Sha256::digest([&block.map(|byte| byte ^ 0x5c)[..], &inner].concat()).to_vec()
-}
-
-/// The header that a request must have that was signed right. The headers that AWS needs are
-/// signed, whatever the request says was.
-fn authorization_of(
-    (service, begins, has_type): (&str, &str, bool),
-    headers: &HeaderMap,
-    body: &str,
-    id: &str,
-    secret: &str,
-    region: &str,
-) -> String {
-    let of = |name: &str| headers[name].to_str().unwrap();
-    let mut names = vec!["content-type", "host", "x-amz-date"];
-    if !has_type {
-        names.remove(0);
-    }
-    if headers.contains_key("x-amz-security-token") {
-        names.push("x-amz-security-token");
-    }
-    let lines: String = names
-        .iter()
-        .map(|name| format!("{name}:{}\n", of(name)))
-        .collect();
-    let names = names.join(";");
-    let request = format!("{begins}\n\n{lines}\n{names}\n{}", hash(body.as_bytes()));
-    let time = of("x-amz-date");
-    let day = &time[..8];
-    let scope = format!("{day}/{region}/{service}/aws4_request");
-    let text = format!(
-        "AWS4-HMAC-SHA256\n{time}\n{scope}\n{}",
-        hash(request.as_bytes())
-    );
-    let key = mac(format!("AWS4{secret}").as_bytes(), day.as_bytes());
-    let key = mac(&key, region.as_bytes());
-    let key = mac(&mac(&key, service.as_bytes()), b"aws4_request");
-    let signature = mac(&key, text.as_bytes());
-    let signature: String = signature.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(
-        "AWS4-HMAC-SHA256 Credential={id}/{scope}, SignedHeaders={names}, Signature={signature}"
-    )
 }
 
 /// Whether a policy allows this, by the rules of AWS as far as this service uses them.
@@ -635,7 +617,7 @@ pub fn allows(policy: &Value, action: &str, resource: &str, profile: Option<&str
 }
 
 /// `*` is any text, also none.
-fn fits(pattern: &str, text: &str) -> bool {
+pub fn fits(pattern: &str, text: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == text,
         Some((begin, rest)) => text.strip_prefix(begin).is_some_and(|text| {

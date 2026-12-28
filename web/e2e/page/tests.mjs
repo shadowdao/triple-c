@@ -233,6 +233,21 @@ const fitsIn = async (page, width) => {
   check(wide <= width, `the page is ${wide} wide, and the screen ${width}`);
 };
 
+// Pictures to look at, for whoever wants some.
+const shots = async (page, name) => {
+  if (!process.env.SHOTS) return;
+  const before = page.viewportSize();
+  for (const colorScheme of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme });
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 720 });
+      await page.screenshot({ path: `${process.env.SHOTS}/${name}-${width}-${colorScheme}.png`, fullPage: true });
+    }
+  }
+  await page.setViewportSize(before);
+  await page.emulateMedia({ colorScheme: null });
+};
+
 const formWith = (page, name) => page.locator("form", { has: button(page, name) });
 const fill = async (place, values) => {
   for (const [name, value] of Object.entries(values)) await field(place, name).fill(String(value));
@@ -4863,6 +4878,236 @@ const TESTS = {
     check(bodies(way, "PUT", path).at(-1).later === 1, "it was left out");
   },
 
+  async a_platform_at_aws_is_added_from_what_is_there(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#platform=new");
+    await isAt(page, "Add a platform");
+    check(await page.getByRole("radio", { name: /^Proxmox/ }).isChecked(), "it is not a Proxmox at first");
+    await field(page, "Node").fill("node9");
+    await page.getByRole("radio", { name: /^AWS/ }).check();
+    const form = page.locator("form:visible");
+    await sees(form, "AWS charges for each system by the hour");
+    await sees(form, "Systems on AWS come with the next version.");
+    check(await field(page, "Node").isHidden(), "the fields of a Proxmox are still there");
+    check(await page.getByRole("checkbox", { name: /^Open to users/ }).locator("visible=true").isDisabled(), "it can be opened");
+    const { installation } = await api("GET", "/api/platforms/aws");
+    await sees(form, installation);
+    check((await field(form, "Systems that run at once").inputValue()) === "4", "another limit is proposed");
+    check(await form.getByRole("checkbox", { name: /^Only for admins/ }).isChecked(), "it is not for admins only");
+
+    // Nothing is sent without a key, and with one what is there is offered.
+    const look = button(form, "Look up what is there");
+    await look.click();
+    await sees(form, "This could not be looked up: enter the access key first.");
+    check(count(way, "POST", "/api/platforms/aws/offers") === 0, "it was asked without a key");
+    await isSecret(page, field(form, "Secret access key"));
+    await fill(form, { Name: "Cloud", "Access key ID": "AKIAFAKEFAKE9999", "Secret access key": "another/fake+secret" });
+    await look.click();
+    await sees(form, "This could not be looked up: AWS does not accept the access key");
+    await fill(form, AWS_KEY);
+    await look.click();
+    await sees(form, "Signed in to the account 123456789012 as ");
+    await sees(form, "Found 1 image, 1 security group and 2 subnets.");
+    check((await field(form, "Image").inputValue()) === "ami-1234567890abcdef0", "the image is not filled in");
+    check((await field(form, "Security group").inputValue()) === "sg-1234567890abcdef0", "the group is not filled in");
+    const subnets = ["subnet-1234567890abcdef0", "subnet-1234567890abcdef1"];
+    check((await field(form, "Subnets").inputValue()) === subnets.join(" "), "the subnets are not filled in");
+    const second = form.getByRole("checkbox", { name: /^us-west-2b/ });
+    await second.uncheck();
+    check((await field(form, "Subnets").inputValue()) === subnets[0], "a subnet stays");
+    await second.check();
+    await form.getByText("Workspace image, disks, and how systems connect").click();
+    await field(form, "Address of this service for systems").fill(PLATFORM.connect_url);
+    await shots(page, "aws-form");
+
+    // Both forms keep what was entered.
+    await page.getByRole("radio", { name: /^Proxmox/ }).check();
+    check((await field(page.locator("form:visible"), "Node").inputValue()) === "node9", "what was entered is gone");
+    await page.getByRole("radio", { name: /^AWS/ }).check();
+
+    await button(page, "Add platform").locator("visible=true").click();
+    await isAt(page, "Cloud");
+    await sees(page, "Cloud was checked: no errors.");
+    await isNoAwsKey(page);
+    const [sent, ...more] = bodies(way, "POST", "/api/platforms");
+    check(more.length === 0 && sent.key === Object.values(AWS_KEY).join(":"), "it was sent twice, or without the key");
+    check(sent.admins_only === true && sent.max_systems === 4, JSON.stringify({ ...sent, key: "" }));
+    const cloud = async () => (await api("GET", "/api/platforms")).find(({ name }) => name === "Cloud");
+    const made = await cloud();
+    check(made.account === "123456789012" && made.enabled === false && made.checked_at !== null, "it is open, or was not checked");
+    check(!JSON.stringify(made).includes(AWS_KEY["Access key ID"]), "the key is given out");
+
+    // What it is, and nothing of Proxmox.
+    await sees(page, "AWS, us-west-2, account 123456789012.");
+    check((await button(page, "Open Cloud to users").count()) === 0, "it can be opened");
+    const words = await page.locator("main").innerText();
+    check(!words.includes("Proxmox"), `it speaks of Proxmox: ${words}`);
+    await shots(page, "aws-platform");
+
+    // Only the machines and disks that the policy allows.
+    const sizes = page.locator("form", { has: button(page, "Add size") });
+    const machines = await sizes.getByLabel("Machine").locator("option").allTextContents();
+    check(machines.length === 4 && machines[0] === "m7i-flex.large: 2 processor cores, 8 GB memory", machines.join());
+    await sizes.getByLabel("Name").fill("Small");
+    await sizes.getByLabel("Disk in GB").fill("51");
+    await button(sizes, "Add size").click();
+    await mustFill(sizes.getByLabel("Disk in GB"));
+    await sizes.getByLabel("Disk in GB").fill("30");
+    await button(sizes, "Add size").click();
+    await sees(page, "2 processor cores, 8 GB memory, 30 GB disk, as m7i-flex.large.");
+    await button(page, "Delete the size Small").click();
+    await button(dialog(page), "Delete it").click();
+    await sees(page, "No sizes yet.");
+
+    // In the list, and gone.
+    await page.evaluate(() => (location.hash = "#platforms"));
+    await isAt(page, "Platforms");
+    await sees(page, "0 of 4");
+    await shots(page, "aws-list");
+    await page.getByRole("link", { name: "Settings and sizes of Cloud" }).click();
+    await button(page, "Delete this platform").click();
+    await sees(dialog(page), "the access key are gone for good. Nothing is changed at AWS");
+    await button(dialog(page), "Delete it").click();
+    await isAt(page, "Platforms");
+    check((await cloud()) === undefined, "it is still there");
+  },
+
+  async a_platform_at_aws_keeps_what_an_admin_does_not_change(world) {
+    const { way, api } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const whole = {
+      kind: "aws",
+      name: "Cloud",
+      region: "us-west-2",
+      key: Object.values(AWS_KEY).join(":"),
+      image_id: "ami-1234567890abcdef0",
+      subnets: ["subnet-1234567890abcdef1", "subnet-1234567890abcdef0"],
+      security_group: "sg-1234567890abcdef0",
+      max_systems: 3,
+      admins_only: false,
+      image: "registry.example.com/workspace:2",
+      connect_url: "wss://192.0.2.10/connect",
+      max_data_gib: 300,
+      enabled: false,
+    };
+    const { id } = await api("POST", "/api/platforms", whole);
+    const path = `/api/platforms/${id}`;
+    const now = async () => (await api("GET", "/api/platforms")).find((one) => one.id === id);
+    const same = async (changed, when) => {
+      const found = await now();
+      for (const [name, value] of Object.entries({ ...whole, ...changed })) {
+        if (name !== "key") check(JSON.stringify(found[name]) === JSON.stringify(value), `${name} is another ${when}: ${JSON.stringify(found[name])}`);
+      }
+      return found;
+    };
+    const page = await openAsAdmin(world, `#platform=${id}`);
+    await isAt(page, "Cloud");
+    const form = formWith(page, "Save settings");
+    const save = async () => {
+      const before = count(way, "PUT", path);
+      await button(page, "Save settings").click();
+      await until("it is sent", () => count(way, "PUT", path) === before + 1);
+      await sees(page, "Saved.");
+      return bodies(way, "PUT", path).at(-1);
+    };
+    check((await field(form, "Region").getAttribute("readonly")) !== null, "the region can be changed");
+    await field(form, "Name").fill("Renamed");
+    check(!("key" in (await save())), "a key was sent");
+    await isAt(page, "Renamed");
+    check((await same({ name: "Renamed" }, "after another name")).signs_in_with === "key", "the key is gone");
+    await sees(page, "Renamed was checked: no errors.");
+
+    // What is there can be looked up with the key that is saved.
+    await button(form, "Look up what is there").click();
+    await sees(form, "Signed in to the account 123456789012 as ");
+    check(bodies(way, "POST", "/api/platforms/aws/offers").at(-1).platform === id, "it was not asked with the saved key");
+    check((await field(form, "Subnets").inputValue()) === whole.subnets.join(" "), "the subnets are others");
+
+    // A check says what is wrong, and what to do.
+    await field(form, "Image").fill("ami-00000000000000000");
+    await save();
+    await sees(page, "There is no image ami-00000000000000000 in this region and account. Choose the one that build-image.sh has made");
+    await same({ name: "Renamed", image_id: "ami-00000000000000000" }, "after another image");
+    await shots(page, "aws-failed");
+    await field(form, "Image").fill(whole.image_id);
+    await save();
+    await sees(page, "Renamed was checked: no errors.");
+
+    // Half a key is none, and one that was not taken is not forgotten.
+    await field(form, "Access key ID").fill("nonsense");
+    await button(page, "Save settings").click();
+    await mustFill(field(form, "Secret access key"));
+    await field(form, "Secret access key").fill("nonsense");
+    await button(page, "Save settings").click();
+    await sees(page, "The settings were not saved");
+    await sees(page, "The access key is not kept here: enter it again, or choose to keep the present key.");
+    await page.getByRole("checkbox", { name: /^Keep the present key/ }).check();
+    check(!("key" in (await save())), "a key was sent");
+    await fill(form, AWS_KEY);
+    check((await save()).key === whole.key, "the key was not sent");
+    await isNoAwsKey(page);
+
+    // Somebody else was faster.
+    await field(form, "Systems that run at once").fill("9");
+    const { max_running_cores, max_running_memory_mib, signs_in_with, account, version, ...others } = await now();
+    const settings = Object.fromEntries(Object.keys(whole).filter((name) => name !== "key").map((name) => [name, others[name]]));
+    await api("PUT", path, { ...settings, max_systems: 5 });
+    await button(page, "Save settings").click();
+    await sees(page, "Nothing was saved: it was changed meanwhile");
+    await button(page, "Load what is saved").click();
+    await until("the other is seen", async () => (await field(form, "Systems that run at once").inputValue()) === "5");
+
+    // Of the role the key is nowhere any more, and back again it is needed.
+    const role = page.getByRole("radio", { name: /^With the AWS role of this service/ });
+    await role.check();
+    check(await field(form, "Access key ID").isHidden(), "a key is still asked for");
+    check((await save()).key === null, "the key is kept");
+    check((await same({ name: "Renamed", max_systems: 5 }, "with the role")).signs_in_with === "role", "it still has a key");
+    await sees(page, "Renamed was checked: no errors.");
+    await page.getByRole("radio", { name: /^With an access key/ }).check();
+    await button(page, "Save settings").click();
+    await mustFill(field(form, "Access key ID"));
+  },
+
+  // With the role of this service, without a mouse, on a small screen.
+  async a_platform_at_aws_needs_no_key_where_this_service_has_a_role(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#platform=new");
+    await isAt(page, "Add a platform");
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.getByRole("radio", { name: /^Proxmox/ }).focus();
+    await page.keyboard.press("ArrowDown");
+    const form = page.locator("form:visible");
+    await sees(form, "AWS charges for each system by the hour");
+    await field(form, "Name").fill("Cloud");
+    await form.getByRole("radio", { name: /^With an access key/ }).focus();
+    await page.keyboard.press("ArrowDown");
+    check(await field(form, "Access key ID").isHidden(), "a key is asked for");
+    await isRead(page);
+    await button(form, "Look up what is there").focus();
+    await page.keyboard.press("Enter");
+    await sees(form, "The fields that were empty are filled in.");
+    check(bodies(way, "POST", "/api/platforms/aws/offers")[0].key === null, "it was asked with a key");
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await fitsIn(page, 320);
+      await isRead(page);
+    }
+    await form.getByText("Workspace image, disks, and how systems connect").click();
+    await field(form, "Address of this service for systems").fill(PLATFORM.connect_url);
+    await isRead(page);
+    await field(form, "Systems that run at once").focus();
+    await page.keyboard.press("Enter");
+    await isAt(page, "Cloud");
+    await sees(page, "Cloud was checked: no errors.");
+    await fitsIn(page, 320);
+    const made = (await api("GET", "/api/platforms")).find(({ name }) => name === "Cloud");
+    check(made.signs_in_with === "role" && made.account === "123456789012", "it has no role");
+    // Without a key there is none to lose.
+    await button(page, "Delete this platform").click();
+    await sees(dialog(page), "Its settings and its sizes are gone for good.");
+  },
+
   async closing_and_deleting_a_platform_ask_first(world) {
     const { way, api, create } = world;
     await create("box");
@@ -5289,7 +5534,7 @@ const TESTS = {
     check((await asks(page, 5)).length === 5, "it does not go on for somebody who is there");
 
     // Each of its scripts can be missing.
-    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/backend-rules.js", "/teams.js", "/memory.js", "/updates.js", "/voice-admin.js", "/admin.js"]) {
+    for (const name of ["/shell.js", "/terminal.js", "/manage.js", "/backends.js", "/backend-rules.js", "/teams.js", "/memory.js", "/updates.js", "/voice-admin.js", "/platform-aws.js", "/admin.js"]) {
       way.meddle = ({ path }) => (path === name ? { status: 503 } : undefined);
       const broken = await openAsAdmin(world);
       await broken.waitForLoadState();
@@ -5341,6 +5586,7 @@ const TESTS = {
     const made = (await api("GET", "/api/platforms")).find(({ name }) => name === "Second");
     const wanted = {
       ...others,
+      kind: "proxmox",
       id: made.id,
       created_at: made.created_at,
       has_token: true,

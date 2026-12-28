@@ -615,6 +615,123 @@ class GuestTest(unittest.TestCase):
         self.assertEqual(machine.run("data", wait=20), 0, machine.output)
         timer.join()
 
+    # On EC2
+
+    EBS = "Amazon Elastic Block Store"
+    STORAGE = "Amazon EC2 NVMe Instance Storage"
+
+    def on_ec2(self, disks, root="nvme0n1", whole=False, vendor="Amazon EC2"):
+        """An enrolled machine with a new disk, and these disks and models. `root` has
+        a partition with the system, or is it as a `whole`. Each gets its own file."""
+        machine = self.enrolled(new=True)
+        blank = machine.disk
+        machine.path("sys/class/dmi/id/sys_vendor").write_text(vendor + "\n")
+        machine.path("sys/block").mkdir()
+        machine.path("sys/dev/block").mkdir(parents=True)
+        for name, model in disks.items():
+            folder = machine.path(f"sys/devices/pci/{name}")
+            (folder / "device").mkdir(parents=True)
+            # The kernel fills it up to 40 characters.
+            (folder / "device/model").write_text(f"{model:40}\n")
+            machine.path(f"sys/block/{name}").symlink_to(folder)
+            shutil.copy(blank, machine.path(f"dev/{name}"))
+        if root:
+            number = os.stat("/").st_dev
+            carrier = machine.path(f"sys/devices/pci/{root}")
+            if not whole:
+                carrier = carrier / f"{root}p1"
+                carrier.mkdir()
+                (carrier / "partition").write_text("1\n")
+            machine.path(f"sys/dev/block/{os.major(number)}:{os.minor(number)}").symlink_to(carrier)
+        blank.unlink()
+        return machine
+
+    def assert_formatted(self, machine, name):
+        [made] = machine.calls("mkfs.ext4")
+        self.assertEqual(made[-1], str(machine.path(f"dev/{name}")))
+        [mounted] = machine.calls("mount")
+        self.assertIn(str(machine.path(f"dev/{name}")), mounted)
+
+    def test_on_ec2_the_disk_without_the_system_is_the_data_disk(self):
+        both = {"nvme0n1": self.EBS, "nvme1n1": self.EBS}
+        for root, data in (("nvme0n1", "nvme1n1"), ("nvme1n1", "nvme0n1")):
+            for whole in (False, True):
+                with self.subTest(root=root, whole=whole):
+                    machine = self.on_ec2(both, root, whole)
+                    self.assertEqual(machine.run("data"), 0, machine.output)
+                    self.assert_formatted(machine, data)
+
+    def test_on_ec2_the_storage_of_the_host_is_never_taken(self):
+        machine = self.on_ec2(
+            {"nvme0n1": self.STORAGE, "nvme1n1": self.EBS, "nvme2n1": self.EBS}, "nvme1n1")
+        self.assertEqual(machine.run("data"), 0, machine.output)
+        self.assert_formatted(machine, "nvme2n1")
+
+    def test_on_ec2_nothing_is_taken_unless_it_is_exactly_one(self):
+        ebs, storage = self.EBS, self.STORAGE
+        for name, disks, root, said in (
+            ("none", {"nvme0n1": ebs}, "nvme0n1", "no data disk"),
+            ("two", {"nvme0n1": ebs, "nvme1n1": ebs, "nvme2n1": ebs}, "nvme1n1", "more than one"),
+            ("only storage of the host", {"nvme0n1": ebs, "nvme1n1": storage}, "nvme0n1",
+             "no data disk"),
+            ("the system on something else", {"nvme0n1": ebs, "nvme1n1": storage}, "nvme1n1",
+             "not clear"),
+            ("the system on what is unknown", {"nvme0n1": ebs, "nvme1n1": ebs}, None, "not clear"),
+            ("a longer name of the model", {"nvme0n1": ebs, "nvme1n1": ebs + " 2"}, "nvme0n1",
+             "no data disk"),
+        ):
+            with self.subTest(name):
+                machine = self.on_ec2(disks, root)
+                self.assertEqual(machine.run("data"), 1)
+                self.assertIn(said, machine.output)
+                for tool in ("blkid", "mkfs.ext4", "fsck.ext4", "mount"):
+                    self.assertEqual(machine.calls(tool), [])
+
+    def test_disks_of_ec2_count_only_on_ec2(self):
+        machine = self.on_ec2({"nvme0n1": self.EBS, "nvme1n1": self.EBS}, vendor="QEMU")
+        self.assertEqual(machine.run("data"), 1)
+        self.assertEqual(machine.calls("mount"), [])
+
+    def test_on_ec2_a_disk_that_comes_late_is_waited_for(self):
+        machine = self.on_ec2({"nvme0n1": self.EBS, "nvme1n1": self.EBS})
+        link, hidden = machine.path("sys/block/nvme1n1"), machine.path("hidden")
+        link.rename(hidden)
+        timer = threading.Timer(1, lambda: hidden.rename(link))
+        timer.start()
+        self.assertEqual(machine.run("data", wait=20), 0, machine.output)
+        timer.join()
+
+    def test_on_ec2_the_conditions_for_formatting_are_the_same(self):
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                machine = self.on_ec2({"nvme0n1": self.EBS, "nvme1n1": self.EBS})
+                machine.disk = machine.path("dev/nvme1n1")
+                self.content(machine, kind)
+                self.refuses(machine)
+        machine = self.on_ec2({"nvme0n1": self.EBS, "nvme1n1": self.EBS})
+        machine.disk = machine.path("dev/nvme1n1")
+        machine.path("run/triple-c/may-format").unlink()
+        self.refuses(machine)
+
+    def test_on_ec2_the_data_is_found_again_when_the_names_have_changed(self):
+        machine = self.on_ec2({"nvme0n1": self.EBS, "nvme1n1": self.EBS})
+        self.assertEqual(machine.run("data"), 0, machine.output)
+        machine.path("data/kept").write_text("kept")
+        machine.restart()
+        first, second = machine.path("dev/nvme0n1"), machine.path("dev/nvme1n1")
+        for end in ("", ".files"):
+            old = Path(f"{second}{end}")
+            if end == "":
+                first.unlink()
+            old.rename(f"{first}{end}")
+        shutil.copy(first, second)
+        [link] = machine.path("sys/dev/block").iterdir()
+        link.unlink()
+        link.symlink_to(machine.path("sys/devices/pci/nvme1n1"))
+        self.assertEqual(machine.run("data"), 0, machine.output)
+        self.assertEqual(machine.read("data/kept"), "kept")
+        self.assertEqual(len(machine.calls("mkfs.ext4")), 1)
+
     def test_a_damaged_filesystem_is_not_mounted(self):
         machine = self.machine()
         machine.become()
