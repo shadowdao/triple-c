@@ -1,4 +1,5 @@
-"""Turns text into sound, for the web service of Triple-C. See "Its own voice" in web/README.md.
+"""Turns text into sound, for the web service of Triple-C. See "This server's own voice" in
+web/README.md.
 
 No text is logged, nor anything made of it: of what goes wrong only what kind it was.
 """

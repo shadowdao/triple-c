@@ -634,6 +634,7 @@ Triple-C includes optional speech-to-text powered by [Faster Whisper](https://gi
 | `gateway-container/` | LiteLLM image and rendered `config.yaml` for the model gateway |
 | `stt-container/Dockerfile` | Faster Whisper STT container image (Python 3.11 + FastAPI) |
 | `stt-container/server.py` | STT HTTP server (POST /transcribe endpoint) |
+| `tts-container/` | Kokoro text-to-speech container of the web service (built by whoever runs it, never published) |
 | `branding/` | Logo sources, palette, and `build-icons.py`, which generates every packaged icon |
 
 ## CSS / Styling Notes

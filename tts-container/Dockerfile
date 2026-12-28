@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
-# A voice of one's own for the web service: see "Its own voice" in web/README.md. Whoever builds
-# this image gets espeak-ng and phonemizer in it, which are under the GPL-3.
+# A voice of one's own for the web service: see "This server's own voice" in
+# web/README.md. Whoever builds this image gets espeak-ng and phonemizer in it, which are under
+# the GPL-3.
 FROM python:3.13-slim
 
 # Made first, or the folder would have the rights of the files.
