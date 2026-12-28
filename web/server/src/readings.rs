@@ -73,6 +73,11 @@ impl Readings {
         self.with(owner, id, |reading| Some(reading.what))
     }
 
+    /// Who speaks it.
+    pub fn service(&self, owner: Uuid, id: Uuid) -> Option<Uuid> {
+        self.with(owner, id, |reading| Some(reading.voice.service))
+    }
+
     /// The text of one piece, and whose voice is to speak it.
     pub fn piece(
         &self,

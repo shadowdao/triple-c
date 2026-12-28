@@ -1,0 +1,41 @@
+# Dictation for the web service of Triple-C, on a machine of its own: nothing else of the
+# repository is needed there but this folder. See "On another machine" in web/README.md:
+# copy this file to compose.yml, and put into .env beside it:
+#
+#   STT_BIND_ADDRESS=192.0.2.20   the address of this machine that the service reaches
+#   STT_TOKEN=...                 from: openssl rand -hex 32
+
+services:
+  stt:
+    build:
+      context: .
+      args:
+        # base, small or turbo: see "Which model" in web/README.md.
+        MODEL_INSIDE: ${WHISPER_MODEL:-small}
+    image: triple-c-stt:local
+    restart: unless-stopped
+    ports: ["${STT_BIND_ADDRESS:?set STT_BIND_ADDRESS in .env}:9876:9876"]
+    environment:
+      STT_TOKEN: ${STT_TOKEN:?set STT_TOKEN in .env}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_PINNED: "1"
+      HF_HUB_OFFLINE: "1"
+      # As many as `cpus`.
+      OMP_NUM_THREADS: ${STT_CPUS:-1}
+      # Without these two lines and `volumes` it listens without TLS: only for a network that
+      # nobody else is in.
+      UVICORN_SSL_CERTFILE: /certs/stt.crt
+      UVICORN_SSL_KEYFILE: /certs/stt.key
+    volumes: ["./certs:/certs:ro"]
+    read_only: true
+    # Recordings lie here, in memory, while they are written down.
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # 3g for turbo.
+    mem_limit: ${STT_MEMORY:-2g}
+    cpus: ${STT_CPUS:-1}
+    # Without a limit, logs grow until the disk is full.
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "5"}

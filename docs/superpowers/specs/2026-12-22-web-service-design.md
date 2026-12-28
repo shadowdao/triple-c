@@ -317,6 +317,14 @@ Adding a platform runs a check and lists each missing permission.
 - **IAM (proposed).** Per-system roles mean the service creates roles at runtime: only under one IAM
   path, only with the permissions boundary attached. Where an organisation forbids that, the admin
   leaves it off, and Fargate and role-based Bedrock are unavailable while EC2 still works.
+- **Dictation and the server's own voice** are containers that the service finds by an address
+  (`TCW_DICTATION_URL`, `TCW_SPEECH_URL`), a shared secret and an authority of their certificates. In
+  AWS they are the same containers from the same folders, `stt-container/` and `tts-container/`, on an
+  EC2 instance of their own: in a private subnet, with a security group that lets only the service in,
+  and without a role. The module makes the instance, the secrets and the certificate, and builds the
+  images there: that of the voice has parts under the GPL-3 and is published nowhere. Two processors
+  read to one person at a time; from eight on `TTS_AT_ONCE=2`. Built in the phase of AWS; until then
+  the steps by hand are under "On another machine" in `web/README.md`.
 
 ## Using a system
 

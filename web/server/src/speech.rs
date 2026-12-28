@@ -17,6 +17,14 @@ use crate::reports::State;
 
 /// The longest piece, in characters.
 pub const PIECE: usize = 900;
+/// The same for a voice that takes a while for each: the first one, and any. It is by how long
+/// they are to say, in letters: see [`length`].
+const FIRST_SHORT: usize = 60;
+const SHORT_PIECE: usize = 250;
+/// As long as so many letters a digit is, as measured with dates, sizes and times.
+const OF_DIGIT: usize = 7;
+/// No less is cut off before a comma.
+const LEAST: usize = 20;
 /// The longest name in an announcement, in characters.
 const MAX_NAME: usize = 60;
 const CODE_IS_HERE: &str = "Here is code.";
@@ -116,6 +124,124 @@ pub fn of(answer: &str) -> Vec<String> {
         };
     }
     spoken.pieces()
+}
+
+/// The words of `answer` that say in which language it is: without code, paths, names and
+/// numbers, which are the same in all of them.
+pub fn plain_words(answer: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for block in blocks(answer) {
+        let Block::Text(text, _) = block else {
+            continue;
+        };
+        for sentence in sentences(&marked(&text)) {
+            let mut is_code = false;
+            let parts = sentence.split_inclusive([OPEN, CLOSE]).map(|part| {
+                let was_code = is_code;
+                is_code = part.ends_with(OPEN);
+                // So that what is around it stays apart.
+                if was_code {
+                    " "
+                } else {
+                    part
+                }
+            });
+            let plain: String = parts.collect();
+            for (at, word) in plain.split_whitespace().enumerate() {
+                let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+                // What begins with a capital within a sentence is a name.
+                let small = word.chars().skip(usize::from(at == 0));
+                let is_small = !small.clone().any(char::is_uppercase);
+                let is_letters =
+                    |c: char| !c.is_ascii_punctuation() && !c.is_numeric() || c == '\'';
+                if !word.is_empty() && is_small && word.chars().all(is_letters) {
+                    words.push(word.to_lowercase());
+                }
+            }
+        }
+    }
+    words
+}
+
+/// The pieces of [`of`] made shorter, for the voice of our own server. It needs up to half of the
+/// time that a piece is heard to make it. So the first is short, to be heard soon, and none is
+/// much longer than the one before, while which it is made.
+pub fn shorter(pieces: &[String]) -> Vec<String> {
+    let mut shorter = Vec::new();
+    let mut most = FIRST_SHORT;
+    let mut piece = String::new();
+    let mut close = |piece: &mut String, most: &mut usize| {
+        let length = length(piece);
+        *most = (length * 3 / 2).clamp(FIRST_SHORT, SHORT_PIECE);
+        shorter.push(std::mem::take(piece));
+    };
+    for sentence in pieces.iter().flat_map(|piece| sentences(piece)) {
+        let mut rest = sentence;
+        while !rest.is_empty() {
+            let used = length(&piece);
+            if used > 0 {
+                if used + 1 + length(rest) <= most {
+                    piece.push(' ');
+                    piece.push_str(rest);
+                    break;
+                }
+                close(&mut piece, &mut most);
+                continue;
+            }
+            let at = clause(rest, most);
+            piece.push_str(rest[..at].trim_end());
+            rest = rest[at..].trim_start();
+        }
+    }
+    if !piece.is_empty() {
+        close(&mut piece, &mut most);
+    }
+    shorter
+}
+
+/// How long it takes to say this, in letters.
+fn length(text: &str) -> usize {
+    text.chars().map(length_of_one).sum()
+}
+
+fn length_of_one(c: char) -> usize {
+    if c.is_numeric() {
+        OF_DIGIT
+    } else {
+        1
+    }
+}
+
+/// Where `text` gets longer than `most`, if it does.
+fn end_of(text: &str, most: usize) -> Option<usize> {
+    let mut length = 0;
+    let mut characters = text.char_indices();
+    let over = characters.find(|(_, c)| {
+        length += length_of_one(*c);
+        length > most
+    });
+    over.map(|(at, _)| at)
+}
+
+/// Where to cut a sentence that is alone in its piece: after a comma or the like, so that it
+/// still sounds right. Rather a bit later than between two words.
+fn clause(sentence: &str, most: usize) -> usize {
+    let Some(most) = end_of(sentence, most) else {
+        return sentence.len();
+    };
+    let end = end_of(sentence, SHORT_PIECE).unwrap_or(sentence.len());
+    let least = sentence.char_indices().nth(LEAST);
+    let least = least.map_or(0, |(least, _)| least);
+    let commas = sentence[..end].match_indices([',', ';', ':']);
+    let ends = commas.map(|(at, sign)| at + sign.len());
+    let ends = ends.filter(|at| *at >= least && sentence[*at..].starts_with(' '));
+    let (before, after): (Vec<usize>, Vec<usize>) = ends.partition(|at| *at <= most);
+    let blank = || sentence[..end].rfind(' ').filter(|at| *at > 0);
+    match (before.last(), after.first()) {
+        (Some(at), _) | (None, Some(at)) => *at,
+        (None, None) if end == sentence.len() => end,
+        (None, None) => blank().unwrap_or(end),
+    }
 }
 
 /// What is not read because of what was said before it.

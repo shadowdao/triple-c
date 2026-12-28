@@ -1,0 +1,3999 @@
+Done.
+
+- `tts-container/test_server.py`: tests for
+- `web/server/tests/own_voice.rs`: what the
+- `web/server/tests/own_voice_ca.rs`: removed checks
+- `web/server/tests/own_voice_log.rs`: of the
+====
+Committed and pushed.
+
+- `web/README.md`: the voice containers are
+- `web/server/tests/common/tts.rs`: tried as the README
+- `web/server/tests/own_voice_log.rs`: says, and nothing of
+- `web/server/tests/voice.rs`: a text is logged
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: the page offers
+- `web/server/static/aloud.js`: this server's own
+- `web/server/static/app.css`: voice, and shows
+- `web/server/static/voice-admin.js`: admins how it
+====
+Done.
+
+- `README.md`: the containers
+- `docs/superpowers/specs/2026-12-22-web-service-design.md`: for voice
+- `stt-container/compose.example.yml`: on a
+- `tts-container/Dockerfile`: machine of
+====
+Changes:
+
+- `web/README.md`: this server's
+- `web/connector/Cargo.lock`: own voice
+- `web/e2e/Cargo.lock`: reads to
+- `web/server/Cargo.lock`: whoever has
+====
+Committed and pushed.
+
+- `stt-container/server.py`: dictation can ask
+- `stt-container/test_server.py`: for a shared
+====
+What changed:
+
+- `.gitea/workflows/test-tts.yml`: a container
+- `tts-container/Dockerfile`: with a
+- `tts-container/healthy.py`: natural voice
+- `tts-container/requirements.in`: of one's
+====
+All tests pass.
+
+- `web/README.md`: nobody waits
+- `web/server/src/voice/speak.rs`: long for
+- `web/server/tests/common/elevenlabs.rs`: the reason
+- `web/server/tests/speaking.rs`: of a
+====
+Committed and pushed.
+
+- `web/README.md`: a voice
+- `web/e2e/page/tests.mjs`: service says
+- `web/server/src/voice/speak.rs`: which right
+- `web/server/static/voice-admin.js`: its key
+====
+Fixed.
+
+- `web/README.md`: Chromium on Linux needs
+- `web/e2e/page/tests.mjs`: an option for voices,
+- `web/server/static/aloud.js`: and the page says
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: without voices the page says
+- `web/server/static/aloud.js`: what brings them on Linux
+====
+Fixed.
+
+- `web/e2e/page/tests.mjs`: the menu of
+- `web/server/static/admin.html`: the account has
+- `web/server/static/app.css`: the name and
+- `web/server/static/finish.html`: the ways on,
+====
+What changed:
+
+- `web/e2e/page/tests.mjs`: the question before a
+- `web/server/static/teams.js`: team gets another group
+- `web/server/tests/browser.rs`: is about what it
+====
+Changes:
+
+- `web/release/forge.py`: a release asks for each part
+- `web/release/tests/test_release.py`: of the tests that runners share
+====
+Committed and pushed.
+
+- `web/README.md`: say who gains and
+- `web/e2e/page/tests.mjs`: loses before a team
+- `web/server/static/admin.js`: gets another group, and
+- `web/server/static/app.css`: who can use a
+====
+Done.
+
+- `web/server/src/backends.rs`: the service says
+- `web/server/src/groups.rs`: who can really
+- `web/server/src/routes/backends.rs`: use a backend,
+- `web/server/src/routes/groups.rs`: and who has
+====
+Done.
+
+- `.gitea/workflows/web.yml`: several runners
+- `web/ci/postgres.sh`: share the
+- `web/ci/rust.sh`: tests of
+- `web/ci/server-tests.sh`: the service
+====
+All tests pass.
+
+- `web/updater/tests/kit.py`: the updater's tests
+- `web/updater/tests/test_compose.py`: run on Python
+- `web/updater/tests/test_updater.py`: 3.10, and the
+- `web/updates/tests/run.sh`: workspace's /dev/null is
+====
+What changed:
+
+- `web/server/src/speech/tests.rs`: tests that credentials for
+- `web/server/tests/common/aws.rs`: voices are made once,
+- `web/server/tests/polly.rs`: and again before they
+====
+Committed and pushed.
+
+- `web/server/static/voice-admin.js`: a test of a
+- `web/server/tests/speaking.rs`: voice service also says
+====
+Committed and pushed.
+
+- `docs/superpowers/specs/2026-12-26-web-reading-aloud-design.md`: a note on Polly in
+- `web/server/src/aws/polly.rs`: the design, and a test
+- `web/server/tests/polly.rs`: without a lock across a
+====
+What changed:
+
+- `web/README.md`: Amazon Polly
+- `web/e2e/page/tests.mjs`: as a
+- `web/server/migrations/0029_polly.sql`: second kind
+- `web/server/src/aws.rs`: of voice
+====
+What changed:
+
+- `.gitea/workflows/web.yml`: the tests of the updates
+- `web/updates/tests/run.sh`: run on runners that are
+- `web/updates/tests/test_apt.py`: containers and have no Compose
+====
+All tests pass.
+
+- `web/README.md`: choose groups from
+- `web/e2e/page/tests.mjs`: a list, a
+- `web/server/src/groups.rs`: page for teams,
+- `web/server/src/lib.rs`: and who may
+====
+Done.
+
+- `docs/superpowers/specs/2026-12-26-web-dictation-design.md`: Ctrl+Shift+. is
+- `web/README.md`: the one
+- `web/e2e/page/tests.mjs`: key to
+- `web/server/static/dictate.js`: dictate, in
+====
+Done.
+
+- `web/README.md`: one pause
+- `web/e2e/page/tests.mjs`: of 7
+- `web/server/src/machines/update.rs`: days after
+- `web/server/src/routes/admin_updates.rs`: every failure
+====
+All tests pass.
+
+- `web/e2e/page/tests.mjs`: tests for who stops
+- `web/server/tests/update_due.rs`: updates and who was
+- `web/server/tests/updates_look.rs`: told of the last
+====
+Done.
+
+- `web/README.md`: a voice service
+- `web/server/src/speech/secrets.rs`: that is silent
+- `web/server/src/speech/tests.rs`: on a piece
+- `web/server/src/voice/speak.rs`: is left alone
+====
+Committed and pushed.
+
+- `web/README.md`: a rule
+- `web/e2e/page/tests.mjs`: keeps out
+- `web/server/src/auth/area.rs`: other logins
+- `web/server/src/injection.rs`: of Claude
+====
+What changed:
+
+- `web/e2e/page/tests.mjs`: the form of a backend that
+- `web/server/static/backends.js`: a rule names says why once
+====
+All tests pass.
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: no update by
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: itself before an
+- `web/README.md`: admin has set
+- `web/e2e/page/tests.mjs`: a time for
+====
+Fixed.
+
+- `web/README.md`: a long
+- `web/server/src/machines/update.rs`: backup costs
+- `web/server/static/admin.js`: an update
+- `web/server/tests/common/proxmox.rs`: no time
+====
+All tests pass.
+
+- `web/terraform/README.md`: rules for
+- `web/terraform/internal/provider/acceptance_test.go`: backends need
+- `web/terraform/internal/provider/backend_rule.go`: the area
+- `web/terraform/internal/provider/site_test.go`: "backend_rules"
+====
+Fixed.
+
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: a team's
+- `web/README.md`: manager gets
+- `web/e2e/page/tests.mjs`: nobody round
+- `web/server/src/auth/area.rs`: a rule
+====
+Done.
+
+- `web/README.md`: no reading waits
+- `web/e2e/page/tests.mjs`: for the list,
+- `web/server/src/reports.rs`: and what was
+- `web/server/src/reports/tests.rs`: never asked for
+====
+Committed and pushed.
+
+- `web/server/src/speech.rs`: the sentence that names
+- `web/server/src/speech/secrets.rs`: a secret is left
+- `web/server/src/speech/tests.rs`: out, and the one
+====
+Fixed.
+
+- `web/e2e/page/tests.mjs`: a page that hears late
+- `web/server/static/aloud.js`: of a sign-out sees who
+- `web/server/static/systems.js`: came back meanwhile, and tests
+- `web/server/static/terminal.js`: that wait for the page
+====
+Changes:
+
+- `web/README.md`: a terminal keeps
+- `web/server/src/machines/update.rs`: its access for
+- `web/server/tests/common/terminals.rs`: as long as
+- `web/server/tests/update_waits.rs`: an update has
+====
+Fixed.
+
+- `web/server/src/machines/update.rs`: tests for since
+- `web/server/tests/common/creation.rs`: when a system
+- `web/server/tests/common/kit.rs`: gives no sign,
+- `web/server/tests/common/updates.rs`: and what else
+====
+Changes:
+
+- `web/README.md`: an update ends
+- `web/e2e/page/tests.mjs`: whatever a system
+- `web/server/src/jobs.rs`: says, and admins
+- `web/server/src/machines/update.rs`: need not wait
+====
+What changed:
+
+- `web/e2e/page/tests.mjs`: only a
+- `web/server/src/injection.rs`: variable that
+- `web/server/static/backend-rules.js`: Claude Code
+- `web/server/tests/backend_rules.rs`: reads counts
+====
+Committed and pushed.
+
+- `web/server/tests/bodies.rs`: rules for backends take a
+- `web/server/tests/ports.rs`: body, and go back first
+====
+All tests pass.
+
+- `web/terraform/README.md`: backends on
+- `web/terraform/internal/provider/acceptance_test.go`: Amazon Bedrock,
+- `web/terraform/internal/provider/backend.go`: and rules
+- `web/terraform/internal/provider/backend_rule.go`: for backends
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: an administrator
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: can allow
+- `web/README.md`: only some
+- `web/e2e/page/tests.mjs`: backends
+====
+All tests pass.
+
+- `docs/superpowers/specs/2026-12-26-web-dictation-design.md`: nothing that was heard
+- `stt-container/server.py`: is left out, and
+- `stt-container/test_server.py`: the page says when
+- `web/README.md`: some of it may
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: the pages
+- `web/README.md`: for updates,
+- `web/e2e/page/tests.mjs`: and what
+- `web/proxmox/README.md`: the README
+====
+What changed:
+
+- `web/README.md`: people and
+- `web/server/migrations/0023_updates.sql`: admins choose
+- `web/server/src/machines.rs`: when updates
+- `web/server/src/machines/rebuild.rs`: are installed
+====
+All tests pass.
+
+- `web/README.md`: updates begin
+- `web/e2e/reports/check.py`: in their
+- `web/e2e/reports/in_use.py`: windows, unless
+- `web/e2e/reports/run.sh`: somebody works
+====
+Committed and pushed.
+
+- `docs/superpowers/specs/2026-12-26-web-reading-aloud-design.md`: the page promises
+- `web/README.md`: only what it
+- `web/e2e/page/tests.mjs`: knows, and says
+- `web/server/static/aloud.js`: after a try
+====
+What changed:
+
+- `web/server/src/routes/reading.rs`: only from its list,
+- `web/server/src/routes/speaking.rs`: given back only if
+- `web/server/src/routes/voice.rs`: refused, no place for
+- `web/server/src/voice/services.rs`: who does not listen
+====
+Done.
+
+- `web/server/src/speech/secrets.rs`: the filter knows more words for a
+- `web/server/src/speech/tests.rs`: pass, one-time codes, and the next paragraph
+====
+Changes:
+
+- `web/e2e/reports/check.py`: no system keeps
+- `web/server/src/reports.rs`: a whole answer
+- `web/server/src/reports/hook.sh`: where reading aloud
+- `web/server/src/reports/look.rs`: is not allowed
+====
+Fixed.
+
+- `web/server/tests/common/creation.rs`: a live test
+- `web/server/tests/common/live_update.sh`: of updates, from
+- `web/server/tests/common/machine.rs`: the first look
+- `web/server/tests/common/service.rs`: to a rollback
+====
+Fixed.
+
+- `web/e2e/page/tests.mjs`: no microphone before the
+- `web/server/static/dictate.js`: page can use it,
+- `web/server/tests/browser.rs`: and honest words for
+- `web/server/tests/common/stt.rs`: what took too long
+====
+Done.
+
+- `docs/superpowers/specs/2026-12-26-web-dictation-design.md`: dictation's container has its
+- `web/README.md`: model inside, no way
+- `web/compose.voice.example.yml`: out, and one processor
+====
+What changed:
+
+- `stt-container/Dockerfile`: it tells nobody that
+- `stt-container/server.py`: it works, and ends
+- `stt-container/test_server.py`: work that nobody waits
+====
+Done.
+
+- `web/server/tests/common/kit.rs`: tests for what an
+- `web/server/tests/update.rs`: update must not do,
+- `web/server/tests/updates_look.rs`: found by removing each
+====
+Changes:
+
+- `web/e2e/page/tests.mjs`: the rights on the page
+- `web/server/src/aws/policy.rs`: are only written for a
+- `web/server/static/backends.js`: role of the same AWS
+====
+All tests pass.
+
+- `web/e2e/page/tests.mjs`: the steps in AWS
+- `web/server/src/aws/policy.rs`: as its console has
+- `web/server/static/backends.js`: them, and one file
+- `web/server/tests/aws.rs`: of cases for the
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: the plan says how
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: the look and the
+- `web/server/tests/create_vm.rs`: job were built, and
+- `web/server/tests/ports.rs`: older tests know the
+====
+All tests pass.
+
+- `web/e2e/page/tests.mjs`: "Update now"
+- `web/server/src/machines/update.rs`: installs the
+- `web/server/src/routes/mod.rs`: updates of
+- `web/server/src/routes/page.rs`: a system
+====
+Changes:
+
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: Bedrock beside an
+- `web/README.md`: AWS login of
+- `web/e2e/page/tests.mjs`: one's own is
+- `web/server/static/backends.js`: explained where it
+====
+What changed:
+
+- `web/README.md`: systems are
+- `web/server/migrations/0023_updates.sql`: asked once
+- `web/server/src/jobs.rs`: a day
+- `web/server/src/lib.rs`: whether there
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: the updater restores
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: only what was
+- `web/README.md`: changed, and says
+- `web/release/README.md`: what a person
+====
+What changed:
+
+- `web/e2e/page/tests.mjs`: how many snapshots have
+- `web/server/src/snapshots.rs`: to go, and no
+- `web/server/static/manage.js`: second advice while a
+- `web/server/static/systems.js`: backup is waited for
+====
+Committed and pushed.
+
+- `web/README.md`: what the README says of Ceph,
+- `web/proxmox/README.md`: of qm unlock and of Volume-Chain
+====
+Changes:
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: Amazon Bedrock
+- `web/README.md`: on the
+- `web/e2e/page/tests.mjs`: page for
+- `web/server/src/aws/policy.rs`: backends
+====
+Committed and pushed.
+
+- `docs/superpowers/specs/2026-12-26-web-dictation-design.md`: the example gives
+- `web/README.md`: the service 2560
+- `web/compose.example.yml`: MiB, and the
+- `web/server/src/memory.rs`: README says what
+====
+Committed and pushed.
+
+- `.gitea/workflows/web.yml`: the kit is
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: sent without its
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: comments, and the
+- `web/release/README.md`: plan after the
+====
+What changed:
+
+- `web/updater/tests/kit.py`: the updater comes
+- `web/updater/tests/one_run.py`: back also with
+- `web/updater/tests/run.sh`: a full disk,
+- `web/updater/tests/test_compose.py`: and believes less
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: what the first tests of
+- `web/server/tests/browser.rs`: reading aloud did not see
+====
+Done.
+
+- `web/e2e/page/tests.mjs`: without locks the
+- `web/server/static/aloud.js`: page listens instead
+- `web/server/tests/browser.rs`: of drawing itself
+====
+Changes:
+
+- `web/server/tests/reading.rs`: what the first tests of
+- `web/server/tests/speaking.rs`: voice services did not see
+====
+All tests pass.
+
+- `web/server/src/machines/restore.rs`: another rollback is noted
+- `web/server/tests/unknown_end.rs`: before anything can forget
+====
+Fixed.
+
+- `web/README.md`: the page plays
+- `web/e2e/page/tests.mjs`: voices of a
+- `web/server/static/aloud.js`: voice service, and
+- `web/server/static/manage.js`: admins set them
+====
+Changes:
+
+- `web/server/tests/common/gate.rs`: the gate of the live test stops
+- `web/server/tests/gate.rs`: no other task, tested where it would
+====
+Committed and pushed.
+
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: going back asks
+- `web/server/src/jobs.rs`: for the end
+- `web/server/src/machines/rebuild.rs`: of another rollback,
+- `web/server/src/machines/restore.rs`: and says what
+====
+All tests pass.
+
+- `.gitea/workflows/web-release.yml`: releases are
+- `.gitea/workflows/web.yml`: built and
+- `web/Dockerfile`: signed on
+- `web/release/README.md`: the maintainer's
+====
+All tests pass.
+
+- `web/README.md`: voices of ElevenLabs,
+- `web/server/migrations/0027_voice_services.sql`: counted and only
+- `web/server/src/backends.rs`: for who knows
+- `web/server/src/crypto.rs`: where the text
+====
+Done.
+
+- `web/README.md`: the README has snapshots, and what to
+- `web/proxmox/README.md`: do with a system between two moments
+====
+All tests pass.
+
+- `web/terraform/README.md`: how many snapshots
+- `web/terraform/internal/provider/limits.go`: a system may
+- `web/terraform/internal/provider/program_test.go`: have can be
+- `web/terraform/internal/provider/site_test.go`: set with Terraform
+====
+Changes:
+
+- `web/server/tests/proxmox.rs`: tests that
+- `web/server/tests/roll_back.rs`: the last
+- `web/server/tests/with_snapshots.rs`: removals had
+====
+Committed and pushed.
+
+- `web/server/tests/by_hand.rs`: the scripts for
+- `web/server/tests/common/by_hand.rs`: the node change
+- `web/server/tests/common/by_hand.sh`: only the VM
+- `web/server/tests/common/gate.rs`: of their test
+====
+Committed and pushed.
+
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: another rollback is
+- `web/server/src/machines/restore.rs`: waited for, and
+- `web/server/tests/create_vm_steps.rs`: tests that removals
+- `web/server/tests/live_proxmox.rs`: had asked for
+====
+Committed and pushed.
+
+- `web/README.md`: the page
+- `web/e2e/page/tests.mjs`: speaks with
+- `web/server/src/speech/secrets.rs`: the voices
+- `web/server/static/admin.html`: of the
+====
+Fixed.
+
+- `web/server/src/routes/limit.rs`: a live
+- `web/server/tests/common/gate.rs`: test of
+- `web/server/tests/gate.rs`: snapshots, behind
+- `web/server/tests/live_proxmox.rs`: the gate
+====
+All tests pass.
+
+- `web/server/src/jobs.rs`: only a
+- `web/server/src/machines/create.rs`: refusal of
+- `web/server/src/machines/restore.rs`: Proxmox says
+- `web/server/src/machines/snapshot.rs`: that nothing
+====
+All tests pass.
+
+- `web/README.md`: who may, which
+- `web/server/migrations/0026_reading.sql`: device speaks, and
+- `web/server/src/lib.rs`: what the page
+- `web/server/src/memory.rs`: gets of an
+====
+Done.
+
+- `web/e2e/bedrock/check.py`: a known refusal needs no place, and the
+- `web/server/tests/bedrock.rs`: trial types again if its keys are lost
+====
+All tests pass.
+
+- `.gitea/workflows/web.yml`: an updater
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: for the
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: service itself
+- `web/release/tests/test_release.py`: updated
+====
+Committed and pushed.
+
+- `web/e2e/reports/check.py`: the hook
+- `web/e2e/reports/run.sh`: leaves the
+- `web/server/src/reports.rs`: whole of
+- `web/server/src/reports/hook.sh`: the last
+====
+Changes:
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: when Claude Code uses
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: the person's own AWS
+- `web/e2e/bedrock/check.py`: login all the same
+====
+Changes:
+
+- `web/README.md`: a silent
+- `web/server/src/aws.rs`: or refusing
+- `web/server/src/aws/own.rs`: backend on
+- `web/server/src/aws/policy.rs`: AWS holds
+====
+Fixed.
+
+- `web/server/src/lib.rs`: what of
+- `web/server/src/reports.rs`: an answer
+- `web/server/src/reports/excerpt.rs`: is spoken
+- `web/server/src/speech.rs`: updated
+====
+Fixed.
+
+- `web/e2e/page/tests.mjs`: the page
+- `web/server/static/admin.js`: takes snapshots,
+- `web/server/static/manage.js`: goes back
+- `web/server/static/systems.js`: to them
+====
+What changed:
+
+- `web/server/src/jobs.rs`: a system
+- `web/server/src/routes/snapshots.rs`: says what
+- `web/server/src/routes/systems.rs`: is done
+- `web/server/tests/machines.rs`: with it,
+====
+All tests pass.
+
+- `web/server/src/jobs.rs`: a server that is gone does not
+- `web/server/src/machines/delete.rs`: keep a system with a snapshot under
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: the plan and design for
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: Bedrock follow what the terminals
+====
+Fixed.
+
+- `web/e2e/bedrock/aws.py`: a trial of
+- `web/e2e/bedrock/check.py`: terminals on Bedrock
+- `web/e2e/bedrock/run.sh`: with the real
+====
+Changes:
+
+- `web/README.md`: terminals work
+- `web/e2e/bedrock/start.json`: with a
+- `web/server/src/auth/terminal.rs`: backend on
+- `web/server/src/backends.rs`: Amazon Bedrock
+====
+Fixed.
+
+- `web/server/tests/voice.rs`: the tests do
+- `web/server/tests/voice_log.rs`: not depend on
+- `web/server/tests/voice_memory.rs`: how much the
+====
+What changed:
+
+- `web/e2e/page/tests.mjs`: tests for three checks that
+- `web/server/static/dictate.js`: nothing noticed when they were
+====
+Done.
+
+- `web/e2e/page/browser.mjs`: one blank
+- `web/server/src/routes/voice.rs`: between two
+- `web/server/tests/voice.rs`: pieces of
+====
+Fixed.
+
+- `.gitea/workflows/backfill-releases.yml`: how a
+- `.gitea/workflows/cleanup-releases.yml`: release is
+- `.gitea/workflows/web-release.yml`: made and
+- `.gitea/workflows/web.yml`: signed
+====
+Changes:
+
+- `web/README.md`: signs of
+- `web/e2e/page/tests.mjs`: direction are
+- `web/server/src/message.rs`: left out,
+- `web/server/src/message/tests.rs`: and nothing
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: the kit says
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: ok only if
+- `web/server/src/updates/facts.rs`: it knows, and
+- `web/server/src/updates/triple-c-update`: restarts nothing that
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-dictation.md`: speak in the
+- `docs/superpowers/specs/2026-12-26-web-dictation-design.md`: box under a
+- `web/README.md`: terminal, and allow
+- `web/e2e/page/browser.mjs`: it on /admin
+====
+Fixed.
+
+- `web/README.md`: a recording is
+- `web/compose.voice.example.yml`: passed on to
+- `web/server/migrations/0025_dictation.sql`: a speech container,
+- `web/server/src/backends.rs`: and its text
+====
+Fixed.
+
+- `web/server/src/machines.rs`: a system starts
+- `web/server/src/machines/restore.rs`: again after a
+- `web/server/tests/common/creation.rs`: backup that kept
+- `web/server/tests/restore.rs`: it from going
+====
+Committed and pushed.
+
+- `web/server/src/machines/snapshot.rs`: any answer of Proxmox ends
+- `web/server/tests/snapshot_away.rs`: the time without an answer
+====
+Committed and pushed.
+
+- `.gitea/workflows/build-stt.yml`: no work
+- `stt-container/Dockerfile`: without somebody
+- `stt-container/server.py`: who waits
+- `stt-container/test_server.py`: updated
+====
+Fixed.
+
+- `docs/superpowers/plans/2026-12-26-web-dictation.md`: work the
+- `docs/superpowers/plans/2026-12-26-web-reading-aloud.md`: checks into
+- `docs/superpowers/specs/2026-12-26-web-dictation-design.md`: specs and
+- `docs/superpowers/specs/2026-12-26-web-reading-aloud-design.md`: plans
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: the plan for Bedrock follows what
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: was tried with the real Claude
+====
+All tests pass.
+
+- `web/README.md`: a terminal whose
+- `web/server/src/auth/mod.rs`: backend is on
+- `web/server/src/auth/terminal.rs`: AWS can get
+- `web/server/src/bedrock.rs`: credentials for it
+====
+Committed and pushed.
+
+- `web/server/tests/common/mod.rs`: tests that going
+- `web/server/tests/common/restore_calls.rs`: back survives a
+- `web/server/tests/restore_answers.rs`: stop or a
+- `web/server/tests/restore_crash.rs`: wrong answer at
+====
+Changes:
+
+- `web/server/src/machines.rs`: a system
+- `web/server/src/machines/restore.rs`: goes back
+- `web/server/src/machines/snapshot.rs`: to its
+- `web/server/src/proxmox/mod.rs`: newest snapshot
+====
+Committed and pushed.
+
+- `web/server/src/backends.rs`: a key of AWS is of
+- `web/server/src/injection.rs`: a type that no variable of
+- `web/server/tests/backends.rs`: a terminal can be made of
+====
+Changes:
+
+- `web/server/src/aws.rs`: nobody takes all
+- `web/server/src/aws/own.rs`: places for requests
+- `web/server/src/aws/policy.rs`: to AWS, and
+- `web/server/src/aws/sts.rs`: a replaced role
+====
+Committed and pushed.
+
+- `web/server/src/routes/message.rs`: Whoever lost a system while it was slow
+- `web/server/tests/authority.rs`: to answer sends nothing to Claude there any
+====
+Done.
+
+- `web/server/tests/common/proxmox.rs`: a new system disk after going
+- `web/server/tests/proxmox.rs`: back is no mix of two
+====
+Fixed.
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: the trial of the update
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: kit, single steps and two
+- `web/updates/trial.py`: new ones, and what it
+====
+Changes:
+
+- `web/server/src/updates/window.rs`: moving one's window does not put an
+- `web/server/tests/update_window.rs`: update off for longer than seven days
+====
+Fixed.
+
+- `web/server/src/updates/facts.rs`: the update kit
+- `web/server/src/updates/send.py`: after its review
+- `web/server/src/updates/triple-c-update`: and a trial
+- `web/server/tests/fixtures/kit/state-cancelled.json`: on a real
+====
+Fixed.
+
+- `.gitea/workflows/web.yml`: Tests for
+- `docs/superpowers/plans/2026-12-26-web-writing-box.md`: three checks
+- `web/README.md`: that nothing
+- `web/e2e/page/tests.mjs`: noticed when
+====
+Fixed.
+
+- `web/server/tests/drop_snapshot.rs`: tests that a job waits for a task
+- `web/server/tests/snapshot_away.rs`: for hours, and that a refused call proves
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: a window in a zone whose clock
+- `web/server/tests/update_window.rs`: jumps over midnight, and the plan as
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-writing-box.md`: README, and spec
+- `docs/superpowers/specs/2026-12-26-web-writing-box-design.md`: and plan as
+- `web/README.md`: it was built
+====
+Fixed.
+
+- `web/e2e/reports/api.py`: Try the
+- `web/e2e/writing/check.py`: box with
+- `web/e2e/writing/run.sh`: the real
+====
+Done.
+
+- `web/e2e/page/browser.mjs`: pasted, dropped
+- `web/e2e/page/tests.mjs`: or chosen,
+- `web/server/static/app.css`: and made
+- `web/server/static/write.js`: smaller in
+====
+What changed:
+
+- `web/server/src/agent.rs`: into a folder
+- `web/server/src/error.rs`: of the terminal,
+- `web/server/src/lib.rs`: and into its
+- `web/server/src/message.rs`: prompt as paths
+====
+Changes:
+
+- `web/server/src/lib.rs`: when updates
+- `web/server/src/updates.rs`: are installed,
+- `web/server/src/updates/facts.rs`: and reading
+- `web/server/src/updates/window.rs`: what the
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: The box
+- `web/server/src/routes/page.rs`: under a
+- `web/server/static/app.css`: terminal of
+- `web/server/static/terminal.html`: Claude
+====
+Changes:
+
+- `web/server/tests/fixtures/kit/check-without-workspace.json`: the kit's tests
+- `web/server/tests/fixtures/kit/check.json`: in parts at
+- `web/server/tests/fixtures/kit/state-cancelled.json`: the same time,
+- `web/server/tests/fixtures/kit/state-ended-cut_off.json`: and examples of
+====
+Done.
+
+- `docs/superpowers/plans/2026-12-26-web-snapshots.md`: a snapshot that Proxmox
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: failed to take, and
+- `web/README.md`: to tidy up after,
+- `web/server/migrations/0021_snapshots.sql`: can be deleted by
+====
+All tests pass.
+
+- `web/server/src/machines/delete.rs`: a job for
+- `web/server/src/machines/snapshot.rs`: a snapshot ends
+- `web/server/tests/snapshot_away.rs`: though Proxmox is
+- `web/server/tests/snapshots.rs`: gone for good
+====
+Fixed.
+
+- `web/README.md`: a whole text
+- `web/server/migrations/0024_preferences.sql`: is put into
+- `web/server/src/lib.rs`: the prompt and
+- `web/server/src/message.rs`: sent, or nothing
+====
+Changes:
+
+- `web/server/src/settings.rs`: whether the browser
+- `web/server/src/settings/tests.rs`: may check the
+- `web/server/static/settings.js`: spelling of what
+- `web/server/tests/authority.rs`: is written to
+====
+Changes:
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: a trial of the
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: update kit on a
+- `web/server/src/updates/triple-c-update`: real VM, and the
+- `web/updates/tests/test_apt.py`: second look at its
+====
+Changes:
+
+- `web/server/tests/common/mod.rs`: the test of going
+- `web/server/tests/db.rs`: back from web ports
+- `web/server/tests/ports.rs`: goes back from Bedrock
+====
+Done.
+
+- `docs/superpowers/plans/2026-12-26-web-writing-box.md`: work the check
+- `docs/superpowers/specs/2026-12-26-web-writing-box-design.md`: into spec and
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-dictation.md`: dictation has
+- `docs/superpowers/plans/2026-12-26-web-reading-aloud.md`: one engine,
+- `docs/superpowers/specs/2026-12-26-web-dictation-design.md`: faster-whisper in
+- `docs/superpowers/specs/2026-12-26-web-reading-aloud-design.md`: a container
+====
+What changed:
+
+- `.gitea/workflows/web.yml`: the program
+- `web/server/src/updates/send.py`: that updates
+- `web/server/src/updates/triple-c-update`: a VM
+- `web/updates/tests/Dockerfile`: and its
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: finds out which
+- `web/server/src/aws.rs`: AWS role it
+- `web/server/src/aws/own.rs`: has itself, for
+- `web/server/src/aws/sts.rs`: backends without a
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: asks AWS for
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: credentials that end
+- `web/README.md`: after an hour
+- `web/connector/Cargo.lock`: and only open
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-reading-aloud.md`: the design and the
+- `docs/superpowers/specs/2026-12-26-web-reading-aloud-design.md`: plan for reading aloud
+====
+All tests pass.
+
+- `web/server/src/jobs.rs`: a system can be taken back to its newest snapshot, up to
+- `web/server/src/machines.rs`: the call to Proxmox What can be found out is asked while
+- `web/server/src/machines/power.rs`: the system runs. Then it is switched off and marked, and since
+- `web/server/src/machines/rebuild.rs`: the call itself is not there yet, it is started again as
+====
+Committed and pushed.
+
+- `web/server/src/machines.rs`: a machine that may have disks of two moments is
+- `web/server/src/machines/rebuild.rs`: not started The one place that starts a VM reads
+- `web/server/src/machines/work.rs`: that from the database right before the call. Starting and
+- `web/server/src/routes/systems.rs`: rebuilding are refused before, and the owner is told what
+====
+All tests pass.
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: a backend can
+- `web/README.md`: be on Amazon
+- `web/server/migrations/0022_bedrock.sql`: Bedrock, and no
+- `web/server/src/aws.rs`: terminal uses it
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-dictation.md`: the design and
+- `docs/superpowers/specs/2026-12-26-web-dictation-design.md`: the plan for
+====
+Fixed.
+
+- `docs/superpowers/plans/2026-12-26-web-writing-box.md`: the design and the plan for
+- `docs/superpowers/specs/2026-12-26-web-writing-box-design.md`: a writing box under the Claude
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: the plan for
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: Bedrock after its
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: the plan for updates: nothing
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: is ended before the second
+====
+Changes:
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: the plan for updates
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: after an independent check
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-bedrock.md`: the design and the plan
+- `docs/superpowers/specs/2026-12-26-web-bedrock-design.md`: for Amazon Bedrock as a
+====
+All tests pass.
+
+- `docs/superpowers/plans/2026-12-26-web-updates.md`: the design and the plan for
+- `docs/superpowers/specs/2026-12-26-web-updates-design.md`: updates of systems and of the
+====
+All tests pass.
+
+- `web/server/src/machines/snapshot.rs`: a snapshot that comes while its
+- `web/server/tests/snapshots.rs`: job gives up is not forgotten
+====
+All tests pass.
+
+- `web/server/src/routes/mod.rs`: owners take
+- `web/server/src/routes/snapshots.rs`: and delete
+- `web/server/src/routes/systems.rs`: snapshots, and
+- `web/server/tests/access.rs`: admins may
+====
+Done.
+
+- `web/server/src/jobs.rs`: jobs that
+- `web/server/src/machines.rs`: take and
+- `web/server/src/machines/delete.rs`: delete a
+- `web/server/src/machines/rebuild.rs`: snapshot of
+====
+Changes:
+
+- `web/server/tests/common/proxmox.rs`: the fake can cut off what
+- `web/server/tests/proxmox.rs`: Proxmox tidies up after a failed
+====
+What changed:
+
+- `web/README.md`: a test that two changes at
+- `web/server/tests/limits.rs`: once to everybody's limits take turns
+====
+Changes:
+
+- `web/server/migrations/0021_snapshots.sql`: the gate
+- `web/server/src/proxmox/client.rs`: forces no
+- `web/server/src/proxmox/types.rs`: snapshot away
+- `web/server/tests/common/gate.rs`: while its
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-snapshots.md`: the design for snapshots: one that is
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: still being taken is never forced away
+====
+Changes:
+
+- `web/e2e/page/ports.mjs`: a passing failure
+- `web/e2e/page/tests.mjs`: does not end
+- `web/server/src/agent.rs`: the wait for
+- `web/server/src/error.rs`: a system that
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-snapshots.md`: a number of
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: snapshots that is
+- `web/README.md`: left out says
+- `web/server/src/routes/limits.rs`: nobody's group to
+====
+Changes:
+
+- `web/e2e/page/tests.mjs`: limits have
+- `web/server/src/limits.rs`: a number
+- `web/server/src/routes/limits.rs`: of snapshots
+- `web/server/static/admin.js`: for each
+====
+Fixed.
+
+- `web/README.md`: a table
+- `web/server/migrations/0021_snapshots.sql`: for snapshots,
+- `web/server/src/snapshots.rs`: and the
+- `web/server/tests/common/mod.rs`: way back
+====
+What changed:
+
+- `docs/superpowers/plans/2026-12-26-web-snapshots.md`: the design for snapshots: what proves that
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: nothing was changed, and when force is
+====
+Committed and pushed.
+
+- `web/server/src/proxmox/client.rs`: only a lock proves
+- `web/server/src/proxmox/types.rs`: that a rollback has
+- `web/server/tests/common/proxmox.rs`: changed nothing, and the
+- `web/server/tests/proxmox.rs`: fake asks each disk
+====
+Changes:
+
+- `web/server/tests/common/gate.rs`: the gate lets a forced deletion
+- `web/server/tests/gate.rs`: go on that was cut off
+====
+Fixed.
+
+- `web/README.md`: a system that
+- `web/e2e/page/live.mjs`: was just started
+- `web/e2e/page/ports.mjs`: is waited for,
+- `web/e2e/page/tests.mjs`: and is no
+====
+What changed:
+
+- `web/README.md`: the button
+- `web/e2e/page/ports.mjs`: that takes
+- `web/server/src/ports.rs`: a port's
+- `web/server/static/port.js`: address away
+====
+Committed and pushed.
+
+- `web/server/tests/common/gate.rs`: the gate of the live tests
+- `web/server/tests/gate.rs`: lets the service's own snapshots through
+====
+Committed and pushed.
+
+- `web/server/src/lib.rs`: the calls to
+- `web/server/src/machines/create.rs`: Proxmox for snapshots,
+- `web/server/src/machines/work.rs`: and a Proxmox
+- `web/server/src/proxmox/client.rs`: to try them
+====
+All tests pass.
+
+- `web/server/src/platforms.rs`: the check of a platform warns
+- `web/server/src/platforms/check.rs`: if the token cannot take snapshots
+====
+Done.
+
+- `docs/superpowers/plans/2026-12-26-web-snapshots.md`: the design for snapshots
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: after a second look
+====
+Fixed.
+
+- `docs/superpowers/plans/2026-12-26-web-snapshots.md`: the design for snapshots
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: after an independent check
+====
+All tests pass.
+
+- `docs/superpowers/plans/2026-12-26-web-snapshots.md`: design and plan for
+- `docs/superpowers/specs/2026-12-26-web-snapshots-design.md`: snapshots of a system
+====
+All tests pass.
+
+- `docs/superpowers/specs/2026-12-26-web-ports-design.md`: a page's own speculation
+- `web/README.md`: rules are refused too
+====
+Changes:
+
+- `web/e2e/page/ports.mjs`: "Give it an address" wraps,
+- `web/e2e/page/sibling.mjs`: and the tests of ports
+- `web/server/static/ports.js`: run in the whole Chromium
+====
+What changed:
+
+- `web/e2e/page/ports.mjs`: a click on "Sign in"
+- `web/server/static/port.js`: does not lead away from
+- `web/server/tests/browser.rs`: a port that is about
+====
+Changes:
+
+- `web/README.md`: nginx finds clients that vanished at a
+- `web/server/tests/live_tls.rs`: port, and how many connections the database
+====
+All tests pass.
+
+- `docs/superpowers/specs/2026-12-26-web-ports-design.md`: the test beside terminals
+- `web/server/src/memory.rs`: counts 6 streams too,
+- `web/server/tests/memory.rs`: and the design all
+====
+Changes:
+
+- `web/compose.example.yml`: ports through
+- `web/compose.tls.example.yml`: the HAProxy
+- `web/server/tests/common/docker.rs`: beside the
+- `web/server/tests/live_tls.rs`: service
+====
+Committed and pushed.
+
+- `web/e2e/page/ports.mjs`: correct what the
+- `web/server/static/ports.js`: page says about
+====
+All tests pass.
+
+- `docs/superpowers/specs/2026-12-26-web-ports-design.md`: 6 streams at
+- `web/server/src/memory.rs`: a time for
+- `web/server/tests/port_rooms.rs`: ordinary requests to
+- `web/server/tests/ports_memory.rs`: ports, not 12
+====
+Changes:
+
+- `web/server/static/app.css`: let the button for notifications
+- `web/server/static/device.js`: wrap on a small screen
+====
+All tests pass.
+
+- `web/e2e/page/ports.mjs`: say when the pages
+- `web/server/static/ports.js`: of a port stop
+====
+What changed:
+
+- `web/e2e/page/ports.mjs`: tests for what no test
+- `web/server/tests/browser.rs`: noticed on the pages of
+====
+Fixed.
+
+- `web/e2e/page/ports.mjs`: leave "Sign in"
+- `web/server/static/port.js`: there while the
+- `web/server/tests/browser.rs`: page asks again
+====
+Committed and pushed.
+
+- `web/e2e/page/ports.mjs`: keep no
+- `web/server/static/port.js`: path of
+- `web/server/static/shell.js`: a port
+- `web/server/tests/browser.rs`: that is
+====
+Fixed.
+
+- `web/e2e/page/ports.mjs`: count the ways to
+- `web/server/static/port.js`: a port for each
+- `web/server/tests/browser.rs`: port, not for the
+====
+All tests pass.
+
+- `docs/superpowers/specs/2026-12-26-web-ports-design.md`: do nothing
+- `web/e2e/page/ports.mjs`: for a
+- `web/server/src/auth/mod.rs`: browser before
+- `web/server/src/hosts.rs`: somebody has
+====
+Fixed.
+
+- `web/server/src/agent.rs`: an answer without a length
+- `web/server/src/ports/pass.rs`: is not whole if the
+- `web/server/tests/ports_pass.rs`: way to the program broke
+====
+Changes:
+
+- `web/server/src/ports/pass.rs`: a program can send only
+- `web/server/tests/ports_pass.rs`: 20 answers before the real
+====
+Changes:
+
+- `web/server/src/db.rs`: all connections to the database
+- `web/server/tests/db.rs`: are open from the start
+====
+All tests pass.
+
+- `web/e2e/page/ports.mjs`: the field for a port
+- `web/server/static/ports.js`: of one's own says "Another
+====
+What changed:
+
+- `web/e2e/page/browser.mjs`: try ports in
+- `web/e2e/page/ports.mjs`: a browser, by
+- `web/e2e/page/run.sh`: their real names
+- `web/e2e/page/sibling.mjs`: and with a
+====
+Changes:
+
+- `web/README.md`: a page for
+- `web/server/src/routes/mod.rs`: the ports of
+- `web/server/src/routes/page.rs`: a system, and
+- `web/server/static/app.css`: one that leads
+====
+Committed and pushed.
+
+- `web/server/src/ports/pass.rs`: say what is wrong at
+- `web/server/tests/ports_pass.rs`: a port in a sentence
+====
+Committed and pushed.
+
+- `web/server/src/routes/ports.rs`: list the open ports
+- `web/server/src/routes/systems.rs`: of a system also
+- `web/server/tests/ports.rs`: while it is away
+====
+Changes:
+
+- `web/README.md`: a known cookie
+- `web/server/src/hosts.rs`: helps only a
+- `web/server/src/ports/pass.rs`: request that takes
+- `web/server/tests/ports_pass.rs`: a place of
+====
+Done.
+
+- `web/README.md`: measure what
+- `web/server/src/memory.rs`: ports hold,
+- `web/server/tests/ports_memory.rs`: and say
+====
+Changes:
+
+- `web/server/src/finishing.rs`: pass requests
+- `web/server/src/hosts.rs`: to ports
+- `web/server/src/lib.rs`: on to
+- `web/server/src/main.rs`: the programs
+====
+Done.
+
+- `web/server/src/serve.rs`: a connection that lasts ends
+- `web/server/tests/serve.rs`: once its client has gone
+====
+Changes:
+
+- `web/server/src/ports/admissions.rs`: a code for a port does
+- `web/server/tests/ports.rs`: not outlive who shuts the system
+====
+Changes:
+
+- `web/server/src/serve.rs`: a connection to a port may
+- `web/server/tests/serve.rs`: last, and only such a one
+====
+Committed and pushed.
+
+- `web/README.md`: room of
+- `web/compose.example.yml`: their own
+- `web/server/src/agent.rs`: for ports,
+- `web/server/src/hub.rs`: and 256
+====
+Changes:
+
+- `web/server/tests/bodies.rs`: what else decides
+- `web/server/tests/common/ports.rs`: who sees a
+- `web/server/tests/ports.rs`: port, each by
+====
+Changes:
+
+- `web/README.md`: addresses for
+- `web/server/migrations/0020_ports.sql`: ports, codes
+- `web/server/src/auth/session.rs`: for them
+- `web/server/src/hosts.rs`: and cookies
+====
+What changed:
+
+- `web/e2e/page/tests.mjs`: a setting
+- `web/server/src/settings.rs`: for whether
+- `web/server/src/settings/tests.rs`: ports can
+- `web/server/static/settings.js`: have addresses
+====
+Fixed.
+
+- `web/README.md`: pages of
+- `web/e2e/page/browser.mjs`: other hosts
+- `web/e2e/page/tests.mjs`: cannot ask
+- `web/server/src/auth/mod.rs`: with somebody's
+====
+Fixed.
+
+- `web/README.md`: the service
+- `web/compose.example.yml`: knows its
+- `web/server/src/config.rs`: own name
+- `web/server/src/hosts.rs`: from that
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-26-web-ports.md`: what the second look
+- `docs/superpowers/specs/2026-12-26-web-ports-design.md`: at the design found
+====
+All tests pass.
+
+- `docs/superpowers/plans/2026-12-26-web-ports.md`: Design and plan for web
+- `docs/superpowers/specs/2026-12-26-web-ports-design.md`: ports, after an independent check
+====
+All tests pass.
+
+- `docs/superpowers/plans/2026-12-26-web-ports.md`: Design and plan
+- `docs/superpowers/specs/2026-12-26-web-ports-design.md`: for web ports
+====
+Done.
+
+- `web/server/src/notes/room.rs`: notes are read in one process,
+- `web/server/tests/notes_page.rs`: and that setting stays in its
+====
+Changes:
+
+- `web/e2e/page/tests.mjs`: the memory's
+- `web/server/static/app.css`: page says
+- `web/server/static/memory.js`: what is
+- `web/server/tests/browser.rs`: blank, busy
+====
+Committed and pushed.
+
+- `web/server/migrations/0019_notes.sql`: searches stay
+- `web/server/src/notes/room.rs`: quick while
+- `web/server/tests/notes_page.rs`: agents write
+====
+Done.
+
+- `docs/superpowers/plans/2026-12-25-web-shared-memory.md`: what changed in the design of
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: the shared memory after its reviews
+====
+All tests pass.
+
+- `web/e2e/page/tests.mjs`: whoever looks
+- `web/server/src/notes.rs`: at many
+- `web/server/src/notes/numbers.rs`: notes does
+- `web/server/src/notes/page.rs`: not hold
+====
+Changes:
+
+- `web/e2e/page/tests.mjs`: a note
+- `web/server/static/app.css`: is shown
+- `web/server/static/memory.js`: as a
+- `web/server/tests/browser.rs`: whole before
+====
+Done.
+
+- `web/e2e/page/tests.mjs`: the routes
+- `web/server/src/auth/terminal.rs`: for notes
+- `web/server/src/routes/mod.rs`: say how
+- `web/server/static/memory.js`: much they
+====
+Changes:
+
+- `docs/superpowers/plans/2026-12-25-web-shared-memory.md`: what the pages of
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: the shared memory do
+====
+Done.
+
+- `web/e2e/page/tests.mjs`: the pages
+- `web/server/src/routes/mod.rs`: of the
+- `web/server/src/routes/page.rs`: shared memory
+- `web/server/static/admin.html`: updated
+====
+All tests pass.
+
+- `web/server/src/activity.rs`: an export from
+- `web/server/src/routes/notes.rs`: another network has
+- `web/server/tests/notes_page.rs`: its own entry
+====
+What changed:
+
+- `web/server/src/activity.rs`: an export
+- `web/server/src/routes/limit.rs`: of notes
+- `web/server/src/routes/notes.rs`: is recorded
+- `web/server/tests/notes_page.rs`: wherever it
+====
+All tests pass.
+
+- `web/server/src/error.rs`: what people
+- `web/server/src/notes.rs`: do with
+- `web/server/src/notes/numbers.rs`: notes: read,
+- `web/server/src/notes/page.rs`: publish, correct,
+====
+All tests pass.
+
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: only a
+- `web/server/src/auth/terminal.rs`: sure answer
+- `web/server/src/routes/terminals.rs`: ends the
+- `web/server/tests/notes_start.rs`: credential of
+====
+Fixed.
+
+- `web/e2e/page/tests.mjs`: a terminal without the shared
+- `web/server/static/terminal.js`: memory opens all the same
+====
+Fixed.
+
+- `docs/superpowers/plans/2026-12-25-web-shared-memory.md`: while the
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: shared memory
+- `web/e2e/memory/service.py`: is off,
+- `web/server/src/auth/terminal.rs`: Claude is
+====
+Committed and pushed.
+
+- `docs/superpowers/plans/2026-12-25-web-shared-memory.md`: the shared
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: memory tried
+- `web/e2e/memory/box.py`: with the
+- `web/e2e/memory/service.py`: real service
+====
+Changes:
+
+- `web/server/src/auth/terminal.rs`: each new
+- `web/server/src/injection.rs`: terminal of
+- `web/server/src/machines/power.rs`: Claude can
+- `web/server/src/notes.rs`: use the
+====
+Changes:
+
+- `web/README.md`: the pages
+- `web/e2e/page/tests.mjs`: have the
+- `web/server/static/settings.js`: setting for
+- `web/server/static/terminal.js`: the shared
+====
+All tests pass.
+
+- `web/server/src/auth/terminal.rs`: what agents may
+- `web/server/src/lib.rs`: do with the
+- `web/server/src/notes/room.rs`: shared memory can
+- `web/server/src/routes/mcp.rs`: be set, and
+====
+Done.
+
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: say how an
+- `web/server/src/notes/history.rs`: agent's many versions
+- `web/server/tests/notes.rs`: are thinned out
+====
+What changed:
+
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: a few agents that
+- `web/server/src/notes/history.rs`: take turns do not
+- `web/server/tests/notes.rs`: push out what another
+====
+Done.
+
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: agents do
+- `web/server/src/notes.rs`: not push
+- `web/server/src/notes/history.rs`: out the
+- `web/server/tests/notes.rs`: history of
+====
+Fixed.
+
+- `web/server/src/notes.rs`: notes are searched
+- `web/server/src/notes/project.rs`: by the stored
+- `web/server/src/notes/search.rs`: words of their
+- `web/server/src/notes/text.rs`: titles, and more
+====
+Changes:
+
+- `docs/superpowers/plans/2026-12-25-web-shared-memory.md`: agents that
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: go away,
+- `web/server/src/auth/terminal.rs`: and wrong
+- `web/server/src/lib.rs`: credentials, take
+====
+All tests pass.
+
+- `web/server/tests/mcp.rs`: three tests notice when a
+- `web/server/tests/notes.rs`: protection of the notes is
+====
+All tests pass.
+
+- `web/server/tests/body_memory.rs`: tests of agents
+- `web/server/tests/mcp.rs`: under load, of
+- `web/server/tests/notes.rs`: their connections and
+====
+Done.
+
+- `web/server/src/backends.rs`: notes that
+- `web/server/src/main.rs`: agents share,
+- `web/server/src/notes.rs`: and the
+- `web/server/src/notes/project.rs`: six tools
+====
+Committed and pushed.
+
+- `web/server/src/notes/room.rs`: the ID of a request
+- `web/server/src/routes/mcp.rs`: at /mcp is a short
+- `web/server/tests/mcp.rs`: text or a whole number
+====
+What changed:
+
+- `web/server/Cargo.toml`: a terminal's
+- `web/server/migrations/0019_notes.sql`: own credential
+- `web/server/src/auth/mod.rs`: opens /mcp,
+- `web/server/src/auth/terminal.rs`: and nothing
+====
+Changes:
+
+- `web/e2e/memory/check.py`: tries how the
+- `web/e2e/memory/run.sh`: real Claude Code
+- `web/e2e/memory/server.py`: takes a shared
+====
+Done.
+
+- `docs/superpowers/plans/2026-12-25-web-shared-memory.md`: shared memory for the
+- `docs/superpowers/specs/2026-12-25-web-shared-memory-design.md`: web service, design and
+====
+Fixed.
+
+- `web/README.md`: a piece of a
+- `web/e2e/page/tests.mjs`: pasted key is not
+- `web/server/static/admin.js`: taken for a name,
+- `web/server/static/manage.js`: and an emptied field
+====
+Fixed.
+
+- `web/connector/Cargo.lock`: the connector's and the tests' lock
+- `web/e2e/Cargo.lock`: files know the service's new crates
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: a tab finds
+- `web/server/static/shell.js`: its name later,
+- `web/server/static/systems.js`: and says that
+- `web/server/static/terminal.js`: its address is
+====
+Done.
+
+- `web/README.md`: how long a
+- `web/server/src/push.rs`: push service wants
+- `web/server/src/push/queue.rs`: to be left
+- `web/server/tests/push.rs`: alone is not
+====
+Changes:
+
+- `web/server/src/auth/mod.rs`: signing out asks
+- `web/server/src/auth/session.rs`: the database only
+- `web/server/tests/access.rs`: about what can
+- `web/server/tests/push.rs`: be a session
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: signing out in
+- `web/server/static/admin.js`: one tab empties
+- `web/server/static/finish.js`: what is hidden
+- `web/server/static/shell.js`: in the others
+====
+Done.
+
+- `web/README.md`: no part of a
+- `web/server/src/routes/extract.rs`: pasted line that is
+- `web/server/src/routes/page.rs`: no variable is shown,
+- `web/server/src/routes/secrets.rs`: and names have one
+====
+Changes:
+
+- `web/server/static/backends.js`: a system's
+- `web/server/static/manage.js`: page comes
+- `web/server/static/systems.js`: as a
+- `web/server/static/terminal.js`: whole and
+====
+Changes:
+
+- `docs/superpowers/specs/2026-12-25-web-app-notifications-design.md`: README says what ends notifications,
+- `web/README.md`: and when to block somebody
+====
+All tests pass.
+
+- `web/server/src/auth/mod.rs`: what the
+- `web/server/src/memory.rs`: review of
+- `web/server/src/push.rs`: notifications found
+- `web/server/src/push/client.rs`: updated
+====
+Fixed.
+
+- `web/e2e/page/tests.mjs`: a press opens
+- `web/server/static/agents.js`: the terminal that
+- `web/server/static/device.js`: was under it,
+- `web/server/static/systems.js`: also from a
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: a device is told of both
+- `web/server/static/device.js`: at first, as the design says
+====
+Changes:
+
+- `web/README.md`: browser tests
+- `web/e2e/page/tests.mjs`: and README
+- `web/server/tests/browser.rs`: for variables
+====
+Committed and pushed.
+
+- `web/server/src/routes/mod.rs`: a page for
+- `web/server/src/routes/page.rs`: variables and secrets,
+- `web/server/static/admin.html`: for users, teams'
+- `web/server/static/admin.js`: managers and admins
+====
+Done.
+
+- `web/server/static/systems.js`: what a terminal is called is
+- `web/server/static/terminal.js`: asked only when somebody opens it
+====
+What changed:
+
+- `web/server/migrations/0018_variables.sql`: variables can be
+- `web/server/src/injection.rs`: visible, on all
+- `web/server/src/routes/mod.rs`: systems, and added
+- `web/server/src/routes/secrets.rs`: several at once
+====
+Changes:
+
+- `docs/superpowers/plans/2026-12-25-web-variables.md`: a page for
+- `docs/superpowers/specs/2026-12-25-web-variables-design.md`: variables and secrets
+====
+Committed and pushed.
+
+- `docs/superpowers/specs/2026-12-25-web-app-notifications-design.md`: each terminal
+- `web/README.md`: opens in
+- `web/e2e/page/browser.mjs`: a tab
+- `web/e2e/page/tests.mjs`: of its
+====
+Changes:
+
+- `web/server/tests/push.rs`: tests that a push service has
+- `web/server/tests/push_log.rs`: a time limit, and that a
+- `web/server/tests/secrets.rs`: device is tested only by its
+====
+What changed:
+
+- `web/e2e/page/browser.mjs`: the page is
+- `web/e2e/page/tests.mjs`: an app, and
+- `web/server/src/routes/mod.rs`: says on a
+- `web/server/src/routes/page.rs`: device when an
+====
+Changes:
+
+- `web/README.md`: notifications are
+- `web/compose.example.yml`: sent to
+- `web/server/Cargo.lock`: people's browsers
+- `web/server/Cargo.toml`: updated
+====
+All tests pass.
+
+- `web/server/src/reports.rs`: what a person is
+- `web/server/src/reports/news.rs`: to be told of
+- `web/server/src/reports/tests.rs`: their agents, and what
+====
+What changed:
+
+- `web/README.md`: fewer requests to systems at
+- `web/server/src/hub.rs`: once, to make room for
+====
+Changes:
+
+- `web/README.md`: hooks and looks
+- `web/e2e/reports/check.py`: use only a
+- `web/server/src/reports/hook.sh`: folder that is
+- `web/server/src/reports/look.sh`: this user's alone
+====
+What changed:
+
+- `web/server/src/reports.rs`: a look asks
+- `web/server/src/reports/look.rs`: terminals that hang
+- `web/server/src/reports/look.sh`: last, and leaves
+- `web/server/src/reports/tests.rs`: no message it
+====
+Committed and pushed.
+
+- `web/server/src/reports/tests.rs`: test the look's own
+- `web/server/static/agents.js`: output where messages are
+====
+What changed:
+
+- `web/README.md`: no message
+- `web/e2e/reports/check.py`: leaves a
+- `web/server/src/reports/look.sh`: system where
+- `web/server/src/reports/tests.rs`: they are
+====
+Fixed.
+
+- `docs/superpowers/specs/2026-12-25-web-reports-design.md`: what is
+- `web/README.md`: said of
+- `web/e2e/reports/check.py`: agents is
+- `web/server/src/memory.rs`: right on
+====
+What changed:
+
+- `web/e2e/page/tests.mjs`: a press in
+- `web/server/static/agents.js`: the overview opens
+- `web/server/tests/browser.rs`: what was under
+- `web/server/tests/common/browser.rs`: it, or nothing
+====
+Done.
+
+- `web/server/src/settings.rs`: settings of a later
+- `web/server/tests/settings.rs`: version are ignored when
+====
+Done.
+
+- `docs/superpowers/plans/2026-12-25-web-app-notifications.md`: Triple-C as an
+- `docs/superpowers/specs/2026-12-25-web-app-notifications-design.md`: app, with notifications
+====
+Fixed.
+
+- `web/README.md`: say how to try the
+- `web/e2e/page/tests.mjs`: overview, and test it more
+====
+What changed:
+
+- `web/README.md`: an overview
+- `web/e2e/page/tests.mjs`: of the
+- `web/server/src/routes/mod.rs`: Claude terminals
+- `web/server/src/routes/page.rs`: updated
+====
+Committed and pushed.
+
+- `web/README.md`: look at
+- `web/e2e/page/tests.mjs`: how the
+- `web/server/src/agent.rs`: agents are
+- `web/server/src/hub.rs`: doing
+====
+Committed and pushed.
+
+- `web/e2e/reports/api.py`: how a
+- `web/e2e/reports/check.py`: terminal of
+- `web/e2e/reports/run.sh`: Claude tells
+- `web/server/src/reports/hook.sh`: how it
+====
+What changed:
+
+- `web/README.md`: The settings
+- `web/server/migrations/0016_settings.sql`: are migration
+====
+Committed and pushed.
+
+- `.gitea/workflows/web.yml`: the example imports
+- `web/terraform/README.md`: the limits for
+====
+All tests pass.
+
+- `web/README.md`: what the
+- `web/e2e/page/tests.mjs`: second review
+- `web/server/src/settings.rs`: found
+- `web/server/src/settings/tests.rs`: updated
+====
+Done.
+
+- `web/README.md`: an ID
+- `web/server/migrations/0015_backend_ids.sql`: is never
+- `web/server/src/backends.rs`: used again
+- `web/server/tests/backends.rs`: updated
+====
+Fixed.
+
+- `web/terraform/README.md`: take nothing
+- `web/terraform/internal/provider/acceptance_test.go`: as its
+- `web/terraform/internal/provider/program_test.go`: own without
+- `web/terraform/internal/provider/site_test.go`: proof
+====
+All tests pass.
+
+- `web/README.md`: a new
+- `web/server/src/backends.rs`: one can
+- `web/server/src/routes/backends.rs`: bring its
+- `web/server/src/routes/teams.rs`: id
+====
+What changed:
+
+- `.gitea/workflows/web.yml`: Terraform provider
+- `web/README.md`: for the
+- `web/terraform/README.md`: web service
+- `web/terraform/go.mod`: updated
+====
+All tests pass.
+
+- `web/server/src/routes/limits.rs`: the version of those
+- `web/server/tests/limits.rs`: that are not there
+====
+All tests pass.
+
+- `web/e2e/page/tests.mjs`: tests for
+- `web/server/src/settings/tests.rs`: what no
+- `web/server/static/app.css`: test noticed
+====
+Committed and pushed.
+
+- `web/README.md`: gone with
+- `web/e2e/page/tests.mjs`: the admin
+- `web/server/src/auth/token.rs`: rights, and
+- `web/server/src/config.rs`: one for
+====
+Changes:
+
+- `web/README.md`: the pages
+- `web/e2e/page/tests.mjs`: updated
+- `web/server/src/routes/mod.rs`: updated
+- `web/server/src/routes/page.rs`: updated
+====
+Committed and pushed.
+
+- `web/README.md`: what the
+- `web/server/migrations/0015_settings.sql`: review found
+- `web/server/src/settings.rs`: updated
+- `web/server/src/settings/guard.sh`: updated
+====
+Changes:
+
+- `web/README.md`: a page
+- `web/e2e/page/tests.mjs`: to make,
+- `web/server/static/admin.html`: see and
+- `web/server/static/admin.js`: revoke them
+====
+Done.
+
+- `web/README.md`: API tokens
+- `web/server/migrations/0014_api_tokens.sql`: unblock nobody,
+- `web/server/src/routes/limits.rs`: and see
+- `web/server/src/routes/users.rs`: only a
+====
+Fixed.
+
+- `web/README.md`: what the
+- `web/compose.example.yml`: review found,
+- `web/server/migrations/0014_api_tokens.sql`: a sign-in
+- `web/server/src/auth/authority.rs`: window, and
+====
+Committed and pushed.
+
+- `web/server/migrations/0014_settings.sql`: Settings for
+- `web/server/src/agent.rs`: Claude Code,
+- `web/server/src/backends.rs`: which admins
+- `web/server/src/injection.rs`: can enforce
+====
+Changes:
+
+- `web/server/migrations/0014_api_tokens.sql`: programs manage
+- `web/server/src/activity.rs`: the areas
+- `web/server/src/auth/area.rs`: an admin
+- `web/server/src/auth/authority.rs`: gave them
+====
+Fixed.
+
+- `docs/superpowers/plans/2026-12-25-web-settings.md`: Design and plan for settings
+- `docs/superpowers/specs/2026-12-25-web-settings-design.md`: of Claude Code, enforceable by
+====
+Done.
+
+- `docs/superpowers/plans/2026-12-25-web-api-tokens.md`: Design for Terraform, and
+- `docs/superpowers/specs/2026-12-25-web-terraform-design.md`: a plan for API
+====
+Fixed.
+
+- `web/README.md`: no browser
+- `web/e2e/page/tests.mjs`: keeps a
+- `web/server/src/backends.rs`: key, and
+- `web/server/src/routes/backends.rs`: nobody undoes
+====
+Fixed.
+
+- `web/server/tests/common/jobs.rs`: Tests count only their own
+- `web/server/tests/common/mod.rs`: connections that wait for a
+====
+All tests pass.
+
+- `web/README.md`: lists, forms
+- `web/e2e/page/tests.mjs`: and the
+- `web/server/src/routes/mod.rs`: choice for
+- `web/server/src/routes/page.rs`: a system
+====
+Committed and pushed.
+
+- `web/README.md`: say when signing
+- `web/server/src/backends.rs`: in again helps,
+- `web/server/src/injection.rs`: refuse invisible characters,
+- `web/server/tests/backends.rs`: know more private
+====
+Done.
+
+- `web/server/tests/browser.rs`: Tests give a
+- `web/server/tests/create_vm.rs`: slow machine two
+- `web/server/tests/rebuild.rs`: seconds, not 50
+====
+What changed:
+
+- `web/server/migrations/0013_backends.sql`: Ollama Cloud,
+- `web/server/src/backends.rs`: Ollama and
+- `web/server/src/crypto.rs`: LiteLLM
+- `web/server/src/error.rs`: updated
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: Titles beside buttons
+- `web/server/static/admin.js`: stay whole, and
+- `web/server/static/app.css`: a removal blames
+====
+Fixed.
+
+- `web/README.md`: removing notices
+- `web/e2e/page/tests.mjs`: changes, and
+- `web/server/src/limits.rs`: names of
+- `web/server/static/admin.js`: groups are
+====
+Fixed.
+
+- `web/server/tests/create_vm_steps.rs`: Tests wait for
+- `web/server/tests/proxmox.rs`: what is to
+- `web/server/tests/proxy_log.rs`: happen, not for
+- `web/server/tests/serve.rs`: a fixed time
+====
+What changed:
+
+- `web/README.md`: Admins set
+- `web/e2e/page/tests.mjs`: limits for
+- `web/server/static/admin.html`: groups on
+- `web/server/static/admin.js`: the page
+====
+All tests pass.
+
+- `web/README.md`: Groups can
+- `web/server/migrations/0012_group_limits.sql`: have limits
+- `web/server/src/limits.rs`: for each
+- `web/server/src/routes/limits.rs`: of their
+====
+Fixed.
+
+- `web/server/tests/common/mod.rs`: Tests that wait for a lock are
+- `web/server/tests/rebuild.rs`: not misled by a machine's sign of
+====
+Done.
+
+- `web/README.md`: A quick
+- `web/e2e/page/browser.mjs`: row of
+- `web/e2e/page/tests.mjs`: clicks does
+- `web/server/static/shell.js`: nothing, however
+====
+Committed and pushed.
+
+- `web/server/tests/common/proxmox.rs`: Tests that look at
+- `web/server/tests/live_proxmox.rs`: a task while it
+- `web/server/tests/proxmox.rs`: runs do not race
+====
+Changes:
+
+- `web/extension/STORES.md`: The privacy statement says
+- `web/extension/tests/run.sh`: who sees that a
+- `web/server/static/extension-privacy.html`: browser looks for updates
+====
+Done.
+
+- `.gitea/workflows/web.yml`: Test the
+- `web/extension/README.md`: extension with
+- `web/extension/tests/run.sh`: the service
+- `web/extension/tests/service.mjs`: itself
+====
+All tests pass.
+
+- `web/README.md`: Offer the
+- `web/compose.example.yml`: browser extension
+- `web/e2e/page/browser.mjs`: on the
+- `web/e2e/page/tests.mjs`: page
+====
+Fixed.
+
+- `web/README.md`: A click that
+- `web/e2e/page/browser.mjs`: was meant for
+- `web/e2e/page/tests.mjs`: another window changes
+- `web/server/static/admin.js`: nothing on any
+====
+Committed and pushed.
+
+- `web/e2e/page/tests.mjs`: A click that
+- `web/server/src/finishing.rs`: came too soon
+- `web/server/static/finish.html`: moves nothing, and
+- `web/server/static/finish.js`: only SVG closes
+====
+Committed and pushed.
+
+- `web/extension/README.md`: what to enter in
+- `web/extension/STORES.md`: the stores, step by
+====
+What changed:
+
+- `web/extension/src/icons/128.png`: make the
+- `web/extension/tests/chromium.mjs`: pictures for
+- `web/extension/tests/run.sh`: the stores
+- `web/extension/tests/screenshots.mjs`: updated
+====
+Fixed.
+
+- `web/extension/src/background.js`: give the
+- `web/extension/src/popup.js`: service's permission
+- `web/extension/src/service.js`: back, one
+- `web/extension/src/setup.html`: save at
+====
+Committed and pushed.
+
+- `web/README.md`: no stolen
+- `web/e2e/page/browser.mjs`: click, and
+- `web/e2e/page/tests.mjs`: honest about
+- `web/e2e/tests/terminals.rs`: what is
+====
+Fixed.
+
+- `web/e2e/page/tests.mjs`: The admin page does not take
+- `web/server/static/admin.js`: another admin's token for its own
+====
+Changes:
+
+- `web/extension/README.md`: The extension waits and
+- `web/extension/src/background.js`: stops one at a
+- `web/extension/src/manifest.json`: time, and refuses a
+- `web/extension/src/service.js`: service that sends on
+====
+Done.
+
+- `web/extension/package.py`: The extension's packages have
+- `web/extension/tests/package_test.py`: only what is named,
+- `web/extension/tests/run.sh`: byte for byte the
+====
+Changes:
+
+- `.gitea/workflows/web.yml`: Tests hold
+- `web/connector/tests/common/mod.rs`: out when
+- `web/e2e/page/browser.mjs`: the machine
+- `web/e2e/page/tests.mjs`: stands still
+====
+Committed and pushed.
+
+- `web/e2e/page/browser.mjs`: The admin page
+- `web/e2e/page/tests.mjs`: loses no change,
+- `web/server/static/admin.js`: token or check
+- `web/server/static/app.css`: without a word
+====
+What changed:
+
+- `web/server/src/platforms.rs`: A change of
+- `web/server/src/routes/platforms.rs`: a platform can
+- `web/server/src/routes/systems.rs`: say which settings
+- `web/server/tests/platforms.rs`: it was made
+====
+Fixed.
+
+- `CLAUDE.md`: Try finishing
+- `web/README.md`: sign-ins with
+- `web/e2e/Dockerfile`: the real
+- `web/e2e/tests/sign_in.rs`: agent, OpenBao
+====
+Changes:
+
+- `web/e2e/page/tests.mjs`: Finish sign-ins
+- `web/server/src/agent.rs`: of programs
+- `web/server/src/finishing.rs`: on a
+- `web/server/src/lib.rs`: system
+====
+Done.
+
+- `.gitea/workflows/web.yml`: The browser
+- `web/extension/tests/chromium.mjs`: extension is
+- `web/extension/tests/firefox.mjs`: tested in
+- `web/extension/tests/run.sh`: Chromium and
+====
+Done.
+
+- `web/extension/README.md`: A browser
+- `web/extension/package.py`: extension hands
+- `web/extension/src/background.js`: a sign-in
+- `web/extension/src/icons/128.png`: at localhost
+====
+Fixed.
+
+- `web/e2e/page/browser.mjs`: platforms, sizes,
+- `web/e2e/page/tests.mjs`: limits and
+- `web/server/src/routes/mod.rs`: all systems
+- `web/server/src/routes/page.rs`: updated
+====
+Committed and pushed.
+
+- `web/server/src/routes/platforms.rs`: The API says
+- `web/server/src/routes/systems.rs`: what of a
+- `web/server/tests/limits.rs`: platform's limits is
+- `web/server/tests/reconcile.rs`: in use, and
+====
+Fixed.
+
+- `web/connector/Cargo.lock`: Tests with
+- `web/connector/Cargo.toml`: many connections
+- `web/connector/tests/restart.rs`: allow themselves
+- `web/server/Cargo.lock`: enough open
+====
+Done.
+
+- `.gitea/workflows/web.yml`: Two tests no
+- `web/server/tests/common/mod.rs`: longer depend on
+- `web/server/tests/create_vm.rs`: who is faster
+====
+Done.
+
+- `web/server/src/routes/systems.rs`: A system that is deleted
+- `web/server/src/systems.rs`: while it is looked up
+- `web/server/tests/systems.rs`: is not shown any more
+====
+Changes:
+
+- `web/server/tests/common/service.rs`: The service that a live test restarts
+- `web/server/tests/live_proxmox.rs`: has the limits of the real one
+====
+Done.
+
+- `.gitea/workflows/web.yml`: Click through
+- `web/e2e/page/browser.mjs`: the page
+- `web/e2e/page/live.mjs`: with a
+- `web/e2e/page/run.sh`: real Proxmox
+====
+Fixed.
+
+- `web/README.md`: The daily check looks
+- `web/server/tests/common/docker.rs`: at every certificate, and
+- `web/server/tests/live_connector.rs`: live tests can have
+- `web/server/tests/live_tls.rs`: a network of their
+====
+What changed:
+
+- `web/connector/tests/restart.rs`: A lost
+- `web/server/src/routes/connect.rs`: connection gives
+- `web/server/tests/jobs.rs`: up its
+- `web/server/tests/secrets.rs`: place at
+====
+All tests pass.
+
+- `web/e2e/page/tests.mjs`: Test a rebuild and the
+- `web/server/tests/browser.rs`: second review's findings in a
+====
+Committed and pushed.
+
+- `web/README.md`: Rebuild a system
+- `web/server/src/jobs.rs`: on its page,
+- `web/server/src/reconcile.rs`: and fix what
+- `web/server/src/routes/mod.rs`: the second review
+====
+What changed:
+
+- `CLAUDE.md`: Half-closed WebSockets leave
+- `docs/superpowers/plans/2026-12-23-web-1c-proxmox-vms.md`: the proxies after
+- `web/README.md`: a minute, and
+- `web/compose.tls.example.yml`: a safer guide
+====
+Fixed.
+
+- `web/connector/tests/restart.rs`: A connection
+- `web/mux/src/lib.rs`: counts until
+- `web/server/Cargo.toml`: its socket
+- `web/server/src/client_address.rs`: is closed
+====
+Changes:
+
+- `web/server/src/routes/secrets.rs`: The list of
+- `web/server/src/secrets.rs`: secrets is read
+- `web/server/tests/secrets.rs`: and sent in
+====
+Done.
+
+- `web/server/tests/common/creation.rs`: The tests of
+- `web/server/tests/common/proxmox.rs`: a rebuild do
+- `web/server/tests/common/rebuild.rs`: not depend on
+- `web/server/tests/rebuild.rs`: how far a
+====
+Changes:
+
+- `web/README.md`: Nothing is destroyed
+- `web/server/migrations/0011_leftovers.sql`: while it is
+- `web/server/src/machines.rs`: in doubt whether
+- `web/server/src/machines/delete.rs`: a leftover is
+====
+Committed and pushed.
+
+- `.gitea/workflows/web.yml`: Test the
+- `web/e2e/page/browser.mjs`: systems page
+- `web/e2e/page/package-lock.json`: in a
+- `web/e2e/page/package.json`: real browser
+====
+Committed and pushed.
+
+- `web/server/src/injection.rs`: Fix what
+- `web/server/src/machines.rs`: the review
+- `web/server/src/machines/set_up.rs`: of the
+- `web/server/src/routes/mod.rs`: systems page
+====
+Committed and pushed.
+
+- `web/README.md`: A disk that
+- `web/server/migrations/0011_leftovers.sql`: has the name
+- `web/server/src/jobs.rs`: of a leftover
+- `web/server/src/machines.rs`: again is never
+====
+What changed:
+
+- `web/server/tests/common/gate.rs`: The gate of the live test drops
+- `web/server/tests/gate.rs`: only disks that are named after the
+====
+Fixed.
+
+- `web/server/static/manage.js`: Show the terminal of a
+- `web/server/static/systems.js`: set-up that ended between two
+====
+What changed:
+
+- `.gitea/workflows/web.yml`: Bring CLAUDE.md,
+- `CLAUDE.md`: the design
+- `docs/superpowers/plans/2026-12-23-web-1c-proxmox-vms.md`: and the
+- `docs/superpowers/specs/2026-12-22-web-service-design.md`: plan up
+====
+Changes:
+
+- `web/README.md`: TLS with two
+- `web/compose.tls.example.yml`: certificates for a
+- `web/server/Cargo.toml`: proxy on another
+- `web/server/tests/live_tls.rs`: machine, and a
+====
+Fixed.
+
+- `web/server/src/client_address.rs`: Bound the
+- `web/server/src/hub.rs`: connections of
+- `web/server/src/main.rs`: requests, for
+- `web/server/src/memory.rs`: all and
+====
+Fixed.
+
+- `web/server/tests/common/docker.rs`: The live tests
+- `web/server/tests/common/mod.rs`: name their containers
+- `web/server/tests/live_authentik.rs`: at random and
+- `web/server/tests/live_connector.rs`: remove them by
+====
+Done.
+
+- `web/README.md`: Create and
+- `web/server/src/routes/mod.rs`: manage systems
+- `web/server/src/routes/page.rs`: on the
+- `web/server/static/app.css`: page
+====
+Fixed.
+
+- `web/server/src/routes/systems.rs`: Tell an owner
+- `web/server/src/systems.rs`: whether a system
+- `web/server/tests/systems.rs`: was shut out
+====
+Fixed.
+
+- `web/server/tests/common/cases.rs`: Split the
+- `web/server/tests/create_vm.rs`: two slowest
+- `web/server/tests/create_vm_back.rs`: test files,
+- `web/server/tests/create_vm_busy.rs`: one test
+====
+Fixed.
+
+- `web/README.md`: A rebuild ends
+- `web/server/migrations/0011_leftovers.sql`: with the new
+- `web/server/src/jobs.rs`: machine, and what
+- `web/server/src/lib.rs`: it leaves is
+====
+Fixed.
+
+- `web/server/tests/common/gate.rs`: The live test's gate looks
+- `web/server/tests/common/proxmox.rs`: at the data disk before
+- `web/server/tests/gate.rs`: any change, and lists snapshots
+====
+What changed:
+
+- `web/server/src/jobs.rs`: Stopping, deleting
+- `web/server/src/machines/delete.rs`: and forgetting
+- `web/server/src/machines/set_up.rs`: go ahead
+- `web/server/src/reconcile.rs`: of a
+====
+Fixed.
+
+- `web/README.md`: git uses
+- `web/e2e/Dockerfile`: nothing of
+- `web/e2e/tests/terminals.rs`: another account's
+- `web/server/src/git_access.rs`: in /dev/shm
+====
+All tests pass.
+
+- `web/server/src/agent.rs`: a set-up says
+- `web/server/src/machines/set_up.rs`: that git has
+- `web/server/src/machines/work.rs`: no access also
+- `web/server/tests/injection.rs`: if its answer
+====
+Fixed.
+
+- `web/README.md`: nothing is destroyed
+- `web/server/src/jobs.rs`: on an old
+- `web/server/src/machines.rs`: proof, and a
+- `web/server/src/machines/delete.rs`: dead node counts
+====
+Committed and pushed.
+
+- `web/README.md`: an unfinished deletion
+- `web/server/src/jobs.rs`: is given up
+- `web/server/src/machines.rs`: if Proxmox stays
+- `web/server/src/machines/delete.rs`: out of reach
+====
+Committed and pushed.
+
+- `.gitea/workflows/web.yml`: run the
+- `web/e2e/Dockerfile`: tests of
+- `web/e2e/disposable.sh`: what a
+- `web/e2e/tests/terminals.rs`: terminal is
+====
+What changed:
+
+- `web/README.md`: a terminal
+- `web/server/migrations/0009_system_secrets.sql`: always opens,
+- `web/server/src/agent.rs`: and a
+- `web/server/src/git_access.rs`: set-up can
+====
+Changes:
+
+- `web/server/src/routes/secrets.rs`: only an admin changes what
+- `web/server/tests/secrets.rs`: a required secret is for
+====
+Done.
+
+- `web/README.md`: systems whose
+- `web/server/src/lib.rs`: VM is
+- `web/server/src/machines.rs`: out of
+- `web/server/src/machines/create.rs`: reach are
+====
+Changes:
+
+- `web/server/tests/create_vm.rs`: what a rebuild
+- `web/server/tests/gate.rs`: and the live
+- `web/server/tests/rebuild.rs`: gate refuse, one
+====
+Fixed.
+
+- `web/server/src/machines/rebuild.rs`: a machine that is given
+- `web/server/tests/rebuild.rs`: up is shut out at
+====
+Changes:
+
+- `web/README.md`: a platform's
+- `web/server/src/machines.rs`: data limit
+- `web/server/src/proxmox/change.rs`: is not
+- `web/server/src/routes/platforms.rs`: lost by
+====
+What changed:
+
+- `web/server/src/machines/rebuild.rs`: a failed rebuild
+- `web/server/src/routes/systems.rs`: leaves why a
+- `web/server/tests/rebuild.rs`: system cannot be
+====
+All tests pass.
+
+- `web/e2e/Cargo.lock`: what a terminal
+- `web/e2e/Cargo.toml`: is given, with
+- `web/e2e/tests/agent.rs`: the real agent,
+- `web/e2e/tests/common/mod.rs`: tmux and git
+====
+What changed:
+
+- `web/README.md`: credentials, git
+- `web/server/migrations/0009_system_secrets.sql`: access and
+- `web/server/src/git_access.rs`: set-up for
+- `web/server/src/injection.rs`: systems
+====
+Committed and pushed.
+
+- `web/README.md`: start, stop
+- `web/server/src/jobs.rs`: and delete
+- `web/server/src/lib.rs`: systems
+- `web/server/src/machines.rs`: updated
+====
+Changes:
+
+- `web/server/tests/common/proxmox.rs`: a VM that somebody works on
+- `web/server/tests/rebuild.rs`: during a rebuild is left alone
+====
+Changes:
+
+- `web/server/src/machines/rebuild.rs`: a rebuild next to disks
+- `web/server/tests/common/proxmox.rs`: of somebody else, and with
+- `web/server/tests/rebuild.rs`: a data disk about to
+====
+Changes:
+
+- `web/server/src/machines.rs`: disconnecting a
+- `web/server/src/machines/create.rs`: system wins
+- `web/server/src/machines/rebuild.rs`: over the
+- `web/server/src/machines/work.rs`: next token
+====
+Done.
+
+- `web/server/src/routes/limit.rs`: every change
+- `web/server/src/routes/platforms.rs`: spends the
+- `web/server/src/routes/secrets.rs`: limit on
+- `web/server/src/routes/teams.rs`: the activity
+====
+Changes:
+
+- `web/README.md`: limits for each
+- `web/server/migrations/0010_limits.sql`: user, and for
+- `web/server/src/lib.rs`: the data disks
+- `web/server/src/limits.rs`: of a platform
+====
+What changed:
+
+- `web/README.md`: a system with
+- `web/server/src/platforms/check.rs`: DHCP asks only
+- `web/server/src/platforms/network.rs`: named DNS servers
+- `web/server/src/proxmox/change.rs`: in a blocked
+====
+Fixed.
+
+- `web/README.md`: rebuild a
+- `web/server/src/machines.rs`: system and
+- `web/server/src/machines/create.rs`: keep its
+- `web/server/src/machines/rebuild.rs`: data
+====
+Done.
+
+- `web/server/tests/common/gate.rs`: the live test's gate keeps
+- `web/server/tests/gate.rs`: a data disk where it
+====
+Committed and pushed.
+
+- `web/server/src/systems.rs`: shut out pending machines
+- `web/server/tests/enrolment.rs`: without the active one
+====
+Fixed.
+
+- `web/server/src/hub.rs`: a VM that
+- `web/server/src/machines/create.rs`: enrols twice while
+- `web/server/src/machines/work.rs`: it is created
+- `web/server/src/systems.rs`: is not given
+====
+All tests pass.
+
+- `web/server/src/jobs.rs`: a step that is tried often
+- `web/server/tests/jobs.rs`: has no more time than its
+====
+All tests pass.
+
+- `.gitea/workflows/web.yml`: a system
+- `web/README.md`: gets a
+- `web/server/migrations/0008_machines.sql`: VM of
+- `web/server/src/jobs.rs`: its own
+====
+What changed:
+
+- `web/proxmox/build-template.sh`: the template script finds a
+- `web/proxmox/tests/test_template.py`: connector named by a relative
+====
+Fixed.
+
+- `docs/superpowers/plans/2026-12-23-web-1c-proxmox-vms.md`: bounds on
+- `web/README.md`: the service's
+- `web/connector/Cargo.lock`: memory over
+- `web/e2e/Cargo.lock`: all users
+====
+Committed and pushed.
+
+- `web/server/migrations/0006_platforms.sql`: a Proxmox
+- `web/server/src/crypto.rs`: client and
+- `web/server/src/lib.rs`: platforms that
+- `web/server/src/main.rs`: an admin
+====
+Done.
+
+- `.gitea/workflows/web.yml`: a template
+- `docs/superpowers/plans/2026-12-23-web-1c-proxmox-vms.md`: for the
+- `web/proxmox/README.md`: systems' VMs
+- `web/proxmox/build-template.sh`: updated
+====
+Fixed.
+
+- `web/server/migrations/0007_jobs.sql`: jobs that
+- `web/server/src/jobs.rs`: survive a
+- `web/server/src/lib.rs`: crash of
+- `web/server/src/main.rs`: the service
+====
+Changes:
+
+- `web/server/src/routes/mod.rs`: a sign-in
+- `web/server/src/routes/page.rs`: page, and
+- `web/server/src/routes/sign_in.rs`: a layout
+- `web/server/static/app.css`: for systems
+====
+What changed:
+
+- `web/README.md`: attaching on another
+- `web/server/src/routes/limit.rs`: system or from
+- `web/server/src/routes/terminals.rs`: elsewhere is recorded
+====
+Committed and pushed.
+
+- `CLAUDE.md`: restoring, going
+- `docs/superpowers/specs/2026-12-22-web-service-design.md`: back, memory
+- `web/README.md`: and limits
+- `web/compose.example.yml`: updated
+====
+All tests pass.
+
+- `web/server/src/agent.rs`: the Debug text of a
+- `web/server/tests/agent.rs`: command shows nothing of it
+====
+Committed and pushed.
+
+- `web/connector/README.md`: limits for
+- `web/connector/src/backoff.rs`: each credential
+- `web/connector/src/link.rs`: and each
+- `web/server/src/auth/mod.rs`: user
+====
+What changed:
+
+- `web/server/src/routes/terminals.rs`: output counts when
+- `web/server/static/terminal.js`: the page has
+- `web/server/tests/common/terminals.rs`: shown it, one
+- `web/server/tests/live_connector.rs`: Terminal for each
+====
+All tests pass.
+
+- `.gitea/workflows/web.yml`: connector and
+- `CLAUDE.md`: terminals end
+- `docs/superpowers/specs/2026-12-22-web-service-design.md`: to end
+- `web/README.md`: updated
+====
+Fixed.
+
+- `web/server/src/routes/terminals.rs`: a browser on a slow link
+- `web/server/tests/terminals.rs`: is not dropped, and Ctrl+C shows
+====
+Committed and pushed.
+
+- `web/server/src/routes/mod.rs`: a detach closes
+- `web/server/src/routes/terminals.rs`: with 4410; asking
+- `web/server/tests/access.rs`: who is signed
+- `web/server/tests/terminals.rs`: in is no
+====
+What changed:
+
+- `web/server/src/auth/mod.rs`: only what
+- `web/server/src/auth/session.rs`: a person
+- `web/server/src/routes/mod.rs`: does keeps
+- `web/server/src/routes/terminals.rs`: a session
+====
+Fixed.
+
+- `web/server/src/agent.rs`: terminals through
+- `web/server/src/auth/session.rs`: the service
+- `web/server/src/lib.rs`: updated
+- `web/server/src/routes/connect.rs`: updated
+====
+Changes:
+
+- `web/connector/Cargo.toml`: a bad token
+- `web/connector/README.md`: file does not
+- `web/connector/src/backoff.rs`: lock a system
+- `web/connector/src/link.rs`: out; post-quantum TLS
+====
+All tests pass.
+
+- `.gitea/workflows/web.yml`: connector that
+- `.gitignore`: dials out
+- `web/.gitignore`: from a
+- `web/connector/Cargo.lock`: system
+====
+What changed:
+
+- `web/server/src/agent.rs`: test the order of
+- `web/server/src/main.rs`: the second look; wait
+- `web/server/tests/hub.rs`: for the last sockets
+====
+All tests pass.
+
+- `.gitea/workflows/web.yml`: live connections
+- `.gitignore`: to systems
+- `web/README.md`: updated
+- `web/e2e/Cargo.lock`: updated
+====
+Changes:
+
+- `web/README.md`: count connection
+- `web/server/src/auth/mod.rs`: attempts that
+- `web/server/src/routes/connect.rs`: hang up
+- `web/server/src/routes/limit.rs`: early
+====
+What changed:
+
+- `web/README.md`: systems and
+- `web/server/Cargo.lock`: their enrolment
+- `web/server/Cargo.toml`: updated
+- `web/server/migrations/0005_systems.sql`: updated
+====
+All tests pass.
+
+- `web/README.md`: wake both
+- `web/mux/src/lib.rs`: tasks of
+- `web/mux/tests/mux.rs`: a split
+- `web/server/Cargo.lock`: stream; keep
+====
+What changed:
+
+- `.gitea/workflows/web.yml`: multiplexed connection
+- `.gitignore`: shared by
+- `web/.dockerignore`: both ends
+- `web/Dockerfile`: updated
+====
+What changed:
+
+- `web/README.md`: stricter proxy
+- `web/server/src/config.rs`: headers and
+- `web/server/tests/client_address.rs`: public URL
+====
+Fixed.
+
+- `web/README.md`: real client
+- `web/server/migrations/0004_activity_address.sql`: addresses, and
+- `web/server/src/activity.rs`: no plain
+- `web/server/src/auth/authority.rs`: HTTP
+====
+Done.
+
+- `docs/superpowers/specs/2026-12-22-web-service-design.md`: remote proxy, removing
+- `web/README.md`: access, private CA
+- `web/compose.example.yml`: updates; log limits
+====
+Done.
+
+- `.gitea/workflows/web.yml`: audit dependencies,
+- `web/server/.cargo/audit.toml`: and leave
+- `web/server/tests/live_authentik.rs`: no build
+====
+Committed and pushed.
+
+- `web/server/Cargo.lock`: limit sign-ins,
+- `web/server/Cargo.toml`: request headers
+- `web/server/src/auth/mod.rs`: and session
+- `web/server/src/auth/oidc.rs`: length
+====
+Changes:
+
+- `web/server/static/app.js`: a sign-out
+- `web/server/static/index.html`: button
+- `web/server/tests/page.rs`: updated
+====
+All tests pass.
+
+- `web/server/src/secrets.rs`: limit how many secrets a user,
+- `web/server/tests/secrets.rs`: a team and everybody can have
+====
+Committed and pushed.
+
+- `.gitea/workflows/web.yml`: container image,
+- `CLAUDE.md`: example deployment
+- `README.md`: and docs
+- `web/.dockerignore`: updated
+====
+Fixed.
+
+- `web/server/src/routes/secrets.rs`: team managers
+- `web/server/src/secrets.rs`: share only
+- `web/server/src/secrets/variable.rs`: variables named
+- `web/server/tests/authority.rs`: as credentials
+====
+What changed:
+
+- `web/server/migrations/0003_secret_changed_by.sql`: a rename
+- `web/server/migrations/0003_secret_value_set_by.sql`: does not
+- `web/server/src/secrets.rs`: hide who
+- `web/server/tests/secrets.rs`: set a
+====
+Done.
+
+- `web/server/migrations/0003_secret_changed_by.sql`: only admins
+- `web/server/src/error.rs`: share variables
+- `web/server/src/routes/extract.rs`: that can
+- `web/server/src/routes/secrets.rs`: run code
+====
+What changed:
+
+- `web/server/Cargo.lock`: global, team
+- `web/server/Cargo.toml`: and user
+- `web/server/src/lib.rs`: secrets
+- `web/server/src/routes/extract.rs`: updated
+====
+Done.
+
+- `web/server/src/routes/extract.rs`: stricter team
+- `web/server/src/routes/teams.rs`: requests and
+- `web/server/src/routes/users.rs`: body limits
+- `web/server/src/teams.rs`: updated
+====
+Fixed.
+
+- `web/server/src/lib.rs`: teams from
+- `web/server/src/routes/mod.rs`: OIDC groups
+- `web/server/src/routes/teams.rs`: updated
+- `web/server/src/teams.rs`: updated
+====
+Changes:
+
+- `web/server/src/auth/authority.rs`: routes without
+- `web/server/src/routes/mod.rs`: a body
+- `web/server/src/routes/receive.rs`: do not
+- `web/server/src/users.rs`: buffer one
+====
+Changes:
+
+- `web/server/Cargo.lock`: check authority
+- `web/server/Cargo.toml`: again when
+- `web/server/src/auth/authority.rs`: a change
+- `web/server/src/auth/mod.rs`: is made
+====
+Committed and pushed.
+
+- `web/server/Cargo.toml`: user administration
+- `web/server/src/activity.rs`: and activity
+- `web/server/src/auth/mod.rs`: view
+- `web/server/src/error.rs`: updated
+====
+Changes:
+
+- `web/server/src/auth/oidc.rs`: only provider-backed
+- `web/server/src/routes/sign_in.rs`: refusals reach
+- `web/server/src/users.rs`: the activity
+- `web/server/tests/oidc.rs`: log
+====
+Fixed.
+
+- `web/server/src/auth/oidc.rs`: a refused
+- `web/server/src/routes/sign_in.rs`: sign-in ends
+- `web/server/src/users.rs`: what the
+- `web/server/tests/common/mod.rs`: user had
+====
+What changed:
+
+- `web/server/Cargo.lock`: sign in
+- `web/server/Cargo.toml`: with OIDC
+- `web/server/migrations/0002_sign_in_attempts.sql`: updated
+- `web/server/src/auth/mod.rs`: updated
+====
+All tests pass.
+
+- `web/server/src/main.rs`: the access walk
+- `web/server/tests/access.rs`: refuses broken routes
+====
+Fixed.
+
+- `web/server/Cargo.lock`: route table,
+- `web/server/Cargo.toml`: sessions and
+- `web/server/src/auth/mod.rs`: access checks
+- `web/server/src/auth/session.rs`: updated
+====
+All tests pass.
+
+- `web/server/src/crypto.rs`: pin the
+- `web/server/tests/crypto.rs`: sealed secret
+====
+All tests pass.
+
+- `web/server/Cargo.lock`: sealed secret
+- `web/server/Cargo.toml`: storage
+- `web/server/src/crypto.rs`: updated
+- `web/server/src/lib.rs`: updated
+====
+Committed and pushed.
+
+- `web/server/src/activity.rs`: activity entries
+- `web/server/src/db.rs`: require a
+====
+What changed:
+
+- `web/server/Cargo.lock`: database schema
+- `web/server/Cargo.toml`: and activity
+- `web/server/build.rs`: log
+- `web/server/migrations/0001_init.sql`: updated
+====
+All tests pass.
+
+- `.gitea/workflows/web.yml`: address review
+- `web/server/Cargo.lock`: of the
+- `web/server/Cargo.toml`: configuration and
+- `web/server/src/config.rs`: health check
+====
+Fixed.
+
+- `docs/superpowers/plans/2026-12-22-web-1a-service-foundation.md`: plan for Authentik
+- `docs/superpowers/specs/2026-12-22-web-service-design.md`: and Entra ID
+====
+All tests pass.
+
+- `.gitea/workflows/web.yml`: service crate
+- `.gitignore`: with configuration
+- `web/server/Cargo.lock`: and health
+- `web/server/Cargo.toml`: check
+====
+Changes:
+
+- `docs/superpowers/plans/2026-12-22-web-1a-service-foundation.md`: plan for the
+- `docs/superpowers/specs/2026-12-22-web-service-design.md`: web service foundation
+====
+Committed and pushed.
+
+- `CLAUDE.md`: say when
+- `HOW-TO-USE.md`: a process
+- `app/src-tauri/src/container_watch.rs`: is OOM-killed
+- `app/src-tauri/src/docker/events.rs`: but the
+====
+Committed and pushed.
+
+- `CLAUDE.md`: per-project memory
+- `HOW-TO-USE.md`: and process
+- `README.md`: limits
+- `TECHNICAL.md`: updated
+====
+Fixed.
+
+- `app/src-tauri/src/models/project.rs`: parse the cloud URL
+- `app/src/lib/localModelHints.test.ts`: the way Node does
+- `app/src/lib/localModelHints.ts`: before sending the key
+====
+Committed and pushed.
+
+- `CLAUDE.md`: Ollama Cloud
+- `HOW-TO-USE.md`: with an
+- `README.md`: API key;
+- `TECHNICAL.md`: host.docker.internal on
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/live_tests.rs`: permission check
+- `app/src-tauri/src/aws/permissions.rs`: misread admins;
+- `app/src-tauri/src/aws/permissions/tests.rs`: live-verify the
+- `app/src-tauri/src/aws/policies.rs`: open AWS
+====
+Fixed.
+
+- `CLAUDE.md`: commit without the
+- `app/src-tauri/src/commands/migration_commands.rs`: 120 s cap,
+- `app/src-tauri/src/docker/client.rs`: and say how
+- `app/src-tauri/src/docker/container.rs`: long each step
+====
+What changed:
+
+- `app/src-tauri/gen/schemas/acl-manifests.json`: regenerate capability schemas
+- `app/src-tauri/gen/schemas/capabilities.json`: after rebase onto
+====
+Done.
+
+- `app/src/components/marketplace/InstallControls.test.tsx`: the plugin confirm lists and installs
+- `app/src/components/marketplace/InstallControls.tsx`: the item it is titled with
+====
+Done.
+
+- `app/src-tauri/src/marketplace/catalog.rs`: a duplicated plugin is present,
+- `app/src-tauri/src/marketplace/mod.rs`: not absent, to the update
+====
+What changed:
+
+- `app/src-tauri/capabilities/default.json`: read plugin
+- `app/src-tauri/gen/schemas/acl-manifests.json`: components on
+- `app/src-tauri/gen/schemas/capabilities.json`: demand, not
+- `app/src-tauri/gen/schemas/desktop-schema.json`: in snapshots
+====
+Fixed.
+
+- `app/src-tauri/src/marketplace/catalog.rs`: refuse a
+- `app/src-tauri/src/marketplace/mod.rs`: plugin name
+- `docs/superpowers/specs/2026-09-27-marketplace-design.md`: listed twice
+====
+Committed and pushed.
+
+- `app/src-tauri/src/commands/auth_token_commands.rs`: move AnsiStripper
+- `app/src-tauri/src/lib.rs`: and pty
+- `app/src-tauri/src/marketplace/gh_login.rs`: helpers to
+- `app/src-tauri/src/util/ansi.rs`: util::ansi
+====
+Fixed.
+
+- `app/src-tauri/src/aws/tofu/tests.rs`: write fake
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: executables from
+- `app/src-tauri/src/docker/container.rs`: a child
+- `app/src-tauri/src/file_viewer/poll.rs`: process (fixes
+====
+Committed and pushed.
+
+- `CLAUDE.md`: honest UI/docs;
+- `HOW-TO-USE.md`: tie Clear
+- `README.md`: caches state
+- `app/src/components/projects/home/ProjectDiskCard.test.tsx`: to its
+====
+Fixed.
+
+- `app/src-tauri/src/commands/disk_commands.rs`: Clear caches
+- `app/src-tauri/src/docker/disk/caches.rs`: no longer
+- `app/src-tauri/src/project_lock.rs`: blocks Stop/Remove/Reset/Migrate
+====
+All tests pass.
+
+- `app/src-tauri/src/docker/client.rs`: 30-minute df client
+- `app/src-tauri/src/docker/disk/usage.rs`: and brief failure
+====
+What changed:
+
+- `app/src-tauri/src/docker/container.rs`: never list
+- `app/src-tauri/src/docker/disk/orphans.rs`: another install's
+- `app/src-tauri/src/storage/install_id.rs`: volumes; require
+- `app/src-tauri/src/storage/mod.rs`: UUID ids
+====
+Done.
+
+- `CLAUDE.md`: STT ages,
+- `app/src-tauri/src/docker/gateway.rs`: locked sweeps,
+- `app/src-tauri/src/docker/service_image.rs`: honest two-install
+- `app/src-tauri/src/docker/stt.rs`: trade-off
+====
+Fixed.
+
+- `CLAUDE.md`: a close ends
+- `app/src-tauri/src/commands/terminal_commands.rs`: a workspace tab's
+- `app/src-tauri/src/storage/terminal_store.rs`: session at any
+- `app/src/components/projects/home/SessionsTab.test.tsx`: point; retry budget
+====
+Changes:
+
+- `CLAUDE.md`: document orphaned volumes,
+- `HOW-TO-USE.md`: disk usage, Clear
+- `README.md`: caches and the
+- `app/src-tauri/capabilities/default.json`: sandbox tag sweep
+====
+Fixed.
+
+- `app/src/components/projects/home/OverviewTab.tsx`: Settings orphaned-volume
+- `app/src/components/projects/home/ProjectDiskCard.test.tsx`: list and
+- `app/src/components/projects/home/ProjectDiskCard.tsx`: Project Home
+- `app/src/components/settings/OrphanVolumesSettings.test.tsx`: disk card
+====
+Fixed.
+
+- `CLAUDE.md`: Live-test the image sweep and
+- `app/src-tauri/src/docker/service_image.rs`: document the shared image rules
+====
+Fixed.
+
+- `app/src-tauri/src/docker/stt.rs`: Stop an old
+- `app/src/components/settings/SttSettings.test.tsx`: local STT build
+- `app/src/components/settings/SttSettings.tsx`: winning over the
+====
+All tests pass.
+
+- `app/src-tauri/capabilities/default.json`: orphan volumes,
+- `app/src-tauri/gen/schemas/acl-manifests.json`: disk usage,
+- `app/src-tauri/gen/schemas/capabilities.json`: cache clearing
+- `app/src-tauri/gen/schemas/desktop-schema.json`: and old
+====
+What changed:
+
+- `CLAUDE.md`: a tab closed mid-attach is
+- `app/src-tauri/src/commands/terminal_commands.rs`: never remembered; queued ends retry
+====
+All tests pass.
+
+- `app/src-tauri/src/docker/gateway.rs`: Share the gateway's
+- `app/src-tauri/src/docker/mod.rs`: image choice and
+- `app/src-tauri/src/docker/service_image.rs`: sweep its stale
+====
+Changes:
+
+- `CLAUDE.md`: record the
+- `TECHNICAL.md`: session-manager-plugin licensing
+====
+Committed and pushed.
+
+- `app/src/components/terminal/TerminalView.test.tsx`: a retried reattach no
+- `app/src/components/terminal/TerminalView.tsx`: longer replays the history
+====
+Changes:
+
+- `app/src-tauri/src/aws/ssm_api.rs`: match the SDK on clock
+- `app/src-tauri/src/aws/ssm_api/tests.rs`: skew, static credentials, body-less errors
+====
+Fixed.
+
+- `CLAUDE.md`: Call SSM
+- `app/src-tauri/Cargo.lock`: through a
+- `app/src-tauri/Cargo.toml`: small signed
+- `app/src-tauri/src/aws/environments.rs`: client instead
+====
+Fixed.
+
+- `app/src-tauri/src/aws/error.rs`: classify InvalidSignatureException
+- `app/src-tauri/src/aws/identity.rs`: as invalid
+====
+Committed and pushed.
+
+- `app/src-tauri/src/docker/workspace_env_golden/anthropic_plain.txt`: re-record workspace_env
+- `app/src-tauri/src/docker/workspace_env_golden/anthropic_shared_token.txt`: goldens for
+- `app/src-tauri/src/docker/workspace_env_golden/bedrock_bearer.txt`: the cleanup
+- `app/src-tauri/src/docker/workspace_env_golden/bedrock_profile_global_fallbacks.txt`: instructions
+====
+Committed and pushed.
+
+- `CLAUDE.md`: Move the
+- `HOW-TO-USE.md`: sandbox image
+- `README.md`: to Ubuntu
+- `TECHNICAL.md`: 26.04 for
+====
+Committed and pushed.
+
+- `CLAUDE.md`: persistent terminals
+- `app/src-tauri/src/commands/project_commands.rs`: review fixes
+- `app/src-tauri/src/commands/terminal_commands.rs`: updated
+- `app/src-tauri/src/container_watch.rs`: updated
+====
+All tests pass.
+
+- `app/src/App.tsx`: reopen and
+- `app/src/components/projects/home/SessionsTab.test.tsx`: reattach persistent
+- `app/src/components/projects/home/SessionsTab.tsx`: AWS terminals
+- `app/src/components/terminal/TerminalView.test.tsx`: updated
+====
+Done.
+
+- `app/src-tauri/src/host/persistent/tests.rs`: keep a persistent
+- `container/Dockerfile`: terminal's last screen
+- `container/triple-c-tmux.conf`: when it exits
+====
+Fixed.
+
+- `app/src-tauri/capabilities/default.json`: terminals outlive
+- `app/src-tauri/gen/schemas/acl-manifests.json`: the app
+- `app/src-tauri/gen/schemas/capabilities.json`: in tmux
+- `app/src-tauri/gen/schemas/desktop-schema.json`: and reattach
+====
+Committed and pushed.
+
+- `app/src-tauri/src/docker/image.rs`: tmux and
+- `container/Dockerfile`: its config
+- `container/entrypoint.sh`: for persistent
+- `container/triple-c-tmux.conf`: AWS terminals
+====
+All tests pass.
+
+- `CLAUDE.md`: keep typed port
+- `app/src-tauri/src/host/port_forwards.rs`: mappings; never save
+- `app/src-tauri/src/host/port_forwards/tests.rs`: or skip a
+- `app/src/components/projects/PortMappingsEditor.test.tsx`: half-filled row silently
+====
+Fixed.
+
+- `CLAUDE.md`: port mappings
+- `app/src-tauri/src/auth_bridge/tunnel.rs`: reach [::1]-only
+- `app/src-tauri/src/commands/project_commands.rs`: servers, never
+- `app/src-tauri/src/host/aws_host.rs`: fail silently;
+====
+Committed and pushed.
+
+- `app/src-tauri/capabilities/default.json`: tell "not
+- `app/src-tauri/gen/schemas/acl-manifests.json`: running" apart
+- `app/src-tauri/gen/schemas/capabilities.json`: from "not
+- `app/src-tauri/gen/schemas/desktop-schema.json`: installed"
+====
+Fixed.
+
+- `app/src/components/settings/HostsSettings.tsx`: review fixes
+- `app/src/components/settings/hosts/DeployEnvironmentModal.tsx`: for hosts
+- `app/src/components/settings/hosts/DeployProgress.test.tsx`: settings
+- `app/src/components/settings/hosts/DeployProgress.tsx`: updated
+====
+Committed and pushed.
+
+- `app/src-tauri/src/commands/environment_commands.rs`: settings layout
+- `app/src/components/settings/HostsSettings.tsx`: and deploy
+- `app/src/components/settings/hosts/AdminBundleModal.tsx`: for anyone
+- `app/src/components/settings/hosts/DeployEnvironmentModal.tsx`: who can
+====
+Changes:
+
+- `.gitea/workflows/build-app-preview.yml`: review fixes
+- `.gitea/workflows/build-app.yml`: for the
+- `CLAUDE.md`: source build
+- `scripts/build-ssm-plugin.ps1`: and signing
+====
+Committed and pushed.
+
+- `.gitea/workflows/build-app-preview.yml`: build session-manager-plugin
+- `.gitea/workflows/build-app.yml`: from source,
+- `.gitignore`: not AWS's
+- `CLAUDE.md`: binaries
+====
+Done.
+
+- `.gitea/workflows/build-app-preview.yml`: fetch the
+- `.gitea/workflows/build-app.yml`: SSM plugin
+- `scripts/finalize-appimage.sh`: before every
+- `scripts/windows-sign.ps1`: build; check
+====
+Fixed.
+
+- `app/src-tauri/build.rs`: bundle session-manager-plugin
+- `app/src-tauri/src/host/ssm.rs`: as a
+- `app/src-tauri/src/host/ssm/tests.rs`: sidecar and
+- `app/src-tauri/src/lib.rs`: prefer it
+====
+Done.
+
+- `.gitignore`: fetch a
+- `app/src-tauri/THIRD_PARTY_NOTICES`: pinned, verified
+- `scripts/aws-ssm-plugin-signer.asc`: AWS session-manager-plugin
+- `scripts/fetch-ssm-plugin.ps1`: updated
+====
+Done.
+
+- `app/src-tauri/src/commands/project_commands.rs`: phase 7
+- `app/src-tauri/src/host/aws_host.rs`: parked minors
+- `app/src/components/projects/home/config/AwsConfig.test.tsx`: updated
+- `app/src/components/projects/home/config/HostSection.tsx`: updated
+====
+All tests pass.
+
+- `CLAUDE.md`: add the EC2
+- `app/src-tauri/src/aws/pricing.rs`: root volume to
+- `app/src-tauri/src/aws/pricing/fixtures/ebs-gp3-get-products-us-west-2.json`: the cost estimate;
+- `app/src-tauri/src/aws/pricing/tests.rs`: name public IPv4
+====
+Done.
+
+- `app/src/components/projects/home/config/AwsConfig.test.tsx`: EC2 host
+- `app/src/components/projects/home/config/HostSection.tsx`: settings polish
+- `app/src/components/projects/home/config/RuntimeSection.tsx`: updated
+- `app/src/components/settings/hosts/EnvironmentsPanel.test.tsx`: updated
+====
+What changed:
+
+- `CLAUDE.md`: write logs only
+- `app/src-tauri/src/aws/live_tests.rs`: into the user's
+- `app/src-tauri/src/aws/tofu_modules.rs`: own streams; no
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: log rights on
+====
+Committed and pushed.
+
+- `app/src-tauri/src/commands/environment_commands.rs`: never let the user record vouch
+- `app/src-tauri/src/commands/environment_commands/tests.rs`: for EC2 names tagged as another
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/runtime.rs`: never attach to an
+- `app/src-tauri/src/host/aws_host.rs`: exec-off EC2 task after
+- `app/src-tauri/src/host/aws_host/tests.rs`: a restart; widen the
+====
+What changed:
+
+- `CLAUDE.md`: phase 7
+- `aws/README.md`: updated
+- `docs/superpowers/specs/2026-11-13-aws-ecs-host-design.md`: updated
+====
+Changes:
+
+- `app/src-tauri/src/aws/runtime/tests.rs`: replace an
+- `app/src-tauri/src/aws/tasks.rs`: orphaned exec-off
+- `app/src-tauri/src/aws/tasks/tests.rs`: EC2 task
+- `app/src-tauri/src/host/aws_host.rs`: instead of
+====
+Changes:
+
+- `app/src-tauri/src/aws/live_tests.rs`: harden the phase 7 live
+- `aws/README.md`: test; record the update probe
+====
+Committed and pushed.
+
+- `app/src/components/projects/PermissionModeControl.test.tsx`: show the sandbox
+- `app/src/components/projects/PermissionModeControl.tsx`: as off wherever
+- `app/src/components/projects/home/config/RuntimeSection.tsx`: an AWS project
+- `app/src/lib/awsWorkspace.ts`: can't run it
+====
+What changed:
+
+- `app/src-tauri/src/host/aws_host.rs`: never run a second task for
+- `app/src-tauri/src/host/aws_host/tests.rs`: a stopped or contested cold EC2
+====
+Changes:
+
+- `app/src-tauri/src/aws/live_tests.rs`: live phase
+- `aws/README.md`: 7 EC2
+- `docs/superpowers/specs/2026-11-13-aws-ecs-host-design.md`: checks
+====
+Committed and pushed.
+
+- `app/src-tauri/src/host/aws_host.rs`: keep Claude
+- `app/src-tauri/src/host/aws_host/tests.rs`: Code's sandbox
+- `app/src/components/projects/home/config/AwsConfig.test.tsx`: off on
+- `app/src/components/projects/home/config/RuntimeSection.tsx`: EC2 too
+====
+What changed:
+
+- `app/src-tauri/src/aws/runtime/tests.rs`: run a
+- `app/src-tauri/src/aws/tasks.rs`: cold EC2
+- `app/src-tauri/src/aws/tasks/tests.rs`: task again
+- `app/src-tauri/src/host/aws_host.rs`: once its
+====
+Fixed.
+
+- `app/src-tauri/src/aws/policies.rs`: allow template-only
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: Auto Scaling
+- `aws/README.md`: group creates
+- `aws/policies/environment-admin-scaling.json`: updated
+====
+What changed:
+
+- `CLAUDE.md`: EC2 projects
+- `app/src-tauri/capabilities/default.json`: in the
+- `app/src-tauri/gen/schemas/acl-manifests.json`: UI, Docker
+- `app/src-tauri/gen/schemas/capabilities.json`: access and
+====
+Committed and pushed.
+
+- `app/src-tauri/src/aws/environments.rs`: run projects
+- `app/src-tauri/src/aws/runtime.rs`: on per-user
+- `app/src-tauri/src/aws/runtime/tests.rs`: EC2 capacity
+- `app/src-tauri/src/aws/tasks.rs`: updated
+====
+Done.
+
+- `app/src-tauri/src/aws/environments.rs`: EC2 name
+- `app/src-tauri/src/aws/environments/tests.rs`: check by
+- `app/src-tauri/src/commands/environment_commands.rs`: owner tag;
+- `app/src-tauri/src/commands/environment_commands/tests.rs`: keep unusable
+====
+What changed:
+
+- `app/src-tauri/Cargo.lock`: choose EC2
+- `app/src-tauri/Cargo.toml`: capacity when
+- `app/src-tauri/capabilities/default.json`: onboarding
+- `app/src-tauri/gen/schemas/acl-manifests.json`: updated
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: EC2 name-collision
+- `app/src-tauri/src/commands/environment_commands.rs`: step in
+- `app/src-tauri/src/commands/environment_commands/tests.rs`: onboarding bundles;
+- `aws/terraform/user-onboard/ec2.tf`: bridge agent
+====
+Done.
+
+- `app/src-tauri/src/aws/live_tests.rs`: optional per-user
+- `app/src-tauri/src/aws/tofu_modules.rs`: EC2 capacity
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: in the
+- `app/src-tauri/src/commands/environment_commands.rs`: onboarding module
+====
+What changed:
+
+- `app/src-tauri/src/aws/policies.rs`: per-user EC2
+- `app/src-tauri/src/aws/policy_eval.rs`: clusters keyed
+- `app/src-tauri/src/aws/tofu_modules.rs`: by the
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: triple-c-user principal
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/permissions.rs`: pin, type-limit
+- `app/src-tauri/src/aws/permissions/tests.rs`: and fence
+- `app/src-tauri/src/aws/policies.rs`: per-user EC2
+- `app/src-tauri/src/aws/policy_eval.rs`: capacity permissions
+====
+Committed and pushed.
+
+- `app/src-tauri/src/aws/policies.rs`: admin and
+- `app/src-tauri/src/aws/tofu_modules.rs`: boundary permissions
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: for per-user
+- `app/src-tauri/src/commands/host_commands.rs`: EC2 capacity
+====
+Committed and pushed.
+
+- `app/src-tauri/src/commands/project_commands.rs`: refuse Docker/VPN
+- `app/src-tauri/src/models/project.rs`: on Fargate
+- `app/src/components/projects/home/config/RuntimeSection.test.tsx`: without grandfathering;
+- `app/src/lib/awsWorkspace.ts`: launchTypePatch
+====
+All tests pass.
+
+- `app/src-tauri/src/commands/project_commands.rs`: EC2 launch
+- `app/src-tauri/src/models/project.rs`: type setting
+- `app/src/components/projects/home/config/RuntimeSection.test.tsx`: updated
+- `app/src/components/projects/home/config/RuntimeSection.tsx`: updated
+====
+Committed and pushed.
+
+- `app/src/components/projects/home/config/AwsConfig.test.tsx`: Host settings merge
+- `app/src/components/projects/home/config/HostSection.tsx`: saves against the
+- `app/src/lib/environmentMaxHours.test.ts`: latest config and
+- `app/src/lib/environmentMaxHours.ts`: cache the environment's
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/workspace.rs`: retry the copy-at-connect secret read
+- `app/src-tauri/src/aws/workspace/tests.rs`: while the secret is pending
+====
+What changed:
+
+- `app/src-tauri/src/aws/pricing.rs`: no Pricing client counts as a
+- `app/src-tauri/src/aws/pricing/tests.rs`: failed fetch, so the 5-minute back-off
+====
+Done.
+
+- `app/src-tauri/src/commands/project_commands.rs`: the copy-at-connect
+- `app/src/hooks/useWorkspaceWarnings.test.ts`: warning gets
+- `app/src/hooks/useWorkspaceWarnings.ts`: its own
+====
+All tests pass.
+
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: a waiting clone retry no longer holds the
+- `container/triple-c-apply-connect`: retry lock, so a later connect cannot strand
+====
+What changed:
+
+- `CLAUDE.md`: setup script
+- `app/src-tauri/capabilities/default.json`: editor
+- `app/src-tauri/gen/schemas/acl-manifests.json`: updated
+- `app/src-tauri/gen/schemas/capabilities.json`: updated
+====
+Done.
+
+- `app/src/components/projects/home/AwsWorkspaceStatusCard.test.tsx`: never run two
+- `app/src/components/projects/home/AwsWorkspaceStatusCard.tsx`: workspace-status polls at
+====
+Done.
+
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: pin the 168-hour lifetime cap
+- `app/src-tauri/src/commands/environment_commands.rs`: across Rust, TypeScript and HCL
+====
+Fixed.
+
+- `app/src-tauri/src/aws/pricing.rs`: build the pricing
+- `app/src-tauri/src/aws/pricing/tests.rs`: client inside the
+- `app/src-tauri/src/commands/host_commands.rs`: cost estimate's 8
+====
+What changed:
+
+- `app/src-tauri/src/aws/workspace.rs`: retry a secret write
+- `app/src-tauri/src/aws/workspace/tests.rs`: while its deletion finishes
+====
+All tests pass.
+
+- `app/src-tauri/src/host/aws_host/status.rs`: register the workspace
+- `app/src-tauri/src/host/aws_host/status/tests.rs`: follower before spawning
+====
+What changed:
+
+- `app/src-tauri/src/host/aws_host.rs`: build the gateway sidecar payload
+- `app/src-tauri/src/host/aws_host/tests.rs`: only when preparing a task
+====
+All tests pass.
+
+- `CLAUDE.md`: copy-at-connect setup waits
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: for the connect;
+- `container/entrypoint-lib.sh`: distinct WIP refs;
+- `container/triple-c-apply-connect`: atomic CA swap
+====
+Committed and pushed.
+
+- `CLAUDE.md`: restore spec sections
+- `aws/README.md`: lost in the
+- `docs/superpowers/specs/2026-11-13-aws-ecs-host-design.md`: phase 6 docs
+====
+What changed:
+
+- `CLAUDE.md`: phase 6
+- `aws/README.md`: updated
+- `docs/superpowers/specs/2026-11-13-aws-ecs-host-design.md`: updated
+====
+Committed and pushed.
+
+- `app/src-tauri/src/aws/live_tests.rs`: live phase
+- `app/src-tauri/src/host/aws_host.rs`: 6 checks
+- `aws/README.md`: updated
+- `docs/superpowers/specs/2026-11-13-aws-ecs-host-design.md`: updated
+====
+All tests pass.
+
+- `CLAUDE.md`: estimated hourly
+- `app/src-tauri/Cargo.lock`: cost per
+- `app/src-tauri/Cargo.toml`: workspace
+- `app/src-tauri/capabilities/default.json`: updated
+====
+Done.
+
+- `CLAUDE.md`: optional LLM
+- `app/src-tauri/src/aws/workspace.rs`: gateway sidecar
+- `app/src-tauri/src/aws/workspace/tests.rs`: updated
+- `app/src-tauri/src/commands/project_commands.rs`: updated
+====
+Done.
+
+- `CLAUDE.md`: serialise and
+- `app/src-tauri/src/auth_bridge/tunnel.rs`: diff port-mapping
+- `app/src-tauri/src/commands/project_commands.rs`: forwards; refuse
+- `app/src-tauri/src/host/aws_host.rs`: the gateway
+====
+Changes:
+
+- `CLAUDE.md`: forward port
+- `app/src-tauri/src/auth_bridge/mod.rs`: mappings to
+- `app/src-tauri/src/auth_bridge/tunnel.rs`: AWS workspaces
+- `app/src-tauri/src/commands/project_commands.rs`: updated
+====
+Done.
+
+- `CLAUDE.md`: create the
+- `app/src-tauri/src/aws/runtime/tests.rs`: secret before
+- `app/src-tauri/src/aws/workspace.rs`: reading it;
+- `app/src-tauri/src/aws/workspace/tests.rs`: one staging
+====
+Done.
+
+- `CLAUDE.md`: copy-at-connect review
+- `app/src-tauri/src/aws/runtime/tests.rs`: fixes —
+- `app/src-tauri/src/aws/workspace.rs`: lock, ~/.ssh
+- `app/src-tauri/src/aws/workspace/tests.rs`: off EFS,
+====
+Committed and pushed.
+
+- `CLAUDE.md`: copy credentials
+- `app/src-tauri/src/aws/workspace.rs`: at connect
+- `app/src-tauri/src/aws/workspace/tests.rs`: instead of
+- `app/src-tauri/src/commands/project_commands.rs`: storing them
+====
+Committed and pushed.
+
+- `CLAUDE.md`: follow clone
+- `app/src-tauri/src/aws/workspace.rs`: and setup
+- `app/src-tauri/src/aws/workspace/tests.rs`: in the
+- `app/src-tauri/src/commands/project_commands.rs`: background, after
+====
+Changes:
+
+- `CLAUDE.md`: follow clone
+- `app/src-tauri/capabilities/default.json`: and setup
+- `app/src-tauri/gen/schemas/acl-manifests.json`: when a
+- `app/src-tauri/gen/schemas/capabilities.json`: workspace starts
+====
+Done.
+
+- `CLAUDE.md`: one WIP branch
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: per run and
+- `container/entrypoint.sh`: folder, setup chain
+- `container/triple-c-idle-watch`: records failed, lifetime
+====
+All tests pass.
+
+- `CLAUDE.md`: setup script,
+- `app/src-tauri/src/aws/tasks.rs`: lifetime cap
+- `app/src-tauri/src/aws/tasks/tests.rs`: and one
+- `app/src-tauri/src/commands/stop_guard.rs`: WIP branch
+====
+Committed and pushed.
+
+- `CLAUDE.md`: clone through
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: scratch and
+- `container/entrypoint.sh`: never delete
+- `container/triple-c-wip-push`: a final
+====
+Changes:
+
+- `CLAUDE.md`: EFS storage
+- `app/src-tauri/src/aws/runtime.rs`: mode
+- `app/src-tauri/src/aws/runtime/tests.rs`: updated
+- `app/src-tauri/src/aws/tofu_modules.rs`: updated
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/environments.rs`: environments can
+- `app/src-tauri/src/aws/environments/tests.rs`: cap workspace
+- `app/src-tauri/src/aws/live_tests.rs`: lifetime
+- `app/src-tauri/src/aws/tasks/tests.rs`: updated
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/live_tests.rs`: phase 6
+- `app/src-tauri/src/aws/workspace.rs`: project settings
+- `app/src-tauri/src/commands/project_commands.rs`: updated
+- `app/src-tauri/src/container_watch.rs`: updated
+====
+What changed:
+
+- `app/src-tauri/src/commands/project_commands.rs`: keep the access point
+- `app/src/components/projects/home/config/AwsConfig.test.tsx`: id when a removal
+- `app/src/components/projects/home/config/HostSection.tsx`: keeps the saved files
+====
+Committed and pushed.
+
+- `app/src-tauri/src/file_viewer/poll.rs`: the file
+- `app/src-tauri/src/host/agent.rs`: viewer's change
+- `app/src-tauri/src/host/agent/tests.rs`: poll no
+- `app/src-tauri/src/host/mod.rs`: longer counts
+====
+Committed and pushed.
+
+- `app/src-tauri/src/commands/project_commands.rs`: forget a
+- `app/src-tauri/src/host/aws_host.rs`: stale stopped
+- `app/src-tauri/src/host/aws_host/tests.rs`: mark on
+- `app/src-tauri/src/host/tunnels.rs`: a project's
+====
+Committed and pushed.
+
+- `app/src-tauri/src/commands/project_commands.rs`: close terminals before the stop guard's
+- `app/src-tauri/src/commands/stop_guard.rs`: push and bound it in the
+====
+Changes:
+
+- `app/src-tauri/src/commands/stop_guard.rs`: skip repos still
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: cloning, re-check idleness
+- `app/src-tauri/src/models/project.rs`: after the idle
+- `app/src/components/projects/StopGuardModal.test.tsx`: push, trap TERM
+====
+Done.
+
+- `app/src-tauri/src/aws/permissions.rs`: give the permission
+- `app/src-tauri/src/aws/permissions/tests.rs`: check room for
+- `app/src/components/settings/HostsSettings.test.tsx`: throttled retries and
+- `app/src/components/settings/HostsSettings.tsx`: say it can
+====
+Changes:
+
+- `aws/README.md`: the e2e script uses only the
+- `scripts/aws-e2e-workspace.sh`: named profile and always cleans up
+====
+Fixed.
+
+- `app/src/components/projects/home/config/ModelSection.test.tsx`: warn that Bedrock profile auth
+- `app/src/components/projects/home/config/ModelSection.tsx`: can't work in an AWS
+====
+Changes:
+
+- `app/src-tauri/src/aws/workspace.rs`: refuse credentials in repo URLs
+- `app/src-tauri/src/models/project.rs`: and HEAD as a branch
+====
+What changed:
+
+- `app/src-tauri/capabilities/default.json`: reconcile AWS
+- `app/src-tauri/gen/schemas/acl-manifests.json`: projects at
+- `app/src-tauri/gen/schemas/capabilities.json`: startup without
+- `app/src-tauri/gen/schemas/desktop-schema.json`: waiting for
+====
+What changed:
+
+- `CLAUDE.md`: say why
+- `app/src-tauri/src/aws/connection.rs`: a task
+- `app/src-tauri/src/aws/runtime/tests.rs`: stopped, and
+- `app/src-tauri/src/aws/tasks.rs`: bound every
+====
+Done.
+
+- `app/src-tauri/src/auth_bridge/mod.rs`: the auth
+- `app/src-tauri/src/host/agent.rs`: bridge's poll
+- `app/src-tauri/src/host/agent/tests.rs`: no longer
+- `app/src-tauri/src/host/mod.rs`: keeps a
+====
+Done.
+
+- `container/entrypoint.sh`: idle stop
+- `container/triple-c-agent/src/attach.rs`: ignores silent
+- `container/triple-c-agent/src/lib.rs`: sessions and
+- `container/triple-c-agent/src/tunnel.rs`: never loses
+====
+Committed and pushed.
+
+- `app/src-tauri/src/aws/live_tests.rs`: removal deletes the
+- `app/src-tauri/src/aws/runtime.rs`: secret at once
+- `app/src-tauri/src/commands/project_commands.rs`: and words the
+- `app/src-tauri/src/host/aws_host.rs`: access point honestly
+====
+Changes:
+
+- `CLAUDE.md`: phase 5
+- `docs/superpowers/specs/2026-11-13-aws-ecs-host-design.md`: Fargate workspaces
+====
+Done.
+
+- `app/src-tauri/src/aws/live_tests.rs`: guard the live
+- `aws/README.md`: workspace test against
+- `scripts/aws-e2e-workspace.sh`: hangs and leaks
+====
+Changes:
+
+- `app/src-tauri/src/aws/live_tests.rs`: leave task
+- `app/src-tauri/src/aws/policies.rs`: definitions to
+- `app/src-tauri/src/aws/runtime.rs`: admins on
+- `app/src-tauri/src/aws/runtime/tests.rs`: removal
+====
+What changed:
+
+- `app/src-tauri/src/aws/live_tests.rs`: live Fargate
+- `aws/README.md`: workspace lifecycle
+- `docs/superpowers/specs/2026-11-13-aws-ecs-host-design.md`: updated
+====
+Done.
+
+- `app/src-tauri/src/aws/policies.rs`: tag access points
+- `aws/README.md`: at create against
+- `aws/policies/workspace-user.json`: their file system
+====
+What changed:
+
+- `app/src-tauri/src/commands/project_commands.rs`: stop guard
+- `app/src-tauri/src/commands/stop_guard.rs`: review round
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: 2
+- `app/src/components/projects/StopGuardModal.test.tsx`: updated
+====
+All tests pass.
+
+- `app/src-tauri/src/commands/project_commands.rs`: stop guard
+- `app/src-tauri/src/commands/stop_guard.rs`: review round
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: 1
+- `app/src-tauri/src/models/project.rs`: updated
+====
+What changed:
+
+- `app/src/components/projects/AddProjectDialog.test.tsx`: AWS project
+- `app/src/components/projects/AddProjectDialog.tsx`: settings and
+- `app/src/components/projects/ConfirmRemoveModal.test.tsx`: the stop
+- `app/src/components/projects/ConfirmRemoveModal.tsx`: guard
+====
+All tests pass.
+
+- `app/src-tauri/capabilities/default.json`: stop guard,
+- `app/src-tauri/gen/schemas/acl-manifests.json`: task log
+- `app/src-tauri/gen/schemas/capabilities.json`: and AWS
+- `app/src-tauri/gen/schemas/desktop-schema.json`: resource removal
+====
+Committed and pushed.
+
+- `app/src-tauri/src/aws/workspace.rs`: aws mode
+- `app/src-tauri/src/aws/workspace/tests.rs`: review round
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: 1
+- `app/src-tauri/src/docker/container.rs`: updated
+====
+Done.
+
+- `app/src-tauri/src/docker/aws_mode_tests.rs`: aws mode —
+- `app/src-tauri/src/docker/image.rs`: secret files, repo
+- `app/src-tauri/src/docker/mod.rs`: clone, Hybrid home,
+- `container/Dockerfile`: WIP push, idle
+====
+What changed:
+
+- `app/src-tauri/src/host/aws_host.rs`: a start cancels
+- `app/src-tauri/src/host/aws_host/tests.rs`: a pending re-attach;
+- `app/src-tauri/src/host/tunnels.rs`: keep an unstoppable
+====
+Committed and pushed.
+
+- `app/src-tauri/src/aws/environments.rs`: record a task
+- `app/src-tauri/src/aws/runtime.rs`: as soon as
+- `app/src-tauri/src/aws/tofu_modules.rs`: it exists; repair
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: a raced token;
+====
+All tests pass.
+
+- `CLAUDE.md`: start, attach
+- `app/src-tauri/src/aws/mod.rs`: and stop
+- `app/src-tauri/src/aws/tasks.rs`: a project
+- `app/src-tauri/src/aws/workspace.rs`: on its
+====
+Committed and pushed.
+
+- `app/src-tauri/src/aws/environments.rs`: environment record, agent
+- `app/src-tauri/src/aws/runtime.rs`: token, access point
+- `app/src-tauri/src/aws/runtime/tests.rs`: wait and resource
+====
+Fixed.
+
+- `app/src-tauri/src/aws/error.rs`: run, find,
+- `app/src-tauri/src/aws/mod.rs`: stop and
+- `app/src-tauri/src/aws/tasks.rs`: watch workspace
+- `app/src-tauri/src/aws/tasks/tests.rs`: tasks
+====
+What changed:
+
+- `app/src-tauri/src/aws/tofu_modules.rs`: fingerprint the
+- `app/src-tauri/src/aws/workspace.rs`: built task
+- `app/src-tauri/src/aws/workspace/tests.rs`: definition; harden
+====
+All tests pass.
+
+- `app/src-tauri/Cargo.lock`: per-project secret,
+- `app/src-tauri/Cargo.toml`: access point
+- `app/src-tauri/src/aws/mod.rs`: and task
+- `app/src-tauri/src/aws/tofu_modules.rs`: definition
+====
+Fixed.
+
+- `app/src-tauri/src/aws/policies.rs`: document register-into-family residual
+- `aws/README.md`: risk, correct sizes
+====
+What changed:
+
+- `CLAUDE.md`: workspace users
+- `app/src-tauri/src/aws/live_tests.rs`: register their
+- `app/src-tauri/src/aws/policies.rs`: own task
+- `app/src-tauri/src/commands/host_commands.rs`: definitions
+====
+All tests pass.
+
+- `app/src-tauri/src/docker/container.rs`: build container
+- `app/src-tauri/src/docker/mod.rs`: env in
+- `app/src-tauri/src/docker/workspace_env.rs`: one host-neutral
+- `app/src-tauri/src/docker/workspace_env_golden/anthropic_plain.txt`: function
+====
+Fixed.
+
+- `app/src-tauri/src/commands/project_commands.rs`: project model
+- `app/src-tauri/src/models/project.rs`: for the
+- `app/src-tauri/src/storage/projects_store.rs`: AWS host
+- `app/src/lib/types.ts`: updated
+====
+What changed:
+
+- `CLAUDE.md`: final review
+- `app/src-tauri/Cargo.toml`: round for
+- `app/src-tauri/capabilities/default.json`: the environment
+- `app/src-tauri/gen/schemas/acl-manifests.json`: stacks
+====
+Done.
+
+- `app/src-tauri/src/aws/environments.rs`: review round
+- `app/src-tauri/src/aws/environments/tests.rs`: for the
+- `app/src-tauri/src/aws/live_tests.rs`: live environment
+- `app/src-tauri/src/aws/policies.rs`: tests and
+====
+Done.
+
+- `CLAUDE.md`: live environment
+- `app/src-tauri/src/aws/live_tests.rs`: lifecycle with
+- `app/src-tauri/src/aws/tofu.rs`: OpenTofu as
+- `app/src-tauri/src/commands/environment_commands.rs`: an environment
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/environments.rs`: an empty state
+- `app/src-tauri/src/aws/environments/tests.rs`: is no deployment
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/policies.rs`: admin policy
+- `app/src-tauri/src/aws/policy_eval.rs`: gaps found
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: by the
+- `aws/README.md`: live OpenTofu
+====
+All tests pass.
+
+- `app/src/components/settings/hosts/AdminBundleModal.tsx`: environments panel
+- `app/src/components/settings/hosts/DeployEnvironmentModal.test.tsx`: acts on
+- `app/src/components/settings/hosts/DeployEnvironmentModal.tsx`: the scanned
+- `app/src/components/settings/hosts/DeployProgress.test.tsx`: region; runs
+====
+Fixed.
+
+- `app/src/components/settings/HostsSettings.tsx`: environments panel
+- `app/src/components/settings/hosts/AdminBundleModal.test.tsx`: — detect,
+- `app/src/components/settings/hosts/AdminBundleModal.tsx`: deploy, update,
+- `app/src/components/settings/hosts/DeployEnvironmentModal.test.tsx`: repair, join
+====
+Done.
+
+- `app/src-tauri/src/commands/environment_commands.rs`: follow checks the launch slot under
+- `app/src-tauri/src/commands/environment_commands/tests.rs`: the same lock it installs in
+====
+Changes:
+
+- `app/src-tauri/src/aws/environments.rs`: gate progress
+- `app/src-tauri/src/commands/environment_commands.rs`: behind the
+- `app/src-tauri/src/commands/environment_commands/tests.rs`: op id,
+- `app/src/lib/tauri-commands.ts`: conditional unlock,
+====
+Done.
+
+- `app/src-tauri/capabilities/default.json`: environment commands
+- `app/src-tauri/gen/schemas/acl-manifests.json`: with streamed
+- `app/src-tauri/gen/schemas/capabilities.json`: OpenTofu progress
+- `app/src-tauri/gen/schemas/desktop-schema.json`: updated
+====
+Done.
+
+- `app/src-tauri/src/aws/environments.rs`: never offer Destroy on a working
+- `app/src-tauri/src/aws/environments/tests.rs`: environment; surface credential 403s; keep bucket
+====
+Changes:
+
+- `app/src-tauri/Cargo.lock`: state bucket,
+- `app/src-tauri/Cargo.toml`: and detection
+- `app/src-tauri/src/aws/environments.rs`: of environments,
+- `app/src-tauri/src/aws/environments/tests.rs`: locks and
+====
+Done.
+
+- `app/src-tauri/src/aws/tofu.rs`: never kill a runner that
+- `app/src-tauri/src/aws/tofu/tests.rs`: holds the lock; serialise starts
+====
+Done.
+
+- `app/src-tauri/src/aws/tofu.rs`: runner liveness by
+- `app/src-tauri/src/aws/tofu/tests.rs`: lock, Cancel via
+- `app/src-tauri/src/url_open.rs`: the runner, clean
+====
+Committed and pushed.
+
+- `app/src-tauri/Cargo.lock`: pinned OpenTofu
+- `app/src-tauri/Cargo.toml`: download and
+- `app/src-tauri/src/aws/mod.rs`: a detached
+- `app/src-tauri/src/aws/tofu.rs`: apply runner
+====
+All tests pass.
+
+- `app/src-tauri/src/aws/policies.rs`: pin the state
+- `app/src-tauri/src/aws/policy_eval.rs`: bucket to the
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: account, tag-scope network
+- `aws/README.md`: parents, drop v1-unused
+====
+All tests pass.
+
+- `CLAUDE.md`: admin policies
+- `app/src-tauri/Cargo.lock`: cover the
+- `app/src-tauri/Cargo.toml`: Terraform modules;
+- `app/src-tauri/src/aws/live_tests.rs`: drop CloudFormation
+====
+Fixed.
+
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: EC2-safe SG descriptions,
+- `aws/terraform/user-onboard/efs.tf`: deny other EFS
+- `aws/terraform/user-onboard/main.tf`: principals, format-check the
+====
+Changes:
+
+- `app/src-tauri/src/aws/tofu_modules.rs`: onboarding and
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: permissions-boundary Terraform
+- `aws/terraform/permissions-boundary/.terraform.lock.hcl`: modules
+- `aws/terraform/permissions-boundary/main.tf`: updated
+====
+Done.
+
+- `app/src-tauri/src/aws/tofu_modules.rs`: keep environment subnet
+- `app/src-tauri/src/aws/tofu_modules/tests.rs`: AZs stable; state_key
+- `aws/terraform/environment/network.tf`: takes a Deployment
+====
+Fixed.
+
+- `.gitignore`: environment Terraform
+- `app/src-tauri/Cargo.lock`: module and
+- `app/src-tauri/Cargo.toml`: naming
+- `app/src-tauri/src/aws/mod.rs`: updated
+====
+Changes:
+
+- `CLAUDE.md`: final review wave
+- `app/src-tauri/src/commands/host_commands.rs`: (incomplete badge, removable
+- `app/src-tauri/src/commands/settings_export_commands.rs`: bad connections, partition
+- `app/src-tauri/src/models/host_connection.rs`: regions, format chars,
+====
+Done.
+
+- `app/src-tauri/src/aws/policies.rs`: narrow principal
+- `aws/README.md`: inspection to
+- `aws/policies/environment-admin.json`: SSO and
+- `aws/policies/workspace-user.json`: triple-c roles
+====
+What changed:
+
+- `CLAUDE.md`: live IAM
+- `app/src-tauri/Cargo.lock`: verification of
+- `app/src-tauri/Cargo.toml`: the tier
+- `app/src-tauri/src/aws/live_tests.rs`: policies; docs
+====
+Fixed.
+
+- `app/src/components/settings/HostsSettings.test.tsx`: Hosts UI sso_expired dead end,
+- `app/src/components/settings/HostsSettings.tsx`: add retry safety, focus, profile
+====
+All tests pass.
+
+- `app/src/components/settings/HostsSettings.test.tsx`: Settings → Hosts
+- `app/src/components/settings/HostsSettings.tsx`: with AWS connections
+- `app/src/components/settings/SettingsPanel.tsx`: and permission check
+====
+Fixed.
+
+- `app/src-tauri/src/commands/aws_commands.rs`: host connections cannot
+- `app/src-tauri/src/commands/host_commands.rs`: be changed through
+- `app/src-tauri/src/commands/settings_commands.rs`: update_settings; harden sso
+- `app/src-tauri/src/storage/settings_store.rs`: login and add
+====
+Fixed.
+
+- `app/src-tauri/capabilities/default.json`: Tauri commands
+- `app/src-tauri/gen/schemas/acl-manifests.json`: for AWS
+- `app/src-tauri/gen/schemas/capabilities.json`: connections and
+- `app/src-tauri/gen/schemas/desktop-schema.json`: permission checks
+====
+Fixed.
+
+- `app/src-tauri/src/aws/permissions.rs`: permission summary can't be
+- `app/src-tauri/src/aws/permissions/tests.rs`: claimed through errors or
+====
+Changes:
+
+- `app/src-tauri/src/aws/connection.rs`: tiered permission
+- `app/src-tauri/src/aws/identity.rs`: check with
+- `app/src-tauri/src/aws/mod.rs`: simulation and
+- `app/src-tauri/src/aws/permissions.rs`: probe fallback
+====
+Changes:
+
+- `app/src-tauri/src/aws/policies.rs`: explicitly deny
+- `aws/README.md`: Secrets Manager
+- `aws/policies/workspace-user.json`: encryption with
+====
+Fixed.
+
+- `app/src-tauri/src/aws/policies.rs`: user secrets on the
+- `aws/README.md`: environment key; no component
+- `aws/policies/workspace-user.json`: tag from workspace users
+====
+Changes:
+
+- `app/src-tauri/src/aws/policies.rs`: close secret
+- `aws/README.md`: claiming, CFN
+- `aws/policies/environment-admin.json`: service-role and
+- `aws/policies/permissions-boundary.json`: boundary-reach gaps
+====
+What changed:
+
+- `app/src-tauri/src/aws/policies.rs`: bound admin-created
+- `aws/README.md`: roles, tag-scope
+- `aws/policies/environment-admin.json`: admin destruction,
+- `aws/policies/permissions-boundary.json`: tighten workspace
+====
+Committed and pushed.
+
+- `app/src-tauri/src/aws/mod.rs`: shipped tier
+- `app/src-tauri/src/aws/policies.rs`: policies and
+- `aws/README.md`: the permission
+- `aws/policies/environment-admin.json`: check table
+====
+All tests pass.
+
+- `app/src-tauri/Cargo.lock`: hand-built SdkConfig ignores
+- `app/src-tauri/Cargo.toml`: env/profile endpoints and
+- `app/src-tauri/src/aws/connection.rs`: settings; revoked SSO
+- `app/src-tauri/src/aws/error.rs`: session is SsoExpired
+====
+All tests pass.
+
+- `app/src-tauri/Cargo.lock`: SDK config
+- `app/src-tauri/Cargo.toml`: from a
+- `app/src-tauri/src/aws/connection.rs`: connection, caller
+- `app/src-tauri/src/aws/error.rs`: identity, principal

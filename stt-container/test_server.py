@@ -87,7 +87,7 @@ def until(what, true):
 class Asked:
     """A request whose answer can be waited for, or not."""
 
-    def __init__(self, port, fields, sound=SOUND):
+    def __init__(self, port, fields, sound=SOUND, token=None):
         parts = [
             f'--edge\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
             for name, value in fields.items()
@@ -98,6 +98,8 @@ class Asked:
         )
         self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=PATIENCE)
         kind = {"Content-Type": "multipart/form-data; boundary=edge"}
+        if token:
+            kind["Authorization"] = f"Bearer {token}"
         self.connection.request("POST", "/transcribe", b"".join(parts), kind)
 
     def answer(self):
@@ -144,9 +146,9 @@ class Serves(unittest.TestCase):
         for _ in range(count):
             self.model.go_on.release()
 
-    def health(self):
+    def health(self, token=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=PATIENCE)
-        connection.request("GET", "/health")
+        connection.request("GET", "/health", headers={"Authorization": f"Bearer {token}"} if token else {})
         body = connection.getresponse().read()
         connection.close()
         return json.loads(body)
@@ -275,6 +277,29 @@ class Serves(unittest.TestCase):
             self.lets_go_on(1)
             time.sleep(0.1)
         self.assertEqual(len(asked.answer()[1]["text"].split()), 20)
+
+    def test_with_a_secret_only_whoever_has_it_is_let_in(self):
+        good = "not-a-real-secret"
+        with unittest.mock.patch.object(server, "TOKEN", good):
+            for token in (None, "another-made-up-one", good[:-1], good + "x", good.upper()):
+                asked = Asked(self.port, {}, token=token)
+                self.assertEqual(asked.answer()[0], 401)
+                self.assertEqual(self.health(token), {"status": "ok", "model": "tiny", "token": "wrong"})
+            self.assertEqual(self.model.calls, [])
+            # Nothing of the recording is waited for.
+            with socket.create_connection(("127.0.0.1", self.port), timeout=PATIENCE) as wire:
+                wire.sendall(b"POST /transcribe HTTP/1.1\r\nHost: stt\r\nContent-Length: 500\r\n\r\n")
+                self.assertIn(b" 401 ", wire.recv(100))
+            self.lets_go_on(2)
+            self.assertEqual(Asked(self.port, {}, token=good).answer()[0], 200)
+            self.assertEqual(self.health(good)["token"], "good")
+
+    def test_a_short_secret_is_refused_at_the_start(self):
+        environment = {**os.environ, "STT_TOKEN": "too-short"}
+        started = subprocess.run([sys.executable, "-c", "from app import server"], env=environment, capture_output=True, text=True)
+        self.assertNotEqual(started.returncode, 0)
+        self.assertIn("STT_TOKEN must have", started.stderr)
+        self.assertNotIn("too-short", started.stderr)
 
 
 class Pinned(unittest.TestCase):

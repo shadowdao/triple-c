@@ -21,8 +21,8 @@ use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::backends::KeyChange;
 use crate::error::ApiError;
-use crate::voice::counts;
-use crate::voice::services::{self, Fields, Kind, Service};
+use crate::voice::services::{self, Fields, Kind, Open, Service};
+use crate::voice::{counts, own};
 use crate::{users, AppState};
 
 /// What a service is tried with.
@@ -206,7 +206,10 @@ pub async fn test(
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     state.activity_limit.speak(admin.id, Instant::now())?;
-    let open = services::open(&state.pool, id).await?;
+    let open = match id == own::ID && state.voices.own().is_some() {
+        true => Some(Open::own()),
+        false => services::open(&state.pool, id).await?,
+    };
     let open = open.ok_or(ApiError::NotFound)?;
     let kind = open.service.kind;
     let list = state.voices.voices(&open, &state.sealer).await?;
@@ -221,7 +224,7 @@ pub async fn test(
     let mut trouble = None;
     if let Some(voice) = list.voices.first() {
         let means = open.means(&state.sealer)?;
-        let place = state.voices.place(admin.id).await;
+        let place = state.voices.place(id, admin.id).await;
         let _place = place.map_err(|_| ApiError::Busy("others have answers read; try again"))?;
         let tried = state.voices.try_out(&open, &means, &voice.id, TRIED).await;
         trouble = tried.err();

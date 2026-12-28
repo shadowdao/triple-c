@@ -67,7 +67,7 @@ impl World {
         let stt = Stt::start().await;
         let mut state = common::state_with(pool.clone(), &[("TCW_DICTATION_URL", &stt.url)]);
         let url = state.config.dictation_url.clone().unwrap();
-        state.dictation = Some(Arc::new(Dictation::new(&url, timing).unwrap()));
+        state.dictation = Some(Arc::new(Dictation::new(&url, None, None, timing).unwrap()));
         rule(&pool, None, true).await;
         World { pool, state, stt }
     }
@@ -233,6 +233,7 @@ async fn what_was_said_comes_back() {
     assert_eq!(reply.headers["content-type"], "application/json");
     let heard = Heard {
         language: None,
+        token: None,
         vad: Some("true".into()),
         sound,
     };
@@ -876,6 +877,39 @@ async fn an_admin_sees_what_the_container_is() {
     world.finish().await;
 }
 
+/// The container may stand on another machine, where others could reach it.
+#[tokio::test]
+async fn a_shared_secret_goes_with_each_recording_and_its_state_is_shown() {
+    let secret = "not-a-real-secret-of-stt";
+    let pool = common::test_db().await;
+    let stt = Stt::start().await;
+    rule(&pool, None, true).await;
+    let ann = add_user(&pool, "ann", true, &[]).await;
+    for (asks_for, has, expected) in [
+        (None, None, "none"),
+        (None, Some(secret), "not_asked"),
+        (Some(secret), Some(secret), "good"),
+        (Some(secret), None, "wrong"),
+        (Some(secret), Some("another-secret-of-stt"), "wrong"),
+    ] {
+        *stt.token.lock().unwrap() = asks_for.map(str::to_owned);
+        let mut vars = vec![("TCW_DICTATION_URL", stt.url.as_str())];
+        vars.extend(has.map(|token| ("TCW_DICTATION_TOKEN", token)));
+        let service = router(common::state_with(pool.clone(), &vars));
+        let ann = Client::signed_in(&service, &pool, ann).await;
+        let shown = ann.get(ADMIN).await.json();
+        assert_eq!(shown["secret"], expected);
+        assert_eq!(shown["address"], stt.url.as_str());
+        let request = ann.request(Method::POST, PATH);
+        let sound = Body::from(vec![0; SECOND]);
+        let reply = soon(send(&service, request.body(sound).unwrap())).await;
+        assert_eq!(reply.json()["text"], "Hello.", "{}", reply.text());
+        let heard = stt.heard().pop().unwrap();
+        assert_eq!(heard.token.as_deref(), has);
+    }
+    common::drop_test_db(pool).await;
+}
+
 #[tokio::test]
 async fn an_admin_switches_it_on_and_off() {
     let world = World::new().await;
@@ -959,7 +993,7 @@ async fn an_admin_switches_it_on_and_off() {
     };
     let of = |dictation: bool| {
         json!({ "dictation": dictation, "reading": true, "service_voices": false,
-                "services": null, "speak_characters": 100_000 })
+                "services": null, "speak_characters": 100_000, "own_voice": true })
     };
     let (on, off) = (of(true), of(false));
     assert_eq!(
@@ -1018,5 +1052,33 @@ async fn an_admin_switches_reading_aloud_off_and_an_old_page_does_not_undo_it() 
     assert_eq!(may().await, (true, false));
     change("/groups?group=staff", json!({ "dictation": true })).await;
     assert_eq!(may().await, (true, false));
+    world.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs the real container: TCW_LIVE_DICTATION_URL, a recording of speech in _SOUND, and _TOKEN and _CA if it has them"]
+async fn the_real_container_takes_a_recording() {
+    let live = |name: &str| std::env::var(format!("TCW_LIVE_DICTATION_{name}")).ok();
+    let ca = live("CA").map(|path| std::fs::read_to_string(path).unwrap());
+    let given = [
+        ("TCW_DICTATION_URL", live("URL")),
+        ("TCW_DICTATION_TOKEN", live("TOKEN")),
+        ("TCW_VOICE_CA", ca),
+    ];
+    let given = given.iter();
+    let given: Vec<_> = given
+        .filter_map(|(name, value)| Some((*name, value.as_deref()?)))
+        .collect();
+    let mut world = World::new().await;
+    world.state.dictation = common::state_with(world.pool.clone(), &given).dictation;
+    let id = add_user(&world.pool, "root", true, &[]).await;
+    let admin = Client::signed_in(&world.router(), &world.pool, id).await;
+    println!("{}", admin.get("/api/admin/voice").await.text());
+    let ann = world.person("ann").await;
+    let sound = std::fs::read(live("SOUND").unwrap()).unwrap();
+    let reply = send(&ann.router, ann.request(sound.into())).await;
+    println!("{}", reply.text());
+    // The status is sent before it is known whether that goes well.
+    assert_ne!(reply.json()["text"].as_str().unwrap(), "");
     world.finish().await;
 }

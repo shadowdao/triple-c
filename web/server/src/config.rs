@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::TimeDelta;
@@ -21,6 +22,8 @@ const REDACTED: &str = "<redacted>";
 const SESSION_HOURS: u32 = 24;
 /// The same for `TCW_TOKEN_SIGN_IN_DAYS`.
 const TOKEN_SIGN_IN_DAYS: u32 = 30;
+/// How long the secret of a container can be. The containers refuse a shorter one too.
+const SECRET: RangeInclusive<usize> = 16..=500;
 
 pub struct Config {
     pub public_url: Url,
@@ -42,6 +45,13 @@ pub struct Config {
     pub ports_domain: Option<PortsDomain>,
     /// Where the speech container is. `None`: nobody can dictate.
     pub dictation_url: Option<Url>,
+    /// What it asks for, if it is not only within reach of this service.
+    pub dictation_token: Option<Zeroizing<String>>,
+    /// The same of the container that reads aloud. `None`: devices and voice services do.
+    pub speech_url: Option<Url>,
+    pub speech_token: Option<Zeroizing<String>>,
+    /// The certificates by which both are known, as PEM. `None`: those that everybody trusts.
+    pub voice_ca: Option<String>,
     /// Where this service finds its role at AWS, on ECS. `None`: it is not there, or has none.
     pub ecs_path: Option<EcsPath>,
 }
@@ -85,6 +95,16 @@ impl fmt::Debug for Config {
                 "dictation_url",
                 &self.dictation_url.as_ref().map(Url::as_str),
             )
+            .field(
+                "dictation_token",
+                &self.dictation_token.as_ref().map(|_| REDACTED),
+            )
+            .field("speech_url", &self.speech_url.as_ref().map(Url::as_str))
+            .field(
+                "speech_token",
+                &self.speech_token.as_ref().map(|_| REDACTED),
+            )
+            .field("voice_ca", &self.voice_ca.is_some())
             .field("ecs_path", &self.ecs_path)
             .finish()
     }
@@ -245,7 +265,11 @@ impl Config {
             extension_firefox_url: vars.link("TCW_EXTENSION_FIREFOX_URL")?,
             push_hosts: push_hosts(vars.optional("TCW_PUSH_HOSTS")?)?,
             ports_domain,
-            dictation_url: vars.dictation_url()?,
+            dictation_url: vars.container("TCW_DICTATION_URL", "http://stt:9876")?,
+            dictation_token: vars.shared_secret("TCW_DICTATION_TOKEN")?,
+            speech_url: vars.container("TCW_SPEECH_URL", "http://tts:9877")?,
+            speech_token: vars.shared_secret("TCW_SPEECH_TOKEN")?,
+            voice_ca: vars.certificates("TCW_VOICE_CA")?,
             ecs_path,
         })
     }
@@ -305,10 +329,10 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
         Ok((value, url))
     }
 
-    /// Recordings travel to it, and nothing proves who asks: only an address of a private
-    /// network may be without TLS.
-    fn dictation_url(&self) -> Result<Option<Url>, String> {
-        let Some(value) = self.optional("TCW_DICTATION_URL")? else {
+    /// Where a container is. What people say or what is read to them travels there: only an
+    /// address of a private network may be without TLS.
+    fn container(&self, name: &str, such_as: &str) -> Result<Option<Url>, String> {
+        let Some(value) = self.optional(name)? else {
             return Ok(None);
         };
         // Not quoted: it may be a secret put in the wrong variable.
@@ -318,11 +342,36 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
             .filter(|url| url.username().is_empty() && url.password().is_none())
             .filter(|url| url.path() == "/" && url.query().is_none() && url.fragment().is_none())
             .map(Some)
-            .ok_or(
-                "TCW_DICTATION_URL must be only https://, a host and perhaps a port, or the same \
-                 with http:// in a private network, such as http://stt:9876"
-                    .into(),
-            )
+            .ok_or(format!(
+                "{name} must be only https://, a host and perhaps a port, or the same with \
+                 http:// in a private network, such as {such_as}"
+            ))
+    }
+
+    /// As PEM, of an authority of one's own.
+    fn certificates(&self, name: &str) -> Result<Option<String>, String> {
+        let Some(value) = self.optional(name)? else {
+            return Ok(None);
+        };
+        // Not quoted: it may be the key instead.
+        let known = reqwest::Certificate::from_pem_bundle(value.as_bytes());
+        match known.is_ok_and(|known| !known.is_empty()) {
+            true => Ok(Some(value)),
+            false => Err(format!("{name} must have a certificate as PEM")),
+        }
+    }
+
+    /// What a container knows this service by.
+    fn shared_secret(&self, name: &str) -> Result<Option<Zeroizing<String>>, String> {
+        let Some(value) = self.optional(name)?.map(Zeroizing::new) else {
+            return Ok(None);
+        };
+        let is_good = SECRET.contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic());
+        is_good.then_some(Some(value)).ok_or(format!(
+            "{name} must have {} to {} letters, digits or signs, and no blanks",
+            SECRET.start(),
+            SECRET.end()
+        ))
     }
 
     /// An address that the page leads people to.
@@ -449,9 +498,19 @@ mod tests {
     }
 
     #[test]
-    fn dictation_may_be_unencrypted_only_in_a_private_network() {
-        let name = "TCW_DICTATION_URL";
-        assert_eq!(load(&vars()).unwrap().dictation_url, None);
+    fn containers_may_be_unencrypted_only_in_a_private_network() {
+        let of_dictation: fn(Config) -> Option<Url> = |config| config.dictation_url;
+        let of_speech: fn(Config) -> Option<Url> = |config| config.speech_url;
+        for (name, of) in [
+            ("TCW_DICTATION_URL", of_dictation),
+            ("TCW_SPEECH_URL", of_speech),
+        ] {
+            check_container(name, of);
+        }
+    }
+
+    fn check_container(name: &str, of: fn(Config) -> Option<Url>) {
+        assert_eq!(of(load(&vars()).unwrap()), None);
         for good in [
             "http://stt:9876/",
             "http://10.0.0.7:9876/",
@@ -459,7 +518,7 @@ mod tests {
             "https://stt.example.com/",
         ] {
             for given in [good, good.strip_suffix('/').unwrap()] {
-                let url = load(&with(name, given)).unwrap().dictation_url;
+                let url = of(load(&with(name, given)).unwrap());
                 assert_eq!(url.unwrap().as_str(), good);
             }
         }
@@ -477,6 +536,45 @@ mod tests {
             let e = error(&with(name, wrong));
             assert!(e.starts_with(name), "{wrong}: {e}");
             assert!(!e.contains("s3cret") && !e.contains("192.0.2.7"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_secret_of_a_container_is_long_enough_and_never_shown() {
+        for name in ["TCW_DICTATION_TOKEN", "TCW_SPEECH_TOKEN"] {
+            let of = |config: Config| match name {
+                "TCW_SPEECH_TOKEN" => config.speech_token,
+                _ => config.dictation_token,
+            };
+            assert!(of(load(&vars()).unwrap()).is_none());
+            let good = "s3cret-s3cret-s3";
+            let config = load(&with(name, good)).unwrap();
+            assert!(!format!("{config:?}").contains("s3cret"));
+            assert_eq!(of(config).unwrap().as_str(), good);
+            for wrong in [
+                "s3cret-s3cret-s",
+                "s3cret s3cret s3cret",
+                "s3cret-s3cret-\u{e9}s3",
+            ] {
+                let e = error(&with(name, wrong));
+                assert!(e.starts_with(name) && !e.contains("s3cret"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_certificate_is_one_and_never_quoted() {
+        let name = "TCW_VOICE_CA";
+        assert_eq!(load(&vars()).unwrap().voice_ca, None);
+        for wrong in [
+            "secret",
+            "-----BEGIN RSA KEY-----\nc2VjcmV0\n-----END RSA KEY-----",
+        ] {
+            let e = error(&with(name, wrong));
+            assert!(
+                e.starts_with(name) && !e.contains("c2Vj") && !e.contains("secret"),
+                "{e}"
+            );
         }
     }
 

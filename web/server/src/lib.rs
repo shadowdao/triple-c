@@ -21,6 +21,7 @@ pub mod backends;
 pub mod bedrock;
 pub mod client_address;
 pub mod config;
+mod containers;
 pub mod crypto;
 pub mod db;
 pub mod dictation;
@@ -170,11 +171,18 @@ impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Result<AppState> {
         let sealer = Arc::new(crypto::Sealer::new(&config.master_key));
         let push = Arc::new(push::Push::new(config.push_hosts.clone())?);
+        let ca = config.voice_ca.as_deref();
         let dictation = config.dictation_url.as_ref();
-        let dictation = dictation.map(|url| dictation::Dictation::new(url, Default::default()));
+        let dictation = dictation.map(|url| {
+            let token = config.dictation_token.as_ref();
+            dictation::Dictation::new(url, token, ca, Default::default())
+        });
         let dictation = dictation.transpose()?.map(Arc::new);
         let sts = Arc::new(aws::Sts::new(config.ecs_path.clone(), None)?);
+        let own = config.speech_url.as_ref();
+        let own = own.map(|url| voice::own::Own::new(url, config.speech_token.as_ref(), ca));
         let voices = voice::speak::Clients::new(Default::default(), sts.clone(), None)?;
+        let voices = voices.with_own(own.transpose()?);
         Ok(AppState {
             secrets: secrets::DbSecretStore::new(pool.clone(), sealer.clone()),
             sealer,

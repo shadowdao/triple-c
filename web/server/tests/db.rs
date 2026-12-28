@@ -527,13 +527,14 @@ async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
 
 /// They come from branches that were merged one after the other. A service that runs already
 /// had preferences first; a new one begins with all of them. Dictation, reading aloud and
-/// voice services need preferences, updates need snapshots, and Polly needs voice services.
+/// voice services need preferences, updates need snapshots, Polly needs voice services, and the
+/// own voice needs dictation.
 #[tokio::test]
 async fn the_newest_migrations_give_the_same_in_each_order() {
-    const NEWEST: [i64; 9] = [21, 22, 23, 24, 25, 26, 27, 28, 29];
+    const NEWEST: [i64; 10] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 31];
     const ORDERS: &[&[&[i64]]] = &[
         // Most likely that of the service that runs.
-        &[&[24], &[21, 22], &[25], &[23, 26, 27, 28], &[29]],
+        &[&[24], &[21, 22], &[25], &[23, 26, 27, 28], &[29], &[31]],
         &[&[21, 22, 24, 25], &[23, 26, 27, 28], &[29]],
         // A service that runs with preferences, and takes the others one by one, or together.
         &[
@@ -546,6 +547,7 @@ async fn the_newest_migrations_give_the_same_in_each_order() {
             &[28],
             &[23],
             &[29],
+            &[31],
         ],
         &[&[24], &[21, 22], &[25], &[26, 27], &[28], &[23], &[29]],
         &[&[24], &[21, 22], &[25], &[26, 27, 28], &[23, 29]],
@@ -555,8 +557,10 @@ async fn the_newest_migrations_give_the_same_in_each_order() {
         // Polly needs nothing but voice services.
         &[&[24, 25, 26, 27], &[29], &[21, 22], &[23, 28]],
         &[&[24, 25, 26, 27, 29], &[21, 22, 23, 28]],
+        // And the own voice nothing but dictation.
+        &[&[24, 25, 31], &[21, 22, 23], &[26, 27, 28, 29]],
         // A new one, also of a version without the last ones.
-        &[&[21, 22, 23, 24, 25, 26, 27, 28, 29]],
+        &[&[21, 22, 23, 24, 25, 26, 27, 28, 29, 31]],
         &[&[21, 22, 24], &[23, 25, 26, 27, 28, 29]],
         &[&[21, 22, 24, 25], &[23], &[26, 27, 28], &[29]],
         &[&[21, 22, 24, 25, 26, 27, 28], &[23], &[29]],
@@ -628,6 +632,7 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
+const OWN_BACK: &str = "ALTER TABLE voice_rules DROP COLUMN own_voice;";
 const POLLY_BACK: &str = "DELETE FROM voice_services WHERE kind = 'polly';";
 
 /// Each later one goes first, and then what was before that is as it was.
@@ -676,7 +681,8 @@ async fn the_way_back_from_voice_services_to_preferences() {
              (gen_random_uuid(), 'elevenlabs', 'two', 'global', 'm', false, '\\x01', NULL,
                  gen_random_uuid())";
     sqlx::query(add).execute(&pool).await.unwrap();
-    go_back(&pool, POLLY_BACK, &["polly"]).await;
+    go_back(&pool, OWN_BACK, &["own voice"]).await;
+    go_back(&pool, POLLY_BACK, &["own voice", "polly"]).await;
     let left: Vec<String> = sqlx::query_scalar("SELECT name FROM voice_services")
         .fetch_all(&pool)
         .await
@@ -689,9 +695,11 @@ async fn the_way_back_from_voice_services_to_preferences() {
     sqlx::migrate!().run(&pool).await.unwrap();
     assert_eq!(there().await, all);
 
-    go_back(&pool, POLLY_BACK, &["polly"]).await;
+    let own = "own voice";
+    go_back(&pool, OWN_BACK, &[own]).await;
+    go_back(&pool, POLLY_BACK, &[own, "polly"]).await;
     let services = "voice services";
-    let gone = ["polly", services];
+    let gone = [own, "polly", services];
     go_back(&pool, "DROP TABLE voice_use, voice_services;", &gone).await;
     assert_eq!(there().await, (0, 3, true, true, true));
     // The version before knows of no services, and refuses what it does not know.
@@ -701,9 +709,9 @@ async fn the_way_back_from_voice_services_to_preferences() {
         .unwrap();
     assert_eq!(speak, json!({ "voice": null, "states": ["done"] }));
     let back = "ALTER TABLE voice_rules DROP COLUMN reading;";
-    go_back(&pool, back, &["polly", services, "reading"]).await;
+    go_back(&pool, back, &[own, "polly", services, "reading"]).await;
     assert_eq!(there().await, (0, 0, true, true, true));
-    let gone = ["polly", services, "reading", "dictation"];
+    let gone = [own, "polly", services, "reading", "dictation"];
     go_back(&pool, "DROP TABLE voice_rules;", &gone).await;
     assert_eq!(there().await, (0, 0, false, false, true));
     let is_open: bool = sqlx::query_scalar("SELECT writing_box FROM preferences")
@@ -711,13 +719,62 @@ async fn the_way_back_from_voice_services_to_preferences() {
         .await
         .unwrap();
     assert!(is_open);
-    let gone = ["polly", services, "reading", "dictation", "preferences"];
+    let gone = [
+        own,
+        "polly",
+        services,
+        "reading",
+        "dictation",
+        "preferences",
+    ];
     go_back(&pool, "DROP TABLE preferences;", &gone).await;
     assert_eq!(there().await, (0, 0, false, false, false));
 
     // The next one has it all again.
     sqlx::migrate!().run(&pool).await.unwrap();
     assert_eq!(there().await, all);
+    common::drop_test_db(pool).await;
+}
+
+/// The version before knows neither of the two that a choice can have since then.
+#[tokio::test]
+async fn the_way_back_from_the_own_voice() {
+    let pool = common::test_db().await;
+    let own = triple_c_web::voice::own::ID;
+    let other = uuid::Uuid::new_v4();
+    let mut expected = Vec::new();
+    for (name, speak, after) in [
+        (
+            "ann",
+            json!({ "voice": null, "states": [], "on_device": true }),
+            json!({ "voice": null, "states": [] }),
+        ),
+        (
+            "bob",
+            json!({ "voice": null, "states": [], "service": { "service": own, "voice": "x" } }),
+            json!({ "voice": null, "states": [], "service": null }),
+        ),
+        (
+            "eve",
+            json!({ "voice": null, "states": [], "service": { "service": other, "voice": "x" } }),
+            json!({ "voice": null, "states": [], "service": { "service": other, "voice": "x" } }),
+        ),
+    ] {
+        let user = common::add_user(&pool, name, false, &[]).await;
+        sqlx::query("INSERT INTO preferences (user_id, speak) VALUES ($1, $2)")
+            .bind(user)
+            .bind(speak)
+            .execute(&pool)
+            .await
+            .unwrap();
+        expected.push((user, after));
+    }
+    go_back(&pool, OWN_BACK, &["own voice"]).await;
+    let left = "SELECT user_id, speak FROM preferences";
+    let mut left: Vec<(uuid::Uuid, Value)> = sqlx::query_as(left).fetch_all(&pool).await.unwrap();
+    left.sort_by_key(|(user, _)| *user);
+    expected.sort_by_key(|(user, _)| *user);
+    assert_eq!(left, expected);
     common::drop_test_db(pool).await;
 }
 
@@ -792,7 +849,8 @@ async fn the_way_back_from_rules_for_backends() {
         assert!(error.contains(constraint), "{error}");
     }
 
-    go_back(&pool, POLLY_BACK, &["polly"]).await;
+    go_back(&pool, OWN_BACK, &["own voice"]).await;
+    go_back(&pool, POLLY_BACK, &["own voice", "polly"]).await;
     run(&pool, &common::before_updates()).await.unwrap();
     run(&pool, back).await.unwrap();
     // The version before knows no such area, and could not read a token that has it.
@@ -801,8 +859,9 @@ async fn the_way_back_from_rules_for_backends() {
     // The version before starts, and the next one has the tables again.
     let mut before = sqlx::migrate!();
     let others = before.migrations.iter();
-    let others =
-        others.filter(|one| !["backend rules", "updates", "polly"].contains(&&*one.description));
+    let others = others.filter(|one| {
+        !["backend rules", "updates", "polly", "own voice"].contains(&&*one.description)
+    });
     before.migrations = others.cloned().collect::<Vec<_>>().into();
     before.run(&pool).await.unwrap();
     run(&pool, &common::before_bedrock()).await.unwrap();
@@ -847,7 +906,13 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
         some.migrations = others.cloned().collect::<Vec<_>>().into();
         some.run(&pool).await.unwrap();
     };
-    let voice = ["dictation", "reading", "voice services", "polly"];
+    let voice = [
+        "dictation",
+        "reading",
+        "voice services",
+        "polly",
+        "own voice",
+    ];
     without(
         &[
             &voice[..],
@@ -885,7 +950,9 @@ async fn voice_comes_after_snapshots_and_the_newest_goes_first() {
     assert_eq!((kept(is_open).await, kept(allowed).await), (1, 7));
     assert_eq!(kept("SELECT count(*) FROM voice_rules").await, 1);
 
-    let mut gone = vec!["polly"];
+    let mut gone = vec!["own voice"];
+    go_back(&pool, OWN_BACK, &gone).await;
+    gone.push("polly");
     go_back(&pool, POLLY_BACK, &gone).await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_updates()))
         .execute(&pool)
@@ -933,7 +1000,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let (_, order) = readme.split_once("take the newest first: ").unwrap();
     let (order, _) = order.split_once(". ").unwrap();
     let order: Vec<_> = order.split(',').map(|name| name.trim()).collect();
-    assert_eq!(order.len(), 11, "{order:?}");
+    assert_eq!(order.len(), 12, "{order:?}");
 
     let pool = common::test_db().await;
     empty(&pool).await;
@@ -949,6 +1016,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     up_to(&|version, _| version <= 22 || version == 24).await;
     up_to(&|version, _| version <= 25 && version != 23).await;
     up_to(&|version, _| version <= 28).await;
+    up_to(&|version, _| version <= 29).await;
     sqlx::migrate!().run(&pool).await.unwrap();
     // Something of each, as far as that does not have to be gone before.
     run(
@@ -976,6 +1044,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let mut gone = Vec::new();
     for name in order {
         let (migration, back) = match name {
+            "this server's own voice" => ("own voice", command(OWN_BACK)),
             "Amazon Polly" => ("polly", command(POLLY_BACK)),
             "updates of systems" => ("updates", common::before_updates()),
             "\"only these backends\"" => {

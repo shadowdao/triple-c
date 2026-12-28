@@ -202,8 +202,9 @@ const WITHOUT_PORTS: usize = HEAP + fragmentation(HEAP) + SOCKETS + REST;
 const OF_PORTS: usize = PORTS + fragmentation(PORTS) + MOST_PORT_REQUESTS * SOCKET;
 
 /// And what dictation and voice services add.
-const VOICE: usize =
-    MOST_DICTATIONS * DICTATION + MOST_KEPT_READINGS * KEPT_READING + MOST_SPEAKING * SPEAKING;
+const VOICE: usize = MOST_DICTATIONS * DICTATION
+    + MOST_KEPT_READINGS * KEPT_READING
+    + (MOST_SPEAKING + MOST_OWN_SPEAKING) * SPEAKING;
 const OF_VOICE: usize = VOICE + fragmentation(VOICE) + MOST_DICTATIONS * DICTATION_SOCKET;
 
 const _: () = assert!(
@@ -444,6 +445,8 @@ pub const KEPT_READING: usize = 64 * KIB;
 /// How many pieces of sound can be on their way from voice services. One takes some seconds,
 /// and is heard for most of a minute.
 pub const MOST_SPEAKING: usize = 3;
+/// The same from this installation's own server, which works on one or a few at a time.
+pub const MOST_OWN_SPEAKING: usize = 4;
 /// The most of a piece: two minutes with 64 kbit/s.
 pub const MOST_SOUND: usize = MIB;
 /// What each takes, with what the kernel holds of it: the sound, wherever that is on its way,
@@ -539,7 +542,7 @@ mod tests {
             ("What is remembered", 200, 0),
             ("[Dictation]", MOST_DICTATIONS, DICTATION),
             ("Answers that voice", MOST_KEPT_READINGS, KEPT_READING),
-            ("Sound of", MOST_SPEAKING, SPEAKING),
+            ("Sound of", MOST_SPEAKING + MOST_OWN_SPEAKING, SPEAKING),
             ("Reserve", 0, 0),
             ("What the kernel", sockets, SOCKET),
             (
