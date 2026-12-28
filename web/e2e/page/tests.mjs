@@ -4339,8 +4339,12 @@ const TESTS = {
     await part.getByText("The last ones that are over").click();
     await reads(part, "before it began.");
     way.session = process.env.SESSION;
+    // Also if the page still says that she is signed out when she comes back to it.
+    const isSignedOut = (is) => hers.evaluate((value) => (document.getElementById("sign-in").hidden = !value), is);
+    await isSignedOut(true);
     await setHidden(hers, true);
     await setHidden(hers, false);
+    await isSignedOut(false);
     await until("she reads it no more", async () => !(await hers.locator("#emergency").isVisible()));
   },
 

@@ -235,6 +235,8 @@
 
   // Emergencies: what somebody has to know before their terminals end, on every page.
   const LOOK_EVERY = 60 * 1000;
+  // How often it is looked at whether somebody who was signed out is back. That asks nothing.
+  const SIGNED_IN_AGAIN = 2000;
   const TO_DO = new Set(["waits", "updating", "being_made", "half_way_back", "off", "not_connected", "locked"]);
   let notice = null;
   let noticeSays = "[]";
@@ -330,9 +332,9 @@
     clearTimeout(nextLook);
     if (document.hidden || isLooking) return;
     let wait = LOOK_EVERY;
-    // Nothing is asked while the user is signed out.
+    // Nothing is asked while the user is signed out, and soon after that.
     if (document.getElementById("sign-in")?.hidden === false) {
-      nextLook = setTimeout(lookForEmergencies, wait);
+      nextLook = setTimeout(lookForEmergencies, SIGNED_IN_AGAIN);
       return;
     }
     isLooking = true;
