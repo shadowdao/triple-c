@@ -56,7 +56,7 @@ Then **Add new item**, choose `triple-c-sign-in-VERSION-chromium.zip`, and **Upl
 | Field | What to enter |
 | --- | --- |
 | Name | Comes from the package: `Triple-C Sign-in` |
-| Summary (at most 132 characters) | Comes from the package: `Hands a sign-in that ends at localhost to your Triple-C service, once and only when you ask for it.` |
+| Summary (at most 132 characters) | Comes from the package: `Hands a sign-in that you open in your Triple-C service, and that ends at localhost, back to that service.` |
 | Description | The text below |
 | Category | **Tools**, which is for what fits nowhere else. "Developer Tools" is for people who make web pages. |
 | Language | English |
@@ -69,16 +69,18 @@ Then **Add new item**, choose `triple-c-sign-in-VERSION-chromium.zip`, and **Upl
 ```text
 For people who use a Triple-C service. Without one this extension does nothing.
 
-Some programs end a sign-in at an address on "localhost". If the program runs in a system of your Triple-C service, and not on the computer you sit at, your browser finds nobody there. This extension hands that address to your service instead, where you confirm it with one click.
+Some programs end a sign-in at an address on "localhost". If the program runs in a system of your Triple-C service, and not on the computer you sit at, your browser finds nobody there. This extension hands that address to your service instead.
 
 How it works:
 - Enter the address of your service once.
-- When a program asks you to sign in, press the extension's button, then sign in.
-- The next page that opens on localhost goes to your service. Then the extension stops.
+- When a program in a terminal of your service asks you to sign in, press Open there, and sign in in the window that opens.
+- The end of that sign-in goes to your service, which gives it to the program. The window closes itself.
+- For a sign-in that you have opened in another way, press the extension's button first. Then the next page that opens on localhost goes to your service, where you confirm it with one click.
 
 What it does not do:
-- It does nothing until you press its button, and waits for five minutes at most.
-- It stores the address of your service and nothing else.
+- It takes nothing unless you have opened a sign-in in your service or pressed its button. It waits for ten minutes at most, or five after the button.
+- After Open it takes only that sign-in. After the button it takes the next page on localhost, whichever program it is for, also one on your own computer.
+- On your disk it stores the address of your service and nothing else. In memory, while it waits, it has where the sign-in ends, its state value, and for a minute more which windows were open.
 - It does not read pages, and sends nothing to whoever made it.
 
 The address that it hands over contains the code of that sign-in. Only enter a service that you trust.
@@ -89,7 +91,7 @@ The address that it hands over contains the code of that sign-in. Only enter a s
 **Single purpose description** (each of these fields takes 1,000 characters):
 
 ```text
-Hands one sign-in that ends at an address on localhost to the Triple-C service whose address the user entered, after the user pressed the button.
+Hands a sign-in that ends at an address on localhost to the Triple-C service whose address the user entered, after the user opened that sign-in in the service or pressed the extension's button.
 ```
 
 **Permission justification**, one field for each. The form may have a single field for all hosts: then enter the last two
@@ -98,19 +100,25 @@ together.
 `declarativeNetRequestWithHostAccess`
 
 ```text
-After the user presses the button, one session rule redirects the next page that a tab opens on http://localhost or http://127.0.0.1 to the user's own Triple-C service. The rule is removed after one sign-in or after five minutes. The extension has no other rules, apart from one that leaves the service's own pages alone.
+When the user opens a sign-in in their own Triple-C service, one session rule redirects the end of that sign-in, a page on http://localhost or http://127.0.0.1 with its port, path and state value, to that service. It is removed after that sign-in or after ten minutes. When the user presses the extension's button, one session rule does the same for the next page on these two hosts, for five minutes at most. The only other rule leaves the service's own pages alone.
 ```
 
 `alarms`
 
 ```text
-Ends the waiting after five minutes, also if the browser has stopped the extension's service worker meanwhile. A second alarm checks every minute, only while it waits, that the end was not missed.
+Ends the waiting after five or ten minutes, also if the browser has stopped the extension's service worker meanwhile. A second alarm checks every minute, only while it waits, that the end was not missed. A third one, a minute after a sign-in has come, forgets which window belonged to it.
 ```
 
 `storage`
 
 ```text
-Stores the address of the Triple-C service that the user entered. Nothing else is stored.
+Stores the address of the Triple-C service that the user entered. Nothing else is stored on disk. In storage.session, which is in memory, it keeps for each sign-in that the user has opened: the number of its rule, the localhost host and port where it ends, until when it waits, and the IDs of the windows that were open before. For up to a minute after the sign-in has come it keeps those window IDs and the ID of its tab, so that it closes only the window of that sign-in.
+```
+
+`scripting`
+
+```text
+Registers one small script for the pages of the user's own Triple-C service, and for no other site. It passes on what the service's page says when the user opens a sign-in: at which address on localhost it ends, and its state value. It reads and changes nothing in the page. All of its code is in the package.
 ```
 
 `webRequest`
@@ -128,7 +136,7 @@ Programs end a sign-in at one of these two addresses, on a port that differs fro
 Optional host permission `https://*/*`
 
 ```text
-Optional, and never requested as a whole. Every user has a service at an address of their own, which cannot be known in advance. When the user saves that address, the extension requests that one origin, asks for its page /finish once, without cookies, to check that the service itself answers and does not redirect (a redirect would take the sign-in code to another site), and then removes the permission again.
+Optional, and never requested as a whole. Every user has a service at an address of their own, which cannot be known in advance. When the user saves that address, the extension requests that one origin. It asks for its page /finish once, without cookies, to check that the service itself answers and does not redirect (a redirect would take the sign-in code to another site). It then has one script in the pages of that origin, which hears which sign-in the user opens there. The permission is removed when the user saves another service.
 ```
 
 **Remote code:** "No, I am not using remote code". All code is in the package.
@@ -167,7 +175,7 @@ Optional, but without a service nobody can see it work. If your service can be r
 ```text
 No account is needed: the page /finish of the service is public.
 1. Install the extension, press its icon, then "Set it up". Enter https://triple-c.your-domain.example and press Save. Allow that site when the browser asks.
-2. Press the icon, then "Wait for a sign-in". The icon shows ON.
+2. Press the icon, then "Wait for a sign-in". The icon shows ON. (The other way, a sign-in opened in a terminal of the service, needs an account.)
 3. Open http://localhost:8250/test?code=1 in a tab. No program has to run there.
 4. The tab arrives at https://triple-c.your-domain.example/finish and the icon no longer shows ON. Open the address of step 3 again: it is no longer redirected.
 Without an account of the service the page /finish cannot do more than this.
@@ -220,13 +228,15 @@ git archive --format=zip --add-file=/tmp/BUILD.txt -o /tmp/triple-c-sign-in-sour
 review yours later, and ask. Then, or if there is such a field:
 
 ```text
-What it does: some programs end an OAuth or OIDC sign-in at http://localhost:PORT/... If the program runs on a server (a Triple-C service), the browser finds nobody there. After the user presses the button, one declarativeNetRequest session rule redirects the next top-level GET to localhost or 127.0.0.1 to https://SERVICE/finish#ADDRESS. SERVICE is what the user entered. The rule is removed after one sign-in or five minutes.
+What it does: some programs end an OAuth or OIDC sign-in at http://localhost:PORT/... If the program runs on a server (a Triple-C service), the browser finds nobody there. When the user opens a sign-in in the service, its page tells the content script where that ends (host, port, path, state), and one declarativeNetRequest session rule redirects exactly that top-level GET to https://SERVICE/finish#ADDRESS. SERVICE is what the user entered. The rule is removed after that sign-in or ten minutes. When the user presses the extension's button, a rule does the same for the next top-level GET to localhost or 127.0.0.1, for five minutes at most.
 
-Data: authenticationInfo, because ADDRESS contains the code of the sign-in. It goes to the user's own service, behind a "#", and only to its page. Nothing goes to the developer. Only the service's address is stored.
+Data: authenticationInfo, because ADDRESS contains the code of the sign-in. It goes to the user's own service, behind a "#", and only to its page. Nothing goes to the developer. On disk only the service's address is stored; storage.session has what it waits for.
+
+scripting: registers page.js for the origin of the service only. It takes messages of that page's own window and passes them to the background, which checks the sender's origin and frame again. It reads nothing of the page.
 
 webRequest: only observes top-level requests to the two local hosts, to know that a sign-in was caught. Nothing is blocked.
 
-https://*/* is optional and never requested as a whole: only the origin of the service, when it is saved, to check that /finish does not redirect. It is removed right after.
+https://*/* is optional and never requested as a whole: only the origin of the service, when it is saved, for page.js and to check that /finish does not redirect. It is removed when another service is saved.
 
 To try it: enter https://triple-c.your-domain.example in the settings and save, press "Wait for a sign-in", and open http://localhost:8250/test?code=1. No account is needed.
 
@@ -246,8 +256,11 @@ those whose browser can use it.
 3. If the permissions or what happens to data changed, change the texts here, the privacy statement and the forms.
 4. **Chrome:** open the item, **Package**, **Upload new package**, then **Submit for review**. Installed copies update by
    themselves after the review. If the update asks for more permissions, Chrome may switch the extension off until the person agrees.
+   That from 1.0 to 1.1 does not: `scripting` [has no warning](https://developer.chrome.com/docs/extensions/reference/permissions-list).
 5. **Mozilla:** open **your add-on** and upload a new version there, not as a new add-on, with its source. Put the signed file
    beside the old one, and add it to `updates.json`. Firefox looks there by itself.
+6. **From 1.0 to 1.1** tell your users: press the icon, then "Let it take sign-ins by itself", then "Allow". Until then it
+   works as before, with its button. Change the listing's description, single purpose and permissions with the upload.
 
 ## Privacy statement
 
@@ -262,22 +275,22 @@ What it is for
 It hands a sign-in that ends at an address on your own computer (localhost) to the Triple-C service whose address you entered.
 
 What it stores
-The address of your service, in your browser. It is not sent to anybody, and is gone when you remove the extension.
+The address of your service, in your browser. It is not sent to anybody, and is gone when you remove the extension. While it waits for a sign-in that you have opened, your browser also keeps in memory where that sign-in ends, a value called state by which it is known again, until when it waits, and the numbers of the windows that were open before. For up to a minute after the sign-in has come it keeps the numbers of those windows and of its tab, so that it closes no other window. Then all of that is gone.
 
 What it hands over
-After you press its button, the address of the next page that opens on localhost or 127.0.0.1, once. That address usually contains the code of the sign-in. It goes to your service only: your browser opens the service's page /finish with it. The extension waits for five minutes at most and then stops. Like every page you open, that one can be in your browser's history.
+When you open a sign-in in a terminal of your service, the address at which that sign-in ends, on localhost or 127.0.0.1, once. When you press the extension's button, the address of the next page that opens on one of these two, once. That address usually contains the code of the sign-in. It goes to your service only: your browser opens the service's page /finish with it. The extension waits for ten minutes at most, or five after its button, and then stops. Like every page you open, that one can be in your browser's history.
 
 What it asks your service
 When you save the address, it opens the service's page /finish once, without cookies, to check that the service itself answers there. As with every request, the service sees the network address that you come from.
 
 What else it is told
-Your browser tells it about every page that opens on localhost or 127.0.0.1, also when it is not waiting. It does not keep or send this.
+The pages of your service tell it which sign-in you open there. It has a small script in them for this, and in no other site. Your browser also tells it about every page that opens on localhost or 127.0.0.1, also when it is not waiting. It does not keep or send this.
 
 How it is updated
 Your browser looks for new versions by itself, at the store or at the address that the publisher of your copy has set for it. As with every request, whoever runs that place sees the network address that you come from.
 
 What it does not do
-It does not read pages, does not count or track anything, has no advertising, and sends nothing to the people who made or published it. No data is sold, or used for anything but what is said here. The use of data complies with the Chrome Web Store User Data Policy, including the Limited Use requirements.
+It does not read what is in pages, does not count or track anything, has no advertising, and sends nothing to the people who made or published it. No data is sold, or used for anything but what is said here. The use of data complies with the Chrome Web Store User Data Policy, including the Limited Use requirements.
 
 What your service does
 What happens to the sign-in after that is up to the service. Ask whoever runs it.

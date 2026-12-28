@@ -5,6 +5,62 @@
 // it. It is kept nowhere, and shown only where somebody pastes it. What the
 // program answers is put into the page as text only.
 
+// The browser extension, if it is there. A script of its own in this page hears what is said
+// here, and only its version 1.1 and later. `version` is null as long as it has said nothing.
+const theExtension = (() => {
+  const NAME = "triple-c-sign-in";
+  // It was updated or removed if it takes longer.
+  const LONGEST_ANSWER = 2000;
+  const answers = new Map();
+  let asked = 0;
+  const say = (message) => window.postMessage({ to: NAME, ...message }, location.origin);
+  const own = {
+    version: null,
+    // Whether it can take this sign-in: it may use no other address, sees neither a form nor what
+    // is after a "#", and tells one from another by its `state`.
+    canTake: ({ end, state, isInQuery }) =>
+      own.version !== null && isInQuery && Boolean(state) && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(end),
+    // Has it bring what ends there with this `state` to /finish. Whether it will.
+    expect: ({ end, state }) =>
+      new Promise((resolve) => {
+        const id = (asked += 1);
+        const done = (isExpected) => {
+          answers.delete(id);
+          resolve(isExpected);
+        };
+        answers.set(id, done);
+        setTimeout(() => {
+          if (!answers.has(id)) return;
+          own.version = null;
+          done(false);
+        }, LONGEST_ANSWER);
+        say({ kind: "expect", id, end, state });
+      }),
+    // Has it close this window, if it was opened for the sign-in.
+    close: () => say({ kind: "close" }),
+  };
+  window.addEventListener("message", ({ source, origin, data }) => {
+    // Not from a frame, nor from another window.
+    if (source !== window || origin !== location.origin || data?.from !== NAME) return;
+    if (data.kind === "expected") answers.get(data.id)?.(data.isExpected === true);
+    if (data.kind !== "here") return;
+    own.version = String(data.version);
+    window.dispatchEvent(new Event("extension"));
+  });
+  say({ kind: "hello" });
+  return own;
+})();
+
+// Between the pages of this service in this browser: /finish asks which of them has opened the
+// sign-in that it was brought, and gives it the address. No other site hears it.
+const SIGN_INS = "sign-ins";
+// One that is shorter somebody could guess, and have a program signed in to an account of theirs.
+const LEAST_STATE = 16;
+// What tells one sign-in from another: where it ends, and the `state` that whoever began it has
+// made up, or null.
+const signInOf = (end, states) => ({ end: end.origin + end.pathname, state: states.length === 1 ? states[0] : null });
+const isSameSignIn = (one, other) => one.end === other.end && one.state === other.state && one.state?.length >= LEAST_STATE;
+
 function sayOf(place, words, className = "") {
   const line = document.createElement("p");
   line.textContent = words;

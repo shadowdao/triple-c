@@ -9,6 +9,10 @@
 # itself. In the terminal's own output tmux would drop it, and a command that
 # Claude Code runs has no controlling terminal. "end" tells a whole one from one
 # that was cut off.
+#
+# Before it comes the same with "waits" for "open", if the program that asks listens where a
+# sign-in ends. One that only opens a link of somebody else's text does not, and the page
+# then asks before anything is sent to the system. A page from before this reads "open" alone.
 
 set -u
 export LC_ALL=C
@@ -46,6 +50,55 @@ has_user() {
 # Whatever is started here ends in bounded time, also if it does not want to.
 soon() { timeout -k 1 2 "$@"; }
 
+# The port at which the sign-in $1 ends on this system. Fails if it has no such end, or if that
+# is not plain to see: then nothing is said of it.
+port_of() {
+    local query=${1%%#*} end
+    case $query in *\?*) query=\&${query#*\?} ;; *) return 1 ;; esac
+    end=${query#*\&redirect_uri=}
+    [ "$end" != "$query" ] || return
+    case $end in *\&redirect_uri=*) return 1 ;; esac
+    end=${end%%&*}
+    end=${end//%3[Aa]/:}
+    end=${end//%2[Ff]//}
+    end=${end//%5[Bb]/[}
+    end=${end//%5[Dd]/]}
+    [[ $end =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:([0-9]{1,5}))?(/|$) ]] || return
+    printf '%s' "$((10#${BASH_REMATCH[3]:-80}))"
+}
+
+# Those of the ports $2... at which the process $1 or one of its parents listens, for as long
+# as they are the same user's. Whatever cannot be read, or has gone, does not count.
+listens() {
+    soon perl -e '
+        my ($pid, %wanted) = (shift, map { sprintf("%04X", $_) => $_ } @ARGV);
+        my (%sockets, %found);
+        for my $name ("/proc/net/tcp", "/proc/net/tcp6") {
+            open(my $all, "<", $name) or next;
+            while (<$all>) {
+                my @of = split;
+                next unless @of > 9 && $of[3] eq "0A" && $of[1] =~ /:([0-9A-F]{4})$/;
+                $sockets{$of[9]} = $wanted{$1} if $wanted{$1};
+            }
+        }
+        exit unless %sockets;
+        for (1 .. 32) {
+            last if $pid <= 1 || ((stat "/proc/$pid")[4] // -1) != $>;
+            opendir(my $files, "/proc/$pid/fd") or last;
+            while (defined(my $file = readdir $files)) {
+                my $to = readlink("/proc/$pid/fd/$file") // next;
+                $found{$sockets{$1}} = 1 if $to =~ /^socket:\[(\d+)\]$/ && $sockets{$1};
+            }
+            open(my $stat, "<", "/proc/$pid/stat") or last;
+            local $/;
+            # Its name can have anything in it, also a ")".
+            (<$stat> // "") =~ /.*\)\s+\S+\s+(\d+)/s or last;
+            $pid = $1;
+        }
+        print " $_ " for keys %found;
+    ' "$@"
+}
+
 # Hands the sequences $1 to the page at the terminal $2 of the tmux server at $3.
 tell() {
     local is_told
@@ -68,12 +121,18 @@ tell() {
 # Hands over all of them at once. Fails if no page was reached. Only a terminal of the
 # service's has one.
 hand_over() {
-    local socket=${TMUX-} tty target encoded all='' reached=1
+    local socket=${TMUX-} tty target encoded all='' reached=1 port ports=() waited=''
     [ "$#" != 0 ] || return
     socket=${socket%,*,*}
     case ${socket##*/} in triple-c-*) ;; *) return 1 ;; esac
     for target in "$@"; do
+        port=$(port_of "$target") && ports+=("$port")
+    done
+    [ "${#ports[@]}" = 0 ] || waited=$(listens "$$" "${ports[@]}")
+    for target in "$@"; do
         encoded=$(printf '%s' "$target" | base64 -w 0) || return
+        port=$(port_of "$target") && [[ $waited == *" $port "* ]] &&
+            all+=$'\033]7777;waits;'$encoded$';end\a'
         all+=$'\033]7777;open;'$encoded$';end\a'
     done
     # All at once, since a page that takes nothing any more costs each its time.

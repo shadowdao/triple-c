@@ -24,10 +24,18 @@ const escaped = (text) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;"
 
 export async function startServers(directory) {
   const tls = { key: fs.readFileSync(`${directory}/key.pem`), cert: fs.readFileSync(`${directory}/cert.pem`) };
-  const asked = { service: [], local: [] };
+  const asked = { service: [], local: [], spoken: 0 };
   // What the service does with `/finish`: "page", "redirect", "missing",
   // "denied", or "hang", which never answers.
   const way = { finish: "page" };
+  // A frame that says to the page around it, and to itself, what the service's page
+  // says to the extension.
+  const speaker = (response, url) => {
+    const message = { to: "triple-c-sign-in", kind: "expect", id: 1, end: url.searchParams.get("end"), state: url.searchParams.get("state") };
+    const script = `const message = ${JSON.stringify(message)};
+      parent.postMessage(message, "*"); postMessage(message, "*"); fetch("/spoken");`;
+    page(response, "Speaker", `<script>${script}</script>`);
+  };
   const page = (response, title, body) => {
     response.setHeader("content-type", "text/html; charset=utf-8");
     response.end(`<!doctype html><title>${title}</title>${body}`);
@@ -43,6 +51,8 @@ export async function startServers(directory) {
   };
   // Like the page of the service: it takes the address and clears it away.
   const onService = async (request, response) => {
+    if (request.url.startsWith("/speaker")) return speaker(response, new URL(request.url, "https://service.example"));
+    if (request.url === "/spoken") asked.spoken += 1;
     await keep(asked.service, request);
     const isFinish = request.url === "/finish";
     if (isFinish && way.finish === "hang") return;
@@ -74,6 +84,11 @@ export async function startServers(directory) {
       const field = '<input type="hidden" name="code" value="not-a-real-code">';
       return page(response, "Provider", `<form method="post" action="${escaped(to)}">${field}<button>Go</button></form>`);
     }
+    if (url.pathname === "/speaker") return speaker(response, url);
+    if (url.pathname === "/spoken") {
+      asked.spoken += 1;
+      return page(response, "Provider", "");
+    }
     if (url.pathname === "/") return page(response, "Provider", "");
     if (url.pathname === "/frame") return page(response, "Provider", `<iframe src="${escaped(to)}"></iframe>`);
     response.writeHead(302, { location: to });
@@ -101,6 +116,8 @@ export async function startServers(directory) {
     localPort,
     service: `https://service.example:${servicePort}`,
     other: `https://other.example:${servicePort}`,
+    // Another program on the host of the service.
+    neighbour: `https://service.example:${providerPort}/`,
     localService: `http://localhost:${localServicePort}`,
     provider: (path, to) => `https://provider.example:${providerPort}${path}?to=${encodeURIComponent(to)}`,
     stop() {

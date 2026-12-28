@@ -1,7 +1,8 @@
 // The address of the service, which is all that is stored, and what the browser
 // allows.
 
-const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
+export const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
+const PAGE = "page";
 export const LOCAL_ORIGINS = LOCAL_HOSTS.map((host) => `http://${host}/*`);
 
 // The origin of what somebody typed or pasted, or null if it cannot be the
@@ -38,8 +39,11 @@ export const isAllowed = () => chrome.permissions.contains({ origins: LOCAL_ORIG
 // for again.
 export const askFor = (service) => chrome.permissions.request({ origins: [...LOCAL_ORIGINS, permissionFor(service)] });
 
-// The permission for the service is only for `whyNot`. If the browser keeps it,
-// it is in the browser's own list, where anybody can take it away.
+// Whether it may speak with the pages of the service. Version 1.0 gave that
+// permission back, and people can take it away.
+export const isLinked = (service) => chrome.permissions.contains({ origins: [permissionFor(service)] });
+
+// For an address that is not the service, or not any more.
 export async function giveBack(service) {
   const permission = permissionFor(service);
   if (!LOCAL_ORIGINS.includes(permission)) await chrome.permissions.remove({ origins: [permission] }).catch(() => {});
@@ -73,3 +77,22 @@ export async function whyNot(service) {
 }
 
 export const setService = (service) => chrome.storage.local.set({ service });
+
+// Puts `page.js` into the pages of the service, those that are open too, or takes
+// it out where there is no permission. An update of the extension ends it, so the
+// background does this again. One after the other: the browser refuses an ID that
+// is there.
+export const link = () =>
+  navigator.locks.request("link", async () => {
+    const service = await getService();
+    const isAllowedThere = service !== null && (await isLinked(service));
+    const matches = isAllowedThere ? [permissionFor(service)] : [];
+    const [there] = await chrome.scripting.getRegisteredContentScripts({ ids: [PAGE] });
+    if (there) await chrome.scripting.unregisterContentScripts({ ids: [PAGE] });
+    if (!isAllowedThere) return;
+    await chrome.scripting.registerContentScripts([{ id: PAGE, js: ["page.js"], matches, runAt: "document_start" }]);
+    const open = await chrome.tabs.query({ url: matches });
+    // One may be closed by now, or be an error of the browser's.
+    const put = ({ id }) => chrome.scripting.executeScript({ target: { tabId: id }, files: ["page.js"] }).catch(() => {});
+    await Promise.all(open.map(put));
+  });
