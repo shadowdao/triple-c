@@ -12279,12 +12279,18 @@ const TESTS = {
     await sends("c", "ls\x1b[201~\r\n\u009b1mx\t\u202e");
     await says("Copied 13 characters.");
     await until("no key is in it", async () => (await taken()) === "ls[201~\r\n1mx\t");
-    // It is read also where there is no room for it in the bar.
+    // It is read, and lies over nothing in the bar. Also on a narrow page.
+    const isBelow = () =>
+      page.evaluate(() => {
+        const { top } = document.getElementById("notice").getBoundingClientRect();
+        return [...document.querySelectorAll(".bar button")].every((one) => one.getBoundingClientRect().bottom <= top + 1);
+      });
+    check(await isBelow(), "it lies over the bar");
     await page.setViewportSize({ width: 400, height: 700 });
     await sends("c", "narrow");
     await says("Copied 6 characters.");
     const isWhole = () => page.locator("#status").evaluate((one) => one.clientWidth > 100 && one.scrollWidth <= one.clientWidth);
-    check(await isWhole(), "it is cut off");
+    check((await isWhole()) && (await isBelow()), "it is cut off, or over the bar");
     await page.setViewportSize({ width: 1280, height: 720 });
     // It goes by itself.
     await says("Attached.");
@@ -12338,7 +12344,7 @@ const TESTS = {
     await says("Nothing is selected here.");
     check((await typed()) === before, `typed: ${JSON.stringify(await typed())}`);
 
-    // The program copies when the button is let go, however long that takes.
+    // The program copies when the button is let go. After a long way a browser may refuse, as below.
     await says("Attached.");
     await empties();
     const screen = await page.locator(".xterm-screen").boundingBox();
@@ -12355,12 +12361,21 @@ const TESTS = {
     await page.evaluate(() => (navigator.clipboard.writeText = () => Promise.reject(new Error("no"))));
     await sends("c", "again");
     await says("The browser did not let this page copy. Press Ctrl+Shift+C to copy it.");
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.press("Control+Shift+C");
+    await says("This browser does not let the page copy. Hold Shift while you drag, then press Ctrl+C.");
+    await sends("c", "again");
+    await says("The browser did not let this page copy.");
     await page.evaluate(() => (navigator.clipboard.writeText = async (text) => (globalThis.asked = text)));
     await page.evaluate(() => shown.term.clearSelection());
     await page.locator(".xterm-helper-textarea").focus();
     await page.keyboard.press("Control+Shift+C");
     await says("Copied 5 characters.");
     check((await page.evaluate(() => asked)) === "again", "another text was copied");
+    // Not much later.
+    await page.evaluate(() => (shown.toCopy = { text: "old", until: performance.now() }));
+    await page.keyboard.press("Control+Shift+C");
+    await says("Nothing is selected here.");
   },
 
   async enter_makes_a_line_and_only_ctrl_enter_sends({ way, open, create, api }) {

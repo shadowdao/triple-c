@@ -47,6 +47,9 @@ const SAID_FOR = 5 * 1000;
 const COPIES_FOR = 5 * 1000;
 // As xterm.js tells it, which selects with another key there while a program has the mouse.
 const SELECTS_WITH = /^Mac/.test(navigator.platform) ? "Option" : "Shift";
+const COPIES_WITH = SELECTS_WITH === "Option" ? "Cmd+C" : "Ctrl+C";
+// How long a text that the browser did not let this page copy is kept for a key.
+const KEPT_FOR = 60 * 1000;
 
 // The colours of the desktop app's terminals.
 const THEME = {
@@ -90,7 +93,7 @@ let listing = null;
 let drafts = [];
 
 // `tone` is how it looks: "ok", "busy", "wait" (it goes on by itself) or "stop"
-// (it does not). "news" is as "ok", and is read on a narrow page too.
+// (it does not). "news" is as "ok", below the bar.
 function say(text, tone = "") {
   noteMoves(() => {
     element("status").textContent = text;
@@ -207,15 +210,18 @@ function readCopy(data) {
   }
 }
 
-async function copy(mine, text) {
+async function copy(mine, text, isKey = false) {
   const count = [...text].length;
   mine.toCopy = null;
   try {
     await navigator.clipboard.writeText(text);
     sayBriefly(mine, `Copied ${count} ${count === 1 ? "character" : "characters"}.`, "news");
   } catch {
-    // Some let a page do it only while a key is pressed.
-    mine.toCopy = text;
+    if (isKey) {
+      return sayBriefly(mine, `This browser does not let the page copy. Hold ${SELECTS_WITH} while you drag, then press ${COPIES_WITH}.`, "wait");
+    }
+    // Some let a page do it only while a key is pressed, or just after a press began.
+    mine.toCopy = { text, until: performance.now() + KEPT_FOR };
     sayBriefly(mine, "The browser did not let this page copy. Press Ctrl+Shift+C to copy it.", "wait");
   }
 }
@@ -1138,8 +1144,8 @@ function isForTerminal({ term, kind }, event) {
   if (isC(event) && ctrlKey && shiftKey && !altKey && !metaKey) {
     event.preventDefault();
     if (event.type !== "keydown" || event.repeat) return false;
-    if (term.hasSelection()) copy(shown, term.getSelection());
-    else if (shown.toCopy) copy(shown, shown.toCopy);
+    if (term.hasSelection()) copy(shown, term.getSelection(), true);
+    else if (performance.now() < shown.toCopy?.until) copy(shown, shown.toCopy.text, true);
     else sayBriefly(shown, `Nothing is selected here. If a program uses the mouse, hold ${SELECTS_WITH} while you drag.`, "wait");
     return false;
   }
