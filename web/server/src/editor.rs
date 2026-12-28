@@ -12,6 +12,8 @@ use serde::Serialize;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+pub mod pinned;
+
 /// Where it listens. Below those that Linux gives to connections that go out, which could else
 /// be there first.
 pub const EDITOR_PORT: u16 = 27901;

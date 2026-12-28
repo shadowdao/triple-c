@@ -17,7 +17,7 @@ use std::time::Duration;
 use axum::body::{to_bytes, Body};
 use axum::extract::Request;
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use bytes::Bytes;
 use chrono::Utc;
@@ -32,7 +32,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 use super::programs::Way;
 use super::rules::{self, Asker, KIND};
 use super::used::Last;
-use super::{ask, redeem, Admitted, Code, NotAdmitted, PortToken};
+use super::{ask, redeem, worker, Admitted, Code, Kind, NotAdmitted, PortToken};
 use crate::agent::{AgentClient, AgentError, ChannelEnd};
 use crate::auth::session::is_secure;
 use crate::client_address;
@@ -47,6 +47,8 @@ use crate::AppState;
 const OPEN: &str = "/.triple-c/open";
 const ENTER: &str = "/.triple-c/enter";
 const SCRIPT: &str = "/.triple-c/enter.js";
+const SCRIPT_TYPE: [(HeaderName, &str); 1] =
+    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")];
 /// More than a code has.
 const LONGEST_BODY: usize = 128;
 /// How long a request may wait for one of the places that its owner has.
@@ -109,6 +111,13 @@ enum Answered {
     Own(Response),
 }
 
+impl Answered {
+    /// One of the service's own.
+    fn script(text: &'static str) -> Answered {
+        Answered::Own((SCRIPT_TYPE, text).into_response())
+    }
+}
+
 /// Why nothing is passed on, or no answer comes back. The text is for people, and is never
 /// from the system or its program.
 struct Problem {
@@ -136,6 +145,11 @@ impl Problem {
 
     fn signed_out() -> Problem {
         NotAdmitted::No.into()
+    }
+
+    fn no_worker() -> Problem {
+        const TEXT: &str = "service workers do not work at the address of a port";
+        Problem::new(StatusCode::FORBIDDEN, TEXT)
     }
 
     fn unreadable() -> Problem {
@@ -234,7 +248,6 @@ async fn way_in(state: &AppState, name: &PortName, request: Request) -> Result<R
         return Err(ApiError::Forbidden);
     }
     let is_get = matches!(*request.method(), Method::GET | Method::HEAD);
-    let script = [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")];
     match request.uri().path() {
         OPEN if is_get => match is_whole_page(request.headers()) {
             true => lead(state, name, request.headers(), "/"),
@@ -242,7 +255,9 @@ async fn way_in(state: &AppState, name: &PortName, request: Request) -> Result<R
             false => Err(ApiError::Forbidden),
         },
         ENTER if is_get => Ok(Html(include_str!("../../static/enter.html")).into_response()),
-        SCRIPT if is_get => Ok((script, include_str!("../../static/enter.js")).into_response()),
+        SCRIPT if is_get => {
+            Ok((SCRIPT_TYPE, include_str!("../../static/enter.js")).into_response())
+        }
         ENTER if request.method() == Method::POST => enter(state, name, request).await,
         _ => Err(ApiError::NotFound),
     }
@@ -275,6 +290,9 @@ async fn pass(
     // None of this depends on whether there is such a port.
     may_ask(&request, &origin)?;
     let headers = request.headers();
+    // One that is here is that of an editor, at the right path.
+    let is_worker = rules::is_service_worker(headers);
+    let worker = worker::copy_for(request.method(), request.uri()).filter(|_| is_worker);
     let address =
         client_address::from_request(request.extensions(), headers, &state.config.trusted_proxies);
     let rooms = state.hub.ports();
@@ -290,6 +308,8 @@ async fn pass(
     };
     let admitted = match state.ports.admit(state, name, headers, address).await {
         Ok(admitted) => admitted,
+        // Only if it is certain: an editor that is open needs its worker.
+        Err(NotAdmitted::No) if worker.is_some() => return Ok(Answered::script(worker::END)),
         Err(why) => {
             // Nobody is asked for this, so it is for whoever has to wait too.
             let is_page = *request.method() == Method::GET
@@ -309,6 +329,13 @@ async fn pass(
     if let Some(waiting) = waiting {
         let found = rooms.request_soon(&waiting, admitted.owner, FOR_ROOM);
         room = Some(Room::new(found.await?, place.as_ref()));
+    }
+    if let Some(copy) = worker {
+        // What listens there is not asked, and does not learn of it.
+        return match admitted.kind {
+            Kind::Editor => Ok(Answered::script(copy)),
+            Kind::Program => Err(Problem::no_worker()),
+        };
     }
 
     let kind = request
@@ -492,11 +519,9 @@ fn may_ask<B>(request: &Request<B>, origin: &str) -> Result<(), Problem> {
             ))
         }
     }
-    if rules::is_service_worker(headers) {
-        return Err(Problem::new(
-            StatusCode::FORBIDDEN,
-            "service workers do not work at the address of a port",
-        ));
+    let is_worker = rules::is_service_worker(headers);
+    if is_worker && worker::copy_for(request.method(), uri).is_none() {
+        return Err(Problem::no_worker());
     }
     let path = uri.path_and_query().map_or("", |path| path.as_str());
     let is_whole = path.starts_with('/') && rules::is_plainly_sent(headers);

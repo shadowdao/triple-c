@@ -44,6 +44,7 @@ pub mod pass;
 pub mod programs;
 pub mod rules;
 pub mod used;
+mod worker;
 
 pub use admissions::{Admissions, Admitted, NotAdmitted};
 

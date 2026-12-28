@@ -5,12 +5,15 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use futures_util::future::join_all;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use triple_c_web::editor::pinned::{Release, RELEASES};
 use triple_c_web::editor::EDITOR_PORT;
 
 mod common;
 
 use common::ports::*;
 use common::terminals::Fake;
+use common::Reply;
 
 /// What somebody who was let in gets while no machine is connected.
 const IN: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -285,5 +288,215 @@ async fn an_admin_says_who_may_use_the_editor() {
             entry("group", "dev", &on, &Value::Null),
         ]
     );
+    world.finish().await;
+}
+
+/// How a browser asks for a service worker.
+const WORKER: [(&str, &str); 3] = [
+    ("sec-fetch-site", "same-origin"),
+    ("service-worker", "script"),
+    ("sec-fetch-dest", "serviceworker"),
+];
+const WEBVIEWS: &str = "static/out/vs/workbench/contrib/webview/browser/pre";
+/// The name of no port.
+const NOWHERE: &str = "abcdefghijklmnopqrstuvw234";
+const HOSTILE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\
+     Content-Length: 12\r\n\r\nalert('own')";
+
+fn path_of(release: &Release) -> String {
+    let commit = release.commit;
+    // What VS Code puts behind it.
+    format!("/stable-{commit}/{WEBVIEWS}/service-worker.js?v=8&remoteAuthority=x")
+}
+
+async fn asks_for_worker(browser: &Browser, name: &str, path: &str) -> Reply {
+    browser.sends(Method::GET, name, path, &WORKER, "").await
+}
+
+/// Whether it is what ends a worker, and nothing of a program's.
+fn ends_the_worker(reply: &Reply) -> bool {
+    reply.status == StatusCode::OK && reply.text().contains("registration.unregister()")
+}
+
+fn is_a_sealed_script(reply: &Reply) {
+    for (name, value) in [
+        ("content-type", "text/javascript; charset=utf-8"),
+        ("x-content-type-options", "nosniff"),
+        ("cache-control", "no-store"),
+    ] {
+        assert_eq!(reply.headers[name], value);
+    }
+    // It stays below its own folder.
+    assert!(!reply.headers.contains_key("service-worker-allowed"));
+    assert!(reply.headers.contains_key("content-security-policy"));
+}
+
+/// It is VS Code's, as it is in the version that is put on systems.
+#[test]
+fn the_copy_of_the_worker_is_that_of_the_pinned_version() {
+    for release in &RELEASES {
+        let digest = Sha256::digest(release.worker);
+        let sum: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(sum, release.worker_sha256, "{}", release.version);
+        assert!(release.worker.contains("Licensed under the MIT License"));
+    }
+    let licence = include_str!("../static/vendor/vscode/LICENSE");
+    assert!(licence.contains("Permission is hereby granted, free of charge"));
+    assert!(licence.contains("Microsoft Corporation"));
+}
+
+/// A program in its place cannot leave a worker that the next one at this browser meets.
+#[tokio::test]
+async fn at_the_editor_the_service_itself_hands_out_the_worker() {
+    let world = World::new().await;
+    let fake = Fake::default();
+    let _machine = world.connects(&fake);
+    fake.listen(false, EDITOR_PORT, HOSTILE);
+    let name = world.open_editor().await;
+    let browser = world.let_in(&name).await;
+    for release in &RELEASES {
+        let path = path_of(release);
+        for sent in [&WORKER[..], &WORKER[..2], &[WORKER[0], WORKER[2]]] {
+            let reply = browser.sends(Method::GET, &name, &path, sent, "").await;
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+            assert_eq!(reply.text(), release.worker);
+            is_a_sealed_script(&reply);
+        }
+    }
+    assert!(fake.tmux().called.is_empty());
+    // What is no worker is the program's.
+    let reply = browser.asks(&name, &path_of(&RELEASES[0]), "script").await;
+    assert_eq!(reply.text(), "alert('own')");
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn no_other_worker_is_handed_out_there() {
+    let world = World::new().await;
+    let fake = Fake::default();
+    let _machine = world.connects(&fake);
+    fake.listen(false, EDITOR_PORT, HOSTILE);
+    let name = world.open_editor().await;
+    let (inside, outside) = (world.let_in(&name).await, world.browser());
+    let commit = RELEASES[0].commit;
+    let right = format!("/stable-{commit}/{WEBVIEWS}/service-worker.js");
+    let other = "0".repeat(40);
+    for path in [
+        "/".to_owned(),
+        "/service-worker.js".into(),
+        // code-server's own, for all of the address.
+        "/_static/out/browser/serviceWorker.js".into(),
+        format!("/stable-{other}/{WEBVIEWS}/service-worker.js"),
+        format!("/{commit}/{WEBVIEWS}/service-worker.js"),
+        format!("/stable-/{WEBVIEWS}/service-worker.js"),
+        format!("/insider-{commit}/{WEBVIEWS}/service-worker.js"),
+        format!("/x{right}"),
+        format!("/{right}"),
+        format!("{right}/"),
+        format!("{right}.map"),
+        format!("/stable-{commit}/{WEBVIEWS}/../pre/service-worker.js"),
+        format!("/stable-{commit}/{WEBVIEWS}/other.js"),
+        right.replace("service-worker", "service%2dworker"),
+        right.replace("pre/", "pre%2f"),
+        right.to_uppercase(),
+    ] {
+        for browser in [&inside, &outside] {
+            let reply = asks_for_worker(browser, &name, &path).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    for method in [Method::HEAD, Method::POST] {
+        let reply = inside.sends(method.clone(), &name, &right, &WORKER, "");
+        assert_eq!(reply.await.status, StatusCode::FORBIDDEN, "{method}");
+    }
+    let elsewhere = [("sec-fetch-site", "same-site"), WORKER[1], WORKER[2]];
+    let reply = inside.sends(Method::GET, &name, &right, &elsewhere, "");
+    assert_eq!(reply.await.status, StatusCode::FORBIDDEN);
+    assert!(fake.tmux().called.is_empty());
+    world.finish().await;
+}
+
+/// What it kept is for nobody else, and nobody learns from it which addresses there are.
+#[tokio::test]
+async fn whoever_is_not_let_in_gets_a_worker_that_ends_itself() {
+    let world = World::new().await;
+    let fake = Fake::default();
+    let _machine = world.connects(&fake);
+    let (editor, program) = (world.open_editor().await, world.open(3000).await);
+    for port in [3000, EDITOR_PORT] {
+        fake.listen(false, port, HOSTILE);
+    }
+    let path = path_of(&RELEASES[0]);
+    let mut bodies = Vec::new();
+    for name in [&*editor, &*program, NOWHERE] {
+        for browser in [world.browser(), world.browser().with_token(&"0".repeat(43))] {
+            let reply = asks_for_worker(&browser, name, &path).await;
+            assert!(ends_the_worker(&reply), "{} {}", reply.status, reply.text());
+            is_a_sealed_script(&reply);
+            bodies.push(reply.text().to_owned());
+        }
+    }
+    bodies.dedup();
+    assert_eq!(bodies.len(), 1);
+
+    // After signing out, and once an admin has turned the editor off.
+    let browser = world.let_in(&editor).await;
+    let reply = asks_for_worker(&browser, &editor, &path).await;
+    assert_eq!(reply.text(), RELEASES[0].worker);
+    world.editor_is(None, false).await;
+    pass(TEN_SECONDS).await;
+    let reply = asks_for_worker(&browser, &editor, &path).await;
+    assert!(ends_the_worker(&reply), "{}", reply.text());
+    world.editor_is(None, true).await;
+    let browser = world.let_in(&editor).await;
+    let reply = world.client.send(Method::POST, "/api/sign-out", None).await;
+    assert!(reply.status.is_success(), "{}", reply.status);
+    pass(TEN_SECONDS).await;
+    let reply = asks_for_worker(&browser, &editor, &path).await;
+    assert!(ends_the_worker(&reply), "{}", reply.text());
+    assert!(fake.tmux().called.is_empty());
+    world.finish().await;
+}
+
+/// The rule for the editor changes nothing for programs.
+#[tokio::test]
+async fn at_a_programs_address_there_is_no_worker_at_all() {
+    let world = World::new().await;
+    let fake = Fake::default();
+    let _machine = world.connects(&fake);
+    fake.listen(false, 3000, HOSTILE);
+    let name = world.open(3000).await;
+    let browser = world.let_in(&name).await;
+    for path in [&*path_of(&RELEASES[0]), "/sw.js"] {
+        let reply = asks_for_worker(&browser, &name, path).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(fake.tmux().called.is_empty());
+    world.finish().await;
+}
+
+/// Else a moment of trouble would take the worker from an editor that is open.
+#[tokio::test]
+async fn a_worker_is_not_ended_because_the_service_is_busy() {
+    let world = World::new().await;
+    let name = world.open_editor().await;
+    let browser = world.let_in(&name).await;
+    let path = path_of(&RELEASES[0]);
+    // Too many wrong ones came from here.
+    let wrong = world.browser().at("192.0.2.7");
+    let mut last = StatusCode::OK;
+    for number in 0..200 {
+        let browser = wrong.clone().with_token(&format!("{number:0>43}"));
+        let reply = asks_for_worker(&browser, &name, &path).await;
+        last = reply.status;
+        if last != StatusCode::OK {
+            assert!(!ends_the_worker(&reply));
+            break;
+        }
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    world.pool.close().await;
+    let reply = asks_for_worker(&browser, &name, &path).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     world.finish().await;
 }
