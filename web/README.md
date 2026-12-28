@@ -1789,7 +1789,8 @@ Then people choose a voice under **Reading aloud**.
 - If somebody is in several groups that have a rule, the strictest counts, of each part for itself: voices off wins, the services that all of them have, and the smallest number.
 - Changes of rules and voice services are in the activity log; being read to is not.
 
-If a voice service fails in the middle of an answer, the page says why and offers to go on from there with a voice of the device.
+If a voice service fails in the middle of an answer, the page says why and offers to go on from there with a voice of the device. If the device has no voices there is nothing to ask: this server's own voice goes on, if there is one and the person may use it. Announcements do the same without asking.
+The voice and what is announced are saved as soon as they are changed, each for itself; "Try it" says what is chosen at that moment.
 
 ##### Amazon Polly
 

@@ -293,15 +293,17 @@ async function sayAll(texts, voice, mine, begins = () => {}) {
 
 // The sound of a piece. Whoever gets none knows why by the error's `code`.
 async function askForSound(id, at, signal) {
-  const options = { method: "POST", cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(LONGEST_SOUND)]) };
+  const options = { method: "POST", cache: "no-store", headers: asMyself(), signal: AbortSignal.any([signal, AbortSignal.timeout(LONGEST_SOUND)]) };
   const before = arrivals;
   const send = () => fetch(`/api/voice/readings/${id}/${at}`, options);
   // Once more if it did not arrive. The service lets nobody ask for one more often.
   const response = await send().catch((error) => (error.name === "TypeError" ? send() : Promise.reject(error)));
-  if (response.ok) return response.arrayBuffer();
-  if (response.status === 401) signedOut(before);
+  const isAnother = isForAnother(response);
+  if (response.ok && !isAnother) return response.arrayBuffer();
   const { code } = await response.json().catch(() => ({}));
-  throw Object.assign(new Error(), { code, status: response.status });
+  const isOver = isAnother || response.status === 401;
+  if (isOver) signedOut(before, isAnother || code === "other_account");
+  throw Object.assign(new Error(), { code, status: isOver ? 401 : response.status });
 }
 
 // Plays a piece. Resolves as `sayOne` does.
@@ -378,8 +380,8 @@ function whyInstead({ id, instead, instead_of, service }, does) {
   const why = instead === "gone" ? "The voice that you have chosen is not there any more." : whyNoSound({ code: instead }, instead_of ?? service);
   return `${why} ${id ? "This server's voice" : "A voice of this device"} ${does}.`;
 }
-// What is left of a reading, for the device.
-const askForTexts = ({ id }, at) => ask(`/api/voice/readings/${id}/${at}/texts`, { method: "POST" });
+// What is left of a reading, for the device, or as a reading by this server if that has no voices.
+const askForRest = async ({ id }, at) => change("POST", `/api/voice/readings/${id}/${at}/texts`, await ifVoiceless(true));
 
 // Whether a microphone is on in any tab.
 async function isRecording() {
@@ -505,6 +507,16 @@ async function readFound(mine, get, begins) {
         found = { ...found, from: at };
         continue;
       }
+    } else if ((await voicesOfDevice()).length === 0) {
+      // Then there is nothing to ask: this server goes on, or nobody does.
+      const why = whyNoSound(trouble, found.service);
+      if (mine !== turn) return null;
+      const rest = ownVoice && found.service !== OWN_NAME ? await askForRest(found, at) : null;
+      if (mine !== turn) return null;
+      tellAloud(rest?.id ? `${why} This server's voice goes on.` : `${why} This device has no voices that could go on.`);
+      if (!rest?.id) return null;
+      found = rest;
+      continue;
     } else {
       const goesOn = await askAloud(whyNoSound(trouble, found.service), "Shall a voice of this device go on?", [
         ["stop", "Stop", ""],
@@ -512,7 +524,7 @@ async function readFound(mine, get, begins) {
       ]);
       if (mine !== turn || goesOn !== "device") return null;
     }
-    const rest = await askForTexts(found, at);
+    const rest = await askForRest(found, at);
     if (mine !== turn || !rest) return null;
     found = { ...rest, before: at };
   }
@@ -592,6 +604,24 @@ function stopOfferingAnswers() {
 
 // What was chosen
 
+// What the service has, as it said last, and what shows that on the page: one for each part of
+// it, which knows whether something was chosen there that is not saved yet.
+let savedSpeak = null;
+let speakParts = [];
+const SPEAK_OF = {
+  voice: ({ voice, service, on_device }) => ([chosenVoice, chosenService, isOnDevice] = [voice, service, Boolean(on_device)]),
+  states: ({ states }) => (chosenStates = states),
+};
+// Takes over what is saved, except for what somebody is choosing now.
+function showSaved() {
+  for (const [what, take] of Object.entries(SPEAK_OF)) {
+    const part = speakParts.find((one) => one.what === what && one.isHere());
+    if (part?.isOpen()) continue;
+    take(savedSpeak);
+    part?.show();
+  }
+}
+
 // Asks for it. `null` if it cannot be had.
 async function knowChoices() {
   const found = await ask(`${VOICE_OF_ME}?device=${ownDevice()}`).catch(() => null);
@@ -600,11 +630,9 @@ async function knowChoices() {
 }
 
 function takeChoices(found) {
-  chosenVoice = found.speak.voice;
-  chosenService = found.speak.service;
-  isOnDevice = Boolean(found.speak.on_device);
+  savedSpeak = found.speak;
   ownVoice = found.own && { service: found.own.service, voice: found.own.voice };
-  chosenStates = found.speak.states;
+  showSaved();
   // Another person may have signed in here, or another device was chosen.
   if (isOn() && (found.speaks !== "here" || !found.reading)) turnOffHere();
 }
@@ -753,11 +781,11 @@ async function sayNews() {
       const how = await sayFound(answer, voice, mine);
       if (!how.trouble) return how;
       if (how.trouble.status === 403) throw how.trouble;
-      // Nobody is asked anything by an announcement. The device says it.
-      const rest = await askForTexts(answer, how.at);
+      // Nobody is asked anything by an announcement. The device says it, or this server.
+      const rest = await askForRest(answer, how.at);
       if (mine !== turn || !rest) return "stopped";
-      tellOnce(`${whyNoSound(how.trouble, answer.service)} A voice of this device says this.`);
-      return sayAll(rest.texts, voice, mine);
+      tellOnce(`${whyNoSound(how.trouble, answer.service)} ${rest.id ? "This server's voice" : "A voice of this device"} says this.`);
+      return sayFound(rest, voice, mine);
     });
   } catch (error) {
     // It is not repeated: it would be old by then.
@@ -799,6 +827,7 @@ const ABOUT_SERVICES = "Those of a voice service get the text sent, and count.";
 
 async function showAloud() {
   const mine = begin("Reading aloud");
+  speakParts = [];
   say("Loading.", "busy");
   try {
     const found = await ask(`${VOICE_OF_ME}?device=${ownDevice()}`);
@@ -847,28 +876,83 @@ async function trySaying(text) {
   }
 }
 
-// Saves what is chosen now, one time after the other. Returns the service's answer.
+// Saves `chosen`, a part of what a person wants to hear, one time after the other. What another
+// window has saved of the rest stays. Returns whether it is saved: not if nobody is signed in.
 let savingSpeak = Promise.resolve();
-function saveSpeak() {
+function saveSpeak(chosen) {
   const run = async () => {
-    const answer = await change("PUT", VOICE_OF_ME, { speak: { voice: chosenVoice, states: chosenStates, service: chosenService, on_device: isOnDevice } });
-    if (answer) aloudTabs.postMessage({ type: "changed" });
-    return answer;
+    const now = await ask(VOICE_OF_ME);
+    const answer = now && (await change("PUT", VOICE_OF_ME, { speak: { ...now.speak, ...chosen } }));
+    if (!answer) return false;
+    savedSpeak = answer.speak;
+    aloudTabs.postMessage({ type: "changed" });
+    return true;
   };
   savingSpeak = savingSpeak.catch(() => {}).then(run);
   return savingSpeak;
 }
 
-// Shows how saving ends, and does `undo` if it was in vain.
-async function showSaving(done, problem, undo) {
-  [done.textContent, problem.textContent] = ["", ""];
-  try {
-    if (await saveSpeak()) return void (done.textContent = "Saved.");
-    askToSignIn(problem);
-  } catch (error) {
-    problem.textContent = whyNotSaved(error.message);
-  }
-  undo();
+// Whether that is saved after all, if its answer did not arrive.
+async function isSaved(chosen) {
+  const now = await ask(VOICE_OF_ME).catch(() => null);
+  if (!now) return false;
+  savedSpeak = now.speak;
+  const parts = Object.keys(chosen).map((name) => [chosen[name], now.speak[name]]);
+  return parts.every(([wanted, there]) => isAlike(wanted || null, there || null));
+}
+
+// Has what is chosen in a part of the page saved by itself, as the settings are: after a pause,
+// since a list says each step that a key goes, and before somebody leaves. `chosen` gives what to
+// save, `show` shows what is chosen now, and `about` what there is to say of it. Returns what is
+// to be called when something was chosen.
+function savesItself(part, what, { chosen, show, about = () => "" }) {
+  const done = added(part, "p", "", "done");
+  done.role = "status";
+  const problem = addProblem(part);
+  let timer = 0;
+  let isDue = false;
+  let running = null;
+  const isOpen = () => isDue || running !== null;
+  const goOn = async () => {
+    while (isDue) {
+      isDue = false;
+      const wanted = chosen();
+      let why = null;
+      let isKnown = true;
+      try {
+        if (!(await saveSpeak(wanted))) why = "";
+      } catch (error) {
+        if (!error.isUnknown || !(await isSaved(wanted))) [why, isKnown] = [error.message, !error.isUnknown];
+      }
+      // Something else was chosen meanwhile, and that counts.
+      if (isDue) continue;
+      SPEAK_OF[what](savedSpeak);
+      show();
+      if (why === null) done.textContent = ["Saved.", about()].join(" ").trim();
+      else if (why === "") askToSignIn(problem, `This was not done: ${whyNobody()}. What is saved is shown again.`);
+      else problem.textContent = isKnown ? `${whyNotSaved(why)} What is saved is shown again.` : `It is not known whether this was saved: ${why}. What was saved before is shown.`;
+    }
+  };
+  const save = () => {
+    clearTimeout(timer);
+    // The other part shows what another window has changed there.
+    return (running ??= goOn().finally(() => {
+      running = null;
+      showSaved();
+    }));
+  };
+  const isHere = () => part.isConnected;
+  const isTyped = () => isHere() && isOpen();
+  isTyped.send = save;
+  drafts.push(isTyped);
+  speakParts.push({ what, isHere, isOpen, show });
+  done.textContent = about();
+  return () => {
+    [done.textContent, problem.textContent] = ["", ""];
+    isDue = true;
+    clearTimeout(timer);
+    timer = setTimeout(save, AFTER_CHOICE);
+  };
 }
 
 function addAnnouncing(place, isElsewhere) {
@@ -904,16 +988,14 @@ function addAnnouncing(place, isElsewhere) {
     input.checked = chosenStates.includes(state);
     inputs.set(state, input);
     input.addEventListener("change", () => {
-      const before = chosenStates;
       chosenStates = [...inputs].filter(([, one]) => one.checked).map(([name]) => name);
-      showSaving(done, problem, () => {
-        chosenStates = before;
-        for (const [name, one] of inputs) one.checked = before.includes(name);
-      });
+      wasChosen();
     });
   }
-  const done = added(part, "p", "", "done");
-  done.role = "status";
+  const wasChosen = savesItself(part, "states", {
+    chosen: () => ({ states: chosenStates }),
+    show: () => inputs.forEach((one, name) => (one.checked = chosenStates.includes(name))),
+  });
 }
 
 // Said beside a choice that cannot be had here.
@@ -932,14 +1014,11 @@ async function addVoices(place, mine, { services, own, characters }) {
   if (listing !== mine || lists.includes(null)) return;
   const part = addPart(place, "Voice", [ABOUT_OWN_VOICES, own && ABOUT_THIS_SERVER, services.length > 0 && ABOUT_SERVICES, REMEMBERED].filter(Boolean));
   if (known.length === 0 && !own) added(part, "p", NO_VOICES, "none");
-  if (known.length === 0 && own && !chosenService && (chosenVoice || isOnDevice)) added(part, "p", NO_VOICES_BUT_OWN, "about");
   if (known.length === 0 && lists.every(({ voices }) => voices.length === 0)) return;
   const select = addField(part, "Voice", "select");
   const actions = added(part, "div", "", "actions");
   addedButton(actions, "Try it", "", () => trySaying(TRIED));
-  const done = added(part, "p", "", "done");
-  done.role = "status";
-  const problem = addProblem(part);
+  const said = added(part, "div", "", "fields");
 
   const names = new Intl.DisplayNames(["en"], { type: "language" });
   const languageIn = (tag) => {
@@ -992,33 +1071,34 @@ async function addVoices(place, mine, { services, own, characters }) {
   };
   // What was chosen and cannot be had here has an entry too. Otherwise another one would look
   // chosen, and could not be chosen, since a list says nothing if it stays as it is.
-  if (!options.some(isChosen) && (chosenService || chosenVoice)) {
+  const addMissing = () => {
     const text = chosenService ? "Your choice, not there now" : `${chosenVoice.name}, not on this device`;
     const entry = Object.assign(document.createElement("option"), { textContent: text });
     entry.value = options.push({ voice: chosenService ? undefined : chosenVoice, service: chosenService, isMissing: true }) - 1;
     select.prepend(entry);
-  }
+  };
   const show = () => {
-    const at = options.findIndex(isChosen);
+    if (!options.some(isChosen) && (chosenService || chosenVoice)) addMissing();
     // Without a choice any voice of this server will do.
-    select.value = Math.max(at, 0);
-    const why = options[at]?.isMissing ? whyMissing(options[at], known) : "";
-    if (why) done.textContent = why;
+    select.value = Math.max(options.findIndex(isChosen), 0);
+  };
+  const about = () => {
+    const now = options[select.value];
+    const isInstead = known.length === 0 && own && !chosenService && (chosenVoice || isOnDevice);
+    return [now.isMissing && whyMissing(now, known), isInstead && NO_VOICES_BUT_OWN].filter(Boolean).join(" ");
   };
   show();
+  const wasChosen = savesItself(said, "voice", {
+    chosen: () => ({ voice: chosenVoice, service: chosenService, on_device: isOnDevice }),
+    show,
+    about,
+  });
   select.addEventListener("change", () => {
-    const before = [chosenVoice, chosenService, isOnDevice];
     const { voice, service } = options[select.value];
     // That of the device stays, for when the other one fails.
     if (voice !== undefined) [chosenVoice, isOnDevice] = [voice, voice === null];
     chosenService = service;
-    showSaving(done, problem, () => {
-      [chosenVoice, chosenService, isOnDevice] = before;
-      show();
-    }).then(() => {
-      const now = options[select.value];
-      if (now.isMissing && done.textContent === "Saved.") done.textContent += ` ${whyMissing(now, known)}`;
-    });
+    wasChosen();
   });
 }
 

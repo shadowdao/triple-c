@@ -519,6 +519,33 @@ async fn beside_a_voice_service_each_is_for_itself() {
     assert_eq!(trouble(&refused), (502, "no_access".into()));
     aws.refuses(None);
     assert_eq!(world.tts.spoken().len(), before);
+    // Unless the device has no voices: then it goes on from there, if it speaks the language.
+    let voiceless = json!({ "no_voices": true });
+    let rest = format!(
+        "/api/voice/readings/{}/0/texts",
+        read["id"].as_str().unwrap()
+    );
+    let texts = world.posts(&rest, voiceless.clone()).await.json();
+    assert_eq!(texts, json!({ "texts": [GERMAN] }));
+    let read = world.reads(ENGLISH).await;
+    let rest = format!(
+        "/api/voice/readings/{}/0/texts",
+        read["id"].as_str().unwrap()
+    );
+    let texts = world.posts(&rest, json!({})).await.json();
+    assert_eq!(texts, json!({ "texts": [ENGLISH] }));
+    world.rule(json!({ "own_voice": false })).await;
+    let texts = world.posts(&rest, voiceless.clone()).await.json();
+    assert_eq!(texts, json!({ "texts": [ENGLISH] }));
+    world.rule(json!({ "own_voice": true })).await;
+    let goes_on = world.posts(&rest, voiceless).await.json();
+    assert_eq!(goes_on["service"], own::NAME, "{goes_on}");
+    for number in 0..goes_on["pieces"].as_u64().unwrap() {
+        let piece = world.piece(&goes_on, number as usize).await;
+        assert_eq!(piece.status, StatusCode::OK, "{}", piece.text());
+    }
+    let spoken: Vec<String> = world.tts.spoken().into_iter().map(|one| one.text).collect();
+    assert_eq!(spoken[before..].join(" "), ENGLISH);
     assert_eq!(used().await, characters);
 
     // Forbidding one leaves the other.

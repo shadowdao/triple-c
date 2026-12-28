@@ -13351,6 +13351,195 @@ const TESTS = {
     check(!(await part.innerText()).includes("this server's voice reads"), "it promises what is forbidden");
   },
 
+  async a_voice_is_saved_when_it_is_chosen(world) {
+    const { way, open, api } = world;
+    const path = "/api/me/voice";
+    await withVoices(world.context);
+    await withSound(world.context);
+    const page = await open("#aloud");
+    const part = partOf(page, "Voice");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    const said = part.locator(".done");
+    const now = async () => (await api("GET", path)).speak;
+    const hasFocusStill = () => select.evaluate((one) => one === document.activeElement);
+    const ends = () => until("nothing is left", () => page.evaluate(() => !hasDraft()));
+    // By the keyboard: only where somebody stays is saved.
+    await holdPauses(page);
+    await select.focus();
+    for (let at = 0; at < 3; at += 1) await page.keyboard.press("ArrowDown");
+    await pause(300);
+    check(count(way, "PUT", path) === 0, "a choice on the way was saved");
+    check((await chosenIn(select)) === "American English: Samantha", await chosenIn(select));
+    // It is what is heard, though it is not saved yet.
+    await endPauses(page);
+    await reads(part, "Saved.");
+    check((await now()).voice.name === "Samantha" && count(way, "PUT", path) === 1, JSON.stringify(await now()));
+    check(await hasFocusStill(), "the focus is gone");
+    await ends();
+
+    // What is tried is what is chosen, also while that is being saved.
+    const changes = heldChanges(way, path);
+    await select.selectOption("European Spanish: Dora");
+    check((await said.textContent()) === "", "it is said to be saved, and is not");
+    await endPauses(page);
+    await until("it is on its way", () => changes.waiting.length === 1);
+    await button(page, "Try it").click();
+    await hasPlayed(page, 1);
+    check(bodies(way, "POST", "/api/voice/try").at(-1).voice === "ef_dora", "another one was tried");
+    // Another one meanwhile: the last one counts, one after the other.
+    await select.selectOption("The browser's own choice");
+    await endPauses(page);
+    await pause(300);
+    check(changes.waiting.length === 1, "two are on their way");
+    changes.go();
+    await until("the next is on its way", () => changes.waiting.length === 1);
+    check((await said.textContent()) === "", "it is said to be saved, and is not");
+    changes.go();
+    await reads(part, "Saved.");
+    const last = await now();
+    check(last.on_device === true && last.service === null && last.voice === null, JSON.stringify(last));
+    check((await chosenIn(select)) === "The browser's own choice", await chosenIn(select));
+    await ends();
+
+    // The first of two fails: what was chosen after it stays, and is saved.
+    let fails = 1;
+    way.meddle = ({ method, path: at }) => (method === "PUT" && at === path && fails-- > 0 ? new Promise((go) => (way.fail = () => go({ status: 503, body: { error: "it is busy" } }))) : undefined);
+    await select.selectOption("American English: Alloy");
+    await endPauses(page);
+    await until("it is on its way", () => Boolean(way.fail));
+    await select.selectOption("German (Germany): Anna");
+    await endPauses(page);
+    way.fail();
+    await reads(part, "Saved.");
+    check((await now()).voice.name === "Anna", JSON.stringify(await now()));
+    check((await chosenIn(select)) === "German (Germany): Anna", await chosenIn(select));
+    await ends();
+    // One alone goes back to what is saved.
+    way.meddle = ({ method, path: at }) => (method === "PUT" && at === path ? { status: 503, body: { error: "it is busy" } } : undefined);
+    await select.selectOption("American English: Alloy");
+    await endPauses(page);
+    await reads(part, "This was not saved: it is busy. What is saved is shown again.");
+    check((await chosenIn(select)) === "German (Germany): Anna", await chosenIn(select));
+    // It arrives, and its answer does not: the page looks.
+    way.meddle = ({ method, path: at }) => (method === "PUT" && at === path ? "lose" : undefined);
+    await select.selectOption("American English: Alloy");
+    await endPauses(page);
+    await reads(part, "Saved.");
+    check((await chosenIn(select)) === "American English: Alloy", "it went back");
+    way.meddle = () => undefined;
+
+    // Another window has changed something else: that stays, and is seen here.
+    await api("PUT", path, { speak: { ...(await now()), states: ["failed"] } });
+    await select.selectOption("European Spanish: Dora");
+    await endPauses(page);
+    await until("it is saved", async () => (await now()).service?.voice === "ef_dora");
+    check(String((await now()).states) === "failed", "what another window has saved was undone");
+    await until("it is seen", async () => !(await choiceOf(page, /^A terminal is done/).isChecked()));
+
+    // Whoever leaves before the pause is over has it saved.
+    await select.selectOption("American English: Fenrir");
+    await page.evaluate(() => (location.hash = "#settings"));
+    await isAt(page, "Settings");
+    check((await now()).service.voice === "am_fenrir", JSON.stringify(await now()));
+    check((await dialog(page).count()) === 0, "it asks");
+  },
+
+  async a_voice_reads_only_to_the_account_that_the_page_is_of(world) {
+    const { way, open } = world;
+    await withVoices(world.context);
+    await withSound(world.context);
+    const page = await open("#aloud");
+    await listOf(page, "Voice").waitFor();
+    const mine = way.session;
+    // Somebody else signs in while a reading begins.
+    way.meddle = ({ path }) =>
+      path === "/api/voice/try"
+        ? (text) => {
+            way.session = process.env.ADMIN_SESSION;
+            return text;
+          }
+        : undefined;
+    await button(page, "Try it").click();
+    await sees(page, "Somebody else is signed in now, in another tab.");
+    check((await question(page).count()) === 0, "it asks something");
+    way.session = mine;
+  },
+
+  async this_server_goes_on_where_a_service_fails_and_the_device_has_no_voices(world) {
+    const { way } = world;
+    const { page } = await atAnAnswer(world, { voices: [] });
+    await usesOffice(world);
+    way.meddle = ({ path }) => (/readings\/[^/]+\/1$/.test(path) && !way.isOver ? { status: 503, body: { error: "it does not", code: "busy" } } : undefined);
+    const passes = way.meddle;
+    way.meddle = (asked) => {
+      if (asked.path.endsWith("/1/texts")) way.isOver = true;
+      return passes(asked);
+    };
+    await button(page, "Read the last answer").click();
+    await saidAloud(page, "“Office” is busy. This server's voice goes on.");
+    check((await question(page).count()) === 0, "it asks something");
+    await until("it is over", async () => (await page.locator(".aloud-says").textContent()) === "That was all.", 30_000);
+    check((await spokenBy(page)).length === 0, "the device spoke");
+  },
+
+  async this_server_says_an_announcement_that_a_service_does_not(world) {
+    const { way, open, api, context } = world;
+    await withVoices(context, { voices: [] });
+    await withSound(context);
+    const office = await usesOffice(world);
+    newsIs(way, agent("talk", "working", { change: 1 }));
+    const page = await open("#aloud");
+    await button(page, "Switch on for this device").click();
+    await hasPlayed(page, 1);
+    await speaksNow(page);
+    const { speak } = await api("GET", "/api/me/voice");
+    const read = await api("POST", "/api/voice/try", { service: office.service, voice: speak.service.voice });
+    way.announce = { status: 200, body: read };
+    const { meddle } = way;
+    way.meddle = (asked) => (asked.path === `/api/voice/readings/${read.id}/0` ? { status: 503, body: { error: "it does not", code: "busy" } } : meddle(asked));
+    await becomes(way, page, agent("talk", "done", { change: 2 }));
+    await until("it says who speaks", async () => (await page.locator(".aloud-says").textContent()).endsWith("This server's voice says this."), 20_000);
+    await hasPlayed(page, 2);
+    check((await spokenBy(page)).length === 0, "the device spoke as well");
+  },
+
+  async what_is_announced_and_the_voice_are_saved_each_for_itself(world) {
+    const { way, open, api } = world;
+    const path = "/api/me/voice";
+    await withVoices(world.context);
+    await withSound(world.context);
+    const page = await open("#aloud");
+    const select = listOf(page, "Voice");
+    await select.waitFor();
+    const done = choiceOf(page, /^A terminal is done/);
+    const now = async () => (await api("GET", path)).speak;
+    // One is refused, and the other stays as it was chosen and is saved.
+    await holdPauses(page);
+    way.meddle = ({ method, path: at, body }) =>
+      method === "PUT" && at === path && !JSON.parse(body).speak.states.includes("done") ? { status: 503, body: { error: "it is busy" } } : undefined;
+    const was = (await now()).states;
+    await done.click();
+    await endPauses(page);
+    await select.selectOption("European Spanish: Dora");
+    await sees(page, "This was not saved: it is busy. What is saved is shown again.");
+    check(await done.isChecked(), "it is not shown as it is");
+    check((await chosenIn(select)) === "European Spanish: Dora", "the other choice is gone");
+    await endPauses(page);
+    await reads(partOf(page, "Voice"), "Saved.");
+    const then = await now();
+    check(then.service.voice === "ef_dora" && String(then.states) === String(was), JSON.stringify(then));
+    way.meddle = () => undefined;
+    // The session is over: nothing is said to be saved, and what is saved is shown.
+    const mine = way.session;
+    way.session = "";
+    await select.selectOption("The browser's own choice");
+    await endPauses(page);
+    await reads(partOf(page, "Voice"), "This was not done: you are not signed in any more. What is saved is shown again.");
+    check((await chosenIn(select)) === "European Spanish: Dora", await chosenIn(select));
+    way.session = mine;
+  },
+
   async the_own_voice_stands_beside_those_of_services(world) {
     const { open, api } = world;
     await withVoices(world.context);

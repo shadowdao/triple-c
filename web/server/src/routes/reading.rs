@@ -155,6 +155,34 @@ pub(super) fn of_service(
     }
 }
 
+/// The same by our own server's voice, in short pieces, or why it cannot read this. `words` say
+/// in which language it is.
+pub(super) async fn of_own(
+    state: &AppState,
+    user: Uuid,
+    what: What,
+    voice: ServiceVoice,
+    texts: &[String],
+    words: &[String],
+) -> Result<Result<Json<Value>, &'static str>, ApiError> {
+    let voices = &state.voices;
+    let list = voices.voices_soon(&Open::own(), &state.sealer).await?;
+    let list = match list {
+        Ok(list) => list,
+        Err(trouble) => return Ok(Err(trouble.as_str())),
+    };
+    let Some(fits) = own::voice_for(&list, &voice.voice, words) else {
+        return Ok(Err("language"));
+    };
+    let voice = ServiceVoice {
+        voice: fits,
+        ..voice
+    };
+    let pieces = speech::shorter(texts);
+    let read = of_service(state, user, what, voice, own::NAME, &pieces);
+    Ok(Ok(read))
+}
+
 /// What the device reads because `service` does not, and why.
 fn in_its_place(texts: &[String], instead: &str, service: &str) -> Json<Value> {
     Json(json!({ "texts": texts, "why": null, "instead": instead, "service": service }))
@@ -228,26 +256,12 @@ pub async fn answer(
     Ok(match mouth {
         Mouth::Service(voice, name) if voice.service == own::ID => {
             let what = What::Answer(Some(system));
-            let voices = &state.voices;
-            let list = voices.voices_soon(&Open::own(), &state.sealer).await?;
-            let fits = match list {
-                Ok(list) => own::voice_for(&list, &voice.voice, &speech::plain_words(&answer))
-                    .ok_or("language"),
-                Err(trouble) => Err(trouble.as_str()),
-            };
-            match fits {
-                Ok(fits) => {
-                    let voice = ServiceVoice {
-                        voice: fits,
-                        ..voice
-                    };
-                    let pieces = speech::shorter(&texts);
-                    let read = of_service(&state, user.id, what, voice, &name, &pieces);
-                    match stands {
-                        Some((why, service)) => standing_in(read, why, service.as_deref()),
-                        None => read,
-                    }
-                }
+            let words = speech::plain_words(&answer);
+            match of_own(&state, user.id, what, voice, &texts, &words).await? {
+                Ok(read) => match stands {
+                    Some((why, service)) => standing_in(read, why, service.as_deref()),
+                    None => read,
+                },
                 Err(why) => in_its_place(&texts, why, &name),
             }
         }

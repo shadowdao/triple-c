@@ -1112,6 +1112,9 @@ with_own_voice! {
     without_the_own_voice_the_device_reads_and_says_why: &["am_fenrir"];
     the_own_voice_says_announcements: &["am_fenrir", "am_fenrir"];
     a_chosen_voice_that_is_not_on_this_device_is_shown_as_that: &[];
+    a_voice_is_saved_when_it_is_chosen: &["ef_dora"];
+    a_voice_reads_only_to_the_account_that_the_page_is_of: &[];
+    what_is_announced_and_the_voice_are_saved_each_for_itself: &[];
     without_voices_on_the_device_this_server_reads: &["am_fenrir", "am_fenrir", "am_fenrir", "am_fenrir"];
     an_admin_sees_tests_and_forbids_the_own_voice: &["af_alloy"];
 }
@@ -1127,4 +1130,31 @@ async fn the_own_voice_stands_beside_those_of_services() {
     assert_eq!(eleven.texts().len(), 0);
     let voices = tts.spoken().into_iter().map(|one| one.voice);
     assert_eq!(voices.collect::<Vec<_>>(), ["am_fenrir"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn this_server_goes_on_where_a_service_fails_and_the_device_has_no_voices() {
+    let tts = Tts::start().await;
+    let name = "this_server_goes_on_where_a_service_fails_and_the_device_has_no_voices";
+    let (eleven, _) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    // One piece there, and the rest here, nothing twice and nothing lost.
+    let there = eleven.texts();
+    assert_eq!(there.len(), 1);
+    assert!(there[0].starts_with("First"), "{there:?}");
+    let here: Vec<String> = tts.spoken().into_iter().map(|one| one.text).collect();
+    let here = here.join(" ");
+    assert!(here.starts_with("Second"), "{here}");
+    assert_eq!(here.matches("word").count(), 340);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn this_server_says_an_announcement_that_a_service_does_not() {
+    let tts = Tts::start().await;
+    let name = "this_server_says_an_announcement_that_a_service_does_not";
+    let (eleven, _) = browse_with_voices_and(name, Some(tts.own(None))).await;
+    // Where it was switched on there, and what was announced here.
+    assert_eq!(eleven.texts().len(), 1);
+    assert_eq!(tts.spoken().len(), 1);
 }
