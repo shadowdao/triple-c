@@ -38,7 +38,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 /// In seconds. With a role it is also the most for credentials that are made with those of
 /// another role, as the service has in AWS.
 const LASTS: &str = "3600";
-const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
+pub(super) const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
 /// How much of what AWS says is in the log.
 const MOST_SAID: usize = 400;
 
@@ -231,7 +231,7 @@ pub struct Elsewhere {
     pub remembers: Duration,
 }
 
-struct Only(SocketAddr);
+pub(super) struct Only(pub(super) SocketAddr);
 
 impl Resolve for Only {
     fn resolve(&self, _: Name) -> Resolving {

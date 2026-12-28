@@ -25,6 +25,7 @@ pub mod by_hand;
 pub mod cases;
 pub mod creation;
 pub mod docker;
+pub mod ec2;
 pub mod elevenlabs;
 pub mod enrol;
 pub mod gate;

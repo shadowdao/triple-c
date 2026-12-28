@@ -1,10 +1,11 @@
 //! What this service has to do with Amazon Web Services: temporary credentials for models on
-//! Bedrock and for Polly, and requests to Polly. Nothing here knows of backends, users or
-//! terminals.
+//! Bedrock and for Polly, requests to Polly, and machines on EC2. Nothing here knows of
+//! backends, users or terminals.
 //!
 //! **No request, row or variable names a host**: each is made of a [`Region`], which is
 //! checked, or is a constant.
 
+pub mod ec2;
 mod own;
 mod policy;
 pub(crate) mod polly;
@@ -92,6 +93,11 @@ impl Region {
     /// Where text becomes sound.
     pub fn polly_host(&self) -> String {
         format!("polly.{}.amazonaws.com", self.0)
+    }
+
+    /// Where machines are.
+    pub fn ec2_host(&self) -> String {
+        format!("ec2.{}.amazonaws.com", self.0)
     }
 }
 
