@@ -207,6 +207,33 @@ async fn set_key(cloud: &Cloud, key: &str) {
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
 }
 
+/// It was proven to be gone before the key became one of another account. There it proves
+/// nothing any more: a machine that was only taken for gone would run on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_counts_as_gone_is_proven_again_in_its_own_account() {
+    let cloud = Cloud::with(|_| {}, |timing| timing.unproven = NEVER).await;
+    let (system, id) = cloud.created("box").await;
+    cloud.by_hand("TerminateInstances", &id);
+    triple_c_web::reconcile::once(cloud.state()).await;
+    cloud.ec2.vanish(&id);
+    let other = cloud.ec2.key_in(OTHER_ACCOUNT);
+    set_key(&cloud, &format!("{}:{}", other.id, common::aws::SECRET)).await;
+    cloud.ask_to_delete(system, "box").await;
+    let worker = cloud.worker();
+    let before = cloud.count("DescribeSubnets");
+    cloud.asked("DescribeSubnets", before + 3).await;
+    assert!(cloud.found(system).await.is_some());
+    set_key(
+        &cloud,
+        &format!("{}:{}", common::aws::ID, common::aws::SECRET),
+    )
+    .await;
+    // Nothing has to be waited for now.
+    ended_without_a_trace(&cloud, system).await;
+    worker.stop().await;
+    cloud.finish().await;
+}
+
 /// It ended after this job has asked for it, and lost its tags before anybody looked again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ended_one_without_tags_is_over_if_the_job_has_ended_it() {

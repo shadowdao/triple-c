@@ -44,12 +44,15 @@ async fn neither_a_window_nor_a_start_updates_it() {
         assert_eq!(cloud.run(system).await.0, "done", "{what}");
     }
     until(|| hub.is_connected(system)).await;
+    assert!(look::due(cloud.state()).await.unwrap().is_empty());
     look::once(cloud.state()).await.unwrap();
-    // As if something were known all the same.
+    // As if something were known all the same, and there were something to do.
     run(
         &cloud,
-        "INSERT INTO system_updates (system_id, off_since) SELECT system_id, now() FROM machines
-         ON CONFLICT (system_id) DO UPDATE SET off_since = now(), updated_at = NULL",
+        "INSERT INTO system_updates (system_id, off_since, facts)
+         SELECT system_id, now(), '{\"old_runs\": true}' FROM machines
+         ON CONFLICT (system_id) DO UPDATE
+         SET off_since = now(), updated_at = NULL, facts = excluded.facts",
     )
     .await;
     due::once(cloud.state()).await.unwrap();
@@ -58,7 +61,6 @@ async fn neither_a_window_nor_a_start_updates_it() {
     }
     assert_eq!(hub.shut(system), None);
     assert_eq!(updates(&cloud).await, 0);
-    assert!(look::due(cloud.state()).await.unwrap().is_empty());
 
     let all = cloud.admin.get("/api/admin/updates").await.json();
     assert_eq!(all["left_out"], 1, "{all}");

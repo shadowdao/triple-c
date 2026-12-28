@@ -86,6 +86,65 @@ async fn one_that_is_not_shown_is_missing_only_after_a_while() {
     cloud.finish().await;
 }
 
+/// Neither the looks nor the time is enough alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neither_a_few_looks_nor_a_long_time_prove_that_one_is_gone() {
+    for (unproven, missing_after) in [(Duration::ZERO, Some(3)), (NEVER, None)] {
+        let cloud = Cloud::with(|_| {}, |timing| timing.unproven = unproven).await;
+        let (system, id) = cloud.created("box").await;
+        cloud.by_hand("TerminateInstances", &id);
+        cloud.ec2.vanish(&id);
+        for looks in 1..=5 {
+            look(&cloud).await;
+            let is_missing = cloud.row(system).await.power == Some(Power::Missing);
+            let expected = missing_after.is_some_and(|enough| looks >= enough);
+            assert_eq!(is_missing, expected, "{unproven:?} {looks}");
+        }
+        cloud.finish().await;
+    }
+}
+
+/// What is said of a system while its job is young or goes on may be from before the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_with_a_young_job_is_not_even_missed() {
+    let cloud = Cloud::with(
+        |_| {},
+        |timing| {
+            timing.settles = NEVER;
+            timing.unproven = Duration::ZERO;
+        },
+    )
+    .await;
+    let (system, id) = cloud.created("box").await;
+    cloud.by_hand("TerminateInstances", &id);
+    cloud.ec2.vanish(&id);
+    for _ in 0..5 {
+        look(&cloud).await;
+    }
+    assert_eq!(cloud.platform().await["unseen_instances"], json!([]));
+    assert_eq!(cloud.row(system).await.power, Some(Power::Running));
+    cloud.finish().await;
+}
+
+/// The list says that it is off, and that was so. It is asked for by itself before it is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_that_is_out_of_date_changes_nothing() {
+    let cloud = Cloud::new().await;
+    let (system, id) = cloud.created("box").await;
+    cloud.by_hand("StopInstances", &id);
+    cloud.ec2.stale_for(1);
+    cloud.by_hand("StartInstances", &id);
+    let before = cloud.count("DescribeInstances");
+    look(&cloud).await;
+    assert_eq!(cloud.count("DescribeInstances"), before + 2);
+    let row = cloud.row(system).await;
+    assert_eq!(
+        (row.power, row.wanted),
+        (Some(Power::Running), Wanted::Running)
+    );
+    cloud.finish().await;
+}
+
 /// Its key is of an account that has none of our machines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn with_a_key_of_another_account_nothing_is_gone() {

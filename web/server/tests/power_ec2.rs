@@ -18,7 +18,7 @@ use common::machine::until;
 async fn a_system_is_stopped_and_started_again() {
     let cloud = Cloud::new().await;
     let (system, id) = cloud.created("box").await;
-    cloud.ec2.changes_take(Duration::from_millis(50));
+    cloud.ec2.changes_take(Duration::from_secs(1));
     cloud.ask_for(system, "stop").await;
     assert_eq!(cloud.run(system).await, ("done".into(), None));
     assert_eq!(cloud.ec2.states()[id.as_str()], "stopped");
@@ -91,6 +91,28 @@ async fn a_start_that_aws_has_no_room_for_is_told() {
     }
     cloud.ask_for(system, "start").await;
     assert_eq!(cloud.run(system).await.0, "done");
+    cloud.finish().await;
+}
+
+/// The first call may have started it, whatever AWS says of the next one. So it counts as
+/// running until a look says otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_after_a_lost_start_does_not_say_that_it_is_off() {
+    let cloud = Cloud::new().await;
+    let (system, _) = cloud.created("box").await;
+    cloud.ask_for(system, "stop").await;
+    cloud.run(system).await;
+    // Two looks, and then the call.
+    let number = cloud.ec2.calls().len() + 3;
+    cloud.ec2.fail(number, How::LoseRequest);
+    cloud
+        .ec2
+        .fail_each("StartInstances", How::Refuse("UnauthorizedOperation"));
+    cloud.ask_for(system, "start").await;
+    assert_eq!(cloud.run(system).await.0, "failed");
+    assert!(cloud.count("StartInstances") > 1);
+    assert_eq!(cloud.row(system).await.wanted, Wanted::Running);
+    assert_eq!(cloud.platform().await["in_use"]["running_cores"], 2);
     cloud.finish().await;
 }
 

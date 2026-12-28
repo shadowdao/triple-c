@@ -369,6 +369,142 @@ async fn after_another_request_with_its_token_the_instance_is_looked_for() {
     cloud.finish().await;
 }
 
+/// The first sending has made a machine, and nobody has heard of it. What AWS refuses
+/// afterwards says nothing about that one: it is looked for, and found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_after_a_lost_answer_does_not_say_that_there_is_none() {
+    for dies in [false, true] {
+        let resend = Duration::from_secs(1);
+        let cloud = Cloud::with(|_| {}, |timing| timing.resend = resend).await;
+        let number = cloud.ec2.calls().len() + 3;
+        let first = match dies {
+            true => How::Late(HOUR),
+            false => How::LoseAnswer,
+        };
+        cloud.ec2.fail(number, first);
+        cloud
+            .ec2
+            .fail_each("RunInstances", How::Refuse("UnauthorizedOperation"));
+        let system = cloud.create("box").await;
+        if dies {
+            let worker = cloud.worker();
+            cloud.asked("RunInstances", 1).await;
+            worker.kill().await;
+            expire_leases(cloud.pool()).await;
+        }
+        let (state, error) = cloud.run(system).await;
+        assert_eq!(state, "done", "{dies}: {error:?}");
+        cloud.assert_whole(system, "").await;
+        assert!(run(&cloud).len() > 1, "it was not sent again");
+        cloud.finish().await;
+    }
+}
+
+/// The time for sending again counts from the first sending of which nobody knows what it did.
+/// Before that AWS has nothing to forget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_certain_refusal_the_time_begins_anew() {
+    let cloud = Cloud::new().await;
+    cloud
+        .ec2
+        .fail_each("RunInstances", How::Refuse("UnauthorizedOperation"));
+    let system = cloud.create("box").await;
+    assert_eq!(cloud.run(system).await.0, "failed");
+    assert!(cloud.count("RunInstances") > 0);
+    let data = cloud.job(system).await.2;
+    assert_eq!(data["so_far"], "NothingMade");
+    assert_eq!(data["sent_at"], Value::Null);
+    cloud.assert_nothing(system, "").await;
+    cloud.finish().await;
+}
+
+/// A job that is about to send its launch for the first time, and nobody works on it.
+async fn about_to_launch(cloud: &Cloud, name: &str) -> triple_c_web::systems::SystemId {
+    let number = cloud.ec2.calls().len() + 3;
+    cloud.ec2.fail(number, How::Away(Duration::from_millis(1)));
+    let system = cloud.create(name).await;
+    let worker = cloud.worker();
+    cloud.called(system, number).await;
+    worker.kill().await;
+    expire_leases(cloud.pool()).await;
+    assert_eq!(cloud.job(system).await.0, "launch");
+    system
+}
+
+/// Whoever sends it goes by what was noted, and not by what the platform is now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_goes_only_where_it_was_ordered() {
+    let cloud = Cloud::new().await;
+    let system = about_to_launch(&cloud, "box").await;
+    sqlx::query("UPDATE platforms SET account = $1")
+        .bind(OTHER_ACCOUNT)
+        .execute(cloud.pool())
+        .await
+        .unwrap();
+    let sent = cloud.count("RunInstances");
+    let worker = cloud.worker();
+    soon(async {
+        while cloud.job(system).await.0 == "launch" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    worker.stop().await;
+    assert_eq!(cloud.count("RunInstances"), sent);
+    assert!(cloud.ec2.states().is_empty());
+    cloud.finish().await;
+}
+
+/// The token that the machine would get does not count any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_launched_for_a_system_that_was_disconnected_meanwhile() {
+    let cloud = Cloud::new().await;
+    let system = about_to_launch(&cloud, "box").await;
+    let path = format!("/api/systems/{}/disconnect", system.0);
+    let ann = cloud.setup.ann().await;
+    let reply = ann.send(axum::http::Method::POST, &path, None).await;
+    assert!(reply.status.is_success(), "{}", reply.text());
+    let sent = cloud.count("RunInstances");
+    let (state, _) = cloud.run(system).await;
+    assert_eq!(state, "failed");
+    assert_eq!(cloud.count("RunInstances"), sent);
+    assert!(cloud.ec2.states().is_empty());
+    cloud.finish().await;
+}
+
+/// User data that got into another job, whichever way, would let a machine in as another system.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_data_opens_only_as_that_of_its_job() {
+    let cloud = Cloud::new().await;
+    let first = about_to_launch(&cloud, "first").await;
+    let sealed = cloud.job(first).await.2["user_data"].clone();
+    cloud.run(first).await;
+    let second = about_to_launch(&cloud, "second").await;
+    sqlx::query("UPDATE jobs SET data = jsonb_set(data, '{user_data}', $2) WHERE system_id = $1")
+        .bind(second)
+        .bind(sealed)
+        .execute(cloud.pool())
+        .await
+        .unwrap();
+    let sent = cloud.count("RunInstances");
+    let worker = cloud.worker();
+    soon(async {
+        loop {
+            let tries = "SELECT error IS NOT NULL AND lease IS NULL FROM jobs WHERE system_id = $1";
+            let tries = sqlx::query_scalar::<_, bool>(tries).bind(second);
+            if tries.fetch_one(cloud.pool()).await.unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    worker.stop().await;
+    assert_eq!(cloud.count("RunInstances"), sent);
+    assert_eq!(cloud.ec2.states().len(), 1);
+    cloud.finish().await;
+}
+
 /// AWS never says what became of the launch. That has an end, an admin is told, and what
 /// appears later is shown and can be ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
