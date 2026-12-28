@@ -19,6 +19,7 @@ use triple_c_web::aws::{AccessKey, EcsPath, Elsewhere, For, Region, Sts};
 use uuid::Uuid;
 
 use super::https::Https;
+use super::polly::Polly;
 
 pub const ID: &str = "AKIAFAKEFAKE1234";
 pub const SECRET: &str = "marker+not/a/real/secret=";
@@ -100,6 +101,8 @@ struct Known {
     secret: String,
     token: Option<String>,
     is_expired: bool,
+    /// What it may do at most, if it was given out here.
+    policy: Option<Value>,
 }
 
 /// Where a program finds out who it is.
@@ -143,26 +146,42 @@ struct Inside {
     identities: usize,
     /// How long an identity is good from when it is asked for.
     lasts: Option<TimeDelta>,
+    /// How long what it gives is good, if not as long as asked for.
+    gives_for: Option<TimeDelta>,
 }
 
 #[derive(Clone)]
 pub struct Aws {
     inside: Arc<Mutex<Inside>>,
+    /// See `polly.rs`.
+    pub polly: Arc<Mutex<Polly>>,
+    pub hosts: Vec<String>,
     held: watch::Sender<Held>,
-    port: u16,
+    pub port: u16,
     metadata: SocketAddr,
-    ca: String,
+    pub ca: String,
 }
 
 impl Aws {
     pub async fn start() -> Aws {
-        let hosts = ["eu-central-1", "us-east-1", "us-gov-west-1"];
-        let hosts = hosts.map(|region| format!("sts.{region}.amazonaws.com"));
-        let https = Https::listen_as(&hosts.each_ref().map(String::as_str)).await;
+        Aws::start_as(&["eu-central-1", "us-east-1", "us-gov-west-1"], &["sts"]).await
+    }
+
+    /// Some services of AWS in some regions, all at one address.
+    pub async fn start_as(regions: &[&str], services: &[&str]) -> Aws {
+        let hosts = regions.iter().flat_map(|region| {
+            let hosts = services.iter();
+            hosts.map(move |service| format!("{service}.{region}.amazonaws.com"))
+        });
+        let hosts: Vec<String> = hosts.collect();
+        let names: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        let https = Https::listen_as(&names).await;
         let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let aws = Aws {
             metadata: plain.local_addr().unwrap(),
             inside: Arc::default(),
+            polly: Arc::default(),
+            hosts,
             held: watch::Sender::default(),
             port: https.url.port().unwrap(),
             ca: https.ca.clone(),
@@ -221,12 +240,18 @@ impl Aws {
             secret: secret.into(),
             token: token.map(Into::into),
             is_expired: false,
+            policy: None,
         };
         self.lock().keys.insert(id.into(), known);
     }
 
     pub fn next(&self, answers: impl IntoIterator<Item = Answer>) {
         self.lock().next.extend(answers);
+    }
+
+    /// What was to come is not to come any more.
+    pub fn next_as_usual(&self) {
+        self.lock().next.clear();
     }
 
     /// Whatever the last test left is gone, and so are the calls until now.
@@ -243,6 +268,10 @@ impl Aws {
     /// What it was asked since the last look.
     pub fn metadata_calls(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().metadata_calls)
+    }
+
+    pub fn gives_for(&self, time: TimeDelta) {
+        self.lock().gives_for = Some(time);
     }
 
     pub fn expire(&self, id: &str) {
@@ -354,6 +383,10 @@ impl Aws {
             Held::In(region) => !host.contains(region),
         };
         let _ = self.held.subscribe().wait_for(is_free).await;
+        if host.starts_with("polly.") {
+            self.lock().at_once -= 1;
+            return self.speaks(&parts, &body).await;
+        }
         let answer = self.decide(&parts, &body);
         if matches!(answer, Answer::Never) {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -444,7 +477,8 @@ impl Aws {
             return Answer::No(403, "SignatureDoesNotMatch", message);
         }
         let region = host.split('.').nth(1).unwrap();
-        let expected = authorization_of(&parts.headers, body, &id, &known.secret, region);
+        let of = ("sts", "POST\n/", true);
+        let expected = authorization_of(of, &parts.headers, body, &id, &known.secret, region);
         if authorization != expected {
             return no(
                 403,
@@ -454,7 +488,16 @@ impl Aws {
             );
         }
         inside.given += 1;
-        let ends = Utc::now() + TimeDelta::seconds(parameters["DurationSeconds"].parse().unwrap());
+        let given = Known {
+            secret: format!("{GIVEN_SECRET}{}", inside.given),
+            token: Some(format!("{GIVEN_TOKEN}{}//+==", inside.given)),
+            is_expired: false,
+            policy: serde_json::from_str(&parameters["Policy"]).ok(),
+        };
+        let given_id = format!("ASIAFAKE{}", inside.given);
+        inside.keys.insert(given_id, given);
+        let asked = TimeDelta::seconds(parameters["DurationSeconds"].parse().unwrap());
+        let ends = Utc::now() + inside.gives_for.unwrap_or(asked);
         let action = &parameters["Action"];
         Answer::Text(
             200,
@@ -470,6 +513,37 @@ impl Aws {
                 ends = ends.format("%Y-%m-%dT%H:%M:%SZ"),
             ),
         )
+    }
+}
+
+impl Aws {
+    /// Who signed a request without a form, and what they may do, or how AWS says no.
+    pub fn signer(
+        &self,
+        service: &str,
+        parts: &Parts,
+        body: &str,
+    ) -> Result<(String, Option<Value>), &'static str> {
+        let inside = self.lock();
+        let of = |name: &str| parts.headers.get(name).map(|value| value.to_str().unwrap());
+        let authorization = of("authorization").ok_or("MissingAuthenticationTokenException")?;
+        let (_, id) = authorization.split_once("Credential=").unwrap();
+        let id = id.split('/').next().unwrap();
+        let known = inside.keys.get(id).ok_or("UnrecognizedClientException")?;
+        if of("x-amz-security-token") != known.token.as_deref() {
+            return Err("UnrecognizedClientException");
+        }
+        if known.is_expired {
+            return Err("ExpiredTokenException");
+        }
+        let region = of("host").unwrap().split('.').nth(1).unwrap();
+        let begins = format!("{}\n{}", parts.method, parts.uri.path());
+        let of = (service, &*begins, of("content-type").is_some());
+        let expected = authorization_of(of, &parts.headers, body, id, &known.secret, region);
+        match authorization == expected && parts.uri.query().is_none() {
+            true => Ok((id.into(), known.policy.clone())),
+            false => Err("InvalidSignatureException"),
+        }
     }
 }
 
@@ -492,6 +566,7 @@ fn mac(key: &[u8], text: &[u8]) -> Vec<u8> {
 /// The header that a request must have that was signed right. The headers that AWS needs are
 /// signed, whatever the request says was.
 fn authorization_of(
+    (service, begins, has_type): (&str, &str, bool),
     headers: &HeaderMap,
     body: &str,
     id: &str,
@@ -500,6 +575,9 @@ fn authorization_of(
 ) -> String {
     let of = |name: &str| headers[name].to_str().unwrap();
     let mut names = vec!["content-type", "host", "x-amz-date"];
+    if !has_type {
+        names.remove(0);
+    }
     if headers.contains_key("x-amz-security-token") {
         names.push("x-amz-security-token");
     }
@@ -508,17 +586,17 @@ fn authorization_of(
         .map(|name| format!("{name}:{}\n", of(name)))
         .collect();
     let names = names.join(";");
-    let request = format!("POST\n/\n\n{lines}\n{names}\n{}", hash(body.as_bytes()));
+    let request = format!("{begins}\n\n{lines}\n{names}\n{}", hash(body.as_bytes()));
     let time = of("x-amz-date");
     let day = &time[..8];
-    let scope = format!("{day}/{region}/sts/aws4_request");
+    let scope = format!("{day}/{region}/{service}/aws4_request");
     let text = format!(
         "AWS4-HMAC-SHA256\n{time}\n{scope}\n{}",
         hash(request.as_bytes())
     );
     let key = mac(format!("AWS4{secret}").as_bytes(), day.as_bytes());
     let key = mac(&key, region.as_bytes());
-    let key = mac(&mac(&key, b"sts"), b"aws4_request");
+    let key = mac(&mac(&key, service.as_bytes()), b"aws4_request");
     let signature = mac(&key, text.as_bytes());
     let signature: String = signature.iter().map(|byte| format!("{byte:02x}")).collect();
     format!(

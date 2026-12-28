@@ -1587,6 +1587,8 @@ async fn the_way_back_keeps_the_rest() {
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
     // The later migrations first.
+    let polly = command("DELETE FROM voice_services WHERE kind = 'polly';");
+    polly.execute(&world.pool).await.unwrap();
     let updates = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_updates()));
     updates.execute(&world.pool).await.unwrap();
     let rules = command("DROP TABLE backend_rule_backends");

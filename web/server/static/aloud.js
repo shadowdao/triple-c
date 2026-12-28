@@ -37,7 +37,11 @@ const SAID_STATES = new Map([
 ]);
 
 const SWITCHED_OFF = "Reading aloud was switched off by an admin.";
-const NO_VOICES = "This browser has no voices of its own.";
+// A browser on a Linux desktop asks Speech Dispatcher, which often comes without a voice or not at all.
+const IS_LINUX = /Linux|X11/.test(navigator.userAgent) && !/Android|CrOS/.test(navigator.userAgent);
+// Chromium asks it only with this option: kEnableSpeechDispatcher in its content_switches.cc.
+const START_AGAIN = `then start the browser again${/Chrome\//.test(navigator.userAgent) ? " with the option --enable-speech-dispatcher" : ""}`;
+const NO_VOICES = `This browser has no voices of its own.${IS_LINUX ? ` On Linux, install speech-dispatcher and espeak-ng, ${START_AGAIN}.` : ""}`;
 const ELSEWHERE = "Reads aloud on another device now.";
 const PRESS_FIRST = "Click or press a key, so that this page may speak.";
 const NOT_WHILE_RECORDING = "Nothing is read aloud while you dictate.";
@@ -53,6 +57,7 @@ const WHY_NO_SOUND = new Map([
   ["not_told", (name) => `“${name}” is another one now.`],
   ["gone", (name) => `“${name}” is not there for you any more.`],
   ["key_refused", (name) => `“${name}” refuses the key of this installation. An admin can enter another.`],
+  ["no_access", (name) => `“${name}” gets no access at AWS. An admin can find out why.`],
   ["not_allowed", (name) => `“${name}” does not let this installation use this voice, or its model. Choose another voice, or ask an admin.`],
   ["busy", (name) => `“${name}” is busy.`],
   ["slow", (name) => `“${name}” does not answer.`],

@@ -121,18 +121,27 @@ async fn check_key_refuses_keys_of_backends_without_a_key_check() {
     common::drop_test_db(pool).await;
 }
 
+/// One with a role has no key either.
 #[tokio::test]
 async fn check_key_refuses_keys_of_voice_services_without_a_key_check() {
     let pool = common::test_db().await;
     sqlx::query(
-        "INSERT INTO voice_services (id, kind, name, region, model, no_logging, sealed, told)
-         VALUES (gen_random_uuid(), 'elevenlabs', 'one', 'global', 'm', false, '\\x01',
+        "INSERT INTO voice_services (id, kind, name, region, model, no_logging, role_arn, told)
+         VALUES (gen_random_uuid(), 'polly', 'one', 'us-west-2', 'neural', false, 'role',
              gen_random_uuid())",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let error = refusal(&pool, &Sealer::new(&[7; 32])).await;
+    let sealer = Sealer::new(&[7; 32]);
+    check_key(&pool, &sealer).await.unwrap();
+    for query in [
+        "DELETE FROM key_check",
+        "UPDATE voice_services SET sealed = '\\x01'",
+    ] {
+        sqlx::query(query).execute(&pool).await.unwrap();
+    }
+    let error = refusal(&pool, &sealer).await;
     assert!(
         error.contains("TCW_MASTER_KEY cannot be verified"),
         "{error}"

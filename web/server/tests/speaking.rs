@@ -566,6 +566,19 @@ async fn a_refusal_is_given_back_and_a_cut_is_not() {
         assert_eq!(world.eleven.spoken().len(), before + 1, "{act:?}");
         assert_eq!(world.used().await, 0, "{act:?}");
     }
+    // Whatever its answer is worth, it says no, and nobody waits for the rest of it.
+    let missing = r#"{"detail":{"status":"missing_permissions"}}"#;
+    for (said, status) in [(missing, 401), (missing, 403), ("", 401)] {
+        *world.eleven.lacks.lock().unwrap() = Some(("text_to_speech", status, said));
+        let id = world.reading(1).await;
+        let began = Instant::now();
+        let reply = world.piece(&id, 0).await;
+        assert_eq!(trouble(&reply), (502, "key_refused".into()), "{said}");
+        // Sound has 15 seconds to begin.
+        assert!(began.elapsed() < Duration::from_secs(10), "{said}");
+        assert_eq!(world.used().await, 0, "{said}");
+    }
+    *world.eleven.lacks.lock().unwrap() = None;
     // Nor could it be asked at all.
     world.eleven.does(Act::Speak);
     let id = world.reading(1).await;
@@ -576,8 +589,10 @@ async fn a_refusal_is_given_back_and_a_cut_is_not() {
     assert_eq!(world.eleven.spoken().len(), before);
     assert_eq!(world.used().await, 0);
     world.eleven.is_away.store(false, Ordering::SeqCst);
+    // Or the device would read for a while.
+    assert_eq!(world.piece(&id, 0).await.status, StatusCode::OK);
     // It may have been made, and be paid for.
-    let mut counted = 0;
+    let mut counted = world.used().await;
     for (act, expected) in [
         (Act::Refuse(500), "refused"),
         (Act::Html, "broken"),
@@ -924,6 +939,124 @@ async fn a_service_that_gave_no_list_is_left_alone_for_a_while() {
     }
 }
 
+impl World {
+    /// The service is silent on a piece, and speaks again. Gives the reading, which can still
+    /// be asked for.
+    async fn is_silent_once(&self) -> String {
+        let id = self.reading(1).await;
+        self.eleven.answers.send_replace(false);
+        assert_eq!(trouble(&self.piece(&id, 0).await), (504, "slow".into()));
+        self.eleven.answers.send_replace(true);
+        self.answers(MARKER);
+        id
+    }
+
+    async fn gives_up_soon() -> World {
+        let timing = SpeakTiming {
+            first: Duration::from_secs(2),
+            ..SpeakTiming::default()
+        };
+        let world = World::timed(timing).await;
+        world.confirms().await;
+        world
+    }
+}
+
+/// The list is known all the time. Each reading would cost 15 seconds of silence.
+#[tokio::test]
+async fn a_service_that_is_silent_on_a_piece_is_left_alone_for_a_while() {
+    assert_eq!(SpeakTiming::default().pause, Duration::from_secs(60));
+    let world = World::gives_up_soon().await;
+    let id = world.is_silent_once().await;
+    // It may have been made, and be paid for.
+    let counted = world.used().await;
+    assert!(counted > 0);
+    let asked = (world.eleven.spoken().len(), world.eleven.lists());
+    for _ in 0..3 {
+        assert_eq!(world.reader().await, "Office slow");
+    }
+    // Its list says nothing about that.
+    let path = format!("/api/voice/services/{}/voices", world.service);
+    assert_eq!(world.ann.get(&path).await.status, StatusCode::OK);
+    assert_eq!(world.reader().await, "Office slow");
+    let now = (world.eleven.spoken().len(), world.eleven.lists());
+    assert_eq!(now, asked, "it was asked again");
+    assert_eq!(world.used().await, counted);
+    // Whoever wants the piece all the same gets it, and then it is good for all.
+    assert_eq!(world.piece(&id, 0).await.status, StatusCode::OK);
+    assert_eq!(world.reader().await, "service");
+    // Nor is it asked again when it cannot be reached, which can take seconds too.
+    let id = world.reading(1).await;
+    world.answers(MARKER);
+    world.eleven.is_away.store(true, Ordering::SeqCst);
+    let reply = world.piece(&id, 0).await;
+    assert_eq!(trouble(&reply), (502, "not_reached".into()));
+    world.eleven.is_away.store(false, Ordering::SeqCst);
+    assert_eq!(world.reader().await, "Office not_reached");
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_change_or_a_good_test_ends_the_silence() {
+    let world = World::gives_up_soon().await;
+    world.is_silent_once().await;
+    assert_eq!(world.reader().await, "Office slow");
+    let path = format!("{SERVICES}/{}/test", world.service);
+    let tried = world.admin.send(Method::POST, &path, None).await;
+    assert_eq!(tried.json()["trouble"], Value::Null, "{}", tried.text());
+    assert_eq!(world.reader().await, "service");
+    world.is_silent_once().await;
+    assert_eq!(world.reader().await, "Office slow");
+    world.renamed("Home").await;
+    assert_eq!(world.reader().await, "service");
+    world.finish().await;
+}
+
+/// Whoever is refused knows it at once, and another text or voice may be spoken. Whoever does
+/// not listen says nothing about the service.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_silence_is_remembered() {
+    let timing = SpeakTiming {
+        whole: Duration::from_secs(2),
+        ..SpeakTiming::default()
+    };
+    let world = World::timed(timing).await;
+    world.confirms().await;
+    for act in [Act::Refuse(422), Act::Refuse(429), Act::HangUp, Act::Html] {
+        let id = world.reading(1).await;
+        world.answers(MARKER);
+        world.eleven.does(act);
+        assert_ne!(world.piece(&id, 0).await.status, StatusCode::OK, "{act:?}");
+        assert_eq!(world.reader().await, "service", "{act:?}");
+    }
+    let id = world.reading(1).await;
+    world.answers(MARKER);
+    world.eleven.does(Act::Endless);
+    let mut unread = world.streams(&id, 0).await;
+    assert_eq!(soon(unread.next()).await.unwrap(), silence());
+    until(|| world.eleven.left() == 1).await;
+    assert_eq!(world.reader().await, "service");
+    world.finish().await;
+}
+
+/// Only for a while.
+#[tokio::test]
+async fn after_a_while_a_silent_service_is_asked_again() {
+    let timing = SpeakTiming {
+        first: Duration::from_secs(2),
+        pause: Duration::ZERO,
+        ..SpeakTiming::default()
+    };
+    let world = World::timed(timing).await;
+    world.confirms().await;
+    let id = world.reading(1).await;
+    world.eleven.answers.send_replace(false);
+    assert_eq!(trouble(&world.piece(&id, 0).await), (504, "slow".into()));
+    world.answers(MARKER);
+    assert_eq!(world.reader().await, "service");
+    world.finish().await;
+}
+
 #[tokio::test]
 async fn an_old_list_is_good_enough_until_there_is_a_new_one() {
     let timing = SpeakTiming {
@@ -961,7 +1094,7 @@ async fn an_admin_tries_a_service() {
     let test = async || world.admin.send(Method::POST, &path, None).await.json();
     assert_eq!(
         test().await,
-        json!({ "voices": 2, "has_more": false, "trouble": null })
+        json!({ "voices": 2, "has_more": false, "trouble": null, "why": null })
     );
     assert_eq!(world.eleven.texts(), ["This voice service works."]);
     world.eleven.does(Act::Refuse(401));
@@ -970,6 +1103,39 @@ async fn an_admin_tries_a_service() {
         world.admin.get("/api/admin/voice/use").await.json(),
         json!([])
     );
+    world.finish().await;
+}
+
+/// ElevenLabs makes keys with few rights, and each has to be given by hand.
+#[tokio::test]
+async fn an_admin_hears_which_right_the_key_has_not() {
+    let world = World::new().await;
+    let path = format!("{SERVICES}/{}/test", world.service);
+    let missing = r#"{"detail":{"status":"missing_permissions","message":"The API key you used is missing the permission"}}"#;
+    let newer = r#"{"detail":{"type":"authorization_error","code":"insufficient_permissions"}}"#;
+    let long = format!("{{\"detail\":\"{}\"}}", "x".repeat(3 << 20));
+    let long: &'static str = long.leak();
+    for (n, (right, status, said, why)) in [
+        ("voices_read", 401, missing, json!("voices")),
+        ("text_to_speech", 401, missing, json!("speech")),
+        ("voices_read", 403, newer, json!("voices")),
+        ("text_to_speech", 403, newer, json!("speech")),
+        // It says no more than that.
+        ("voices_read", 401, "<html>", json!(null)),
+        ("voices_read", 401, r#"{"detail":"no"}"#, json!(null)),
+        ("voices_read", 401, long, json!(null)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *world.eleven.lacks.lock().unwrap() = Some((right, status, said));
+        // Its voices are asked for again only once it was changed.
+        world.renamed(&format!("Office {n}")).await;
+        let tried = world.admin.send(Method::POST, &path, None).await.json();
+        let said = said.get(..60).unwrap_or(said);
+        assert_eq!(tried["trouble"], "key_refused", "{right} {status} {said}");
+        assert_eq!(tried["why"], why, "{right} {status} {said}");
+    }
     world.finish().await;
 }
 

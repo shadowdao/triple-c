@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::aws::{self, Aws};
 use common::browser::{at_ports, in_browser, programs};
 use common::creation::{Site, NO_IMAGE};
 use common::elevenlabs::{self, ElevenLabs};
@@ -992,9 +993,11 @@ async fn dictating_makes_it_silent() {
 
 /// The same where Claude has given an answer of three pieces everywhere, and everybody may
 /// use the voices of a service that is not real. `voices` is how it sounds.
-async fn browse_with_voices(name: &'static str) -> ElevenLabs {
-    let eleven = ElevenLabs::start().await;
-    let voices = eleven.clients(SpeakTiming::default());
+async fn browse_with_voices(name: &'static str) -> (ElevenLabs, Aws) {
+    let (eleven, aws) = (ElevenLabs::start().await, Aws::with_polly().await);
+    // What the page enters.
+    aws.knows(aws::ID, "fake+secret/of+nobody", None);
+    let voices = aws.voices(SpeakTiming::default(), Some(eleven.elsewhere()));
     let look = Duration::from_millis(20);
     let change = |state: &mut AppState| state.voices = voices;
     let site = Site::with_state(|_| {}, |timing| timing.look = look, &[], change).await;
@@ -1011,7 +1014,20 @@ async fn browse_with_voices(name: &'static str) -> ElevenLabs {
     site.admin.send(Method::PUT, path, Some(rule)).await;
     browse_on(&site, name).await;
     site.finish().await;
-    eleven
+    (eleven, aws)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_voice_service_on_polly_is_added_and_changed() {
+    let (_, aws) = browse_with_voices("a_voice_service_on_polly_is_added_and_changed").await;
+    let said = aws.said();
+    let said: Vec<_> = said.iter().map(|one| (&*one.host, &*one.engine)).collect();
+    let expected = [
+        ("polly.us-west-2.amazonaws.com", "neural"),
+        ("polly.eu-central-1.amazonaws.com", "generative"),
+    ];
+    assert_eq!(said, expected);
 }
 
 macro_rules! with_voices {
@@ -1019,7 +1035,7 @@ macro_rules! with_voices {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "needs a browser: run web/e2e/page/run.sh"]
         async fn $name() {
-            let eleven = browse_with_voices(stringify!($name)).await;
+            let (eleven, _) = browse_with_voices(stringify!($name)).await;
             // What was asked for, by its first word. The rest costs somebody something.
             let texts = eleven.texts();
             let words = texts.iter().map(|one| one.split(' ').next().unwrap());
@@ -1036,6 +1052,7 @@ with_voices! {
     another_region_is_asked_about_in_the_middle: &["First", "Second", "Third"];
     a_voice_service_says_announcements: &["This", "This"];
     a_voice_service_is_added_tried_and_removed: &["This"];
+    a_test_of_polly_says_what_is_wrong: &[];
     voice_services_are_allowed_and_limited: &[];
     a_voice_that_is_gone_says_so: &[];
     a_voice_service_that_gives_no_list_is_replaced_by_the_device: &[];

@@ -67,6 +67,8 @@ struct Inside {
     connections: usize,
 }
 
+type Lacks = (&'static str, u16, &'static str);
+
 pub struct ElevenLabs {
     inside: Arc<Mutex<Inside>>,
     pub act: Arc<Mutex<Act>>,
@@ -78,6 +80,8 @@ pub struct ElevenLabs {
     pub is_away: Arc<AtomicBool>,
     /// What it answers instead of its list.
     pub refuses_list: Arc<Mutex<Option<u16>>>,
+    /// A right that the key has not, and how that is said: the status and the body.
+    pub lacks: Arc<Mutex<Option<Lacks>>>,
     address: std::net::SocketAddr,
     ca: String,
 }
@@ -128,6 +132,8 @@ impl ElevenLabs {
         let (goes_on, answers) = (watch::Sender::new(true), watch::Sender::new(true));
         let is_away = Arc::new(AtomicBool::new(false));
         let refuses_list = Arc::new(Mutex::new(None));
+        let lacks = Arc::new(Mutex::new(None));
+        let lacking = lacks.clone();
         let all = (inside.clone(), act.clone(), voices.clone());
         let no_list = refuses_list.clone();
         let holds = (goes_on.subscribe(), answers.subscribe());
@@ -143,6 +149,7 @@ impl ElevenLabs {
                 let (inside, act, voices) = all.clone();
                 let (goes_on, mut answers) = holds.clone();
                 let no_list = no_list.clone();
+                let lacking = lacking.clone();
                 async move {
                     let (head, body) = request.into_parts();
                     let text = |name: &str| {
@@ -167,6 +174,19 @@ impl ElevenLabs {
                     if text("xi-api-key") != KEY {
                         let said = r#"{"detail":{"status":"invalid_api_key"}}"#;
                         return Ok(answer(401, "application/json", Body::from(said)));
+                    }
+                    let needs = match path.as_str() {
+                        "/v2/voices" => "voices_read",
+                        _ => "text_to_speech",
+                    };
+                    let missing: Option<Lacks> = *lacking.lock().unwrap();
+                    if let Some((_, status, said)) = missing.filter(|(right, ..)| *right == needs) {
+                        let body = match said {
+                            // It begins, and does not end.
+                            "" => Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>()),
+                            said => Body::from(said),
+                        };
+                        return Ok(answer(status, "application/json", body));
                     }
                     if path == "/v2/voices" && head.method == Method::GET {
                         if query != "page_size=100&include_total_count=false" {
@@ -231,17 +251,22 @@ impl ElevenLabs {
             answers,
             is_away,
             refuses_list,
+            lacks,
             address,
             ca,
         }
     }
 
     pub fn clients(&self, timing: SpeakTiming) -> Arc<Clients> {
-        let elsewhere = Elsewhere {
-            address: self.address,
-            ca: self.ca.clone(),
-        };
-        Arc::new(Clients::new(timing, Some(elsewhere)).unwrap())
+        let sts = super::aws::to_nobody().into();
+        Arc::new(Clients::new(timing, sts, Some(self.elsewhere())).unwrap())
+    }
+
+    pub fn elsewhere(&self) -> Elsewhere {
+        Elsewhere {
+            hosts: HOSTS.map(|host| (host.into(), self.address)).into(),
+            authorities: vec![self.ca.clone()],
+        }
     }
 
     pub fn does(&self, act: Act) {
