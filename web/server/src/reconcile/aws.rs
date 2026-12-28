@@ -68,6 +68,8 @@ pub(super) async fn look(state: &AppState, platform: &AwsPlatform) {
             let since = seen.away.map_or(now, |(since, _)| since);
             let is_away = matches!(error, Ec2Error::Unreachable | Ec2Error::TimedOut);
             seen.away = is_away.then_some((since, now));
+            // After a disturbance AWS may show what is old, so the looks before it prove nothing.
+            seen.unseen.clear();
             // Once, not every minute.
             if seen.unreachable_since.is_none() {
                 seen.unreachable_since = Some(Utc::now());

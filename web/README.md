@@ -1465,7 +1465,7 @@ If AWS has no room in a subnet's zone, the creation fails and says so, and the n
 | No system here has a machine that has this service's tags | It costs money, and the service ends nothing that it does not know. It is left of a system that was forgotten, or of a database from a backup. Find out whose it is, then end it in the AWS console |
 | ... but it was made for a system whose creation was given up | Delete the system that it names: that ends the machine too |
 | ... but it carries the tags of a system that does not know it | Deleting that system does not end it. Find out whose it is, then end it in the AWS console |
-| A machine is not shown by AWS | It may be gone. After several looks, for 10 minutes or more, the system says that its machine is gone; it can then only be deleted |
+| A machine is not shown by AWS | It may be gone. After several looks, for 10 minutes or more, the system says that its machine was ended or is not shown any more, and it does not count then. If AWS shows it again, the system is back by itself. Look in the AWS console before you delete it: what appears after that is listed as a machine that no system has |
 | A machine does not have all of its tags | Nothing is done to it, not even a deletion, until they are back |
 | AWS has not answered as it should | **Check** says why. Nothing is taken for gone meanwhile |
 

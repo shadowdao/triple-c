@@ -190,8 +190,8 @@ fn is_lost(state: &AppState, machine: &Machine) -> bool {
     machine.data_ready && (is_gone || is_out_of_sight())
 }
 
-/// Whether its machine has ended at AWS, with its disks. At Proxmox a backup can bring back
-/// one that is missing.
+/// Whether its machine has ended at AWS, with its disks, or AWS has not shown it for long. At
+/// Proxmox a backup can bring back one that is missing.
 fn is_gone(machine: &Machine) -> bool {
     machine.kind == Kind::Aws && machine.power == Some(Power::Missing)
 }
@@ -248,7 +248,7 @@ fn error(machine: Option<&Machine>, job: Option<&Job>, last: Option<&Finished>) 
     let is_missing = machine.is_some_and(|machine| machine.power == Some(Power::Missing));
     let is_at_aws = machine.is_some_and(|machine| machine.kind == Kind::Aws);
     let missing = || match is_at_aws {
-        true => "its machine was ended at AWS, and all that was on it is gone".to_owned(),
+        true => "its machine was ended at AWS, or AWS does not show it any more".to_owned(),
         false => "its machine is no longer in Proxmox".to_owned(),
     };
     if machine.is_some_and(|machine| machine.restore_unfinished) {

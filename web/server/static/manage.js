@@ -14,8 +14,9 @@ const SCOPES = new Map([
   ["team", "from your team"],
   ["global", "for everybody"],
 ]);
-// Of a system at AWS whose machine has ended: see `is_gone` in the API.
-const GONE = "Its files cannot be brought back. All that can be done with it is to delete it.";
+// Of a system at AWS whose machine has ended or is not shown: see `is_gone` in the API.
+const GONE =
+  "If its machine was ended, its files are gone for good. If AWS only does not show it, it is back here by itself once AWS does. Ask an administrator to look at AWS before you delete it.";
 // Of a system that was ready once: see `is_lost` in the API.
 const LOST =
   "Its machine cannot be found or recognised for sure. Ask an administrator before you delete it: your files may still be recoverable.";

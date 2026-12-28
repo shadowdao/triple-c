@@ -5164,7 +5164,7 @@ const TESTS = {
         ? (body) => JSON.stringify({ ...JSON.parse(body), state: "failed", connected: false, is_gone: true, is_lost: false, error: "its machine has ended" })
         : undefined;
     await page.reload();
-    await sees(page, "Its files cannot be brought back. All that can be done with it is to delete it.");
+    await sees(page, "If AWS only does not show it, it is back here by itself once AWS does. Ask an administrator to look at AWS before you delete it.");
     check(!(await page.getByText("your files may still be recoverable").isVisible()), "it gives hope");
     check(!(await page.getByText(isOn).isVisible()), "it is said to cost money");
     way.meddle = () => undefined;

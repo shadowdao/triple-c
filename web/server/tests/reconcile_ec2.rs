@@ -110,6 +110,34 @@ async fn neither_a_few_looks_nor_a_long_time_prove_that_one_is_gone() {
     }
 }
 
+/// After an outage AWS may show what is old, so the looks from before it do not count, however
+/// long ago they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn looks_from_before_an_outage_do_not_count() {
+    let cloud = Cloud::with(|_| {}, |timing| timing.unproven = Duration::ZERO).await;
+    let (system, id) = cloud.created("box").await;
+    cloud.ec2.hide(id.as_str(), 1_000_000_000);
+    let power = async || cloud.row(system).await.power;
+    look(&cloud).await;
+    look(&cloud).await;
+    cloud.ec2.fail_each("DescribeInstances", How::LoseAnswer);
+    look(&cloud).await;
+    cloud.ec2.recover();
+    for _ in 0..2 {
+        look(&cloud).await;
+        assert_eq!(power().await, Some(Power::Running));
+    }
+    look(&cloud).await;
+    assert_eq!(power().await, Some(Power::Missing));
+    // Nobody has seen it end, and it is back once it is shown.
+    let error = cloud.shown(system).await["error"].to_string();
+    assert!(error.contains("or AWS does not show it"), "{error}");
+    cloud.ec2.hide(id.as_str(), 0);
+    look(&cloud).await;
+    assert_eq!(power().await, Some(Power::Running));
+    cloud.finish().await;
+}
+
 /// What is said of a system while its job is young or goes on may be from before the job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_with_a_young_job_is_not_even_missed() {

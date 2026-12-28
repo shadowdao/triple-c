@@ -70,10 +70,14 @@ impl OnEc2<'_> {
             End::NotYet => self.0.again(),
             End::NeverSeen => {
                 tracing::warn!(
-                    "system {} is forgotten: AWS has not shown its machine for long, and nobody \
-                     has seen it end. One that appears later is shown on the page for \
+                    "system {} is forgotten: AWS does not show its machine {}, and its deletion \
+                     has not seen it end. One that appears later is shown on the page for \
                      administrators",
-                    job.system.0
+                    job.system.0,
+                    machine
+                        .instance
+                        .as_ref()
+                        .map_or("(ID not known)", |id| id.as_str())
                 );
                 Ok(To::Step(FORGET).into())
             }
@@ -177,12 +181,10 @@ impl OnEc2<'_> {
         let timing = self.state().machine_timing;
         let owned = match self.look(job, machine, place, instance).await? {
             Seen::Ours(owned) => owned,
-            // The look at the platform has proven it already.
+            // The looks at the platform have waited already. They may have seen it end, or only
+            // not seen it.
             Seen::Unsure(None) if machine.power == Some(Power::Missing) => {
-                return match self.is_proven_gone(job, place).await? {
-                    Gone::Yes => Ok(End::Over),
-                    gone => unseen_for_long(gone),
-                }
+                return unseen_for_long(self.is_proven_gone(job, place).await?)
             }
             Seen::Unsure(None) => {
                 return match self.is_gone(job, place, &unseen).await? {
