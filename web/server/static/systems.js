@@ -239,8 +239,8 @@ function advice({ state, size, is_shut_out, is_lost, is_gone, is_between, doing,
 }
 
 // Of one at AWS. While it is not known whether it is on, it may be.
-function whatItCosts({ state, is_lost, is_gone }) {
-  if (state === "deleting" || state === "failed" || is_lost || is_gone) return "";
+function whatItCosts({ state, is_lost }) {
+  if (state === "deleting" || state === "failed" || is_lost) return "";
   return state === "stopped" ? COSTS_WHILE_OFF : COSTS_WHILE_ON;
 }
 
@@ -391,7 +391,7 @@ function addSystem(place, first, heading = null, asked = null) {
     const focused = [start, stop, finish].find((button) => button === document.activeElement);
     // Refused until that is done.
     const isBusy = isAtSnapshot(system) || isUpdating(system);
-    start.hidden = isBusy || !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost || system.is_gone;
+    start.hidden = isBusy || !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
     stop.hidden =
       isBusy || !system.size || !(["running", "shut", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
     finish.hidden = !system.connected || !isRunning;
