@@ -72,6 +72,8 @@ def tags_for(kind):
 
 
 def has(thing, name, values):
+    if name == "tag-key":
+        return any(tag["Key"] in values for tag in thing.get("Tags", []))
     if name.startswith("tag:"):
         return any(tag["Key"] == name[4:] and tag["Value"] in values for tag in thing.get("Tags", []))
     found = {
@@ -171,13 +173,17 @@ def answer():
     # Building an image
     if verb == "s3api create-bucket":
         region = args[args.index("--region") + 1]
-        place = options.get("create-bucket-configuration")
-        if place != (None if region == "us-east-1" else [f"LocationConstraint={region}"]):
+        place, tags = option("create-bucket-configuration").split("Tags=")
+        if place != ("" if region == "us-east-1" else f"LocationConstraint={region},"):
             refuse("IllegalLocationConstraintException")
-        state["buckets"].append({"Name": option("bucket"), "keys": []})
+        state["buckets"].append({"Name": option("bucket"), "keys": [], "Tags": tags_of(tags)})
         return {}
     if words[0] == "s3api":
         bucket = get("buckets", "Name", option("bucket"), "NoSuchBucket")
+        if words[1] == "get-bucket-tagging":
+            if not bucket.get("Tags"):
+                refuse("AccessDenied" if bad == "tags" else "NoSuchTagSet")
+            return {"TagSet": bucket["Tags"]}
         if words[1] == "put-object":
             bucket["keys"].append(option("key"))
             with open(option("body"), "rb") as body, open(root + "/sent.tar", "wb") as sent:
@@ -188,7 +194,7 @@ def answer():
             if bucket["keys"]:
                 refuse("BucketNotEmpty")
             state["buckets"].remove(bucket)
-        elif words[1] not in ("put-bucket-tagging", "put-public-access-block"):
+        elif words[1] != "put-public-access-block":
             sys.exit("no stand-in for " + verb)
         return {}
     if words[:2] == ["s3", "presign"]:
@@ -213,9 +219,11 @@ def answer():
         if one["State"]["Name"] != "stopped":
             refuse("IncorrectState")
         image = {"ImageId": new_id("ami"), "OwnerId": state["id"], "State": "pending", "looks": 0,
+                 "CreationDate": "2026-12-28T00:00:00.000Z",
                  "Name": option("name"), "Description": option("description"), "Tags": tags_for("image")}
         state["images"].append(image)
         state["snapshots"].append({"SnapshotId": new_id("snap"), "of": image["ImageId"],
+                                   "StartTime": "2026-12-28T00:00:00+00:00",
                                    "Tags": tags_for("snapshot")})
         return image
     if verb == "ec2 deregister-image":
@@ -315,6 +323,17 @@ def answer():
                 one["attached"].append(option("policy-arn"))
             return {}
     # The budget
+    if verb == "ce list-cost-allocation-tags":
+        status = state["cost tags"].get(option("tag-keys"))
+        return {"CostAllocationTags": [{"TagKey": option("tag-keys"), "Status": status}] if status else []}
+    if verb == "ce update-cost-allocation-tags-status":
+        change = pairs(option("cost-allocation-tags-status"))
+        if change["TagKey"] not in state["cost tags"]:
+            refuse("ValidationException")
+        if bad == "cost tag":
+            return {"Errors": [{"TagKey": change["TagKey"], "Code": "InternalFailure"}]}
+        state["cost tags"][change["TagKey"]] = change["Status"]
+        return {"Errors": []}
     if verb == "budgets create-budget":
         state["budgets"].append(document("budget") | {
             "mails": document("notifications-with-subscribers"),

@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent.parent
 ACCOUNT = "111122223333"
 CANONICAL = "099720109477"
 UBUNTU = "ami-0aaaaaaaaaaaaaaaa"
-OURS = [{"Key": "triple-c", "Value": "network"}]
+OURS = [{"Key": "triple-c", "Value": "network"}, {"Key": "Name", "Value": "triple-c-systems"}]
 
 READING = ("describe-", "get-", "list-", "wait")
 
@@ -40,7 +40,8 @@ def account():
                                "Attachments": [{"VpcId": "vpc-0ffff"}]}],
         "route_tables": [{"RouteTableId": "rtb-0ffff", "VpcId": "vpc-0ffff", "Associations": [],
                           "Routes": []}],
-        "policies": [], "budgets": [],
+        "policies": [], "cost tags": {"project": "Active"},
+        "budgets": [{"BudgetName": "of-another-project", "Tags": []}],
         "users": [{"UserName": "somebody", "Tags": [], "attached": [], "keys": []}],
         "roles": [{"RoleName": "service", "attached": ["arn:aws:iam::aws:policy/Other"]}],
     }

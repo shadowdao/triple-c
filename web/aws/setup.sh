@@ -12,7 +12,6 @@
 # one exception is a role that you name: it is given the policy, and nothing else.
 set -euo pipefail
 
-VPC_RANGE=10.83.0.0/16
 SUBNET_RANGES=(10.83.0.0/24 10.83.1.0/24)
 USER_NAME=triple-c-web
 POLICY_NAME=triple-c-web-systems
@@ -21,6 +20,8 @@ BUDGET_NAME=triple-c-web
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"
+# Nothing of these comes from the shell of whoever runs this: what WORK names is deleted.
+WORK="" ACCOUNT="" VPC="" GROUP="" FOUND="" NOT_OURS="" SUBNETS=()
 usage() {
   sed -n '5,7s/^# *//p' "$0" >&2
   echo "each with --make to do it, or --list to see what is there" >&2
@@ -59,7 +60,7 @@ step() {
 there() { [ $DOING = 1 ] || echo "  = $*"; }
 unfinished() {
   local code=$?
-  [ -z "${WORK:-}" ] || rm -rf -- "$WORK"
+  [ -z "$WORK" ] || rm -rf -- "$WORK"
   [ $DOING = 0 ] || [ "$code" = 0 ] || {
     echo "setup.sh: not finished. What is there costs nothing. The same command goes on from here;" >&2
     echo "with --list instead of --make you see what is there." >&2
@@ -93,7 +94,11 @@ one() {
   [[ $FOUND != *" "* ]] || die "there are several of $what with our tag: $FOUND. See --list"
 }
 tags() { echo "ResourceType=$1,Tags=[{Key=triple-c,Value=network},{Key=Name,Value=$2}]"; }
-vpcs() { one "the VPC" ec2 describe-vpcs --filters "$TAG" --query 'Vpcs[].VpcId'; }
+vpcs() {
+  FOUND=$(words ec2 describe-vpcs --filters "$TAG" --query 'Vpcs[].VpcId')
+  [[ $FOUND != *" "* ]] || die "there is more than one VPC with the tag triple-c=network: $FOUND. Nothing was changed. Remove the tag from those that setup.sh did not make, or see --list"
+  [ -z "$FOUND" ] || must_be_our_vpc "$FOUND"
+}
 groups() {
   one "the security group" ec2 describe-security-groups --filters "$TAG" "Name=vpc-id,Values=$VPC" \
     --query 'SecurityGroups[].GroupId'
@@ -117,7 +122,7 @@ network() {
     there "VPC $VPC"
   elif step "a VPC with the range $VPC_RANGE"; then
     VPC=$(words ec2 create-vpc --cidr-block "$VPC_RANGE" --query Vpc.VpcId \
-      --tag-specifications "$(tags vpc triple-c-systems)")
+      --tag-specifications "$(tags vpc "$NETWORK_NAME")")
     call ec2 wait vpc-exists --vpc-ids "$VPC"
   fi
 
@@ -209,29 +214,38 @@ network() {
 }
 
 list_network() {
-  local at="aws --region $REGION ec2" id vpc
-  # Each on its own, since of a network in pieces there may be several.
-  local groups subnets tables gateways all
-  groups=$(words ec2 describe-security-groups --filters "$TAG" --query 'SecurityGroups[].GroupId')
-  subnets=$(words ec2 describe-subnets --filters "$TAG" --query 'Subnets[].SubnetId')
-  tables=$(words ec2 describe-route-tables --filters "$TAG" --query 'RouteTables[].RouteTableId')
+  local id vpc all gateways said mine="" lines=()
+  all=$(words ec2 describe-vpcs --filters "$TAG" --query 'Vpcs[].VpcId')
   gateways=$(call ec2 describe-internet-gateways --filters "$TAG" \
     --query 'InternetGateways[].[InternetGatewayId,Attachments[0].VpcId]')
-  all=$(words ec2 describe-vpcs --filters "$TAG" --query 'Vpcs[].VpcId')
-  if [ -z "$groups$subnets$tables$gateways$all" ]; then
+  for vpc in $all; do
+    if ! is_our_vpc "$vpc"; then
+      echo "VPC $vpc has our tag, but setup.sh did not make it: $NOT_OURS. Leave it alone."
+      continue
+    fi
+    mine+=" $vpc "
+    said=$(words ec2 describe-security-groups --filters "$TAG" "Name=vpc-id,Values=$vpc" --query 'SecurityGroups[].GroupId')
+    for id in $said; do lines+=("delete-security-group --group-id $id"); done
+    said=$(words ec2 describe-subnets --filters "$TAG" "Name=vpc-id,Values=$vpc" --query 'Subnets[].SubnetId')
+    for id in $said; do lines+=("delete-subnet --subnet-id $id"); done
+    said=$(words ec2 describe-route-tables --filters "$TAG" "Name=vpc-id,Values=$vpc" --query 'RouteTables[].RouteTableId')
+    for id in $said; do lines+=("delete-route-table --route-table-id $id"); done
+  done
+  while read -r id vpc; do
+    [ -n "$id" ] || continue
+    if [ "$vpc" != None ]; then
+      [[ $mine == *" $vpc "* ]] || continue
+      lines+=("detach-internet-gateway --internet-gateway-id $id --vpc-id $vpc")
+    fi
+    lines+=("delete-internet-gateway --internet-gateway-id $id")
+  done <<<"$gateways"
+  for id in $mine; do lines+=("delete-vpc --vpc-id $id"); done
+  if [ ${#lines[@]} = 0 ]; then
     echo "There is nothing."
     return
   fi
   echo "There is this. To remove it, first delete all systems in it, then in this order:"
-  for id in $groups; do echo "  $at delete-security-group --group-id $id"; done
-  for id in $subnets; do echo "  $at delete-subnet --subnet-id $id"; done
-  for id in $tables; do echo "  $at delete-route-table --route-table-id $id"; done
-  while read -r id vpc; do
-    [ -n "$id" ] || continue
-    [ "$vpc" = None ] || echo "  $at detach-internet-gateway --internet-gateway-id $id --vpc-id $vpc"
-    echo "  $at delete-internet-gateway --internet-gateway-id $id"
-  done <<<"$gateways"
-  for id in $all; do echo "  $at delete-vpc --vpc-id $id"; done
+  printf "  aws --region $REGION ec2 %s\n" "${lines[@]}"
 }
 
 # The access
@@ -386,20 +400,41 @@ PY
 
 # The budget
 
+# It counts only what has our tag: the account has other projects too. AWS counts by a
+# tag only when that is active for costs, and lets it be made so only after it has met it.
+COST_TAG=triple-c
+# All values that the scripts and the service give it.
+COST_VALUES=system,image,image-build,network,access,budget
+
 budget() {
   local said
+  said=$(words ce list-cost-allocation-tags --tag-keys "$COST_TAG" --query 'CostAllocationTags[].Status')
+  case $said in
+    Active) there "the tag $COST_TAG, by which AWS counts costs" ;;
+    Inactive)
+      if step "the tag $COST_TAG made active for costs; AWS counts by it from then on, not for before"; then
+        said=$(words ce update-cost-allocation-tags-status \
+          --cost-allocation-tags-status "TagKey=$COST_TAG,Status=Active" --query 'Errors[].Code')
+        [ -z "$said" ] || die "AWS did not make the tag active: $said"
+      fi ;;
+    "") die "AWS does not know the tag $COST_TAG for costs yet, so there can be no budget for it, and none was made. First make something that has it, with setup.sh network and build-image.sh. Up to 24 hours later AWS knows the tag: then run this again" ;;
+    *) die "AWS says about the tag $COST_TAG: $said" ;;
+  esac
+
   if is_there budgets describe-budget --account-id "$ACCOUNT" --budget-name "$BUDGET_NAME"; then
     is_ours_budget
     said=$(words budgets describe-budget --account-id "$ACCOUNT" --budget-name "$BUDGET_NAME" --query 'Budget.BudgetLimit.Amount')
     there "a budget $BUDGET_NAME of $said dollars a month; its amount and mails are changed in the console"
-  elif step "a budget $BUDGET_NAME: $AMOUNT dollars a month for everything in this account, with mails to $MAIL at 80 % and 100 %, and when 100 % are to be expected"; then
-    python3 -I - "$BUDGET_NAME" "$AMOUNT" "$MAIL" "$WORK" <<'PY'
+  elif step "a budget $BUDGET_NAME: $AMOUNT dollars a month for what has the tag $COST_TAG and nothing else, with mails to $MAIL at 80 % and 100 %, and when 100 % are to be expected"; then
+    python3 -I - "$BUDGET_NAME" "$AMOUNT" "$MAIL" "$WORK" "$COST_TAG" "$COST_VALUES" <<'PY'
 import json, sys
-name, amount, mail, work = sys.argv[1:]
+name, amount, mail, work, tag, values = sys.argv[1:]
+ours = {"Tags": {"Key": "user:" + tag, "Values": values.split(",")}}
+# Credits would hide what is used until they are gone.
+used = {"Not": {"Dimensions": {"Key": "RECORD_TYPE", "Values": ["Credit", "Refund"]}}}
 json.dump({"BudgetName": name, "BudgetType": "COST", "TimeUnit": "MONTHLY",
            "BudgetLimit": {"Amount": amount, "Unit": "USD"},
-           # Or credits would hide what is used until they are gone.
-           "CostTypes": {"IncludeCredit": False, "IncludeRefund": False}},
+           "FilterExpression": {"And": [ours, used]}, "Metrics": ["UNBLENDED_COST"]},
           open(work + "/budget.json", "w"))
 people = [{"SubscriptionType": "EMAIL", "Address": one} for one in mail.split(",")]
 json.dump([{"Notification": {"NotificationType": kind, "ComparisonOperator": "GREATER_THAN",
@@ -427,6 +462,7 @@ list_budget() {
   elif is_ours_budget; then
     echo "Budget $BUDGET_NAME. It goes with:"
     echo "  aws budgets delete-budget --account-id $ACCOUNT --budget-name $BUDGET_NAME"
+    echo "That AWS counts costs by the tag $COST_TAG costs nothing and can stay."
   fi
 }
 
@@ -434,11 +470,11 @@ case $PART in
   network | access)
     is_region "$REGION" || die "say in which region, with --region" ;;
   budget)
-    # Budgets are for the whole account, and live here.
+    # Budgets and costs have no region of their own; this is where AWS answers for them.
     REGION=us-east-1 ;;
   *) usage ;;
 esac
-for tool in aws python3; do
+for tool in aws python3 cmp diff; do
   command -v "$tool" >/dev/null || die "$tool is missing"
 done
 if [ "$MODE" = list ]; then
@@ -482,7 +518,7 @@ in the console, IAM > Users > $USER_NAME > Security credentials > Create access 
 TEXT
     fi ;;
   budget)
-    AMOUNT=${AMOUNT:-25}
+    AMOUNT=${AMOUNT:-50}
     [[ $AMOUNT =~ ^[1-9][0-9]{0,6}$ ]] || die "the amount is a number of dollars"
     [[ $MAIL =~ ^[^@,[:space:]]+@[^@,[:space:]]+(,[^@,[:space:]]+@[^@,[:space:]]+){0,9}$ ]] \
       || die "say who gets the mails, with --mail"

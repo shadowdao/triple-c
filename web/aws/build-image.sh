@@ -22,6 +22,8 @@ MINUTE=60
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"
+# Nothing of these comes from the shell of whoever runs this: what WORK names is deleted.
+WORK="" ACCOUNT="" FOUND="" NOT_OURS="" VPC="" ROOT=""
 usage() {
   echo "usage: build-image.sh --region R --subnet S --group G --connector FILE [--make]" >&2
   echo "       build-image.sh --region R --list" >&2
@@ -47,35 +49,55 @@ done
 [ -n "$REGION" ] || usage
 is_region "$REGION" || die "that is no name of a region"
 
-# Says what is there, and with which command it goes. Nothing is removed here.
+# Says what is there, and with which command it goes. Nothing is removed here. Only what
+# has the tags of a run is ours: a name, or one tag, can be a coincidence or a copy.
 list() {
-  local images snapshots instances buckets id at="aws --region $REGION"
-  images=$(words ec2 describe-images --owners self --filters Name=tag:triple-c,Values=image \
-    --query 'Images[].ImageId')
-  snapshots=$(words ec2 describe-snapshots --owner-ids self --filters Name=tag:triple-c,Values=image \
-    --query 'Snapshots[].SnapshotId')
-  instances=$(words ec2 describe-instances --filters Name=tag:triple-c,Values=image-build \
+  local images snapshots instances buckets id date name said found=0 at="aws --region $REGION"
+  local run="Name=tag-key,Values=triple-c-run"
+  images=$(call ec2 describe-images --owners self --filters Name=tag:triple-c,Values=image "$run" \
+    --query 'Images[].[ImageId,CreationDate,Name]')
+  snapshots=$(call ec2 describe-snapshots --owner-ids self --filters Name=tag:triple-c,Values=image "$run" \
+    --query 'Snapshots[].[SnapshotId,StartTime]')
+  instances=$(words ec2 describe-instances --filters Name=tag:triple-c,Values=image-build "$run" \
     Name=instance-state-name,Values=pending,running,stopping,stopped \
     --query 'Reservations[].Instances[].InstanceId')
   buckets=$(words s3api list-buckets --query "Buckets[?starts_with(Name, 'triple-c-image-')].Name")
-  for id in $images; do
-    echo "image $id. It goes, with its snapshot, with:"
+  while read -r id date name; do
+    [ -n "$id" ] || continue
+    found=1
+    echo "image $id, $name, of $date. It goes, with its snapshot, with:"
     echo "  $at ec2 deregister-image --image-id $id --delete-associated-snapshots"
-  done
+  done <<<"$images"
   # AWS refuses to delete one whose image is still there.
-  for id in $snapshots; do
-    echo "snapshot $id. It goes with its image, or if that is gone, with:"
+  while read -r id date; do
+    [ -n "$id" ] || continue
+    found=1
+    echo "snapshot $id of $date. It goes with its image, or if that is gone, with:"
     echo "  $at ec2 delete-snapshot --snapshot-id $id"
-  done
+  done <<<"$snapshots"
   for id in $instances; do
+    found=1
     echo "instance $id, of a run that goes on or was cut off. It goes with:"
     echo "  $at ec2 terminate-instances --instance-ids $id"
   done
   for id in $buckets; do
-    echo "bucket $id, of a run that goes on or was cut off, in any region. It goes with:"
-    echo "  aws s3 rb s3://$id --force"
+    [[ $id =~ ^triple-c-image-[0-9a-f]{16}$ ]] || continue
+    # Made with its tags in one call, so without them it is not from here.
+    if said=$(words s3api get-bucket-tagging --bucket "$id" \
+      --query "TagSet[?(Key=='triple-c' && Value=='image-build') || (Key=='triple-c-run' && Value=='${id##*-}')].Key | sort(@)" 2>&1); then
+      if [ "$said" = "triple-c triple-c-run" ]; then
+        found=1
+        echo "bucket $id, of a run that goes on or was cut off, in any region. It goes with:"
+        echo "  aws s3 rb s3://$id --force"
+        continue
+      fi
+    elif [[ $said != *"(NoSuchTagSet)"* ]]; then
+      echo "bucket $id has such a name, but AWS does not say whether it is from here: $said"
+      continue
+    fi
+    echo "bucket $id has such a name, but not the tags of a run. It is not from here; leave it alone."
   done
-  [ -n "$images$snapshots$instances$buckets" ] || echo "There is nothing."
+  [ $found = 1 ] || echo "There is nothing of ours."
 }
 if [ "$MODE" = list ]; then
   show_account
@@ -101,6 +123,7 @@ VPC=$(words ec2 describe-subnets --filters "Name=subnet-id,Values=$SUBNET" "$our
 [ -n "$VPC" ] || die "$SUBNET is not a subnet that setup.sh made in this region"
 SAID=$(words ec2 describe-security-groups --filters "Name=group-id,Values=$GROUP" "Name=vpc-id,Values=$VPC" "$ours" \
   --query 'SecurityGroups[].[GroupId,length(IpPermissions)]')
+must_be_our_vpc "$VPC"
 [ -n "$SAID" ] || die "$GROUP is not the security group that setup.sh made beside that subnet"
 [ "$SAID" = "$GROUP 0" ] || die "$GROUP lets something in; its inbound rules have to go"
 
@@ -132,7 +155,7 @@ if [ "$MODE" = plan ]; then
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/triple-c-image.XXXXXXXX")
-INSTANCE="" IMAGE="" DONE=0 LEFT=0 WAITING=""
+INSTANCE="" IMAGE="" DONE=0 LEFT=0 UNSEEN=0 WAITING=""
 TRIED_BUCKET=0 TRIED_INSTANCE=0 TRIED_IMAGE=0
 
 # In the foreground, bash would let a signal wait until it is over.
@@ -205,6 +228,7 @@ cleanup() {
     if [ -z "$INSTANCE" ]; then
       if find_instance; then
         INSTANCE=$FOUND
+        [ -n "$INSTANCE" ] || UNSEEN=1
       else
         left "AWS did not say whether there is an instance of this run. LOOK YOURSELF, it would cost money:"
         left "  $at ec2 describe-instances --filters $by_run --query 'Reservations[].Instances[].[InstanceId,State.Name]'"
@@ -244,7 +268,10 @@ cleanup() {
       fi
     fi
   fi
-  if [ $LEFT = 0 ]; then
+  if [ $LEFT = 0 ] && [ $UNSEEN = 1 ]; then
+    echo "build-image.sh: AWS shows no instance of this run. It may be late: look again in some minutes with" >&2
+    echo "build-image.sh --region $REGION --list" >&2
+  elif [ $LEFT = 0 ]; then
     [ $DONE = 1 ] || echo "build-image.sh: nothing of this run is left" >&2
   elif [ "$code" = 0 ]; then
     code=1
@@ -263,13 +290,13 @@ copy_files "$CONNECTOR" "$WORK/tar/files"
 cp "$KIT/image/install.sh" "$KIT/image/clean.sh" "$WORK/tar/"
 tar -C "$WORK/tar" -cf "$WORK/files.tar" files install.sh clean.sh
 SUM=$(sha256sum "$WORK/files.tar" | cut -d' ' -f1)
-where=(--create-bucket-configuration "LocationConstraint=$REGION")
-# The first region is the one that must not be named.
-[ "$REGION" != us-east-1 ] || where=()
+# With its tags in the same call, so that there is never one of which nobody knows whose
+# it is. The first region is the one that must not be named.
+where="LocationConstraint=$REGION,"
+[ "$REGION" != us-east-1 ] || where=""
 TRIED_BUCKET=1
-call s3api create-bucket --bucket "$BUCKET" "${where[@]}" >/dev/null
-call s3api put-bucket-tagging --bucket "$BUCKET" \
-  --tagging "TagSet=[{Key=triple-c,Value=image-build},{Key=triple-c-run,Value=$MARK}]" >/dev/null
+call s3api create-bucket --bucket "$BUCKET" --create-bucket-configuration \
+  "${where}Tags=[{Key=triple-c,Value=image-build},{Key=triple-c-run,Value=$MARK}]" >/dev/null
 # As new buckets are by themselves, unless somebody changes AWS's mind.
 call s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
   BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true >/dev/null

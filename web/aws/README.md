@@ -11,12 +11,13 @@ rights. They run in **AWS CloudShell**, in the region where the systems will be.
 | `setup.sh network` | A network for systems and nothing else |
 | `build-image.sh` | The image (AMI) |
 | `setup.sh access` | What the service may do in the account: a user, or a policy for a role that you have |
-| `setup.sh budget` | Mails when the account costs more than you want |
+| `setup.sh budget` | Mails when systems cost more than you want |
 
 **Each only shows what it would do, until you add `--make`.** With `--make` it shows the same and then does
 it. With `--list` it shows what is there, and the commands that remove it; no script removes what is
 finished. What others have in the account is never touched: everything carries a tag `triple-c`, and
-something without it that has a name the scripts use makes them stop. The one exception is a role that you
+something without it that has a name the scripts use makes them stop. So does a network that has the tag
+and does not look like the one from here, such as after a copy of tags. The one exception is a role that you
 name yourself: it is given the policy.
 
 If a script is cut off, run the same command again. `setup.sh` goes on where it was.
@@ -48,6 +49,8 @@ It makes one VPC (`10.83.0.0/16`) with an internet gateway, a route table with a
 two zones, and a security group that lets nothing in and everything out. All of that is free of charge. At the
 end it names the two subnets and the group. The platform uses one subnet; the other one is for the day on
 which AWS has no room in the first one's zone.
+
+AWS adds a default security group, route table and access list to each VPC, which nothing here uses.
 
 Systems cannot reach each other through it, since none lets anything in.
 
@@ -100,9 +103,13 @@ role gets the policy, and there is no user and no key. The service must not call
 give `--from`: AWS does not see a public address there.
 
 What the policy allows: looking at the instances, images and networks of this region; starting instances from an
-image with our tag, of four small types, with encrypted disks of at most 50 GB, in this network, with new
-network cards; and starting, stopping and deleting those with this installation's tag. **It cannot limit how many
+image with our tag, of four small types on shared hosts, with encrypted disks of at most 50 GB and ordinary
+speed (3,000 IOPS, 125 MiB/s), in this network, with new network cards; and starting, stopping and deleting those with this installation's tag. **It cannot limit how many
 there are.**
+
+Disks are encrypted with the region's default key for EBS. If somebody has set that to a key of your own, the
+service also needs rights on that key, or systems do not start. Look with
+`aws ec2 get-ebs-default-kms-key-id --region us-west-2`: `alias/aws/ebs` is AWS's own and needs nothing.
 
 ## 4. The budget
 
@@ -110,16 +117,24 @@ there are.**
 aws/setup.sh budget --mail admin@example.com
 ```
 
-and again with `--make`. $25 a month, or `--amount`. It counts **everything in the account**, also other projects,
-and credits are not taken off. Mails come at 80 % and 100 %, and when 100 % are to be expected. It is a warning
-and stops nothing, and AWS counts only a few times a day.
+and again with `--make`. $50 a month, or `--amount`. It counts **only what has the tag `triple-c`**, so not what other
+projects in the account cost, and credits are not taken off. Mails come at 80 % and 100 %, and when 100 % are to be
+expected. It is a warning and stops nothing, and AWS counts only a few times a day.
+
+**Run it a day after the image was built.** AWS counts by a tag only when it is active for costs, and lets it be made
+active only when it has met it, up to 24 hours after the first thing with it. Before that the script says so and
+makes nothing. It makes the tag active itself; costs from before are not counted, and it can take another
+24 hours to begin. In an organization only the account that pays may do that.
+
+What AWS does not attribute to something with a tag is not in it, which may be a part of the traffic.
 
 ## In a system
 
 As [on Proxmox](../proxmox/README.md#in-a-vm), with two differences. The enrolment file comes through cloud-init,
 once in an instance's life. And the data disk is found otherwise: of the disks of the model *Amazon Elastic Block
 Store*, it is the one that does not carry the system. If there is not exactly one, Docker does not start. When
-it is formatted is decided as on Proxmox.
+it is formatted is decided as on Proxmox. **Do not attach another EBS disk to a system, least of all a copy of its
+data disk.**
 
 Nobody can sign in, and there is no guest agent. What a system says when it starts is in the EC2 console under
 *Get system log*. To get at the files of a damaged data disk, take a snapshot of it, make a disk of that, and attach it

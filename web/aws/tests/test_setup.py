@@ -2,11 +2,12 @@
 
 import json
 import os
+import re
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kit import ACCOUNT, HERE, OTHERS, AwsTest, account  # noqa: E402
+from kit import ACCOUNT, HERE, OTHERS, OURS, AwsTest, account  # noqa: E402
 
 INSTALLATION = "11111111-2222-4333-8444-555555555555"
 OTHER = "99999999-2222-4333-8444-555555555555"
@@ -119,7 +120,7 @@ class SetupTest(PartsTest):
         def elsewhere(state):
             state["internet_gateways"][-1]["Attachments"] = [{"VpcId": "vpc-0b"}]
 
-        for change, said in ((inbound, "inbound rule"), (second, "several of the VPC"),
+        for change, said in ((inbound, "inbound rule"), (second, "more than one VPC"),
                              (route, "sends everything to"), (elsewhere, "belongs to vpc-0b")):
             with self.subTest(change.__name__):
                 self.ready()
@@ -129,6 +130,51 @@ class SetupTest(PartsTest):
                 self.assertEqual(self.network("--make"), 1)
                 self.assertIn(said, self.output)
                 self.assertEqual(self.changes(), [])
+
+    def test_a_vpc_with_a_copied_tag_is_not_touched(self):
+        """Each has our tag; only with all the rest is it ours."""
+        ours = {"VpcId": "vpc-0c", "CidrBlock": "10.83.0.0/16", "Tags": OURS}
+        guest = {"SubnetId": "subnet-0c", "VpcId": "vpc-0c", "CidrBlock": "10.83.9.0/24"}
+        for name, vpc, subnets in (("range", ours | {"CidrBlock": "10.0.0.0/8"}, []),
+                                   ("name", ours | {"Tags": OURS[:1]}, []),
+                                   ("subnets of others", ours, [guest])):
+            with self.subTest(name):
+                state = account()
+                state["vpcs"].append(vpc)
+                state["subnets"] += subnets
+                state["security_groups"].append(
+                    {"GroupId": "sg-0c", "VpcId": "vpc-0c", "IpPermissions": [], "Tags": OURS})
+                self.begin(state)
+                for run in (self.network, self.access):
+                    self.assertEqual(run("--make"), 1)
+                    self.assertIn("setup.sh did not make it", self.output)
+                    self.assertEqual(self.account(), state)
+                self.assertEqual(self.network("--list"), 0, self.output)
+                self.assertIn("Leave it alone", self.output)
+                self.assertNotIn("delete-", self.output)
+
+    def test_nothing_comes_from_the_shell_of_whoever_runs_it(self):
+        mine = self.scratch / "mine"
+        mine.mkdir()
+        (mine / "file").write_text("kept")
+        shell = {"WORK": str(mine), "VPC": "vpc-0ffff", "GROUP": "sg-0ffff", "FOUND": "vpc-0ffff",
+                 "SUBNETS": "subnet-0ffff", "ACCOUNT": "999988887777", "ROLE": "service", "MODE": "make",
+                 "NEW": "1", "DOING": "1"}
+        for args in ((), ("--list",), ("--make",)):
+            self.known_tag()
+            self.assertEqual(self.network(*args, **shell), 0, self.output)
+            self.assertTrue((mine / "file").exists(), args)
+            self.assertEqual(self.changes() != [], args == ("--make",))
+        self.assert_whole_network()
+        for run in (self.access, self.budget):
+            for args in ((), ("--make",)):
+                self.assertEqual(run(*args, **shell), 0, self.output)
+                self.assertTrue((mine / "file").exists(), args)
+        self.script("setup.sh", "budget", "--mail", "nobody", **shell)
+        self.access(source="home", **shell)
+        self.script("setup.sh", "access", *REGION, "--list", **shell)
+        self.assertTrue((mine / "file").exists())
+        self.assert_others_untouched()
 
     def test_the_list_of_the_network_says_how_it_goes(self):
         self.ready()
@@ -198,7 +244,18 @@ class SetupTest(PartsTest):
                          [base + "subnet/" + one["SubnetId"] for one in self.new("subnets")]
                          + [base + "security-group/" + self.new("security_groups")[0]["GroupId"]])
         self.assertEqual(statements["ChangeOnlyOurs"]["Condition"]["StringEquals"],
-                         {"aws:ResourceTag/triple-c-installation": INSTALLATION})
+                         {"aws:ResourceTag/triple-c": "system",
+                          "aws:ResourceTag/triple-c-installation": INSTALLATION})
+        # What a stolen key could otherwise make expensive.
+        disks = statements["RunOnlyWithSmallEncryptedDisks"]["Condition"]
+        self.assertEqual(disks["NumericLessThanEquals"], {
+            "ec2:VolumeSize": "50", "ec2:VolumeIops": "3000", "ec2:VolumeThroughput": "125"})
+        self.assertEqual(disks["StringEquals"]["ec2:VolumeType"], "gp3")
+        self.assertEqual(statements["RunOnlyMarkedSmallInstances"]["Condition"]["StringEquals"]["ec2:Tenancy"],
+                         "default")
+        # The budget counts by this tag, so nothing may be made without it.
+        for name in ("RunOnlyMarkedSmallInstances", "RunOnlyWithSmallEncryptedDisks", "RunOnlyWithNewNetworkCards"):
+            self.assertEqual(statements[name]["Condition"]["StringEquals"]["aws:RequestTag/triple-c"], "system")
         self.assertEqual(statements["RunOnlyOurImage"]["Resource"], "arn:aws:ec2:us-west-2::image/*")
         # AWS counts without white space.
         self.assertLess(len(json.dumps(policy, separators=(",", ":"))), 6144)
@@ -289,14 +346,24 @@ class SetupTest(PartsTest):
 
     # The budget
 
-    def test_the_budget_is_made_once(self):
-        self.begin()
+    def known_tag(self, status="Inactive"):
+        state = account()
+        state["cost tags"]["triple-c"] = status
+        self.begin(state)
+
+    def test_the_budget_counts_only_ours_and_is_made_once(self):
+        self.known_tag()
         self.assertEqual(self.budget(), 0, self.output)
         self.assertEqual(self.changes(), [])
+        self.assertIn("active", self.output)
         self.assertEqual(self.budget("--make"), 0, self.output)
-        [budget] = self.account()["budgets"]
-        self.assertEqual(budget["BudgetLimit"], {"Amount": "25", "Unit": "USD"})
+        self.assertEqual(self.account()["cost tags"], {"project": "Active", "triple-c": "Active"})
+        self.assert_others_untouched()
+        [budget] = self.new("budgets")
+        self.assertEqual(budget["BudgetLimit"], {"Amount": "50", "Unit": "USD"})
         self.assertEqual(budget["TimeUnit"], "MONTHLY")
+        tags = budget["FilterExpression"]["And"][0]["Tags"]
+        self.assertEqual(tags["Key"], "user:triple-c")
         self.assertEqual([(one["Notification"]["NotificationType"], one["Notification"]["Threshold"])
                           for one in budget["mails"]],
                          [("ACTUAL", 80), ("ACTUAL", 100), ("FORECASTED", 100)])
@@ -305,15 +372,39 @@ class SetupTest(PartsTest):
                              [{"SubscriptionType": "EMAIL", "Address": "admin@example.com"}])
         self.assertEqual(self.budget("--make", "--amount", "40"), 0, self.output)
         self.assertEqual(self.changes(), [])
-        self.assertIn("of 25 dollars", self.output)
+        self.assertIn("of 50 dollars", self.output)
         self.assertEqual(self.script("setup.sh", "budget", "--list"), 0, self.output)
         self.assertIn("delete-budget", self.output)
 
-    def test_a_budget_of_somebody_else_is_left_alone(self):
+    def test_the_budget_counts_every_value_that_the_tag_is_given(self):
+        given = set(re.findall(r"tags (image[a-z-]*)\)", (HERE / "build-image.sh").read_text()))
+        given |= set(re.findall(r"Key=triple-c,Value=([a-z-]+)", (HERE / "setup.sh").read_text()))
+        given |= set(re.findall(r'RequestTag/triple-c": "([a-z]+)"', (HERE / "policy.json").read_text()))
+        self.assertEqual(given, {"system", "image", "image-build", "network", "access", "budget"})
+        self.known_tag("Active")
+        self.assertEqual(self.budget("--make"), 0, self.output)
+        self.assertEqual([call[1] for call in self.changes()], ["create-budget"])
+        [budget] = self.new("budgets")
+        self.assertEqual(set(budget["FilterExpression"]["And"][0]["Tags"]["Values"]), given)
+
+    def test_there_is_no_budget_before_aws_knows_the_tag(self):
         self.begin()
+        for args in ((), ("--make",)):
+            self.assertEqual(self.budget(*args), 1)
+            self.assertEqual(self.account(), account())
+            self.assertIn("24 hours", self.output)
+            self.assertIn("run this again", self.output)
+
+    def test_there_is_no_budget_if_the_tag_could_not_be_made_active(self):
+        self.known_tag()
+        self.assertEqual(self.budget("--make", BAD="cost tag"), 1)
+        self.assertEqual(self.new("budgets"), [])
+
+    def test_a_budget_of_somebody_else_is_left_alone(self):
+        self.known_tag()
         self.assertEqual(self.budget("--make"), 0, self.output)
         state = self.account()
-        state["budgets"][0]["Tags"] = []
+        state["budgets"][-1]["Tags"] = []
         self.write(state)
         self.assertEqual(self.budget("--make"), 1)
         self.assertEqual(self.changes(), [])

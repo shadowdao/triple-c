@@ -21,6 +21,7 @@ PROXMOX = HERE.parent / "proxmox"
 
 def with_network():
     state = account()
+    state["vpcs"].append({"VpcId": "vpc-0a", "CidrBlock": "10.83.0.0/16", "Tags": OURS})
     state["subnets"].append({"SubnetId": "subnet-0a", "VpcId": "vpc-0a", "CidrBlock": "10.83.0.0/24",
                              "Tags": OURS})
     state["security_groups"].append({"GroupId": "sg-0a", "VpcId": "vpc-0a", "IpPermissions": [],
@@ -79,6 +80,9 @@ class BuildTest(AwsTest):
                     self.assertNotIn("nothing of this run is left", self.output)
                     self.assert_named(left)
                     named += 1
+                elif "AWS shows no instance" in self.output:
+                    self.assertIn("run-instances", calls[number - 1])
+                    self.assertIn("--list", self.output)
                 elif "removing what this run made" in self.output and how not in ("away", "lost"):
                     self.assertIn("nothing of this run is left", self.output)
         return named
@@ -188,6 +192,37 @@ class ImageTest(BuildTest):
         self.assertIn("lets something in", self.output)
         self.assertEqual(self.changes(), [])
 
+    def test_a_network_with_a_copied_tag_is_not_used(self):
+        for change in ({"CidrBlock": "10.0.0.0/8"}, {"Tags": OURS[:1]}):
+            with self.subTest(change):
+                state = with_network()
+                state["vpcs"][-1] |= change
+                self.assertEqual(self.build("--make", state=state), 1)
+                self.assertIn("setup.sh did not make it", self.output)
+                self.assertEqual(self.changes(), [])
+
+    def test_a_directory_of_whoever_runs_it_is_not_deleted(self):
+        mine = self.scratch / "mine"
+        mine.mkdir()
+        (mine / "file").write_text("kept")
+        for args in ((), ("--make",)):
+            for fail in (":0", "before:1", "before:9"):
+                self.build(*args, FAIL=fail, WORK=str(mine))
+                self.assertTrue((mine / "file").exists(), (args, fail))
+        self.assertEqual(self.script("build-image.sh", "--region", "us-west-2", "--list", WORK=str(mine)), 0)
+        self.assertTrue((mine / "file").exists())
+
+    def test_everything_that_costs_has_the_tag_for_the_budget(self):
+        self.assertEqual(self.build("--make"), 0, self.output)
+        tagged = []
+        for call in self.calls():
+            for text in call:
+                for kind in re.findall(r"ResourceType=([a-z-]+),Tags=\[{Key=triple-c,Value=image", text):
+                    tagged.append(kind)
+            if call[1] == "create-bucket":
+                self.assertIn("Tags=[{Key=triple-c,Value=image-build}", call[-1])
+        self.assertEqual(sorted(tagged), ["image", "instance", "network-interface", "snapshot", "volume"])
+
     def test_the_first_region_needs_no_name_for_its_bucket(self):
         self.assertEqual(self.build("--make", region="us-east-1"), 0, self.output)
 
@@ -210,16 +245,35 @@ class ImageTest(BuildTest):
         self.assertTrue(self.left())
         state = self.account()
         state["images"].append({"ImageId": "ami-0b", "OwnerId": ACCOUNT, "State": "available",
-                                "Name": "x", "looks": 0, "Tags": [{"Key": "triple-c", "Value": "image"}]})
+                                "Name": "x", "looks": 0, "CreationDate": "2026-12-01",
+                                "Tags": [{"Key": "triple-c", "Value": "image"},
+                                         {"Key": "triple-c-run", "Value": "0123456789abcdef"}]})
+        # Of others: a copied tag, and names that are only similar.
+        state["images"].append(state["images"][-1] | {"ImageId": "ami-0c",
+                                                      "Tags": [{"Key": "triple-c", "Value": "image"}]})
+        mine, other = "0123456789abcdef", "triple-c-image-fedcba9876543210"
+        state["buckets"] += [
+            {"Name": "triple-c-image-uploads-of-other-project", "keys": ["x"]},
+            {"Name": f"triple-c-image-{mine}", "keys": ["x"]},
+            {"Name": other, "keys": ["x"], "Tags": [{"Key": "triple-c", "Value": "image-build"},
+                                                    {"Key": "triple-c-run", "Value": mine}]}]
         self.write(state)
         self.assertEqual(self.script("build-image.sh", "--region", "us-west-2", "--list"), 0, self.output)
         self.assertEqual(self.changes(), [])
+        others = ["ami-0c", "triple-c-image-uploads-of-other-project", f"triple-c-image-{mine}", other]
         for one in self.left():
-            self.assertIn(one, self.output)
+            if one in others:
+                self.assertNotIn(f"{one} --", self.output)
+            else:
+                self.assertRegex(self.output, f"(?m)^  aws .*{one}")
+        self.assertIn("leave it alone", self.output)
+        self.assertEqual(self.script("build-image.sh", "--region", "us-west-2", "--list", BAD="tags"), 0)
+        self.assertIn("does not say whether it is from here", self.output)
+        self.assertNotIn(f"s3://triple-c-image-{mine}", self.output)
         for other in ("i-0ffff", "ami-0ffff", "snap-0ffff", "of-another-project"):
             self.assertNotIn(other, self.output)
         # Not an empty list if AWS does not answer.
-        for number in range(1, 6):
+        for number in range(1, 5 + 1):
             self.assertNotEqual(self.script("build-image.sh", "--region", "us-west-2", "--list",
                                             FAIL=f"before:{number}"), 0)
         self.begin()
@@ -272,7 +326,7 @@ class ImageTest(BuildTest):
             expected[name] = (PROXMOX / "image" / name).read_bytes()
         self.assertEqual(content, expected)
 
-    def in_the_instance(self, spoil=False, fail="", snap=True):
+    def in_the_instance(self, spoil=False, fail="", snap=True, agent="there"):
         """Runs it with an archive whose scripts only say that they ran."""
         root = Path(tempfile.mkdtemp(dir=self.scratch))
         (root / "bin").mkdir()
@@ -291,7 +345,11 @@ class ImageTest(BuildTest):
             "curl": f"cat >{root}/config; [ '{fail}' != curl ] || exit 22; cp {root}/served files.tar",
             "systemctl": ":", "sync": ":", "sleep": ":"}
         if snap:
-            stubs["snap"] = ":"
+            stubs["snap"] = f"""[ '{fail}' != "snap $1" ] || exit 1
+case $1 in
+  list) echo Name; [ {agent} = none ] || [ -e {root}/removed ] || echo amazon-ssm-agent 3 ;;
+  remove) [ {agent} = stays ] || touch {root}/removed ;;
+esac"""
         for name, text in stubs.items():
             (root / "bin" / name).write_text(f'#!/bin/bash\necho {name} "$@" >>{root}/calls\n{text}\n')
             (root / "bin" / name).chmod(0o755)
@@ -308,12 +366,21 @@ class ImageTest(BuildTest):
     def test_in_the_instance_all_happens_in_order(self):
         calls = self.in_the_instance()
         self.assertEqual([call.split()[0] for call in calls],
-                         ["cloud-init", "curl", "snap", "snap", "install.sh", "clean.sh", "sync",
+                         ["cloud-init", "curl", "snap", "snap", "snap", "snap", "install.sh", "clean.sh", "sync",
                           "sleep", "systemctl"])
         self.assertEqual(calls[-1], "systemctl poweroff")
         self.assertEqual(self.console.count("\ntriple-c-image abc123 ok\n"), 3)
         self.assertEqual(self.config, 'url = "https://s3.example/a-link"\n')
         self.assertNotIn("a-link", self.console + "".join(calls))
+
+    def test_the_ssm_agent_is_gone_or_there_is_no_image(self):
+        self.assertIn("snap remove --purge amazon-ssm-agent", self.in_the_instance())
+        self.assertNotIn("snap remove", " ".join(self.in_the_instance(agent="none")))
+        self.assertIn("abc123 ok", self.console)
+        for more in ({"agent": "stays"}, {"fail": "snap list"}, {"fail": "snap remove"}):
+            with self.subTest(more):
+                self.assertNotIn("install.sh", self.in_the_instance(**more))
+                self.assertNotIn("abc123 ok", self.console)
 
     def test_nothing_of_another_archive_runs(self):
         calls = self.in_the_instance(spoil=True)
