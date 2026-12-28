@@ -1439,7 +1439,7 @@ session, not for a token. With
 disks of one that is off. **None stops by itself.** The pages say so to its owner, without a price, since this service does not know
 the bill. `setup.sh budget` has AWS send mails.
 
-**What is not there.** No rebuild, so an image that is broken from inside can only be repaired there; a system that was
+**What is not there.** No rebuild, so a system that is broken can only be repaired from inside; a system that was
 shut out with *Emergency disconnect* can only be deleted. No snapshots. No updates: the windows, the updates at a start and
 [emergencies](#emergencies) leave these systems out, and the page for updates says how many. **An emergency does not close their door
 either**, since it would open again only after an update that never comes: stop one that must not be used. Its owner updates
