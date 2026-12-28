@@ -1586,21 +1586,23 @@ async fn the_way_back_keeps_the_rest() {
         let end = command.find('`').unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
-    // The later migrations first. This one has no way back in the README, only a backup.
+    // The later migrations first. These two have no way back in the README, only a backup, and
+    // the second has changed a view of the emergencies.
+    let emergencies = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()));
+    emergencies.execute(&world.pool).await.unwrap();
     sqlx::raw_sql(
-        "ALTER TABLE machines DROP COLUMN instance_id;
+        "ALTER TABLE machines DROP COLUMN instance_id, DROP COLUMN instance_type,
+             DROP COLUMN launch_job;
          ALTER TABLE sizes DROP COLUMN instance_type;
          ALTER TABLE platforms DROP CONSTRAINT platforms_of_proxmox,
              DROP CONSTRAINT platforms_of_aws, DROP COLUMN kind, DROP COLUMN region,
              DROP COLUMN account, DROP COLUMN image_id, DROP COLUMN subnets,
              DROP COLUMN security_group, DROP COLUMN max_systems, DROP COLUMN admins_only;
-         DELETE FROM _sqlx_migrations WHERE version = 33;",
+         DELETE FROM _sqlx_migrations WHERE version IN (33, 34);",
     )
     .execute(&world.pool)
     .await
     .unwrap();
-    let emergencies = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()));
-    emergencies.execute(&world.pool).await.unwrap();
     let editor = command("DROP TABLE editor_rules;");
     editor.execute(&world.pool).await.unwrap();
     let own_voice = command("ALTER TABLE voice_rules DROP COLUMN own_voice;");

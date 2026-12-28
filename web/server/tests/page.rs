@@ -301,19 +301,19 @@ async fn the_page_has_words_for_every_state_and_step() {
     ] {
         assert!(has(state.as_str()), "{}", state.as_str());
     }
-    let steps = steps(
-        include_str!("../src/machines/on_proxmox/create.rs"),
-        "const ASKED",
-    );
-    assert_eq!(steps.len(), 9, "{steps:?}");
+    let noted = "// What is noted";
+    let steps = [
+        steps(include_str!("../src/machines/create.rs"), "impl "),
+        steps(include_str!("../src/machines/on_proxmox/create.rs"), noted),
+        steps(include_str!("../src/machines/on_ec2/create.rs"), noted),
+    ]
+    .concat();
+    assert_eq!(steps.len(), 10, "{steps:?}");
     for step in steps {
         assert!(has(step), "{step}");
     }
     // It says which step of how many this is, so these are in their order.
-    let steps = self::steps(
-        include_str!("../src/machines/on_proxmox/rebuild.rs"),
-        "// What is noted",
-    );
+    let steps = self::steps(include_str!("../src/machines/on_proxmox/rebuild.rs"), noted);
     let named = |map: &str| -> Vec<&str> {
         let (_, map) = script
             .text()
@@ -352,6 +352,7 @@ fn steps(source: &'static str, end: &str) -> Vec<&'static str> {
     let (names, _) = source.split_once(end).unwrap();
     names
         .lines()
+        .map(|line| line.strip_prefix("pub(super) ").unwrap_or(line))
         .filter_map(|line| line.strip_prefix("const ")?.split('"').nth(1))
         .collect()
 }

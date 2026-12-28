@@ -461,7 +461,6 @@ async fn no_proof_is_made_for_what_is_not_ours() {
     let other = Uuid::from_u128(9).to_string();
     let database = vec![("Name", "database".to_owned())];
     for (tags, says) in [
-        (database, "it does not carry this service's tags"),
         (
             with(SERVICE_TAG, Some("image")),
             "it does not carry this service's tags",
@@ -481,8 +480,10 @@ async fn no_proof_is_made_for_what_is_not_ours() {
         assert_eq!(refused, NotOurs::Foreign(says), "{tags:?}");
     }
     // Where nothing speaks against it, it is to be looked at again, and is no proof either.
+    // Whatever else it carries may only have come first.
     for tags in [
         Vec::new(),
+        database,
         with(SERVICE_TAG, None),
         with(INSTALLATION_TAG, None),
         with(SYSTEM_TAG, None),
