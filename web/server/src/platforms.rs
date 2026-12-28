@@ -4,8 +4,6 @@
 //! Whatever changes a platform, or what is on it, locks its row: after the
 //! user's, and before a system's.
 
-use std::fmt;
-
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,10 +13,9 @@ use sqlx::{FromRow, PgExecutor, PgPool, Postgres, Row, Transaction};
 use url::Url;
 use uuid::Uuid;
 
-use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::machines;
-use crate::proxmox::{ApiToken, BridgeName, NodeName, Proxmox, StorageId, Vmid};
+use crate::proxmox::{BridgeName, NodeName, StorageId, Vmid};
 use crate::systems::SystemId;
 use crate::AppState;
 
@@ -28,33 +25,10 @@ pub use proxmox::check::{
     check, FOR_SNAPSHOTS, REQUIRED_ON_BRIDGE, REQUIRED_ON_POOL, REQUIRED_ON_STORAGE,
 };
 pub use proxmox::network::{Addressing, Network, NetworkFields, StaticRange};
+pub use proxmox::{client, neighbours, shares_addresses, SealedToken};
 
 /// The most sizes a platform may have.
 pub const MAX_SIZES: i64 = 50;
-
-/// An API token as it is stored, bound to its platform.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SealedToken(Vec<u8>);
-
-impl SealedToken {
-    pub fn seal(sealer: &Sealer, platform: Uuid, token: &ApiToken) -> SealedToken {
-        SealedToken(sealer.seal(&context(platform), token.expose().as_bytes()))
-    }
-
-    pub fn sealed(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for SealedToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SealedToken(<redacted>)")
-    }
-}
-
-fn context(platform: Uuid) -> String {
-    format!("platform:{platform}")
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Platform {
@@ -171,20 +145,6 @@ pub async fn installation(pool: &PgPool) -> Result<Uuid> {
         .context("cannot read the installation's ID")
 }
 
-/// The Proxmox of a platform. Nothing is asked of it yet.
-pub fn client(state: &AppState, platform: &Platform) -> Result<Proxmox, ApiError> {
-    let id = platform.id;
-    let opened = state
-        .sealer
-        .open(&context(id), &platform.token.0)
-        .with_context(|| format!("cannot open the API token of platform {id}"))?;
-    let token = std::str::from_utf8(&opened)
-        .ok()
-        .and_then(|token| ApiToken::parse(token).ok())
-        .with_context(|| format!("the API token of platform {id} is damaged"))?;
-    Ok(Proxmox::new(&platform.url, platform.ca.as_deref(), &token)?)
-}
-
 /// Where the connectors of a platform's systems call: what the platform says,
 /// or else the service's public URL.
 pub fn connect_url(state: &AppState, platform: &Platform) -> Url {
@@ -267,46 +227,6 @@ pub async fn list(pool: &PgPool) -> Result<Vec<Platform>> {
         .fetch_all(pool)
         .await
         .context("cannot list platforms")
-}
-
-/// The other platforms whose systems are certainly in one network with those of
-/// `platform`: on the same bridge of the same node, at the same host. Nothing
-/// says whether two hosts, or two nodes, are of one network. Until the
-/// transaction ends, nobody else saves a platform or gives out an address after
-/// calling this. Lock the platform's row before, and nothing of others after.
-pub async fn neighbours(
-    tx: &mut Transaction<'_, Postgres>,
-    platform: &Platform,
-) -> Result<Vec<Platform>> {
-    let context = "cannot compare platforms";
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('platform addresses'))")
-        .execute(&mut **tx)
-        .await
-        .context(context)?;
-    let mut others: Vec<Platform> =
-        sqlx::query_as("SELECT * FROM platforms WHERE node = $1 AND bridge = $2 AND id <> $3")
-            .bind(platform.node.as_str())
-            .bind(platform.bridge.as_str())
-            .bind(platform.id)
-            .fetch_all(&mut **tx)
-            .await
-            .context(context)?;
-    others.retain(|other| other.url.host() == platform.url.host());
-    Ok(others)
-}
-
-/// The name of a neighbour that gives out an address that `platform` does too.
-/// Addresses that its systems have from an older range are not among them:
-/// [`crate::machines::add`] leaves those out.
-pub async fn shares_addresses(
-    tx: &mut Transaction<'_, Postgres>,
-    platform: &Platform,
-) -> Result<Option<String>> {
-    let others = neighbours(tx, platform).await?;
-    let same = others
-        .into_iter()
-        .find(|other| other.network.shares_addresses(&platform.network));
-    Ok(same.map(|other| other.name))
 }
 
 /// Creates or changes a platform: all but its ID and when it was created. Fails
