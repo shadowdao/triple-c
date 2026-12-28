@@ -493,7 +493,7 @@ button[aria-disabled="true"] {
   --tone: var(--text-secondary);
 }
 
-#notice[data-tone="ok"] {
+#notice:is([data-tone="ok"], [data-tone="news"]) {
   --tone: var(--success);
 }
 
@@ -510,7 +510,7 @@ button[aria-disabled="true"] {
   border-radius: 50%;
 }
 
-#notice[data-tone="ok"] #status::before {
+#notice:is([data-tone="ok"], [data-tone="news"]) #status::before {
   border-radius: 50%;
   background: var(--tone);
 }
@@ -2096,6 +2096,15 @@ main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"
   background: none;
   box-shadow: none;
   font-size: var(--text-small);
+}
+
+/* For some seconds, and in nobody's way: the bar has no room for it. */
+main:has(#terminal:not([hidden])) #notice[data-tone="news"] {
+  left: auto;
+  min-height: 0;
+  border-left: 1px solid var(--border-color);
+  font-size: var(--text-small);
+  pointer-events: none;
 }
 
 /* How much is left of the wait. */

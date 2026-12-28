@@ -1515,6 +1515,11 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
 - **Shift+Enter makes a new line** in a terminal of Claude Code, and so does Alt+Enter. Where neither arrives, as
   can be with a remote desktop, type `\` and then Enter. In a shell, and for a `claude` that you started in one,
   Shift+Enter is Enter.
+- **Copying:** drag over the text, then press Ctrl+C or Ctrl+Shift+C, on a Mac Cmd+C. Where a program uses the mouse
+  itself, as Claude Code can, what you drag over is copied when you let go, and the page says so. If the browser does
+  not allow that, the page asks for Ctrl+Shift+C. To select without the program, hold Shift while you drag, on a Mac
+  Option. A program can put text into your clipboard only in the seconds after you pressed a key or a button,
+  and never reads it. Look at what you paste if the page says "Copied" and you copied nothing.
 - **What scrolled away while you were not attached is not shown.** Attaching, also after a lost
   connection, shows what is on the terminal's screen at that moment, and what is printed from then
   on.
