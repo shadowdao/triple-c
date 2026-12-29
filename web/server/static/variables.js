@@ -469,7 +469,6 @@ function addVariablePage(place, found, { id = null, key = null, isForAdmins }, m
     if (isTooSoon(submit)) return;
     const hasNewKey = fields.hasNewKey();
     const isSaved = await once(submit, "Saving", problem, "It was not saved", save, (error) => {
-      fields.forget();
       if (!error.isOther) return;
       problem.textContent = `Nothing was saved: ${error.message}. What you have entered is still here. `;
       addedButton(problem, "Load what is saved", "", loadOther);
