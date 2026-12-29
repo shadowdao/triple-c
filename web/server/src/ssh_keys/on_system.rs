@@ -349,19 +349,24 @@ mod tests {
         };
         let keys = [
             of("wide", &["*.Example.com"]),
-            of("deep", &["*.lan.example.com", "box"]),
+            of("zone", &["*.lan.example.com", "box"]),
             of("one", &["a.lan.example.com", "git.example.com"]),
             of("same", &["Git.example.com", "*.example.com"]),
             KeyFile::new(Uuid::nil(), "none", key(&["box", "*.org"], "")),
+            of("net", &["*.net"]),
+            of("tiny", &["a.net"]),
         ];
         let text = config(&keys);
         for (name, expected) in [
-            ("a.lan.example.com", "wide deep one same"),
-            ("b.lan.example.com", "wide deep same"),
+            ("a.lan.example.com", "wide zone one same"),
+            ("b.lan.example.com", "wide zone same"),
             ("git.example.com", "wide one same"),
             ("x.example.com", "wide same"),
-            ("box", "deep"),
+            ("box", "zone"),
             ("x.org", ""),
+            // As long as the pattern.
+            ("a.net", "net tiny"),
+            ("b.net", "net"),
             ("example.com", ""),
         ] {
             assert_eq!(read_for(&text, name), expected, "{name}");

@@ -1475,6 +1475,24 @@ async fn only_old_keys_that_stay_keep_a_terminal_from_starting() {
     }
     why(None, None, false);
     assert_eq!(open().await.json()["ssh_key_problem"], Value::Null);
+    assert!(world.setup.fake.tmux().ssh.is_some());
+    let mut many = Vec::new();
+    for key in 0..12 {
+        let label = "a".repeat(60);
+        let host = |n| format!("h{key}-{n}.{label}.{label}.{label}.{label}");
+        let hosts: Vec<_> = (0..MOST_HOSTS).map(host).collect();
+        let hosts: Vec<_> = hosts.iter().map(String::as_str).collect();
+        let key = World::own(&format!("key {key}"), made(&hosts));
+        many.push(world.add(&world.ann, key).await);
+    }
+    assert_eq!(world.choose(&many).await.status, StatusCode::NO_CONTENT);
+    let problem = open().await.json()["ssh_key_problem"].clone();
+    assert!(
+        problem.as_str().unwrap().contains("too many hosts"),
+        "{problem}"
+    );
+    // What there was is for other keys.
+    assert_eq!(world.setup.fake.tmux().ssh, None);
     let sessions = world.setup.fake.tmux().sessions.len();
     world.setup.fake.tmux().broken = Some("ssh keys");
     for secrets in [None, Some(&[][..])] {

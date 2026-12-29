@@ -503,6 +503,15 @@ async fn nothing_of_somebody_else_is_used_or_in_the_way() {
         assert_eq!(says(&client, &git).await, "in-with-ours\n", "{mine}");
         assert_eq!(sync(&client, &[]).await, None);
     }
+    // A folder and a link that are called as a key is.
+    for other in ["mkdir -p NAME/more", "ln -s /tmp/x/y NAME"] {
+        assert_eq!(sync(&client, &keys).await, None);
+        let name = root(&format!("ls -d {FOLDER}/*"));
+        let other = format!("rm NAME && {other}").replace("NAME", name.trim());
+        says(&client, &other).await;
+        assert_eq!(sync(&client, &keys).await, None, "{other}");
+        assert_eq!(says(&client, &git).await, "in-with-ours\n", "{other}");
+    }
     assert_eq!(root("cat /tmp/x/y; ls /tmp/planted"), "x\n/tmp/planted\n");
     root("rm -r /tmp/x /tmp/planted");
 }
