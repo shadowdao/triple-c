@@ -54,7 +54,7 @@ impl std::fmt::Display for MoveError {
                 "This is more than one copy can hold. Choose fewer conversations, or leave out the work of subagents."
             }
             MoveError::TooManyFiles => {
-                "Claude's folder in this project has more files than can be looked through. Nothing was copied."
+                "Claude's folder in this project has more files than can be looked through, so it cannot be copied."
             }
             MoveError::NothingChosen => "Nothing is chosen that could be copied.",
             MoveError::NotAgreed => "Conversations can contain passwords and keys. Confirm that first.",

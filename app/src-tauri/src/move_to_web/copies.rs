@@ -22,7 +22,7 @@ use super::plan::{self, Choice};
 use super::problem::Problem;
 use super::rules;
 use super::run::{Halt, Job, Notes, Outcome, Progress, Run, Source, Stage, Timing};
-use super::store;
+use super::store::{self, Folder, Hold};
 use crate::storage::secure;
 
 const SECRET: &str = "web-copy-pass";
@@ -35,7 +35,7 @@ const LAST_WORD: Duration = Duration::from_secs(5);
 pub enum Keep {
     Keychain,
     #[cfg(test)]
-    Memory(Mutex<HashMap<String, String>>),
+    Memory(Arc<Mutex<HashMap<String, String>>>),
     #[cfg(test)]
     Broken,
 }
@@ -112,7 +112,7 @@ impl Kept {
 }
 
 /// Where it goes. `system` and `account` are what the service says.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct To {
     pub host: String,
     pub system: String,
@@ -156,9 +156,25 @@ pub enum View {
     },
 }
 
+/// [`store::DONE`]: the pass is gone by then, and with it the address in the keychain.
+#[derive(Serialize, Deserialize)]
+struct Done {
+    version: u32,
+    to: To,
+    address: String,
+    outcome: Box<Outcome>,
+}
+
+const VERSION: u32 = 1;
+const ELSEWHERE: &str = "Another window of Triple-C is copying this project. It goes on there.";
+/// How often somebody who has just let go is waited for.
+const HOLD_TRIES: u32 = 50;
+
 #[derive(Default)]
 struct Entry {
     view: View,
+    /// What `view` is about: another window may have ended that one, and begun another.
+    copy: Option<String>,
     /// Only for "Open" at the end.
     address: Option<Address>,
     /// Ends looking through the project, and signing in.
@@ -214,7 +230,7 @@ impl Copies {
     #[cfg(test)]
     pub fn kept_for_tests(&self) -> Keep {
         match &self.keep {
-            Keep::Memory(all) => Keep::Memory(Mutex::new(all.lock().unwrap().clone())),
+            Keep::Memory(all) => Keep::Memory(all.clone()),
             _ => Keep::Broken,
         }
     }
@@ -273,17 +289,101 @@ impl Copies {
         }
     }
 
-    /// What an earlier run of the app has left. The keychain is only asked if
-    /// there is something, since some of them ask the person each time.
+    fn folder(&self, project_id: &str) -> Result<Folder, MoveError> {
+        Folder::of(self.root()?, project_id)
+    }
+
+    fn on_disk(&self, project_id: &str) -> Option<Copying> {
+        Copying::open(self.root().ok()?, project_id).ok().flatten()
+    }
+
+    /// Only this window works on the copy as long as it has the answer. If it is
+    /// another one's, or another copy than was shown here: what is there now.
+    async fn hold(&self, project_id: &str) -> Result<Result<Hold, View>, String> {
+        let folder = self.folder(project_id)?;
+        let mut tries = 0;
+        let hold = loop {
+            if let Some(hold) = folder.hold()? {
+                break hold;
+            }
+            tries += 1;
+            if tries >= HOLD_TRIES {
+                return Ok(Err(self.look_anew(project_id)));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let there = self.on_disk(project_id);
+        let there = there.as_ref().map(|copying| copying.move_id());
+        if self.with(project_id, |entry| entry.copy.as_deref() == there) {
+            return Ok(Ok(hold));
+        }
+        drop(hold);
+        Ok(Err(self.look_anew(project_id)))
+    }
+
+    fn look_anew(&self, project_id: &str) -> View {
+        self.with(project_id, |entry| {
+            (entry.view, entry.copy) = (View::None, None);
+        });
+        let view = self.found(project_id);
+        (self.tell)(project_id, &view);
+        view
+    }
+
+    /// What an earlier run of the app has left, or another window does. The
+    /// keychain is only asked if there is something, since some of them ask the
+    /// person each time.
     fn found(&self, project_id: &str) -> View {
-        let open = self
-            .root()
-            .and_then(|root| Copying::open(root, project_id))
+        let Ok(folder) = self.folder(project_id) else {
+            return View::None;
+        };
+        let is_held = folder.is_held();
+        let open = self.on_disk(project_id);
+        if is_held {
+            // Asked again the next time.
+            return match open {
+                None => View::None,
+                Some(_) => View::Stopped {
+                    to: None,
+                    problem: Problem::new("elsewhere", ELSEWHERE),
+                    can_continue: false,
+                    can_cancel: false,
+                    can_forget: false,
+                },
+            };
+        }
+        if let Some(done) = folder
+            .load::<Done>(store::DONE)
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|done| done.version == VERSION)
+        {
+            // The program died before it had put the rest away.
+            if open.is_some() {
+                self.keep.remove(project_id);
+                let _ = folder.clear_but(&[store::DONE]);
+            }
+            let view = View::Done {
+                to: done.to,
+                outcome: done.outcome,
+            };
+            return self.with(project_id, |entry| {
+                if entry.view == View::None {
+                    entry.view = view;
+                    entry.copy = None;
+                    entry.address = Address::parse(&done.address);
+                }
+                entry.view.clone()
+            });
+        }
         let Some(copying) = open else {
             return View::None;
         };
+        self.with(project_id, |entry| {
+            if entry.view == View::None {
+                entry.copy = Some(copying.move_id().to_string());
+            }
+        });
         let stopped = |to, code: &str, text: &str, can_continue| View::Stopped {
             to,
             problem: Problem::new(code, text),
@@ -322,7 +422,7 @@ impl Copies {
                 (to, _) => stopped(
                     to,
                     "app-ended",
-                    "A copy of this project is not finished. Triple-C was closed meanwhile.",
+                    "A copy of this project is not finished. Triple-C was closed meanwhile, or it has stopped in another window.",
                     true,
                 ),
             },
@@ -396,9 +496,11 @@ impl Copies {
         choice: &Choice,
     ) -> Result<View, String> {
         let claim = super::claim(project_id)?;
-        if !matches!(self.view(project_id), View::None | View::Done { .. }) {
-            return Err("An earlier copy of this project is not finished.".to_string());
-        }
+        let is_free = matches!(self.view(project_id), View::None | View::Done { .. });
+        let hold = match self.hold(project_id).await? {
+            Ok(hold) if is_free => hold,
+            _ => return Err("An earlier copy of this project is not finished.".to_string()),
+        };
         let inside = source.inside().await?;
         let plan = plan::choose(&inside, &source.known(), choice).await?;
         let root = self.root()?;
@@ -438,8 +540,9 @@ impl Copies {
             self.put_away(project_id);
             return Err(error);
         }
-        drop(claim);
-        self.with(project_id, |entry| entry.address = Some(address));
+        self.with(project_id, |entry| {
+            (entry.address, entry.copy) = (Some(address), Some(kept.copy.clone()));
+        });
         let to = kept.to().ok_or_else(no_copy)?;
         // Shown before the system is asked, which can take long.
         let view = View::SignedIn {
@@ -451,12 +554,16 @@ impl Copies {
             trouble: None,
         };
         self.with(project_id, |entry| entry.view = view);
+        drop((hold, claim));
         Ok(self.asked(project_id, &client, to, needed).await)
     }
 
     /// How much room there is, once more: somebody may have started the system.
     pub async fn ask_room(&self, project_id: &str) -> Result<View, String> {
         let (_turn, stop) = self.turn(project_id).await;
+        if let Err(there) = self.hold(project_id).await? {
+            return Ok(there);
+        }
         let View::SignedIn { to, needed, .. } = self.view(project_id) else {
             return Ok(self.view(project_id));
         };
@@ -527,10 +634,14 @@ impl Copies {
         if !matches!(self.view(project_id), View::SignedIn { .. }) {
             return Err(no_copy());
         }
+        let hold = match self.hold(project_id).await? {
+            Ok(hold) => hold,
+            Err(there) => return Ok(there),
+        };
         let mut kept = self.kept(project_id)?.ok_or_else(no_copy)?;
         kept.notes = Some(notes);
         self.save(project_id, &kept)?;
-        self.run(project_id, source, kept).await
+        self.run(project_id, source, kept, hold).await
     }
 
     /// After it has stopped, or after a restart of the app.
@@ -547,8 +658,13 @@ impl Copies {
             there @ View::Going { .. } => return Ok(there),
             _ => return Err(no_copy()),
         }
+        self.end_run(project_id).await;
+        let hold = match self.hold(project_id).await? {
+            Ok(hold) => hold,
+            Err(there) => return Ok(there),
+        };
         let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
-        self.run(project_id, source, kept).await
+        self.run(project_id, source, kept, hold).await
     }
 
     async fn run(
@@ -556,8 +672,8 @@ impl Copies {
         project_id: &str,
         source: impl Source,
         kept: Kept,
+        hold: Hold,
     ) -> Result<View, String> {
-        self.end_run(project_id).await;
         let claim = super::claim(project_id)?;
         let root = self.root()?.clone();
         let copying = Copying::open(&root, project_id)?
@@ -598,17 +714,17 @@ impl Copies {
                 can_cancel: true,
             },
         );
-        let (all, id) = (self.clone(), project_id.to_string());
+        let (all, id, address) = (self.clone(), project_id.to_string(), kept.address);
         let task = tokio::spawn(async move {
-            let _claim = claim;
+            let _held = (hold, claim);
             let ended = run.go(copying).await;
-            all.ended(&id, to, ended);
+            all.ended(&id, to, address, ended);
         });
         self.with(project_id, |entry| entry.run = Some(task));
         Ok(view)
     }
 
-    fn ended(&self, project_id: &str, to: To, ended: Result<Outcome, Halt>) {
+    fn ended(&self, project_id: &str, to: To, address: String, ended: Result<Outcome, Halt>) {
         let stopped = |problem: Problem, can_continue, can_cancel, can_forget| {
             log::warn!("Copy to Triple-C Web: stopped: {}", problem.code);
             View::Stopped {
@@ -622,10 +738,27 @@ impl Copies {
         let view = match ended {
             Ok(outcome) => {
                 log::info!("Copy to Triple-C Web: done");
-                self.keep.remove(project_id);
-                View::Done {
+                let done = Done {
+                    version: VERSION,
                     to: to.clone(),
+                    address,
                     outcome: Box::new(outcome),
+                };
+                // First this: after a crash in between, it is still known.
+                let put_away = self.folder(project_id).and_then(|folder| {
+                    folder.save(store::DONE, &done)?;
+                    folder.clear_but(&[store::DONE])
+                });
+                if let Err(error) = put_away {
+                    // Then it is only shown until the app is closed.
+                    log::warn!("Copy to Triple-C Web: what came of it is not kept: {error}");
+                    let _ = self.folder(project_id).and_then(|folder| folder.clear());
+                }
+                self.keep.remove(project_id);
+                self.with(project_id, |entry| entry.copy = None);
+                View::Done {
+                    to: done.to,
+                    outcome: done.outcome,
                 }
             }
             Err(Halt::Stop {
@@ -653,9 +786,8 @@ impl Copies {
 
     fn put_away(&self, project_id: &str) {
         self.keep.remove(project_id);
-        let cleared = self
-            .root()
-            .and_then(|root| store::Folder::of(root, project_id)?.clear());
+        self.with(project_id, |entry| entry.copy = None);
+        let cleared = self.folder(project_id).and_then(|folder| folder.clear());
         if let Err(error) = cleared {
             log::warn!("Copy to Triple-C Web: its files stay for now: {error}");
         }
@@ -671,17 +803,22 @@ impl Copies {
         let before = self.view(project_id);
         let to = match &before {
             View::None => return Ok(before),
-            View::Done { .. } => return Ok(self.show(project_id, View::None)),
+            View::Done { .. } => return self.seen(project_id).await,
             View::SignedIn { to, .. } | View::Going { to, .. } => Some(to.clone()),
             View::Stopped { to, .. } => to.clone(),
         };
-        let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
-        let client = kept.client().ok_or_else(no_copy)?;
+        let kept = self.kept(project_id)?;
         self.end_run(project_id).await;
         // It may have come to its end just before.
         if let View::Done { .. } = self.view(project_id) {
             return Ok(self.view(project_id));
         }
+        let hold = match self.hold(project_id).await? {
+            Ok(hold) => hold,
+            Err(there) => return Ok(there),
+        };
+        let kept = kept.ok_or_else(no_copy)?;
+        let client = kept.client().ok_or_else(no_copy)?;
         let cancelled = tokio::time::timeout(PATIENCE, client.cancel()).await;
         let refusal = match cancelled.unwrap_or(Err(Refusal::Slow)) {
             Ok(()) | Err(Refusal::NotLetIn) => {
@@ -693,7 +830,7 @@ impl Copies {
         log::warn!("Copy to Triple-C Web: not cancelled: {refusal}");
         if matches!(refusal.code(), Some("placing" | "placed")) {
             // Too late: then it has to come to its end.
-            return self.run(project_id, source, kept).await;
+            return self.run(project_id, source, kept, hold).await;
         }
         let problem = Problem::new(
             "not-cancelled",
@@ -714,15 +851,29 @@ impl Copies {
     pub async fn forget(&self, project_id: &str) -> Result<View, String> {
         let _turn = self.turn(project_id).await;
         match self.view(project_id) {
-            View::Done { .. } => {}
+            View::Done { .. } => return self.seen(project_id).await,
             View::Stopped {
                 can_forget: true, ..
-            } => {
-                self.end_run(project_id).await;
-                self.put_away(project_id);
-            }
+            } => {}
             _ => return Err(no_copy()),
         }
+        self.end_run(project_id).await;
+        let _hold = match self.hold(project_id).await? {
+            Ok(hold) => hold,
+            Err(there) => return Ok(there),
+        };
+        self.put_away(project_id);
+        Ok(self.show(project_id, View::None))
+    }
+
+    /// Somebody has read what came of it, and closed it.
+    async fn seen(&self, project_id: &str) -> Result<View, String> {
+        self.end_run(project_id).await;
+        let _hold = match self.hold(project_id).await? {
+            Ok(hold) => hold,
+            Err(there) => return Ok(there),
+        };
+        self.folder(project_id)?.clear()?;
         Ok(self.show(project_id, View::None))
     }
 

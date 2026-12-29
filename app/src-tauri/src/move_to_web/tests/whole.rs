@@ -224,7 +224,7 @@ async fn a_project_gets_from_the_app_through_the_service_into_a_system() {
     // No secret, and nothing left of the way.
     let look = format!("! grep -rl {MARK} ~/.claude && test -z \"$(ls -A ~/.claude/.triple-c-moves/*/pieces ~/.claude/.triple-c-moves/*/bundles 2>/dev/null)\"");
     system.exec("claude", &["sh", "-c", &look], b"");
-    assert!(app.folder_is_empty());
+    assert_eq!(app.files(), ["done.json", "lock"]);
     assert!(app.copies.kept_text(&app.project).is_none());
     assert_eq!(real.ask("state").await, "finished -");
     // The project is as it was.

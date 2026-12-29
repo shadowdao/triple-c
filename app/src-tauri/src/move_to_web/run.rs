@@ -102,7 +102,7 @@ pub struct Progress {
 }
 
 /// What came of it, for the last page. Names and texts are a stranger's.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     pub placed: Placed,
     /// The names below could not be asked for.
@@ -118,7 +118,7 @@ pub struct Outcome {
     pub more: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thing {
     pub kind: String,
     pub name: String,
@@ -130,7 +130,7 @@ pub struct Thing {
     pub pointer: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Behind {
     pub name: String,
     pub why: StayedWhy,
@@ -522,10 +522,7 @@ impl<S: Source> Run<S> {
             Ok(()) | Err(Refusal::NotLetIn) => {}
             Err(refusal) => return self.or_look(Err(refusal)),
         }
-        if let Some(copying) = copying.take() {
-            // The sweep would find it, too.
-            let _ = copying.end();
-        }
+        // What lies here goes once it is written down what came of it: `Copies::ended`.
         Ok(Next::Done(outcome))
     }
 

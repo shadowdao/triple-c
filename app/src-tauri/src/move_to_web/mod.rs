@@ -21,6 +21,8 @@
 //! - What a hostile container prints is bounded, and never names a file here.
 //! - Only `client.rs` talks to the service, and only with the address that was
 //!   pasted. What it answers is a stranger's text.
+//! - Only one window of the app copies a project: it holds the lock in the
+//!   folder of the copy (`store::Hold`).
 //! - No `project_lock` is held: Stop, Reset and Remove stay possible, end the
 //!   reading with the container, and the copy goes on later or is ended.
 
@@ -94,9 +96,9 @@ pub fn known(project: &Project, settings: &AppSettings) -> inventory::Known {
     }
 }
 
-/// Removes what is left of a copy of this project on this computer.
+/// The project is removed: nothing of its copy stays on this computer.
 pub fn clear(project_id: &str) -> Result<(), MoveError> {
-    store::Folder::of(&store::root()?, project_id)?.clear()
+    store::Folder::of(&store::root()?, project_id)?.remove_all()
 }
 
 /// At the start of the app: what nobody came back for.

@@ -1,7 +1,6 @@
 //! The whole way with a small service: what is sent, what is waited for, what
 //! ends it, and that neither code nor pass gets out.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +12,7 @@ use super::*;
 use crate::move_to_web::client::{read_line, BadLine};
 use crate::move_to_web::copies::{Copies, Keep, View};
 use crate::move_to_web::run::{Notes, Outcome, Source, Stage, Timing};
+use crate::move_to_web::store;
 
 /// The app: the project's container, and what the page was shown.
 pub(super) struct App {
@@ -52,7 +52,7 @@ const FAST: Timing = Timing {
 };
 
 pub(super) fn memory() -> Keep {
-    Keep::Memory(Mutex::new(HashMap::new()))
+    Keep::Memory(Arc::default())
 }
 
 impl App {
@@ -179,9 +179,24 @@ impl App {
         }
     }
 
+    /// But for the lock, which has nothing in it.
     pub fn folder_is_empty(&self) -> bool {
+        self.files().iter().all(|name| name == "lock")
+    }
+
+    pub fn files(&self) -> Vec<String> {
         let folder = self.world.store.join(&self.project);
-        std::fs::read_dir(folder).map_or(true, |mut files| files.next().is_none())
+        let files = std::fs::read_dir(folder).into_iter().flatten();
+        let mut names: Vec<String> = files
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A second window of the app, with the same disk and keychain.
+    pub fn window(&self) -> Arc<Copies> {
+        open(&self.world, self.copies.kept_for_tests(), &Arc::default())
     }
 
     pub fn waited_for(&self) -> Vec<String> {
@@ -310,7 +325,7 @@ async fn everything_that_was_chosen_arrives_and_nothing_stays_here() {
     let outcome = app.done().await;
     assert_eq!(outcome.placed.counts["conversation"]["placed"], 2);
     assert!(outcome.stayed.is_empty() && !outcome.is_without_names);
-    assert!(app.folder_is_empty());
+    assert_eq!(app.files(), ["done.json", "lock"]);
     assert!(app.copies.kept_text(&app.project).is_none());
     assert_eq!(
         app.copies.address(&app.project),
@@ -608,6 +623,175 @@ async fn without_its_pass_a_copy_can_only_be_put_away() {
     );
     assert_eq!(app.copies.forget(&app.project).await.unwrap(), View::None);
     assert!(app.folder_is_empty());
+}
+
+#[tokio::test]
+async fn what_came_of_it_is_there_until_somebody_has_closed_it() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    app.start().await;
+    app.done().await;
+    let shown = app.view();
+    assert_eq!(app.files(), ["done.json", "lock"]);
+    let saved = std::fs::read_to_string(app.world.store.join(&app.project).join("done.json"));
+    assert!(!saved.unwrap().contains(PASS));
+    // Nobody has seen it for weeks.
+    let later = std::time::SystemTime::now() + Duration::from_secs(30 * 24 * 3600);
+    store::sweep(&app.world.store, later);
+
+    let app = app.again();
+    assert_eq!(app.view(), shown);
+    assert_eq!(
+        app.copies.address(&app.project).unwrap(),
+        service.line().split("move#").next().unwrap()
+    );
+    assert_eq!(app.copies.forget(&app.project).await.unwrap(), View::None);
+    assert!(app.folder_is_empty());
+    let app = app.again();
+    assert_eq!(app.view(), View::None);
+    app.choice().await;
+}
+
+#[tokio::test]
+async fn a_crash_right_at_the_end_does_not_lose_what_came_of_it() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.begun(&service).await;
+    let folder = app.world.store.join(&app.project);
+    let plan = std::fs::read(folder.join("plan.json")).unwrap();
+    let pass = app.copies.kept_text(&app.project).unwrap();
+    app.done().await;
+    // It had written it down, and put nothing away.
+    std::fs::write(folder.join("plan.json"), plan).unwrap();
+    let keep = memory();
+    let Keep::Memory(all) = &keep else {
+        unreachable!()
+    };
+    all.lock().unwrap().insert(app.project.clone(), pass);
+    let copies = open(&app.world, keep, &app.seen);
+    let app = App { copies, ..app };
+    assert!(matches!(app.view(), View::Done { .. }));
+    assert_eq!(app.files(), ["done.json", "lock"]);
+    assert!(app.copies.kept_text(&app.project).is_none());
+}
+
+// ── two windows of the app ───────────────────────────────────────────────────
+
+fn code_of(view: &View) -> &str {
+    match view {
+        View::Stopped { problem, .. } => &problem.code,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn two_windows_do_not_go_on_with_the_same_copy() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("PUT /bundles/2", u32::MAX, 503, json!({"code": "absent"}));
+    app.begun(&service).await;
+    service.until("PUT /bundles/2").await;
+    app.copies.kill_for_tests(&app.project).await;
+
+    // Both show it as stopped, and somebody presses Continue in both.
+    let app = app.again();
+    let other = app.window();
+    assert_eq!(code_of(&app.view()), "app-ended");
+    assert_eq!(code_of(&other.view(&app.project)), "app-ended");
+    app.resume().await;
+    let refused = other.resume(&app.project, app.source()).await.unwrap();
+    assert_eq!(code_of(&refused), "elsewhere");
+    assert_eq!(code_of(&other.view(&app.project)), "elsewhere");
+    // Nor can it be cancelled from there, or put away.
+    assert!(other.forget(&app.project).await.is_err());
+    assert_eq!(
+        code_of(&other.cancel(&app.project, app.source()).await.unwrap()),
+        "elsewhere"
+    );
+    assert!(!service.inner().is_cancelled);
+
+    // Once it has stopped there, it can go on here.
+    app.copies.kill_for_tests(&app.project).await;
+    assert_eq!(code_of(&other.view(&app.project)), "app-ended");
+    service.inner().instead.clear();
+    let going = other.resume(&app.project, app.source()).await.unwrap();
+    assert!(matches!(going, View::Going { .. }));
+    while !matches!(other.view(&app.project), View::Done { .. }) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_window_that_is_behind_does_nothing_to_the_next_copy() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    let other = app.window();
+    assert!(matches!(other.view(&app.project), View::SignedIn { .. }));
+    app.start().await;
+    app.done().await;
+    // It still shows "Start", and somebody presses it.
+    let there = other
+        .start(&app.project, app.source(), Notes::Beside)
+        .await
+        .unwrap();
+    assert!(matches!(there, View::Done { .. }));
+
+    // The first window goes on to another copy, the second closes the old one.
+    app.copies.forget(&app.project).await.unwrap();
+    let next = Service::start().await;
+    app.sign_in(&next.line()).await.unwrap();
+    let there = other.forget(&app.project).await.unwrap();
+    assert!(matches!(there, View::SignedIn { .. }));
+    app.start().await;
+    app.done().await;
+}
+
+/// Not a test: another program that holds the lock, for the next one.
+#[test]
+#[ignore = "the other program of the next test"]
+fn another_program_holds_the_lock() {
+    let Some(root) = std::env::var_os("TRIPLEC_TEST_LOCK") else {
+        return;
+    };
+    let _hold = store::Folder::of(Path::new(&root), PROJECT)
+        .unwrap()
+        .hold()
+        .unwrap()
+        .unwrap();
+    println!("held");
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn the_lock_goes_with_the_program_that_holds_it() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = store::Folder::of(root.path(), PROJECT).unwrap();
+    let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["another_program_holds_the_lock", "--ignored", "--nocapture"])
+        .env("TRIPLEC_TEST_LOCK", root.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = std::io::BufReader::new(other.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("held") {
+        assert!(std::io::BufRead::read_line(&mut said, &mut line).unwrap() > 0);
+    }
+    assert!(folder.is_held());
+    assert!(folder.hold().unwrap().is_none());
+    // Putting files away leaves the lock what it is.
+    folder.clear().unwrap();
+    assert!(folder.hold().unwrap().is_none());
+    // Killed, not asked to end.
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(!folder.is_held());
+    let hold = folder.hold().unwrap().unwrap();
+    assert!(folder.is_held());
+    drop(hold);
+    assert!(!folder.is_held());
 }
 
 // ── what somebody has to do something about ──────────────────────────────────

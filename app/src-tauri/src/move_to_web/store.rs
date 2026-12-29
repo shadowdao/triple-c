@@ -5,7 +5,7 @@
 //! system has it, the folder at the end of the copy or with the project, and
 //! what a crash left at a later start of the app.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -16,6 +16,11 @@ use serde::Serialize;
 use super::error::MoveError;
 
 const PART: &str = ".part";
+/// Whoever copies the project holds a lock on it, also against other windows of
+/// the app. The file itself stays: with a new one, two could hold "the" lock.
+pub const LOCK: &str = "lock";
+/// What came of the copy, until somebody has closed it.
+pub const DONE: &str = "done.json";
 /// The service forgets a copy after 7 days without a sign.
 const FORGOTTEN: Duration = Duration::from_secs(8 * 24 * 3600);
 /// A second copy of the app may be at work on a younger one.
@@ -106,8 +111,81 @@ impl Folder {
         gone(fs::remove_file(self.0.join(name)))
     }
 
+    /// Everything but the lock.
     pub fn clear(&self) -> Result<(), MoveError> {
+        self.clear_but(&[])
+    }
+
+    pub fn clear_but(&self, kept: &[&str]) -> Result<(), MoveError> {
+        let files = match fs::read_dir(&self.0) {
+            Ok(files) => files,
+            Err(error) => return gone(Err(error)),
+        };
+        let mut is_empty = true;
+        for file in files {
+            let file = file?;
+            if file.file_name() == LOCK || kept.iter().any(|kept| file.file_name() == *kept) {
+                is_empty = false;
+            } else if file.file_type()?.is_dir() {
+                gone(fs::remove_dir_all(file.path()))?;
+            } else {
+                gone(fs::remove_file(file.path()))?;
+            }
+        }
+        if is_empty {
+            gone(fs::remove_dir(&self.0))?;
+        }
+        Ok(())
+    }
+
+    /// The project itself goes.
+    pub fn remove_all(&self) -> Result<(), MoveError> {
         gone(fs::remove_dir_all(&self.0))
+    }
+
+    /// None if somebody else holds it.
+    pub fn hold(&self) -> Result<Option<Hold>, MoveError> {
+        self.make()?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(self.0.join(LOCK))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Hold(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Whether somebody holds it now, also this window.
+    pub fn is_held(&self) -> bool {
+        let Ok(Some(file)) = self.open(LOCK) else {
+            return false;
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(error) => matches!(error, TryLockError::WouldBlock),
+        }
+    }
+}
+
+/// The system releases it when the program ends, however it ends.
+#[must_use = "the lock is released as soon as this is dropped"]
+#[derive(Debug)]
+pub struct Hold(File);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Not only by closing it: a program that is just being started may
+        // still have a copy of the open file.
+        let _ = self.0.unlock();
     }
 }
 
@@ -153,6 +231,11 @@ pub fn sweep(root: &Path, now: SystemTime) -> usize {
         let path = project.path();
         // Not through a link.
         if !project.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let folder = Folder(path.clone());
+        // Somebody waits for a system for long, or has not seen yet what came of it.
+        if folder.is_held() || folder.exists(DONE) {
             continue;
         }
         let files: Vec<PathBuf> = fs::read_dir(&path)
