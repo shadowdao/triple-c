@@ -37,6 +37,8 @@ pub mod kit;
 pub mod log;
 pub mod machine;
 pub mod managed;
+pub mod mover;
+pub mod moves;
 pub mod notes;
 pub mod page;
 pub mod polly;

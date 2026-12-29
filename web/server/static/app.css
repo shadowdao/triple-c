@@ -1988,7 +1988,7 @@ ul.rows {
   background: var(--bg-overlay);
 }
 
-.conversations > .actions > .problem {
+.conversations > .actions > :is(.problem, .waking) {
   flex-basis: 100%;
 }
 
@@ -2087,8 +2087,20 @@ ul.rows {
   gap: var(--space-2);
 }
 
-.new-terminal .problem:empty {
+.new-terminal .problem:empty,
+.waking:empty {
   display: none;
+}
+
+/* While a backend that sleeps is being woken, and what to do if it does not wake up. */
+.waking {
+  display: grid;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.waking p {
+  margin: 0;
 }
 
 /* A terminal. It has all the room below the bar. Whatever is said is laid over
@@ -2577,4 +2589,112 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   #writing .keys {
     display: none;
   }
+}
+
+/* Copies of projects from the desktop app, at their system and in the dialogs. */
+.copies,
+.copy,
+.copy-texts,
+.copying,
+.with-code,
+.came .groups,
+.came section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.copies {
+  gap: var(--space-3);
+  width: 100%;
+}
+
+:is(.copies, .copy, .with-code, .copy-texts)[hidden] {
+  display: none;
+}
+
+.copies .copy {
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-control);
+  background: var(--bg-secondary);
+}
+
+.copies .hint a {
+  color: var(--accent);
+}
+
+.copies .more .rows {
+  margin-top: var(--space-2);
+}
+
+.copy-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* The words say it too. */
+.copy-title.is-bad {
+  color: var(--error);
+}
+
+.copy-texts,
+.with-code {
+  max-width: 65ch;
+  font-size: var(--text-small);
+  text-wrap: pretty;
+}
+
+.confirm.copying {
+  width: min(38rem, calc(100vw - 2 * var(--space-4)));
+  gap: var(--space-4);
+}
+
+.confirm.copying:not([open]) {
+  display: none;
+}
+
+.with-code ol {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding-left: var(--space-6);
+}
+
+.with-code .value {
+  max-width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-control);
+  background: var(--bg-tertiary);
+  user-select: all;
+}
+
+.copying .actions > .problem {
+  flex-basis: 100%;
+}
+
+.came .groups {
+  gap: var(--space-6);
+}
+
+.copy .actions:not(:has(button:not([hidden]))) {
+  display: none;
+}
+
+.came h3 {
+  font-size: var(--text-body);
+  overflow-wrap: anywhere;
+}
+
+.came .why {
+  font-size: var(--text-small);
+}
+
+.came-row .title {
+  font-weight: 600;
+}
+
+.came-row p {
+  margin-top: var(--space-1);
 }

@@ -1,0 +1,348 @@
+//! A copy from the desktop app into a real workspace: the real agent as root, and the real
+//! `triple-c-move` as `claude`, both in the workspace image without privileges and mounts.
+//! How long it takes, and how long a key in a terminal of the same system takes to show
+//! meanwhile, is printed. It runs only when asked for, inside of such a container:
+//!
+//! ```sh
+//! docker network create NAME-net && docker network connect NAME-net POSTGRES
+//! docker create --name NAME --network NAME-net --memory 4g --cpus 4 \
+//!     --entrypoint sleep ghcr.io/shadowdao/triple-c-sandbox:latest 1800
+//! docker cp target/release/deps/live_moves-… NAME:/usr/local/bin/live_moves
+//! docker cp triple-c-agent NAME:/usr/local/bin/live-agent      # from container/triple-c-agent
+//! docker start NAME
+//! docker exec -d -u root -e TRIPLEC_AGENT_TOKEN=stand-in-agent-token-0123456789abcdef \
+//!     NAME live-agent
+//! docker exec -u claude -e TCW_TEST_DATABASE_URL=postgres://… \
+//!     -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+//!     NAME live_moves --ignored --nocapture --test-threads=1
+//! ```
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, StatusCode};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep_until, Instant};
+use triple_c_web::agent::{AgentClient, Attached, ExecSpec, Output};
+
+mod common;
+
+use common::enrol::{add_system, enrol, with_credential};
+use common::machine::{agent, Machine};
+use common::moves::{sum, App};
+use common::send;
+use common::terminals::Setup;
+
+const AGENT: &str = "127.0.0.1:47900";
+const MOVE: &str = "00000000-0000-4000-8000-000000000001";
+const PIECE: usize = 512 * 1024;
+const ARCHIVES: &str = include_str!("../../moves/tests/archives.py");
+/// 40 conversations of 5 MB, which packing makes a quarter smaller, and 5000 small files.
+const BUNDLES: &str = r#"
+import base64, os, sys, types
+kit = types.ModuleType("archives"); kit.__file__ = "/tmp/a/b/c"
+exec(sys.argv[1], kit.__dict__)
+def talk(n):
+    name = f"{n:08x}-1111-4111-8111-111111111111"
+    said = kit.talk(name, *[base64.b64encode(os.urandom(60000)).decode() for _ in range(62)])
+    return kit.File(f"{kit.FOLDER}/{name}.jsonl", said)
+def small(n):
+    return kit.File(f"{kit.FOLDER}/{1:08x}-1111-4111-8111-111111111111/tool-results/t{n}.txt", os.urandom(1000) * 8)
+import gzip
+for number, files in ((1, [talk(n) for n in range(1, 41)]), (2, [small(n) for n in range(5000)])):
+    with open(f"{sys.argv[2]}/{number}", "wb") as out:
+        out.write(gzip.compress(kit.tar(files, move=sys.argv[3], bundle=number), 1, mtime=0))
+    print(len(files), sum(len(one.data) for one in files))
+"#;
+
+/// Half of the way that something takes, and how many bytes get through in a second.
+#[derive(Clone, Copy)]
+struct Line {
+    delay: Duration,
+    rate: f64,
+}
+
+/// A line of its own between the service and the system.
+async fn line(to: SocketAddr, line: Line) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let far = TcpStream::connect(to).await.unwrap();
+            near.set_nodelay(true).unwrap();
+            far.set_nodelay(true).unwrap();
+            let ((from_near, to_near), (from_far, to_far)) = (near.into_split(), far.into_split());
+            tokio::spawn(carry(from_near, to_far, line));
+            tokio::spawn(carry(from_far, to_near, line));
+        }
+    });
+    address
+}
+
+/// Up to 256 KiB wait at its beginning, as in a router.
+async fn carry(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, line: Line) {
+    let mut under_way: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+    let mut is_free = Instant::now();
+    let mut piece = vec![0; 16 * 1024];
+    loop {
+        let waiting: usize = under_way.iter().map(|(_, piece)| piece.len()).sum();
+        let room = 256 * 1024 + (line.rate * line.delay.as_secs_f64()).min(16e6) as usize;
+        let first = under_way.front().map(|(at, _)| *at);
+        tokio::select! {
+            read = from.read(&mut piece), if waiting < room => match read {
+                Ok(size) if size > 0 => {
+                    let takes = Duration::from_secs_f64(size as f64 / line.rate);
+                    is_free = is_free.max(Instant::now()) + takes;
+                    under_way.push_back((is_free + line.delay, piece[..size].to_vec()));
+                }
+                _ => return,
+            },
+            () = sleep_until(first.unwrap_or_else(Instant::now)), if first.is_some() => {
+                let (_, piece) = under_way.pop_front().unwrap();
+                if to.write_all(&piece).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Types keys until it is stopped, and says how long each took to show, in milliseconds.
+async fn type_keys(mut terminal: Attached, stop: Arc<AtomicBool>) -> Vec<f64> {
+    let mut took = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        let begin = Instant::now();
+        terminal.input.send("x".into()).await.unwrap();
+        loop {
+            match terminal.output.next().await.unwrap() {
+                Output::Data(shown) if shown.contains(&b'x') => break,
+                Output::Data(_) => {}
+                Output::Ended(code) => panic!("the terminal ended with {code}"),
+            }
+        }
+        took.push(begin.elapsed().as_secs_f64() * 1000.0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    took
+}
+
+async fn terminal(client: &AgentClient) -> Attached {
+    let spec = ExecSpec {
+        cmd: vec!["cat".into()],
+        user: "claude".into(),
+        working_dir: None,
+        env: Vec::new(),
+    };
+    client.attach(&spec, 80, 24).await.unwrap()
+}
+
+/// Does `what` while keys are typed, and prints how long both took.
+async fn measured<T>(client: &AgentClient, name: &str, what: impl Future<Output = T>) -> (T, f64) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let keys = tokio::spawn(type_keys(terminal(client).await, stop.clone()));
+    let begin = Instant::now();
+    let done = what.await;
+    let took = begin.elapsed().as_secs_f64();
+    stop.store(true, Ordering::Relaxed);
+    let mut keys = keys.await.unwrap();
+    keys.sort_by(f64::total_cmp);
+    let at = |part: f64| keys[((keys.len() - 1) as f64 * part) as usize];
+    println!(
+        "  {name}: {took:.1} s; {} keys, middle {:.0} ms, 90% {:.0} ms, longest {:.0} ms",
+        keys.len(),
+        at(0.5),
+        at(0.9),
+        at(1.0)
+    );
+    (done, took)
+}
+
+fn accepted(status: StatusCode, text: &str) {
+    assert!(status.is_success(), "{status}: {text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a workspace with the real agent: see above"]
+async fn a_project_gets_into_a_real_system() {
+    let there = Path::new("/tmp/live-moves");
+    std::fs::create_dir_all(there).unwrap();
+    let made = Command::new("/usr/bin/python3")
+        .args(["-I", "-c", BUNDLES, ARCHIVES, "/tmp/live-moves", MOVE])
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    println!(
+        "files and bytes: {:?}",
+        String::from_utf8_lossy(&made.stdout)
+    );
+    let bundles = [1, 2].map(|n| std::fs::read(there.join(n.to_string())).unwrap());
+
+    let setup = Setup::empty(|_| ()).await;
+    let state = setup.state.clone();
+    let worker = tokio::spawn(triple_c_web::moves::run(
+        state.clone(),
+        state.stopping.clone(),
+    ));
+    let far = f64::from(20_000_000 / 8);
+    for (name, delay, rate) in [
+        ("on the same machine", 0, 1e12),
+        ("40 ms away", 20, 1e12),
+        ("40 ms away, 20 Mbit a second", 20, far),
+    ] {
+        println!("{name}");
+        let delay = Duration::from_millis(delay);
+        let system = add_system(&setup.pool, setup.ann, &name.replace(' ', "-")).await;
+        let (credential, ..) = enrol(&setup.pool, system).await;
+        let through = line(setup.address, Line { delay, rate }).await;
+        let connector = agent(async |mut stream| {
+            let mut agent = TcpStream::connect(AGENT).await.unwrap();
+            agent.set_nodelay(true).unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut agent).await;
+        });
+        let _machine = Machine::connect(through, &with_credential(&credential), connector).await;
+        let client = loop {
+            match state.hub.agent(system) {
+                Ok(client) => break client,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let owner = setup.ann().await;
+        let app = App::started(&setup.router, &owner, system).await;
+        sqlx::query("UPDATE moves SET id = $1::uuid WHERE state = 'open'")
+            .bind(MOVE)
+            .execute(&setup.pool)
+            .await
+            .unwrap();
+        measured(
+            &client,
+            "nothing else",
+            tokio::time::sleep(Duration::from_secs(5)),
+        )
+        .await;
+        let plan = json!({
+            "format": 1, "project": "Garden", "files": 200_000, "bytes": 1u64 << 30,
+            "memory": "beside",
+        });
+        let reply = app.send_json(Method::PUT, "/api/move/plan", plan).await;
+        accepted(reply.status, reply.text());
+        for (number, bundle) in (1..).zip(&bundles) {
+            // Over the slow line a part of the first is enough to see what it does.
+            let is_part = rate < 1e9 && number == 1;
+            let sent = match is_part {
+                true => &bundle[..30 * PIECE],
+                false => &bundle[..],
+            };
+            if rate < 1e9 && number == 2 {
+                break;
+            }
+            let reply = app.announce(number, bundle).await;
+            accepted(reply.status, reply.text());
+            let (mut each, whole) = (Vec::new(), sum(bundle));
+            let send = async {
+                for (at, piece) in sent.chunks(PIECE).enumerate() {
+                    let begin = Instant::now();
+                    // Not `app.piece`, which goes over the whole bundle each time.
+                    let (at, own) = (at * PIECE, sum(piece));
+                    let path =
+                        format!("/api/move/bundles/{number}/{at}?bundle={whole}&sha256={own}");
+                    let mut request = app.request(Method::PUT, &path);
+                    *request.body_mut() = Body::from(piece.to_vec());
+                    let reply = send(&setup.router, request).await;
+                    accepted(reply.status, reply.text());
+                    each.push(begin.elapsed().as_millis());
+                }
+            };
+            let (_, took) = measured(&client, "sending", send).await;
+            let shown: Vec<_> = each.iter().step_by(each.len().div_ceil(12)).collect();
+            println!("    pieces took, in ms: {shown:?}");
+            let speed = sent.len() as f64 / took / 1e6;
+            println!(
+                "    {:.1} MB, {speed:.1} MB a second",
+                sent.len() as f64 / 1e6
+            );
+            if is_part {
+                continue;
+            }
+            let unpack = async {
+                let reply = app.unpack(number).await;
+                accepted(reply.status, reply.text());
+                is_true(&setup, "work IS NULL").await;
+                app.show().await.json()
+            };
+            let (shown, _) = measured(&client, "unpacking", unpack).await;
+            assert_eq!(shown["failure"], Value::Null, "{shown}");
+        }
+        if rate < 1e9 {
+            // Given up with something there: that goes away.
+            assert_eq!(app.give_up().await, StatusCode::NO_CONTENT);
+            is_true(&setup, "NOT left_over").await;
+        } else {
+            let place = async {
+                let reply = app.place(2).await;
+                accepted(reply.status, reply.text());
+                is_true(&setup, "work IS NULL").await;
+                app.show().await.json()
+            };
+            let (shown, _) = measured(&client, "placing", place).await;
+            assert_eq!(shown["placed"]["files"], 5040, "{shown}");
+            assert_eq!(
+                shown["placed"]["counts"],
+                json!({ "conversation": { "placed": 40 } })
+            );
+            let list = app.send(Method::GET, "/api/move/items").await;
+            accepted(list.status, list.text());
+            println!("    the list: {} KiB", list.body.len() / 1024);
+            assert_eq!(app.finish().await, StatusCode::NO_CONTENT);
+            // For the next, which would find the same there.
+            let path = format!("/api/systems/{}/moves/{MOVE}/take-back", system.0);
+            let back = async {
+                let reply = owner.send(Method::POST, &path, None).await;
+                accepted(reply.status, reply.text());
+                is_true(&setup, "back IS NOT NULL").await;
+            };
+            measured(&client, "taking back", back).await;
+        }
+        let own = format!("/home/claude/.claude/.triple-c-moves/{MOVE}");
+        for folder in ["pieces", "bundles"] {
+            assert!(!Path::new(&own).join(folder).exists(), "{folder}");
+        }
+        let left = Command::new("find")
+            .args(["/home/claude/.claude/projects", "-type", "f"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&left.stdout), "");
+        // The samples have one ID, and a move is known by it.
+        std::fs::rename(&own, format!("/tmp/live-moves/{}", system.0)).unwrap();
+        sqlx::query("DELETE FROM moves")
+            .execute(&setup.pool)
+            .await
+            .unwrap();
+    }
+    worker.abort();
+    setup.finish().await;
+}
+
+async fn is_true(setup: &Setup, what: &str) {
+    let query = format!("SELECT {what} FROM moves");
+    while !sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(query.clone()))
+        .fetch_one(&setup.pool)
+        .await
+        .unwrap()
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

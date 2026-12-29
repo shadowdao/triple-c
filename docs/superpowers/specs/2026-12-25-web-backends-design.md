@@ -67,6 +67,9 @@ A terminal's name and list entry say which backend it was opened with.
   an address for the platform. The page says so when a backend has such an address. Nothing is opened
   by itself.
 
+Added on 2026-12-28: a backend on a computer that sleeps can be woken, by a packet that a small helper
+sends. Whether it answers is asked from the system. See "Waking the computer of a backend" in `web/README.md`.
+
 ## Not in this step
 
 - Creating Ollama or LiteLLM machines

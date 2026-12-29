@@ -12,8 +12,8 @@ use triple_c_web::crypto::{self, Sealer};
 use triple_c_web::jobs::JobTiming;
 use triple_c_web::machines::{leftover, MachineWork};
 use triple_c_web::{
-    activity, db, hosts, jobs, log, notes, platforms, ports, push, reconcile, reports, routes,
-    serve, updates, AppState,
+    activity, db, hosts, jobs, log, moves, notes, platforms, ports, push, reconcile, reports,
+    routes, serve, updates, AppState,
 };
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -45,7 +45,13 @@ async fn main() -> ExitCode {
         (Some(argument), None) if argument == "--health" => {
             check_health().await.inspect_err(|e| eprintln!("{e}"))
         }
-        _ => Err("usage: triple-c-web [--health]".to_string()).inspect_err(|e| eprintln!("{e}")),
+        (Some(argument), None) if argument == "wake-helper" => {
+            let setting = std::env::var("RUST_LOG").ok();
+            log::subscriber(setting.as_deref(), std::io::stdout).init();
+            help_waking().await.inspect_err(|e| tracing::error!("{e}"))
+        }
+        _ => Err("usage: triple-c-web [--health | wake-helper]".to_string())
+            .inspect_err(|e| eprintln!("{e}")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -57,6 +63,21 @@ async fn main() -> ExitCode {
 async fn check_health() -> Result<(), String> {
     let listen = config::listen_address(|name| std::env::var(name).ok())?;
     serve::health(listen).await
+}
+
+/// What the container of `compose.wake.example.yml` runs. It knows nothing of the service, and
+/// needs none of its settings.
+#[cfg(unix)]
+async fn help_waking() -> Result<(), String> {
+    let stop = serve::stop_signal().map_err(|e| format!("cannot handle signals: {e}"))?;
+    let settings =
+        triple_c_web::wake::helper::Settings::from_vars(|name| std::env::var(name).ok())?;
+    triple_c_web::wake::helper::run(settings, stop).await
+}
+
+#[cfg(not(unix))]
+async fn help_waking() -> Result<(), String> {
+    Err("it needs Unix sockets".into())
 }
 
 async fn run() -> Result<(), String> {
@@ -82,6 +103,7 @@ async fn run() -> Result<(), String> {
     tokio::spawn(updates::look::run(state.clone(), state.stopping.clone()));
     tokio::spawn(updates::due::run(state.clone(), state.stopping.clone()));
     tokio::spawn(updates::door::run(state.clone(), state.stopping.clone()));
+    tokio::spawn(moves::run(state.clone(), state.stopping.clone()));
     let app = triple_c_web::app(state.clone());
     let jobs = tokio::spawn(jobs::work(
         state.pool.clone(),
@@ -132,7 +154,7 @@ async fn start() -> Result<(TcpListener, AppState), String> {
 }
 
 /// Prunes the activity log, finished jobs, expired sessions, unused
-/// devices, unfinished sign-ins, unused codes for ports, and what is old of notes and terminals' credentials at start, then once a day. A failure is logged and tried again the
+/// devices, unfinished sign-ins, unused codes for ports, old moves, and what is old of notes and terminals' credentials at start, then once a day. A failure is logged and tried again the
 /// next day.
 async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
     let mut every_day = tokio::time::interval(DAY);
@@ -173,6 +195,11 @@ async fn prune_daily(pool: PgPool, session_max_age: TimeDelta) {
         match ports::prune(&pool, Utc::now()).await {
             Ok(0) => {}
             Ok(removed) => tracing::info!("removed {removed} unused codes for ports"),
+            Err(e) => tracing::error!("{e:#}"),
+        }
+        match moves::prune(&pool, Utc::now()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!("removed {removed} old moves and unused codes for them"),
             Err(e) => tracing::error!("{e:#}"),
         }
         match terminal::prune(&pool, Utc::now()).await {

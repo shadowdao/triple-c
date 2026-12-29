@@ -96,7 +96,7 @@ function addProblem(place) {
 
 // Asks before something is done, and does it. With `name`, that has to be typed
 // first. What goes wrong is said there, where it can be tried again.
-function confirmFirst({ title, texts, action, doing, isDanger = false, name = null, run }) {
+function confirmFirst({ title, texts, action, doing, isDanger = false, name = null, otherwise = "Cancel", run }) {
   const asker = document.activeElement;
   // What it has asked for before is not shown yet.
   if (asker.ariaDisabled === "true") return;
@@ -118,7 +118,7 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
   // What is being sent cannot be taken back, so nothing may look as if it were.
   const isSending = () => submit.ariaDisabled === "true";
   let askedAt = 0;
-  const cancel = addedButton(actions, "Cancel", "", () => isSending() || dialog.close());
+  const cancel = addedButton(actions, otherwise, "", () => isSending() || dialog.close());
   dialog.addEventListener("cancel", (event) => isSending() && event.preventDefault());
   // A browser closes it at the second Escape, whatever was said to the first.
   dialog.addEventListener("keydown", (event) => event.key === "Escape" && isSending() && event.preventDefault());

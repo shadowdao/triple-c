@@ -1,0 +1,51 @@
+# Waking the computer of a backend, for people who run Ollama or another model server on one
+# that sleeps. See "Waking the computer of a backend" in README.md: copy this file to
+# compose.wake.yml, and name both in .env:
+#
+#   COMPOSE_FILE=compose.yml:compose.wake.yml
+#
+# What wakes a computer is a packet to all in its network. The service is in a network of
+# Docker's own and cannot send one there. This helper stands on this machine's network, and can
+# do nothing else.
+
+services:
+  web:
+    environment:
+      TCW_WAKE_SOCKET: /run/triple-c-wake/wake.sock
+    volumes: ["wake:/run/triple-c-wake:ro"]
+
+  wake:
+    # The same as the service.
+    build: .
+    image: triple-c-web:local
+    command: ["wake-helper"]
+    restart: unless-stopped
+    # It opens no port: the service speaks to it through a file in the volume.
+    network_mode: host
+    environment:
+      TCW_WAKE_SOCKET: /run/triple-c-wake/wake.sock
+      # Empty: to all networks of this machine but those of Docker.
+      TCW_WAKE_BROADCAST: ${TCW_WAKE_BROADCAST:-}
+      # Else it has one thread for each processor of the machine.
+      TOKIO_WORKER_THREADS: "1"
+    volumes: ["wake:/run/triple-c-wake"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 32m
+    pids_limit: 20
+    # That of the image asks the service.
+    healthcheck: {disable: true}
+    # Without a limit, logs grow until the disk is full.
+    logging:
+      driver: json-file
+      options: {max-size: "1m", max-file: "3"}
+
+volumes:
+  # In memory, and only for the user that both run as.
+  wake:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=10001,gid=10001,mode=0700"

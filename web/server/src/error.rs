@@ -18,6 +18,10 @@ pub enum ApiError {
     /// program can tell it from other refusals.
     NotInArea,
     Unauthenticated,
+    /// The code or the pass of a desktop app is good for nothing: unknown, used up or ended,
+    /// which it does not say. With a code, so that the app can tell it from what something in
+    /// between refuses.
+    CopyPassEnded,
     /// The page that asks was opened by somebody else than who is signed in now. With a
     /// code, so that it can say so.
     OtherAccount,
@@ -56,7 +60,21 @@ pub enum ApiError {
     Busy(&'static str),
     /// The service has no room for more, whoever asks.
     Full,
+    /// Something of a copy from the desktop app, which goes on by the code.
+    Copy(Box<Refusal>),
     Internal(anyhow::Error),
+}
+
+/// A refusal that a program acts on by itself.
+#[derive(Debug)]
+pub struct Refusal {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: &'static str,
+    /// When it makes sense to try the same again. `None` if that alone changes nothing.
+    pub wait: Option<Duration>,
+    /// Members of the answer beside these: numbers, and words of the service.
+    pub more: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ApiError {
@@ -65,11 +83,13 @@ impl ApiError {
         match self {
             ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
             ApiError::NotInArea => Some("not_in_area"),
+            ApiError::CopyPassEnded => Some("copy_pass_ended"),
             ApiError::OtherAccount => Some("other_account"),
             ApiError::Voice(_, code) => Some(code),
             ApiError::Starting(_) => Some("starting"),
             ApiError::Absent(_) => Some("absent"),
             ApiError::Shut(_) => Some("shut"),
+            ApiError::Copy(refusal) => Some(refusal.code),
             _ => None,
         }
     }
@@ -106,11 +126,14 @@ fn is_deadlock(cause: &anyhow::Error) -> bool {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let wait = match self {
-            ApiError::TooMany(wait) => Some(wait.as_secs_f64().ceil().max(1.0) as u64),
+        let wait = match &self {
+            ApiError::TooMany(wait) => Some(*wait),
+            ApiError::Copy(refusal) => refusal.wait,
             _ => None,
         };
+        let wait = wait.map(|wait| wait.as_secs_f64().ceil().max(1.0) as u64);
         let code = self.code();
+        let mut more = serde_json::Map::new();
         let (status, message) = match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
@@ -119,7 +142,9 @@ impl IntoResponse for ApiError {
                 StatusCode::FORBIDDEN,
                 "this is in no area that the API token was given".into(),
             ),
-            ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "not signed in".into()),
+            ApiError::Unauthenticated | ApiError::CopyPassEnded => {
+                (StatusCode::UNAUTHORIZED, "not signed in".into())
+            }
             ApiError::OtherAccount => (
                 StatusCode::UNAUTHORIZED,
                 "somebody else is signed in now".into(),
@@ -153,6 +178,10 @@ impl IntoResponse for ApiError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the service is full; try again later".into(),
             ),
+            ApiError::Copy(refusal) => {
+                more = refusal.more;
+                (refusal.status, refusal.message.into())
+            }
             ApiError::Internal(cause) => {
                 tracing::error!("internal error: {cause:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
@@ -162,6 +191,9 @@ impl IntoResponse for ApiError {
         let mut body = serde_json::json!({ "error": message });
         if let Some(code) = code {
             body["code"] = code.into();
+        }
+        for (name, value) in more {
+            body[name] = value;
         }
         (status, wait, Json(body)).into_response()
     }

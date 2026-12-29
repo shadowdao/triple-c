@@ -124,7 +124,7 @@ pub enum AgentError {
 }
 
 impl AgentError {
-    fn message(self) -> &'static str {
+    pub(crate) fn message(self) -> &'static str {
         match self {
             AgentError::NotConnected => "the system is not connected",
             AgentError::Starting => {
@@ -420,6 +420,16 @@ impl AgentClient {
             read_result(&answer, limit)
         };
         within(COMMAND_TIMEOUT, run).await
+    }
+
+    /// Starts a command and does not wait for its end. Nobody ever hears what it prints, nor
+    /// how it ended: it has to leave that where it can be asked for.
+    pub async fn exec_detached(&self, spec: &ExecSpec) -> Result<(), AgentError> {
+        let body = spec.to_json(false, json!({}));
+        let path = "/v1/exec/detached";
+        let request = self.call(Method::POST, path, body.into(), MAX_SMALL, false);
+        within(TIMEOUT, request).await?;
+        Ok(())
     }
 
     /// Room for a terminal, for [`AgentClient::attach_in`].

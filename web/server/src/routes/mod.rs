@@ -19,6 +19,7 @@ use crate::client_address;
 use crate::dictation::MOST_BYTES;
 use crate::error::ApiError;
 use crate::hosts;
+use crate::memory::MOVE_PIECE;
 use crate::serve::Peer;
 use crate::AppState;
 
@@ -40,6 +41,7 @@ mod limits;
 mod mcp;
 mod me;
 mod message;
+mod moves;
 mod notes;
 mod open_editor;
 mod page;
@@ -62,12 +64,14 @@ mod updates;
 mod users;
 mod voice;
 mod voice_services;
+mod waking;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
-pub(crate) use limit::AWS_LIMIT;
 pub use limit::{
-    ActivityLimit, AgentLimit, AwsLimit, ConnectLimit, NotesLimit, SignInLimit, TokenLimit,
+    ActivityLimit, AgentLimit, AwsLimit, ConnectLimit, MoveLimit, NotesLimit, SignInLimit,
+    TokenLimit,
 };
+pub(crate) use limit::{AWS_LIMIT, MOVE_LIMIT};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 pub use terminals::TerminalTiming;
 
@@ -231,6 +235,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/waking.js",
+            Access::Public,
+            get(page::waking_script),
+        ),
+        route(
+            Method::GET,
             "/backend-rules.js",
             Access::Public,
             get(page::backend_rules_script),
@@ -332,6 +342,19 @@ pub fn table() -> Vec<Route> {
             "/ports.js",
             Access::Public,
             get(page::ports_script),
+        ),
+        route(
+            Method::GET,
+            "/copies.js",
+            Access::Public,
+            get(page::copies_script),
+        ),
+        route(Method::GET, "/move", Access::Public, get(page::move_page)),
+        route(
+            Method::GET,
+            "/move.js",
+            Access::Public,
+            get(page::move_script),
         ),
         route(
             Method::GET,
@@ -1357,6 +1380,18 @@ pub fn table() -> Vec<Route> {
                 put(systems::choose_backend),
             )
         },
+        // The page asks again and again until the backend answers.
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            is_use: false,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/backend/wake",
+                Access::SignedIn,
+                post(waking::wake),
+            )
+        },
         Route {
             object: true,
             body_limit: SET_UP_BODY,
@@ -1464,6 +1499,62 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/ports/{port}",
                 Access::SignedIn,
                 delete(ports::close),
+            )
+        },
+        // The page asks this again and again while something is copied.
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/moves",
+                Access::SignedIn,
+                get(moves::list),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/moves",
+                Access::SignedIn,
+                post(moves::create),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/moves/{move}",
+                Access::SignedIn,
+                delete(moves::cancel),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/moves/{move}/items",
+                Access::SignedIn,
+                get(moves::items_of),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/moves/{move}/place",
+                Access::SignedIn,
+                post(moves::place_again),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/moves/{move}/take-back",
+                Access::SignedIn,
+                post(moves::take_back),
             )
         },
         // The page asks this again and again while the editor is installed.
@@ -1731,6 +1822,80 @@ pub fn table() -> Vec<Route> {
             aws::PATH,
             Access::AwsCredentials,
             get(aws::credentials),
+        ),
+        // The desktop app copies a project into a system with these.
+        route(
+            Method::POST,
+            "/api/move",
+            Access::MoveCode,
+            post(moves::start),
+        ),
+        route(Method::GET, "/api/move", Access::Move, get(moves::show)),
+        route(
+            Method::DELETE,
+            "/api/move",
+            Access::Move,
+            delete(moves::give_up),
+        ),
+        route(
+            Method::POST,
+            "/api/move/finish",
+            Access::Move,
+            post(moves::finish),
+        ),
+        route(
+            Method::GET,
+            "/api/move/system",
+            Access::Move,
+            get(moves::system),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/move/plan",
+                Access::Move,
+                put(moves::plan),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/move/bundles/{bundle}",
+                Access::Move,
+                post(moves::announce),
+            )
+        },
+        Route {
+            body_limit: MOVE_PIECE,
+            ..route(
+                Method::PUT,
+                "/api/move/bundles/{bundle}/{offset}",
+                Access::Move,
+                put(moves::piece),
+            )
+        },
+        route(
+            Method::POST,
+            "/api/move/bundles/{bundle}/unpack",
+            Access::Move,
+            post(moves::unpack),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/move/place",
+                Access::Move,
+                post(moves::place),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/move/items",
+            Access::Move,
+            get(moves::items),
         ),
         Route {
             area: Some(Area::Activity),

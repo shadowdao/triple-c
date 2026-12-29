@@ -15,6 +15,7 @@ use serde_json::json;
 use tokio::task::JoinSet;
 use triple_c_web::auth::{terminal, Access};
 use triple_c_web::dictation::MOST_BYTES;
+use triple_c_web::memory::MOVE_PIECE;
 use triple_c_web::routes::{
     router, table, JSON_BODY, NO_BODY, PICTURE_BODY, SECRET_BODY, SET_UP_BODY,
 };
@@ -25,10 +26,15 @@ mod common;
 
 use common::enrol::{add_system, enrol, upgrade_headers, with_credential};
 use common::machine::soon;
+use common::moves::App;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 77] = [
+const WITH_A_BODY: [(Method, &str); 82] = [
+    (Method::PUT, "/api/move/plan"),
+    (Method::POST, "/api/move/bundles/{bundle}"),
+    (Method::PUT, "/api/move/bundles/{bundle}/{offset}"),
+    (Method::POST, "/api/move/place"),
     (Method::POST, "/api/me/devices"),
     (Method::POST, "/api/me/devices/visit"),
     (Method::PUT, "/api/me/devices/{id}"),
@@ -79,6 +85,7 @@ const WITH_A_BODY: [(Method, &str); 77] = [
     (Method::POST, "/api/systems"),
     (Method::PUT, "/api/systems/{id}/secrets"),
     (Method::PUT, "/api/systems/{id}/backend"),
+    (Method::POST, "/api/systems/{id}/backend/wake"),
     (Method::PUT, "/api/systems/{id}/setup"),
     (Method::POST, "/api/systems/{id}/setup/run"),
     (Method::DELETE, "/api/systems/{id}"),
@@ -136,6 +143,7 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
             true if route.path.ends_with("/settings") => SET_UP_BODY,
             true if route.path.ends_with("/message") => SET_UP_BODY,
             true if route.path.ends_with("/pictures") => PICTURE_BODY,
+            true if route.path.ends_with("/{offset}") => MOVE_PIECE,
             true if route.path.ends_with("/transcriptions") => MOST_BYTES as usize,
             // Those with a text.
             true if [
@@ -185,6 +193,10 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
         if WITH_A_BODY.contains(&(route.method.clone(), route.path)) {
             continue;
         }
+        // It takes none at all: see `tests/moves.rs`.
+        if route.access == Access::MoveCode {
+            continue;
+        }
         let name = format!("{} {}", route.method, route.path);
         let id = Uuid::new_v4().to_string();
         let url = route.path.replace("{id}", &id).replace("{terminal}", &id);
@@ -215,6 +227,14 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
                         terminal::create(&pool, admin, system, terminal, made, Utc::now()).await;
                     let bearer = format!("Bearer {}", made.unwrap().expose());
                     request.header(header::AUTHORIZATION, bearer)
+                }
+                Access::Move => {
+                    // In a system of its own: there can be one move in each.
+                    let name = Uuid::new_v4().to_string();
+                    let system = add_system(&pool, admin, &name).await;
+                    let owner = Client::signed_in(&router, &pool, admin).await;
+                    let app = App::started(&router, &owner, system).await;
+                    request.header(header::AUTHORIZATION, format!("Bearer {}", app.secret))
                 }
                 _ => request
                     .header(header::ORIGIN, ORIGIN)

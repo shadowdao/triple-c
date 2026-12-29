@@ -40,6 +40,7 @@ pub mod log;
 pub mod machines;
 pub mod memory;
 pub mod message;
+pub mod moves;
 pub mod notes;
 pub mod pages;
 pub mod pictures;
@@ -63,6 +64,7 @@ pub mod terminals;
 pub mod updates;
 pub mod users;
 pub mod voice;
+pub mod wake;
 
 /// How long a request's body may take to arrive.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -91,6 +93,8 @@ pub struct AppState {
     pub token_limit: Arc<routes::TokenLimit>,
     /// For the credentials of agents at `/mcp`.
     pub agent_limit: Arc<routes::AgentLimit>,
+    /// For the codes and passes of the desktop app.
+    pub move_limit: Arc<routes::MoveLimit>,
     /// For what agents ask at `/mcp`.
     pub notes_limit: Arc<routes::NotesLimit>,
     /// The room for that.
@@ -112,6 +116,8 @@ pub struct AppState {
     pub large: Arc<memory::Large>,
     /// The room for sign-ins that are being finished.
     pub finishing: Arc<memory::Finishing>,
+    /// The room for what the apps of moves ask of systems.
+    pub move_room: Arc<memory::Moves>,
     pub hub: hub::Hub,
     pub terminals: Arc<terminals::Places>,
     /// The defaults, except in tests.
@@ -128,6 +134,8 @@ pub struct AppState {
     pub report_timing: reports::ReportTiming,
     /// The defaults, except in tests.
     pub update_timing: updates::UpdateTiming,
+    /// The defaults, except in tests.
+    pub move_timing: moves::MoveTiming,
     /// When systems were asked about their updates in vain.
     pub looks: Arc<updates::look::Looks>,
     /// Who worked when a system was to be updated.
@@ -144,6 +152,8 @@ pub struct AppState {
     /// The same for the doors of systems, once something has changed for them: see
     /// [`updates::door`].
     pub wake_doors: Arc<Notify>,
+    /// The same for what moves have to do in systems.
+    pub wake_moves: Arc<Notify>,
     /// What [`reconcile`] saw last.
     pub seen: Arc<reconcile::Results>,
     /// How the agents in the terminals are doing. Never in the database.
@@ -203,6 +213,7 @@ impl AppState {
             activity_limit: Arc::default(),
             token_limit: Arc::default(),
             agent_limit: Arc::default(),
+            move_limit: Arc::default(),
             notes_limit: Arc::default(),
             notes_room: Arc::default(),
             ports: Arc::default(),
@@ -213,6 +224,7 @@ impl AppState {
             bodies: Arc::default(),
             large: Arc::default(),
             finishing: Arc::default(),
+            move_room: Arc::default(),
             hub: hub::Hub::default(),
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),
@@ -222,6 +234,7 @@ impl AppState {
             machine_timing: machines::MachineTiming::default(),
             report_timing: reports::ReportTiming::default(),
             update_timing: updates::UpdateTiming::default(),
+            move_timing: moves::MoveTiming::default(),
             looks: Arc::default(),
             at_work: Arc::default(),
             wake_jobs: Arc::default(),
@@ -229,6 +242,7 @@ impl AppState {
             wake_stops: Arc::default(),
             wake_leftovers: Arc::default(),
             wake_doors: Arc::default(),
+            wake_moves: Arc::default(),
             seen: Arc::default(),
             reports: Arc::default(),
             sts,
