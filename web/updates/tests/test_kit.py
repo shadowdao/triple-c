@@ -25,6 +25,8 @@ SOURCE = Path(__file__).resolve().parent.parent.parent / "server/src/updates"
 KIT = SOURCE / "triple-c-update"
 # What the kit says, for the tests of the service that reads it.
 EXAMPLES = SOURCE.parent.parent / "tests/fixtures/kit"
+# For what has to happen, on a machine whose disk stalls too, and less than what is cut short here.
+LONG = 200
 FIRST, SECOND = (str(uuid.UUID(int=n)) for n in (1, 2))
 WORKSPACE, OTHER = "a" * 64, "b" * 64
 OLD, NEW, NEWER = "7.0.0-9-generic", "7.0.0-10-generic", "7.0.0-11-generic"
@@ -319,7 +321,7 @@ class Test(unittest.TestCase):
                 self.answers = {" update": fetch}
                 began = time.monotonic()
                 self.kit.prepare_now(False) if case == "prepare" else self.kit.run(identity)
-                self.assertLess(time.monotonic() - began, 60)
+                self.assertLess(time.monotonic() - began, LONG)
                 self.assertEqual(self.called("--configure"), [])
                 said = self.obey("state")
                 self.assertIsNone(said["prepare_failed"])
@@ -551,12 +553,12 @@ class Test(unittest.TestCase):
 
     def test_preparing_waits_for_a_question(self):
         """`state` takes the same lock for a moment."""
-        self.kit.START_SECONDS = 20
+        self.kit.START_SECONDS = LONG
         with self.kit.locked(self.kit.WORK):
             thread = threading.Thread(target=self.kit.prepare_now, args=(False,))
             thread.start()
             time.sleep(0.3)
-        thread.join(20)
+        thread.join(LONG)
         self.assertIsNotNone(self.obey("state")["prepared_at"])
 
     def test_preparing_that_never_got_its_turn_says_so(self):
@@ -681,14 +683,14 @@ class Test(unittest.TestCase):
                     self.ask(identity)
                     thread = threading.Thread(target=self.kit.run, args=(identity,))
                     thread.start()
-                    end = time.monotonic() + 20
+                    end = time.monotonic() + LONG
                     while self.kit.load(self.kit.RUN)["run"]["step"] != "restarting" and time.monotonic() < end:
                         time.sleep(0.01)
                     time.sleep(0.3)
                     self.assertEqual(self.called("reboot")[1:], [])  # `grub-reboot`
                     self.assertTrue(thread.is_alive())
                     self.gone(10)
-                    thread.join(20)
+                    thread.join(LONG)
                     self.assertEqual(self.called("systemctl")[-1], "systemctl --force reboot")
 
     def test_if_somebody_installs_for_ever_it_says_so_and_uses_no_force(self):
@@ -899,7 +901,7 @@ class Test(unittest.TestCase):
         self.assertEqual(self.step(), "installing")
         self.assertTrue(thread.is_alive())
         self.gone(10)
-        thread.join(20)
+        thread.join(LONG)
         run = self.obey("state")["run"]
         self.assertEqual((run["step"], run["result"]), ("ended", "cut_off"))
 
@@ -962,7 +964,7 @@ class Test(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(self.called("grub-set-default"), [])
         self.has_docker = True
-        thread.join(20)
+        thread.join(LONG)
         self.assertEqual(self.called("grub-set-default"), ["grub-set-default gnulinux-advanced-0a0a>gnulinux-7.0.0-10-generic-advanced-0a0a"])
         self.assertEqual(os.listdir(self.kit.WANTS), [])
         self.assertEqual(self.kernel(), (NEW, None, False))
@@ -1013,7 +1015,7 @@ class Test(unittest.TestCase):
             self.kit.stop()
             began = time.monotonic()
             self.kit.look_at_kernel()
-            self.assertLess(time.monotonic() - began, 60)
+            self.assertLess(time.monotonic() - began, LONG)
             self.assertEqual(os.listdir(self.kit.WANTS), [self.kit.KERNEL_UNIT])
             self.start(OLD)
             self.has_docker = True

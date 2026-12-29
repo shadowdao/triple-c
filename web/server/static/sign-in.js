@@ -42,7 +42,12 @@ const theExtension = (() => {
   window.addEventListener("message", ({ source, origin, data }) => {
     // Not from a frame, nor from another window.
     if (source !== window || origin !== location.origin || data?.from !== NAME) return;
-    if (data.kind === "expected") answers.get(data.id)?.(data.isExpected === true);
+    if (data.kind === "expected") {
+      const done = answers.get(data.id);
+      if (done) done(data.isExpected === true);
+      // It was only slow. Otherwise it would count as removed until the page is loaded again.
+      else say({ kind: "hello" });
+    }
     if (data.kind !== "here") return;
     own.version = String(data.version);
     window.dispatchEvent(new Event("extension"));

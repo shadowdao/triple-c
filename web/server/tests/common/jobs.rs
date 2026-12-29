@@ -236,13 +236,17 @@ pub async fn ended(pool: &PgPool, system: SystemId) -> (String, Option<String>) 
     if let Ok(last) = tokio::time::timeout(super::machine::HANGS, waiting).await {
         return last;
     }
-    let job: Option<String> = sqlx::query_scalar(
+    panic!("it hangs: {:?}", last_of(pool, Some(system)).await);
+}
+
+/// All that is known of the last job, of this system or of any, for a test that hangs.
+pub async fn last_of(pool: &PgPool, system: Option<SystemId>) -> Option<String> {
+    sqlx::query_scalar(
         "SELECT (to_jsonb(j) || jsonb_build_object('now', now()))::text FROM jobs j
-         WHERE system_id = $1 ORDER BY created_at DESC LIMIT 1",
+         WHERE system_id = $1 OR $1 IS NULL ORDER BY created_at DESC LIMIT 1",
     )
     .bind(system)
     .fetch_optional(pool)
     .await
-    .unwrap();
-    panic!("it hangs: {job:?}");
+    .unwrap()
 }

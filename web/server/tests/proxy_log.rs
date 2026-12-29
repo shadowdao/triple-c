@@ -56,7 +56,7 @@ async fn a_proxy_that_is_not_trusted_can_be_found_in_the_log() {
     let said = async |parts: &[&str]| {
         let start = std::time::Instant::now();
         let mut text = String::new();
-        while text.is_empty() && start.elapsed() < Duration::from_secs(20) {
+        while text.is_empty() && start.elapsed() < common::machine::HANGS {
             tokio::time::sleep(Duration::from_millis(10)).await;
             text = log.take();
         }
