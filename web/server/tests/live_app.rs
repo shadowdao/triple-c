@@ -15,10 +15,10 @@ use triple_c_web::{moves, routes};
 mod common;
 
 use common::enrol::{add_system, enrol, with_credential};
-use common::machine::{Agent, Machine, agent, reach};
+use common::machine::{agent, reach, Agent, Machine};
 use common::moves::new_code;
 use common::service::{Place, Service};
-use common::{Client, add_user, drop_test_db, state, test_db};
+use common::{add_user, drop_test_db, state, test_db, Client};
 
 /// Each stream is one line into the container, where the real agent listens.
 fn in_container(name: String) -> Agent {
