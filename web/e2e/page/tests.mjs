@@ -15622,6 +15622,9 @@ const TESTS = {
     // Sitting there wakes nobody.
     says = "silent";
     await page.clock.runFor(6 * 60_000);
+    await page.locator("#terminal .xterm-screen").click();
+    await page.mouse.wheel(0, 100);
+    await isThrough(page);
     check(looks().length === 1, "it was looked at though nobody typed");
     await page.keyboard.type("x");
     await sees(page, "Waking up House, this can take a minute or two.");

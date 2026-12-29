@@ -79,6 +79,7 @@ const WITH_A_BODY: [(Method, &str); 77] = [
     (Method::POST, "/api/systems"),
     (Method::PUT, "/api/systems/{id}/secrets"),
     (Method::PUT, "/api/systems/{id}/backend"),
+    (Method::POST, "/api/systems/{id}/backend/wake"),
     (Method::PUT, "/api/systems/{id}/setup"),
     (Method::POST, "/api/systems/{id}/setup/run"),
     (Method::DELETE, "/api/systems/{id}"),
