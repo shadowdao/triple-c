@@ -123,8 +123,10 @@ pub fn agent_in(name: String) -> Agent {
                 .unwrap();
             let (mut to, mut from) = (line.stdin.take().unwrap(), line.stdout.take().unwrap());
             let (mut read, mut write) = tokio::io::split(stream);
-            let there = async {
+            let there = async move {
                 let _ = tokio::io::copy(&mut read, &mut to).await;
+                // Or the agent would wait for more, and the lines of a copy pile up.
+                drop(to);
                 // Its answer may still come.
                 std::future::pending::<()>().await;
             };
