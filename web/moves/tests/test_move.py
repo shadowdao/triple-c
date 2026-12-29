@@ -315,6 +315,46 @@ class Calls(Test):
         for verb in (["place", OTHER_MOVE, 1], ["cancel", OTHER_MOVE], ["take-back", OTHER_MOVE]):
             self.fails("no-move", *verb)
 
+    def deny(self, folder):
+        """It may be read and not entered. The user root may do so all the same."""
+        real = self.kit.os.stat
+
+        def denied(name, *arguments, dir_fd=None, **more):
+            if dir_fd is not None and os.readlink(f"/proc/self/fd/{dir_fd}") == str(folder):
+                raise PermissionError(errno.EACCES, "denied")
+            return real(name, *arguments, dir_fd=dir_fd, **more)
+
+        self.kit.os.stat = denied
+        folder.chmod(0o600)
+
+    def test_a_skill_with_a_folder_that_may_not_be_entered_is_not_mixed(self):
+        there = self.write("skills/peel/more/a.sh", b"mine").parent
+        self.deny(there)
+        try:
+            self.assertEqual(self.copy([File("skills/peel/SKILL.md", b"theirs")])["counts"], {"skill": {"failed": 1}})
+        finally:
+            there.chmod(0o700)
+        self.assertEqual(files(self.claude), {"skills/peel/more/a.sh": b"mine"})
+
+    def test_a_memory_that_may_not_be_entered_is_passed_over_and_stays(self):
+        there = self.write(f"{FOLDER}/memory/MEMORY.md", b"mine\n").parent
+        self.write("projects/-z/memory/a.md", b"mine")
+        self.write("projects/-z/a.jsonl", b"{}\n")
+        self.deny(there)
+        try:
+            answer = self.works("state")
+            self.assertEqual((answer["conversations"], answer["memory"]), (1, True))
+            shutil.rmtree(self.claude / "projects/-z")
+            self.assertEqual(self.works("state")["memory"], False)
+            # Not to be read is not the same as not there.
+            self.copy([File(f"{FOLDER}/memory/MEMORY.md", b"theirs"), File(f"{FOLDER}/memory/a.md", b"theirs")])
+            item = self.items()[f"{FOLDER}/memory"]
+            self.assertEqual((item["status"], item["why"]), ("failed", "EACCES"))
+            self.works("take-back", MOVE)
+        finally:
+            there.chmod(0o700)
+        self.assertEqual(files(self.claude), {f"{FOLDER}/memory/MEMORY.md": b"mine\n"})
+
     def test_it_can_be_asked_before_claude_was_ever_there(self):
         shutil.rmtree(self.claude)
         answer = self.works("state")
@@ -934,7 +974,7 @@ class Items(Test):
                 "description: \"a\n  b\"", "description: 'a\n  b'", 'description: "a" b', 'description: "\\x61"', "description: %a", "description: @a", "description: `a`",
                 "description:a", "description :a", "description : a", "Description: a", "unknown: a", "a", "# a", "...", "name: a\r\"\\x68ooks\": {}",
                 "name: a\tb", "\tname: a", "name: a\u2028b", "name: a\u0085b", "name: a\u200bb", "name: a\x00b", "name: a\u00a0b",
-                "metadata:\n  \"\\x68ooks\": a", "metadata:\n  ? a", "metadata:\n  a: &b c", "metadata:\n  - &b c", "metadata:\n  a b: *c", "metadata:\n  aé: a",
+                "metadata:\n  \"\\x68ooks\": a", "metadata:\n  ? a", "metadata:\n  ?\n    \"\\u0068ooks\"\n  :\n    a", "metadata:\n  ?", "metadata:\n  :", "metadata:\n  -", "metadata:\n  - ?", "description: ?", "description: ? ", "metadata:\n  a: &b c", "metadata:\n  - &b c", "metadata:\n  a b: *c", "metadata:\n  aé: a",
                 "description: |\n  a\nmetadata:\n  \"\\x68ooks\": a", "description: |\n  a\n\"\\x68ooks\": {}", "metadata:\n  a: |\n    b\n  \"\\x68ooks\": a", "metadata:\n  - a: |\n    \"\\x68ooks\": a", "description: |2\n  a", "description: | # a\n  a",
             )),
             "---\n  hidden: a\n  name: a\n---\n", "---\n- a\n---\n",

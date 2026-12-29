@@ -126,7 +126,8 @@ the few ways that nearly all are:
   - `- ` and a value, or a key with a value
   - with spaces before it, a value alone: a text that goes on. It has no colon with a space or nothing behind it.
 - A value is one of these, on its line:
-  - text that does not begin with one of ``" ' [ ] { } , & * ! | > % @ ` #``, nor with `-`, `?` or `:` and a space
+  - text that does not begin with one of ``" ' [ ] { } , & * ! | > % @ ` #``, nor with `-`, `?` or `:` and then a
+    space or nothing
   - all of it in `'…'`, with each `'` in it doubled, or in `"…"` with no other `\` than `\" \\ \/ \n \t \uXXXX`
   - `{}`, or `[…]` with such values and commas, without `#`, brackets or braces in them. A text may follow that begins with
     `[`, `<` or `(`, as in `argument-hint: [name] [--all]`.
@@ -238,7 +239,7 @@ can be open in a system.
 
 ### What is in an answer
 
-`state`: `version` (1), `formats`, `free` (bytes), `conversations` (how many the system has), `memory` (whether it has any)
+`state`: `version` (1), `formats`, `free` (bytes), `conversations` (how many the system has), `memory` (whether it has any that can be read)
 and `moves`, a list of `{"move", "state"}`.
 
 `state MOVE`, and all calls that change something:

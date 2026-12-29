@@ -124,7 +124,7 @@ QUOTED = r"""(?:"(?:[^"\\]|\\["\\/nt]|\\u[0-9a-fA-F]{4})*"|'(?:[^']|\'\')*')"""
 ITEM = rf"""(?:{QUOTED}|(?!- )[^\s"'\[\]{{}},&*!|>%@`#?:][^"'\[\]{{}},#]*)"""
 # In one line: quoted, a list, or text that begins with nothing that has a meaning.
 VALUE = re.compile(
-    rf"""{QUOTED}|\{{\}}|\[ *(?:{ITEM}(?:, *{ITEM})*)?\](?: *[\[<(].*)?|(?![-?:] )[^\s"'\[\]{{}},&*!|>%@`#].*"""
+    rf"""{QUOTED}|\{{\}}|\[ *(?:{ITEM}(?:, *{ITEM})*)?\](?: *[\[<(].*)?|(?![-?:](?: |$))[^\s"'\[\]{{}},&*!|>%@`#].*"""
 )
 LINE = re.compile(r"( *)((?:- +)?)(?:([A-Za-z0-9_][\w./-]*):(?: +|$))?(.*)", re.A)
 CHECKSUM = re.compile(rb"([0-7]{6})\0 |([0-7]{7})[\0 ]")
@@ -800,7 +800,7 @@ def already_there():
         for name in os.listdir(projects):
             with contextlib.suppress(Blocked, FileNotFoundError), folder(f"projects/{name}") as one:
                 conversations += sum(1 for file in os.listdir(one) if file.endswith(".jsonl"))
-            with contextlib.suppress(Blocked, FileNotFoundError):
+            with contextlib.suppress(Blocked, FileNotFoundError, PermissionError):
                 memory = memory or not is_empty(f"projects/{name}/memory")
     return {"conversations": conversations, "memory": memory}
 
