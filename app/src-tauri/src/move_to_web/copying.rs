@@ -73,6 +73,7 @@ pub enum StayedWhy {
     /// A conversation without one whole line.
     Empty,
     /// It brings more than the person said yes to, or has other files than then.
+    /// Or it was a conversation, and was emptied.
     Changed,
     /// A key or a token is in it since it was chosen.
     HasKey,
@@ -240,25 +241,36 @@ impl Copying {
             .chain(self.record.end.iter().flatten())
     }
 
-    /// What was agreed and cannot go. A conversation that had nothing in it was
-    /// nothing then, too.
-    pub fn missing(&self) -> Missing {
-        let mut missing = Missing {
-            of_files: self.plan.files,
-            ..Missing::default()
-        };
+    /// The conversations that were chosen, without their work.
+    fn conversations(&self) -> BTreeSet<&str> {
         let is_main =
             |unit: &str, path: &str| path.strip_prefix(unit).is_some_and(|end| end == ".jsonl");
-        let mut there: BTreeSet<&str> = BTreeSet::new();
-        for file in self.plan.batches.iter().flatten() {
-            if file.kind == Kind::Conversation && is_main(&file.unit, &file.path) {
-                there.insert(&file.path);
-            }
-        }
-        missing.of_conversations = there.len() as u64;
-        for one in self.stayed().filter(|one| one.why != StayedWhy::Empty) {
+        let files = self.plan.batches.iter().flatten();
+        files
+            .filter(|file| file.kind == Kind::Conversation && is_main(&file.unit, &file.path))
+            .map(|file| file.path.as_str())
+            .collect()
+    }
+
+    /// What was agreed and cannot go. Work of a subagent that has not one whole
+    /// line had none when it was chosen, too, and nobody would miss it.
+    pub fn lacking(&self) -> impl Iterator<Item = &Stayed> {
+        let conversations = self.conversations();
+        self.stayed().filter(move |one| {
+            one.why != StayedWhy::Empty || conversations.contains(one.path.as_str())
+        })
+    }
+
+    pub fn missing(&self) -> Missing {
+        let conversations = self.conversations();
+        let mut missing = Missing {
+            of_files: self.plan.files,
+            of_conversations: conversations.len() as u64,
+            ..Missing::default()
+        };
+        for one in self.lacking() {
             missing.files += 1;
-            missing.conversations += u64::from(there.contains(one.path.as_str()));
+            missing.conversations += u64::from(conversations.contains(one.path.as_str()));
         }
         missing
     }
@@ -578,9 +590,15 @@ impl Taken {
         };
         let (size, sha256) = self.write(&mut content.take(size), size, is_cut)?;
         if is_cut && size == 0 {
+            // Claude Code only adds to these, so somebody has emptied it since.
+            let has_shrunk = head.size < file.size;
             self.stayed.push(Stayed {
                 path: file.path,
-                why: StayedWhy::Empty,
+                why: if has_shrunk {
+                    StayedWhy::Changed
+                } else {
+                    StayedWhy::Empty
+                },
             });
             return Ok(());
         }

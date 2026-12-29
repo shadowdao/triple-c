@@ -507,10 +507,13 @@ impl Client {
         };
         // A proxy answers with a page: then the status is all there is.
         if let Ok(more) = read::<More>(answer).await {
-            // The service says it in its own way, and only then the pass is over.
-            // A proxy that wants a sign-in for itself ends nothing.
-            if status == StatusCode::UNAUTHORIZED && more.error.is_some() {
-                return Err(Refusal::NotLetIn);
+            // Only this ends anything. Every other 401 is somebody's on the way who
+            // wants a sign-in for itself, and its words say nothing about the copy.
+            if status == StatusCode::UNAUTHORIZED {
+                return Err(match more.code.as_deref() {
+                    Some(PASS_ENDED) => Refusal::NotLetIn,
+                    _ => Refusal::Said(Box::new(said)),
+                });
             }
             said.code = more.code.map(|code| word(&code));
             said.received = more.received;
@@ -523,6 +526,9 @@ impl Client {
     }
 }
 
+/// The word of the service for a code or a pass that is good for nothing.
+const PASS_ENDED: &str = "copy_pass_ended";
+
 /// Whoever names a year is asked again before.
 fn how_long(retry_after: &str) -> Option<Duration> {
     let seconds = retry_after.parse().ok()?;
@@ -531,7 +537,6 @@ fn how_long(retry_after: &str) -> Option<Duration> {
 
 #[derive(Deserialize)]
 struct More {
-    error: Option<String>,
     code: Option<String>,
     received: Option<u64>,
     needed: Option<u64>,

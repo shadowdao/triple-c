@@ -279,7 +279,7 @@ async fn handled(
             assert!(body.is_empty());
             if credential != format!("Bearer {CODE}") || std::mem::replace(&mut inner.is_used, true)
             {
-                return no(401, "unauthorized");
+                return no(401, "copy_pass_ended");
             }
             let system = inner.system.clone();
             return answer(
@@ -288,7 +288,7 @@ async fn handled(
             );
         }
         if credential != format!("Bearer {PASS}") || inner.is_over {
-            return no(401, "unauthorized");
+            return no(401, "copy_pass_ended");
         }
         inner.handle(method.as_str(), &path, uri.query().unwrap_or(""), &body)
     };

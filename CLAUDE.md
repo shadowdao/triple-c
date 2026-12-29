@@ -1197,7 +1197,10 @@ never a "move".
   has to cancel at the service with the pass that comes: the sign-in runs in a task of its own for that.
 - **Never "done" while something that was agreed is missing**: `place_all` stops before anything gets into its place
   (`Halt::Missing`), and going on needs the number of files that somebody was shown.
-- **Whoever is on the way is not the service.** Only a 401 with the service's `{"error": …}` ends the pass; a word of the
+- **What came of it is written down before `finish`** (`done.json`, `Copies::placed`), since the pass is good for nothing
+  after that. Cancel then asks the service, and says "done" if everything is in its place there.
+- **Whoever is on the way is not the service.** Only a 401 with `"code": "copy_pass_ended"` ends the pass and
+  what lies here; every other 401 is waited for like a break, and never means that Cancel has worked. A word of the
   service becomes a code only through `client::word`. Only what is more than ever before counts as progress.
 - **Neither code, pass nor address goes back to the page**, into an error or the log. Only `client.rs` talks to the
   service, with `Secret` (its `Debug` says nothing). The pass is in the keychain together with its address

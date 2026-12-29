@@ -200,6 +200,9 @@ pub struct Job<S> {
     pub without: Option<u64>,
     pub timing: Timing,
     pub tell: Arc<dyn Fn(Progress) + Send + Sync>,
+    /// Everything is in its place, and the service is about to hear that it can
+    /// end the copy. None: it is not in its place any more.
+    pub placed: Arc<dyn Fn(Option<&Outcome>) + Send + Sync>,
 }
 
 pub struct Run<S> {
@@ -486,7 +489,7 @@ impl<S: Source> Run<S> {
         }
         let count = copying.missing();
         if count.files > 0 && self.job.without != Some(count.files) {
-            let names = copying.stayed().filter(|one| one.why != StayedWhy::Empty);
+            let names = copying.lacking();
             return Err(Halt::Missing(Box::new(Lack {
                 count,
                 names: names.take(MOST_NAMES).map(Behind::of).collect(),
@@ -539,10 +542,16 @@ impl<S: Source> Run<S> {
                 _ => break,
             }
         }
+        // After that the pass is good for nothing, so nobody could ask any more
+        // what came of it if this was ended before the answer is here.
+        (self.job.placed)(Some(&outcome));
         match self.patiently(TRIES, || client.finish()).await {
             // The answer to an earlier one was lost.
             Ok(()) | Err(Refusal::NotLetIn) => {}
-            Err(refusal) if refusal.code() == Some("not_placed") => return Ok(Next::Turn),
+            Err(refusal) if refusal.code() == Some("not_placed") => {
+                (self.job.placed)(None);
+                return Ok(Next::Turn);
+            }
             // All is in its place, and the service ends it by itself after a day.
             Err(refusal) => log::warn!("Copy to Triple-C Web: the end was not told: {refusal}"),
         }

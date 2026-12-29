@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 use super::client::{self, Address, Client, Refusal, Secret};
 use super::copying::Copying;
 use super::error::MoveError;
-use super::inventory::{self, Inventory};
+use super::inside::Inside;
+use super::inventory::{self, Inventory, Known};
 use super::plan::{self, Choice};
 use super::problem::Problem;
 use super::rules;
@@ -159,12 +160,23 @@ pub enum View {
 }
 
 /// [`store::DONE`]: the pass is gone by then, and with it the address in the keychain.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Done {
     version: u32,
     to: To,
     address: String,
     outcome: Box<Outcome>,
+}
+
+impl Done {
+    fn of(to: &To, address: &str, outcome: Outcome) -> Done {
+        Done {
+            version: VERSION,
+            to: to.clone(),
+            address: address.to_string(),
+            outcome: Box::new(outcome),
+        }
+    }
 }
 
 const VERSION: u32 = 1;
@@ -189,6 +201,8 @@ struct Entry {
     view: View,
     /// What `view` is about: another window may have ended that one, and begun another.
     copy: Option<String>,
+    /// What came of it, while the service hears that it can end it.
+    placed: Option<Done>,
     /// Only for "Open" at the end.
     address: Option<Address>,
     /// Ends what is being done. Signing in only with the project.
@@ -197,6 +211,21 @@ struct Entry {
     run: Option<JoinHandle<()>>,
     /// Commands for one project come one after another.
     turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// For what needs nothing of the project any more.
+struct Nowhere;
+
+impl Source for Nowhere {
+    async fn inside(&self) -> Result<Inside, MoveError> {
+        Err(MoveError::NotRunning)
+    }
+    fn known(&self) -> Known {
+        Known::default()
+    }
+    fn name(&self) -> String {
+        String::new()
+    }
 }
 
 type Tell = Arc<dyn Fn(&str, &View) + Send + Sync>;
@@ -375,7 +404,8 @@ impl Copies {
             .flatten()
             .filter(|done| done.version == VERSION)
         {
-            // The program died before it had put the rest away.
+            // The program died before it had put the rest away. The service may not
+            // know that all is well, and ends the copy by itself then.
             if open.is_some() {
                 self.keep.remove(project_id);
                 let _ = folder.clear_but(&[store::DONE]);
@@ -748,6 +778,13 @@ impl Copies {
             };
             all.show(&id, view);
         });
+        let (all, id) = (self.clone(), project_id.to_string());
+        let (there, address) = (to.clone(), kept.address.clone());
+        let placed = Arc::new(move |outcome: Option<&Outcome>| {
+            let done = outcome.map(|outcome| Done::of(&there, &address, outcome.clone()));
+            all.placed(&id, done);
+        });
+        self.with(project_id, |entry| entry.placed = None);
         let mut run = Run::new(Job {
             client,
             source,
@@ -759,6 +796,7 @@ impl Copies {
             without,
             timing: self.timing,
             tell,
+            placed,
         });
         let view = self.show(
             project_id,
@@ -791,29 +829,8 @@ impl Copies {
         };
         let view = match ended {
             Ok(outcome) => {
-                log::info!("Copy to Triple-C Web: done");
-                let done = Done {
-                    version: VERSION,
-                    to: to.clone(),
-                    address,
-                    outcome: Box::new(outcome),
-                };
-                // First this: after a crash in between, it is still known.
-                let put_away = self.folder(project_id).and_then(|folder| {
-                    folder.save(store::DONE, &done)?;
-                    folder.clear_but(&[store::DONE])
-                });
-                if let Err(error) = put_away {
-                    // Then it is only shown until the app is closed.
-                    log::warn!("Copy to Triple-C Web: what came of it is not kept: {error}");
-                    let _ = self.folder(project_id).and_then(|folder| folder.clear());
-                }
-                self.keep.remove(project_id);
-                self.with(project_id, |entry| entry.copy = None);
-                View::Done {
-                    to: done.to,
-                    outcome: done.outcome,
-                }
+                self.complete(project_id, Done::of(&to, &address, outcome));
+                return;
             }
             Err(Halt::Stop(problem)) => stopped(problem, true, true, false),
             Err(Halt::Placing(problem)) => stopped(problem, true, false, true),
@@ -834,6 +851,43 @@ impl Copies {
         self.show(project_id, view);
     }
 
+    /// Written down before the service is told: whatever happens in between,
+    /// closing the app or Cancel, it is still known then.
+    fn placed(&self, project_id: &str, done: Option<Done>) {
+        let noted = self.folder(project_id).and_then(|folder| match &done {
+            Some(done) => folder.save(store::DONE, done),
+            None => folder.remove(store::DONE),
+        });
+        if let Err(error) = noted {
+            log::warn!("Copy to Triple-C Web: what came of it is not noted: {error}");
+        }
+        self.with(project_id, |entry| entry.placed = done);
+    }
+
+    /// All is there, and nothing of it is needed here any more.
+    fn complete(&self, project_id: &str, done: Done) -> View {
+        log::info!("Copy to Triple-C Web: done");
+        // First this: after a crash in between, it is still known.
+        let put_away = self.folder(project_id).and_then(|folder| {
+            folder.save(store::DONE, &done)?;
+            folder.clear_but(&[store::DONE])
+        });
+        if let Err(error) = put_away {
+            // Then it is only shown until the app is closed.
+            log::warn!("Copy to Triple-C Web: what came of it is not kept: {error}");
+            let _ = self.folder(project_id).and_then(|folder| folder.clear());
+        }
+        self.keep.remove(project_id);
+        self.with(project_id, |entry| {
+            (entry.copy, entry.placed) = (None, None);
+        });
+        let view = View::Done {
+            to: done.to,
+            outcome: done.outcome,
+        };
+        self.show(project_id, view)
+    }
+
     /// The run, and all it holds, is gone afterwards.
     async fn end_run(&self, project_id: &str) {
         let run = self.with(project_id, |entry| entry.run.take());
@@ -845,16 +899,19 @@ impl Copies {
 
     fn put_away(&self, project_id: &str) {
         self.keep.remove(project_id);
-        self.with(project_id, |entry| entry.copy = None);
+        self.with(project_id, |entry| {
+            (entry.copy, entry.placed) = (None, None);
+        });
         let cleared = self.folder(project_id).and_then(|folder| folder.clear());
         if let Err(error) = cleared {
             log::warn!("Copy to Triple-C Web: its files stay for now: {error}");
         }
     }
 
-    /// Everywhere: the service has the system remove what came.
-    pub async fn cancel(&self, project_id: &str) -> Result<View, String> {
-        let _turn = self.turn(project_id).await;
+    /// Everywhere: the service has the system remove what came. If all of it is
+    /// in its place by then, it is done.
+    pub async fn cancel(self: &Arc<Self>, project_id: &str) -> Result<View, String> {
+        let (_turn, stop) = self.turn(project_id).await;
         let before = self.view(project_id);
         let to = match &before {
             View::None => return Ok(before),
@@ -868,12 +925,23 @@ impl Copies {
         if let View::Done { .. } = self.view(project_id) {
             return Ok(self.view(project_id));
         }
-        let _hold = match self.hold(project_id).await? {
+        let hold = match self.hold(project_id).await? {
             Ok(hold) => hold,
             Err(there) => return Ok(there),
         };
         let kept = kept.ok_or_else(no_copy)?;
         let client = kept.client().ok_or_else(no_copy)?;
+        // The service was just hearing that it can end it, and nobody knows
+        // whether it has: a pass that has ended says nothing about Cancel here.
+        if let Some(done) = self.with(project_id, |entry| entry.placed.take()) {
+            let told = tokio::time::timeout(PATIENCE, client.finish()).await;
+            match told.unwrap_or(Err(Refusal::Slow)) {
+                Err(refusal) if refusal.code() == Some("not_placed") => {
+                    self.placed(project_id, None);
+                }
+                _ => return Ok(self.complete(project_id, done)),
+            }
+        }
         let cancelled = tokio::time::timeout(PATIENCE, client.cancel()).await;
         let refusal = match cancelled.unwrap_or(Err(Refusal::Slow)) {
             Ok(()) | Err(Refusal::NotLetIn) => {
@@ -884,6 +952,9 @@ impl Copies {
         };
         log::warn!("Copy to Triple-C Web: not cancelled: {refusal}");
         if matches!(refusal.code(), Some("placing" | "placed")) {
+            if let Some(view) = self.seen_through(project_id, &kept, hold, &stop).await {
+                return Ok(view);
+            }
             // Perhaps for ever, so there has to be a way out.
             return Ok(self.show(
                 project_id,
@@ -911,6 +982,29 @@ impl Copies {
             missing: None,
         };
         Ok(self.show(project_id, view))
+    }
+
+    /// Too late for Cancel: if everything is in its place, it only has to be
+    /// asked what came of it. None: it is not, or nobody knows.
+    async fn seen_through(
+        self: &Arc<Self>,
+        project_id: &str,
+        kept: &Kept,
+        hold: Hold,
+        stop: &CancellationToken,
+    ) -> Option<View> {
+        let shown = tokio::time::timeout(PATIENCE, kept.client()?.show()).await;
+        shown.ok()?.ok()?.placed?;
+        let run = self.run(project_id, Nowhere, kept.clone(), hold, None);
+        run.await.ok()?;
+        let end = async {
+            while let View::Going { .. } = self.view(project_id) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // After that the page sees for itself how it goes on.
+        let _ = tokio::time::timeout(PATIENCE, stop.run_until_cancelled(end)).await;
+        Some(self.view(project_id))
     }
 
     /// Only here: at the end, or when the service cannot be told.

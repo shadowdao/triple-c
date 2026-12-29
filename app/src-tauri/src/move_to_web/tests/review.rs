@@ -1,12 +1,14 @@
 //! What a safety review found, and ways that no test had gone: services and
 //! proxies that say wrong things, and people who close the dialog.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::sending::{code_of, memory, open, App};
 use super::service::{Service, CODE};
+use super::{unit, FIRST};
 use crate::move_to_web::copies::{Keep, View};
 use crate::move_to_web::run::{Notes, Stage};
 
@@ -153,6 +155,50 @@ async fn whoever_has_seen_what_is_missing_can_have_the_rest() {
     assert!(service.inner().is_finished);
 }
 
+#[tokio::test]
+async fn a_conversation_that_was_emptied_since_is_missing() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    // The work of a subagent, too: it had whole lines when it was chosen.
+    let main = format!("{}.jsonl", unit(FIRST));
+    let work = format!("{}/subagents/agent-a1.jsonl", unit(FIRST));
+    for path in [&main, &work] {
+        let path = app.world.claude.join(path);
+        assert!(std::fs::read(&path).unwrap().contains(&b'\n'));
+        std::fs::write(path, "").unwrap();
+    }
+    app.start().await;
+    let View::Stopped {
+        problem, missing, ..
+    } = app.ended().await
+    else {
+        panic!("{:?}", app.view());
+    };
+    assert_eq!(problem.code, "missing");
+    assert_eq!(service.count("POST /place"), 0);
+    let lack = missing.unwrap();
+    assert_eq!((lack.count.files, lack.count.conversations), (2, 1));
+    let names: BTreeSet<&str> = lack.names.iter().map(|one| one.name.as_str()).collect();
+    assert_eq!(names, BTreeSet::from([main.as_str(), work.as_str()]));
+    app.go_on(Some(2)).await;
+    assert_eq!(app.done().await.stayed, lack.names);
+}
+
+/// It was nothing when it was chosen, too.
+#[tokio::test]
+async fn work_without_one_whole_line_is_not_missing() {
+    let service = Service::start().await;
+    let app = App::new();
+    let work = format!("{}/subagents/agent-a1.jsonl", unit(FIRST));
+    std::fs::write(app.world.claude.join(&work), "{\"no line\"").unwrap();
+    app.sign_in(&service.line()).await.unwrap();
+    app.start().await;
+    let stayed = app.done().await.stayed;
+    let names: Vec<&str> = stayed.iter().map(|one| one.name.as_str()).collect();
+    assert_eq!(names, [work.as_str()]);
+}
+
 // ── others on the way ────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -162,17 +208,36 @@ async fn a_401_of_somebody_else_ends_nothing() {
     service.instead("PUT /bundles/2", 1, 401, json!("<html>sign in here</html>"));
     // Nor one that speaks JSON, too.
     service.instead("POST /bundles/3", 1, 401, json!({"message": "sign in"}));
+    // Nor in the usual form of such errors, or with a word that is nearly ours.
+    for code in ["invalid_token", "copy_pass_ended ", "Copy_pass_ended"] {
+        let error = json!({"error": "invalid_token", "code": code});
+        service.instead("PUT /bundles/3", 1, 401, error);
+    }
+    let error = json!({"error": "invalid_token"});
+    service.instead("POST /place", 1, 401, error.clone());
+    // Ours, but not with a 401.
+    let other = json!({"error": "x", "code": "copy_pass_ended"});
+    service.instead("POST /bundles/1/unpack", 1, 503, other);
     app.begun(&service).await;
+    assert_eq!(app.stopped().await.0, "copy_pass_ended");
+    assert!(app.copies.kept_text(&app.project).is_some());
+    app.resume().await;
     app.done().await;
-    assert!(app.waited_for().contains(&"refused".to_string()));
+    assert_eq!(app.waited_for(), ["refused"]);
+    let seen = app.seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|view| matches!(view, View::Going { progress, .. }
+        if progress.waiting.as_ref().is_some_and(|waiting| waiting.text.contains("such as a proxy")))));
 
     let service = Service::start().await;
     let app = App::new();
     app.sign_in(&service.line()).await.unwrap();
     service.instead("DELETE /", 1, 401, json!("<html>sign in here</html>"));
+    service.instead("DELETE /", 1, 401, error);
     // Nobody has cancelled anything.
-    assert_eq!(code_of(&app.cancel().await), "not-cancelled");
-    assert!(app.copies.kept_text(&app.project).is_some());
+    for _ in 0..2 {
+        assert_eq!(code_of(&app.cancel().await), "not-cancelled");
+        assert!(app.copies.kept_text(&app.project).is_some());
+    }
     assert_eq!(app.cancel().await, View::None);
     assert!(service.inner().is_cancelled);
 }
@@ -307,6 +372,88 @@ async fn there_is_a_way_out_while_it_is_put_into_its_place() {
     assert_eq!(app.stopped().await.1, [true, false, true]);
     assert_eq!(app.copies.forget(&app.project).await.unwrap(), View::None);
     assert!(app.folder_is_empty());
+}
+
+/// All is in its place, and the service is about to hear that it can end it.
+async fn at_the_end(status: u16) -> (Service, App) {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("POST /finish", u32::MAX, status, json!("<html></html>"));
+    app.begun(&service).await;
+    service.until("POST /finish").await;
+    (service, app)
+}
+
+#[tokio::test]
+async fn cancel_while_the_end_is_told_says_that_it_is_done() {
+    let service = Service::start().await;
+    let app = App::new();
+    // It is done there at once, and nobody here knows yet.
+    service.inner().hold = Some(("POST /api/move/finish", ms(2500)));
+    app.begun(&service).await;
+    service.until("POST /finish").await;
+    service.inner().hold = None;
+    assert!(service.inner().is_finished);
+    let View::Done { outcome, .. } = app.cancel().await else {
+        panic!("{:?}", app.view());
+    };
+    assert!(outcome.placed.files > 0);
+    assert!(app.copies.kept_text(&app.project).is_none());
+    assert_eq!(app.files(), ["done.json", "lock"]);
+}
+
+#[tokio::test]
+async fn cancel_before_the_end_could_be_told_tells_it() {
+    let (service, app) = at_the_end(503).await;
+    service.inner().instead.clear();
+    assert!(matches!(app.cancel().await, View::Done { .. }));
+    assert!(service.inner().is_finished && !service.inner().is_cancelled);
+}
+
+#[tokio::test]
+async fn an_app_that_is_closed_while_the_end_is_told_knows_what_came_of_it() {
+    let (service, app) = at_the_end(503).await;
+    app.copies.kill_for_tests(&app.project).await;
+    let app = app.again();
+    assert!(matches!(app.view(), View::Done { .. }));
+    assert!(app.copies.kept_text(&app.project).is_none());
+    assert_eq!(app.files(), ["done.json", "lock"]);
+    drop(service);
+}
+
+/// Such as after going back to a snapshot in that moment.
+#[tokio::test]
+async fn what_is_not_in_its_place_any_more_is_not_done() {
+    let (service, app) = at_the_end(503).await;
+    {
+        let mut inner = service.inner();
+        inner.instead.clear();
+        (inner.is_placing, inner.is_placed) = (false, false);
+    }
+    service.instead("POST /finish", 1, 409, json!({"code": "not_placed"}));
+    assert_eq!(app.cancel().await, View::None);
+    assert!(service.inner().is_cancelled && app.folder_is_empty());
+
+    // The same without Cancel, and the app is closed then.
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("POST /finish", 1, 409, json!({"code": "not_placed"}));
+    app.sign_in(&service.line()).await.unwrap();
+    app.divide(Some(3));
+    service.inner().hold = Some(("POST /api/move/finish", ms(1500)));
+    app.start().await;
+    service.until("POST /finish").await;
+    service.instead("GET /", u32::MAX, 503, json!({"code": "absent"}));
+    while !app.waited_for().contains(&"absent".to_string()) {
+        tokio::time::sleep(ms(20)).await;
+    }
+    app.copies.kill_for_tests(&app.project).await;
+    let app = app.again();
+    assert_eq!(
+        app.stopped().await,
+        ("app-ended".to_string(), [true, true, false])
+    );
+    assert!(app.copies.kept_text(&app.project).is_some());
 }
 
 // ── ways that no test had gone ───────────────────────────────────────────────

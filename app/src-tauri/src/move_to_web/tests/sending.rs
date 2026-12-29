@@ -382,7 +382,12 @@ async fn who_refuses_a_code_is_told_apart() {
     for (status, body, words) in [
         (404, json!(html), "too old for copies"),
         (403, json!(html), "/api/move"),
-        (401, json!({"error": "not signed in"}), "Get a new one"),
+        (
+            401,
+            json!({"error": "not signed in", "code": "copy_pass_ended"}),
+            "Get a new one",
+        ),
+        (401, json!({"error": "not signed in"}), "/api/move"),
         (401, json!(html), "/api/move"),
         (429, json!({}), "Wait ten minutes"),
         (502, json!(html), "Try again in a minute"),
@@ -839,7 +844,8 @@ async fn a_full_system_stops_it_and_it_can_be_continued() {
 async fn a_pass_that_has_ended_takes_everything_here_with_it() {
     let service = Service::start().await;
     let app = App::new();
-    service.instead("POST /bundles/2", 1, 401, json!({"error": "not signed in"}));
+    let ended = json!({"error": "not signed in", "code": "copy_pass_ended"});
+    service.instead("POST /bundles/2", 1, 401, ended);
     app.begun(&service).await;
     assert_eq!(
         app.stopped().await,
@@ -984,16 +990,19 @@ async fn a_service_that_cannot_be_told_leaves_a_choice() {
 }
 
 #[tokio::test]
-async fn it_is_too_late_to_cancel_once_it_is_put_in_place() {
+async fn whoever_cancels_when_all_is_in_its_place_hears_that_it_is_done() {
     let service = Service::start().await;
     let app = App::new();
     service.instead("GET /items", 2, 503, json!({"code": "absent"}));
     app.begun(&service).await;
     service.until("GET /items").await;
-    assert_eq!(code_of(&app.cancel().await), "too-late");
-    app.resume().await;
-    app.done().await;
-    assert!(service.inner().is_finished);
+    let View::Done { outcome, .. } = app.cancel().await else {
+        panic!("{:?}", app.view());
+    };
+    assert!(!outcome.is_without_names);
+    assert!(service.inner().is_finished && !service.inner().is_cancelled);
+    assert!(app.copies.kept_text(&app.project).is_none());
+    assert_eq!(app.files(), ["done.json", "lock"]);
 }
 
 #[tokio::test]
