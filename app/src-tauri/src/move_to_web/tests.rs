@@ -12,13 +12,13 @@ use futures_util::StreamExt;
 use tokio::io::AsyncReadExt;
 
 use super::brings::{Word, Words};
+use super::copying::Copying;
 use super::copying::{Bundle, StayedWhy};
 use super::error::MoveError;
 use super::inside::Inside;
 use super::inventory::{self, Inventory, Known};
 use super::plan::{self, Choice, Plan, Yes};
 use super::rules::Why;
-use super::copying::Copying;
 use crate::host::{AttachedExec, ExecChunk};
 
 mod against_the_program;
@@ -29,11 +29,13 @@ mod live;
 mod packing;
 mod parts;
 #[cfg(target_os = "linux")]
-mod sending;
-#[cfg(target_os = "linux")]
 mod secrets;
 #[cfg(target_os = "linux")]
+mod sending;
+#[cfg(target_os = "linux")]
 mod service;
+#[cfg(target_os = "linux")]
+mod whole;
 
 // ── the scripts, on this computer ────────────────────────────────────────────
 

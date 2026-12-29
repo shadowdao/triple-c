@@ -18,17 +18,17 @@ use super::secrets::{secret_home, MARK};
 use super::*;
 use crate::host::{AgentEndpoint, ContainerTarget};
 
-fn image() -> String {
+pub(super) fn image() -> String {
     std::env::var("TRIPLEC_MOVE_E2E_IMAGE")
         .unwrap_or_else(|_| "ghcr.io/shadowdao/triple-c-sandbox:latest".to_string())
 }
 
-struct Machine(String);
+pub(super) struct Machine(pub(super) String);
 
 impl Machine {
     /// With this home folder. It goes by itself when it stops.
-    fn start(image: &str, world: &World) -> Machine {
-        let name = format!("tcw-1d-move6-{}", uuid::Uuid::new_v4().simple());
+    pub(super) fn start(image: &str, world: &World) -> Machine {
+        let name = format!("tcw-1d-move7-{}", uuid::Uuid::new_v4().simple());
         let run = [
             "run",
             "-d",
@@ -62,22 +62,20 @@ impl Machine {
         machine
     }
 
-    fn exec(&self, user: &str, command: &[&str], input: &[u8]) -> Output {
+    pub(super) fn exec(&self, user: &str, command: &[&str], input: &[u8]) -> Output {
         docker(
             &[&["exec", "-i", "-u", user, &self.0], command].concat(),
             input,
         )
     }
 
-    fn inside(&self) -> Inside {
+    pub(super) fn inside(&self) -> Inside {
         Inside::Container(ContainerTarget::Docker {
             container_id: self.0.clone(),
         })
     }
 
-    /// The agent, over a line that `docker exec` makes: no port is opened.
-    async fn agent(&self) -> Inside {
-        let token = uuid::Uuid::new_v4().simple().to_string().repeat(2);
+    pub(super) fn start_agent(&self, token: &str) {
         let variable = format!("TRIPLEC_AGENT_TOKEN={token}");
         docker(
             &[
@@ -92,6 +90,12 @@ impl Machine {
             ],
             b"",
         );
+    }
+
+    /// The agent, over a line that `docker exec` makes: no port is opened.
+    async fn agent(&self) -> Inside {
+        let token = uuid::Uuid::new_v4().simple().to_string().repeat(2);
+        self.start_agent(&token);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let name = self.0.clone();
@@ -133,7 +137,7 @@ impl Machine {
         panic!("the agent does not answer");
     }
 
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         let _ = Command::new("docker")
             .args(["stop", "-t", "0", &self.0])
             .output();
@@ -146,7 +150,7 @@ impl Drop for Machine {
     }
 }
 
-fn docker(arguments: &[&str], input: &[u8]) -> Output {
+pub(super) fn docker(arguments: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new("docker")
         .args(arguments)
         .stdin(Stdio::piped())

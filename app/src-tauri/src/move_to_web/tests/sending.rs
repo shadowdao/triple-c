@@ -15,12 +15,14 @@ use crate::move_to_web::copies::{Copies, Keep, View};
 use crate::move_to_web::run::{Notes, Outcome, Source, Stage, Timing};
 
 /// The app: the project's container, and what the page was shown.
-struct App {
-    world: World,
-    is_running: Arc<AtomicBool>,
-    seen: Arc<Mutex<Vec<View>>>,
-    copies: Arc<Copies>,
-    project: String,
+pub(super) struct App {
+    pub world: World,
+    /// Where the project is, if not in this process.
+    pub container: Option<Inside>,
+    pub is_running: Arc<AtomicBool>,
+    pub seen: Arc<Mutex<Vec<View>>>,
+    pub copies: Arc<Copies>,
+    pub project: String,
 }
 
 struct Here {
@@ -49,21 +51,25 @@ const FAST: Timing = Timing {
     longest: Duration::from_millis(100),
 };
 
-fn memory() -> Keep {
+pub(super) fn memory() -> Keep {
     Keep::Memory(Mutex::new(HashMap::new()))
 }
 
 impl App {
-    fn new() -> App {
+    pub fn new() -> App {
         App::with(memory())
     }
 
-    fn with(keep: Keep) -> App {
-        let world = World::filled();
+    pub fn with(keep: Keep) -> App {
+        App::of(World::filled(), keep)
+    }
+
+    pub fn of(world: World, keep: Keep) -> App {
         let seen: Arc<Mutex<Vec<View>>> = Arc::default();
         let copies = open(&world, keep, &seen);
         App {
             world,
+            container: None,
             is_running: Arc::new(AtomicBool::new(true)),
             seen,
             copies,
@@ -72,44 +78,55 @@ impl App {
         }
     }
 
-    fn source(&self) -> Here {
+    pub fn source(&self) -> Here {
         Here {
-            inside: self.world.inside(),
+            inside: self
+                .container
+                .clone()
+                .unwrap_or_else(|| self.world.inside()),
             is_running: self.is_running.clone(),
         }
     }
 
-    async fn choice(&self) -> Choice {
+    pub async fn choice(&self) -> Choice {
         let there = self.copies.look(&self.project, self.source()).await;
         everything(&there.unwrap())
     }
 
-    async fn sign_in(&self, line: &str) -> Result<View, String> {
+    pub async fn sign_in(&self, line: &str) -> Result<View, String> {
         let choice = self.choice().await;
         self.copies
             .sign_in(&self.project, self.source(), line, &choice)
             .await
     }
 
-    /// As far as "Start", with each file in a bundle of its own.
-    async fn begun(&self, service: &Service) {
+    /// As far as "Start", in three bundles.
+    pub async fn begun(&self, service: &Service) {
         self.sign_in(&service.line()).await.unwrap();
-        let path = self.world.store.join(&self.project).join("plan.json");
-        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let files: Vec<Value> = saved["plan"]["batches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|batch| batch.as_array().unwrap().clone())
-            .map(|file| json!([file]))
-            .collect();
-        assert!(files.len() > 3);
-        saved["plan"]["batches"] = files[..3].to_vec().into();
-        std::fs::write(path, saved.to_string()).unwrap();
+        self.divide(Some(3));
         self.start().await;
     }
 
-    async fn start(&self) {
+    /// Each conversation, skill and so on in a bundle of its own, and not more
+    /// than so many of them.
+    pub fn divide(&self, most: Option<usize>) {
+        let path = self.world.store.join(&self.project).join("plan.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let batches = saved["plan"]["batches"].as_array().unwrap();
+        let all = batches.iter().flat_map(|batch| batch.as_array().unwrap());
+        let mut files: Vec<Vec<Value>> = Vec::new();
+        for file in all {
+            match files.last_mut() {
+                Some(last) if last[0]["unit"] == file["unit"] => last.push(file.clone()),
+                _ => files.push(vec![file.clone()]),
+            }
+        }
+        let most = most.unwrap_or(files.len());
+        saved["plan"]["batches"] = json!(files[..most]);
+        std::fs::write(path, saved.to_string()).unwrap();
+    }
+
+    pub async fn start(&self) {
         let started = self
             .copies
             .start(&self.project, self.source(), Notes::Beside)
@@ -117,21 +134,21 @@ impl App {
         assert!(matches!(started.unwrap(), View::Going { .. }));
     }
 
-    async fn resume(&self) {
+    pub async fn resume(&self) {
         let going = self.copies.resume(&self.project, self.source()).await;
         assert!(matches!(going.unwrap(), View::Going { .. }));
     }
 
-    async fn cancel(&self) -> View {
+    pub async fn cancel(&self) -> View {
         let cancelled = self.copies.cancel(&self.project, self.source()).await;
         cancelled.unwrap()
     }
 
-    fn view(&self) -> View {
+    pub fn view(&self) -> View {
         self.copies.view(&self.project)
     }
 
-    async fn ended(&self) -> View {
+    pub async fn ended(&self) -> View {
         for _ in 0..1500 {
             match self.view() {
                 View::Going { .. } => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -141,7 +158,7 @@ impl App {
         panic!("it goes on and on: {:?}", self.view());
     }
 
-    async fn done(&self) -> Outcome {
+    pub async fn done(&self) -> Outcome {
         match self.ended().await {
             View::Done { outcome, .. } => *outcome,
             other => panic!("{other:?}"),
@@ -149,7 +166,7 @@ impl App {
     }
 
     /// Code of the problem, and what can be done.
-    async fn stopped(&self) -> (String, [bool; 3]) {
+    pub async fn stopped(&self) -> (String, [bool; 3]) {
         match self.ended().await {
             View::Stopped {
                 problem,
@@ -162,12 +179,12 @@ impl App {
         }
     }
 
-    fn folder_is_empty(&self) -> bool {
+    pub fn folder_is_empty(&self) -> bool {
         let folder = self.world.store.join(&self.project);
         std::fs::read_dir(folder).map_or(true, |mut files| files.next().is_none())
     }
 
-    fn waited_for(&self) -> Vec<String> {
+    pub fn waited_for(&self) -> Vec<String> {
         let seen = self.seen.lock().unwrap();
         let mut codes: Vec<String> = seen
             .iter()
@@ -181,7 +198,7 @@ impl App {
     }
 
     /// The app is started again: the disk and the keychain are what they were.
-    fn again(self) -> App {
+    pub fn again(self) -> App {
         let copies = open(&self.world, self.copies.kept_for_tests(), &self.seen);
         App { copies, ..self }
     }
@@ -539,6 +556,7 @@ async fn without_its_pass_a_copy_can_only_be_put_away() {
         copies,
         seen,
         project,
+        container: None,
         is_running: Arc::new(AtomicBool::new(true)),
     };
     assert_eq!(
