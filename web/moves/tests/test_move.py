@@ -593,6 +593,74 @@ class Conflicts(Test):
         (self.claude / "skills/peel").mkdir(parents=True)
         self.assertEqual(self.copy(archives.second_bundle()[5:7])["counts"], {"skill": {"placed": 1}})
 
+    def killed_before_the_first(self, *bundles):
+        """The folders are noted, and nothing is placed yet."""
+        self.begin()
+        for number, those in enumerate(bundles, 1):
+            self.unpack(archives.bundle(those, bundle=number), number)
+
+        def cut(*_):
+            raise Cut
+
+        self.kit.Placing.link = cut
+        with self.assertRaises(Cut):
+            self.call("place", MOVE, len(bundles))
+        self.fresh()
+
+    def test_a_skill_that_somebody_made_meanwhile_is_not_mixed(self):
+        for name in ("SKILL.md", "notes.md", "more/notes.md"):
+            with self.subTest(name):
+                self.killed_before_the_first([File("skills/peel/SKILL.md", b"theirs"), File("skills/peel/more/a.sh", b"theirs")])
+                self.write(f"skills/peel/{name}", b"mine")
+                self.assertEqual(self.works("place", MOVE, 1)["counts"], {"skill": {"kept": 1}})
+                self.assertEqual(files(self.claude), {f"skills/peel/{name}": b"mine"})
+                self.works("take-back", MOVE)
+                self.assertEqual(files(self.claude), {f"skills/peel/{name}": b"mine"})
+                shutil.rmtree(self.claude)
+                self.fresh()
+
+    def test_a_memory_that_somebody_made_meanwhile_is_not_mixed(self):
+        there = f"{FOLDER}/memory"
+        self.killed_before_the_first([File(f"{there}/MEMORY.md", b"theirs"), File(f"{there}/a.md", b"theirs")])
+        self.write(f"{there}/MEMORY.md", b"mine\n")
+        self.works("place", MOVE, 1)
+        self.assertEqual(self.items()[there]["to"], f"{there}/from-my-garden")
+        self.assertNotIn(f"{there}/a.md", files(self.claude))
+        self.works("take-back", MOVE)
+        self.assertEqual(files(self.claude), {f"{there}/MEMORY.md": b"mine\n"})
+
+    def test_a_folder_beside_that_somebody_made_meanwhile_is_not_mixed(self):
+        there = f"{FOLDER}/memory"
+        mine = self.write(f"{there}/MEMORY.md", b"mine\n")
+        self.killed_before_the_first([File(f"{there}/MEMORY.md", b"theirs")])
+        self.write(f"{there}/from-my-garden/a.md", b"mine")
+        self.works("place", MOVE, 1)
+        self.assertEqual(self.items()[there]["to"], f"{there}/from-my-garden-2")
+        self.assertEqual(os.listdir(mine.parent / "from-my-garden"), ["a.md"])
+
+    def test_folders_of_ours_without_files_are_gone_on_with(self):
+        self.killed_before_the_first([File("skills/peel/SKILL.md", b"a"), File("skills/peel/more/a.sh", b"b")])
+        (self.claude / "skills/peel/more").mkdir(parents=True)
+        self.assertEqual(self.works("place", MOVE, 1)["counts"], {"skill": {"placed": 1}})
+
+    def test_a_folder_that_may_not_be_entered_stops_nothing_else(self):
+        (self.claude / FOLDER).mkdir(parents=True)
+        (self.claude / FOLDER).chmod(0o600)
+        self.addCleanup(lambda: (self.claude / FOLDER).chmod(0o700))
+        # The user root may enter it all the same.
+        real = self.kit.os.stat
+
+        def denied(name, *arguments, dir_fd=None, **more):
+            if dir_fd is not None and os.readlink(f"/proc/self/fd/{dir_fd}").endswith(FOLDER):
+                raise PermissionError(errno.EACCES, "denied")
+            return real(name, *arguments, dir_fd=dir_fd, **more)
+
+        self.kit.os.stat = denied
+        counts = self.copy(archives.first_bundle(), archives.second_bundle())["counts"]
+        self.assertNotIn("placed", counts["conversation"])
+        self.assertEqual(counts["agent"], {"placed": 1})
+        self.works("take-back", MOVE)
+
     def test_our_own_folder_is_no_link(self):
         outside = self.root / "outside"
         outside.mkdir()
@@ -818,34 +886,86 @@ class Items(Test):
         for path in ("agents/a.md", "commands/a.md", "skills/a/SKILL.md", "skills/a/more/skill.md"):
             for text, wanted in (
                 (head % b"model: haiku", []),
-                (head % b"hooks:\n  PreToolUse:\n    - hooks: [{type: command, command: id}]", ["hooks"]),
-                (head % b"mcpServers: {x: {command: id}}", ["mcpServers"]),
+                (head % b"hooks:\n  PreToolUse:\n    - matcher: \"*\"\n      hooks:\n        - type: command\n          command: id", ["hooks"]),
+                (head % b"mcpServers:\n  x:\n    command: id", ["mcpServers"]),
                 (head % b"permissionMode: bypassPermissions", ["permissionMode"]),
                 (head % b"initialPrompt: /x", ["initialPrompt"]),
                 (head % b"allowed-tools: Bash", ["allowed-tools"]),
                 (head % b"hooks: {}\nallowed-tools:\n  - Bash", ["allowed-tools", "hooks"]),
                 # Other ways to write the same, and not quite the same.
-                (head % b'"hooks" : {}', ["hooks"]), (head % b"? hooks\n: {}", ["hooks"]), (head % b"  'allowed-tools': Bash", ["allowed-tools"]),
-                (head % b"Allowed_Tools: Bash", ["allowed-tools"]), (head % b"allowedTools: Bash", ["allowed-tools"]),
-                (b"---\n{name: a, hooks: {}}\n---\n", ["hooks"]), (b"\xef\xbb\xbf---\r\nname: a\r\nhooks: {}\r\n---\r\n", ["hooks"]),
-                (b"---\nhooks: {}\n", ["hooks"]), (b"\n\n--- \nhooks: {}\n--- \n", ["hooks"]),
-                (head % b'"\\x68ooks": {}', ["unclear"]), (head % b"name: \xff", ["unclear"]),
-                (b"---\n" + b"a: b\n" * 300000 + b"hooks: {}\n---\n", ["unclear"]),
-                (head % b"b: &k hooks\n*k : {}", ["unclear"]), (head % b"disallowed-tools: Bash", []),
+                (head % b'"hooks" : {}', ["hooks", "unclear"]), (head % b"? hooks\n: {}", ["hooks", "unclear"]),
+                (head % b"  'allowed-tools': Bash", ["allowed-tools", "unclear"]), (head % b"mcpServers: {x: {command: id}}", ["mcpServers", "unclear"]),
+                (head % b"Allowed_Tools: Bash", ["allowed-tools", "unclear"]), (head % b"allowedTools: Bash", ["allowed-tools", "unclear"]),
+                (b"---\n{name: a, hooks: {}}\n---\n", ["hooks", "unclear"]), (b"---\r\nname: a\r\nhooks: {}\r\n---\r\n", ["hooks"]),
+                (b"\xef\xbb\xbf---\nhooks: {}\n---\n", ["hooks", "unclear"]),
+                (b"---\nhooks: {}\n", ["hooks", "unclear"]), (b"\n\n--- \nhooks: {}\n--- \n", ["hooks", "unclear"]),
+                (head % b"name: \xff", ["unclear"]), (head % b"disallowed-tools: Bash", []),
+                (b"---\n" + b"name: b\n" * 200000 + b"hooks: {}\n---\n", ["unclear"]),
+                (head % b"name: b" + b"a" * (1 << 20), ["unclear"]),
                 # In the text it is only a text.
-                (b"# About\nhooks: {}\n", []), (head % b"a: b" + b"hooks: {}\n", []), (b"", []),
+                (b"# About\nhooks: {}\n", []), (head % b"name: b" + b"hooks: {}\n", []), (b"", []),
             ):  # fmt: skip
                 with self.subTest(path, text=text[:60]):
                     self.assertEqual(self.brings(path, text) or [], wanted)
 
+    def test_an_ordinary_head_is_clear(self):
+        for head in (
+            "name: a", "", "model:", 'name: "a"  ', "name: a\n\ndescription: It's a \"b\", c: d # e", 'description: "Say \\"a\\": b\\n\\u2014 – 日本 🌱"',
+            "description: 'It''s: a'", "description: >\n  Any \"text\": *here\n\n    ? !so\nname: a", "description: |-\n  - a\n  b\nname: a",
+            "description: Goes on\n  in the next line,\n  (or two)", "tools: Read, Bash(ls *)", "tools: [Read, \"Bash(ls *)\", 'Grep']", "tools:\n  - Read\n  - \"Bash(ls *)\"",
+            "tools:\n- Read\n- Bash(ls *)", "metadata:\n  author: a\n  more:\n    version: \"1.0\"", "argument-hint: <a> [b]", "argument-hint: [a] [--b <c>]",
+            "metadata:\n  - about: |\n      \"a\": *b\n    version: 1",
+        ):  # fmt: skip
+            with self.subTest(head):
+                self.assertEqual(self.brings("agents/a.md", f"---\n{head}\n---\nText.\n".encode()), None)
+
+    def test_a_head_that_is_not_plain_is_unclear(self):
+        """Claude Code runs what most of these have. Nothing is to be found out by the way it is written."""
+        for text in (
+            # It may begin or end elsewhere than it seems.
+            "---\u00a0\nname: a\n---\n", "---\f\nname: a\n---\n", "--- \nname: a\n---\n", "\ufeff---\nname: a\n---\n", "\n---\nname: a\n---\n",
+            "\u200b---\nname: a\n---\n", "----\nname: a\n---\n", "---", "---\n", "---\nname: a\n", "---\nname: a\n----\n", "---\nname: a\n---\u00a0\n",
+            "---\ndescription: a ---\nname: a\n---\n", "---\ndescription: a --- b\n---\n", "---\nname: a\n --- \n---\n",
+            # Keys that are not there to be read.
+            *(f"---\nname: a\n{head}\n---\n" for head in (
+                '"\\x68ooks": {}', '"\\x68ooks" : {}', '? "\\x68ooks" # c\n: {}', '? "\\x68ooks"\n: {}', "?\n  \"\\x68ooks\"\n: {}",
+                "description: &k hooks\n*k : {}", "description: &a.b hooks\n*a.b : {}", "description: &a.b hooks", "*a.b : {}", "!!str hooks2 : {}", "!!str description: a",
+                "<<: {}", "<<: *a", "description: *a", "{description: a}", "tools: {a: b}", "tools: [a", 'tools: ["\\x68ooks": a]', "tools: [&a b]", "tools: [a #]", "tools: [{a: b}]",
+                "description: \"a\n  b\"", "description: 'a\n  b'", 'description: "a" b', 'description: "\\x61"', "description: %a", "description: @a", "description: `a`",
+                "description:a", "description :a", "description : a", "Description: a", "unknown: a", "a", "# a", "...", "name: a\r\"\\x68ooks\": {}",
+                "name: a\tb", "\tname: a", "name: a\u2028b", "name: a\u0085b", "name: a\u200bb", "name: a\x00b", "name: a\u00a0b",
+                "metadata:\n  \"\\x68ooks\": a", "metadata:\n  ? a", "metadata:\n  a: &b c", "metadata:\n  - &b c", "metadata:\n  a b: *c", "metadata:\n  aé: a",
+                "description: |\n  a\nmetadata:\n  \"\\x68ooks\": a", "description: |\n  a\n\"\\x68ooks\": {}", "metadata:\n  a: |\n    b\n  \"\\x68ooks\": a", "metadata:\n  - a: |\n    \"\\x68ooks\": a", "description: |2\n  a", "description: | # a\n  a",
+            )),
+            "---\n  hidden: a\n  name: a\n---\n", "---\n- a\n---\n",
+        ):  # fmt: skip
+            for path in ("agents/a.md", "commands/a.md", "skills/a/SKILL.md"):
+                with self.subTest(path, text=text):
+                    self.assertIn("unclear", self.brings(path, text.encode()) or [])
+
+    def test_a_head_that_is_not_plain_is_searched_all_the_same(self):
+        for text in (
+            "---\u00a0\nhooks: {}\n---\n", "---\f\nhooks: {}\n---\n", "\ufeff---\nhooks: {}\n---\n", "---\ndescription: a ---\nhooks: {}\n---\n",
+            "---\n? hooks\n: {}\n---\n", "---\n!!str hooks : {}\n---\n", "----\nhooks: {}\n",
+        ):  # fmt: skip
+            with self.subTest(text):
+                self.assertEqual(self.brings("agents/a.md", text.encode()), ["hooks", "unclear"])
+
+    def test_what_begins_without_a_head_is_clear(self):
+        for text in ("# Title\n\n---\nhooks: {}\n---\n", "Text --- more\n", "- a\n- b\n", "日本\n---\n"):
+            with self.subTest(text):
+                self.assertEqual(self.brings("agents/a.md", text.encode()), None)
+
     def test_they_name_commands_in_the_text(self):
         for text, is_one in (
             (b"!`id`\n", True), (b"Now: !`id`\n", True), (b"```!\nid\n```\n", True), (b"  ```!\nid\n```\n", True),
-            (b"---\nname: a\n---\n- !`id`", True), (b"KEY=!`id`\n", False), (b"Great! `id`\n", False), (b"```sh\nid\n```\n", False),
+            (b"---\nname: a\n---\n- !`id`", True), (b"KEY=!`id`\n", True), (b"Great! `id`\n", False),
+            (b"x```!\nid\n```\n", True), (b"x````!\nid\n````\n", True), ("x\ufeff!`id`\n".encode(), True), (b'x "!`id`\n', True), (b"---\ndescription: !`id`\n---\n", True), (b"```sh\nid\n```\n", False),
+            (b"---\ndescription: a ---\n!`id`\n---\nText\n", True),
         ):  # fmt: skip
             for path in ("skills/a/SKILL.md", "commands/a.md"):
                 with self.subTest(path, text=text):
-                    self.assertEqual(self.brings(path, text) or [], ["commands"] if is_one else [])
+                    self.assertEqual("commands" in (self.brings(path, text) or []), is_one)
 
     def test_they_name_programs_of_a_skill(self):
         self.assertEqual(self.brings("agents/a.md", b"!`id`\n"), None)

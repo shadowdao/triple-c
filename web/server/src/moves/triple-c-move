@@ -104,11 +104,29 @@ MOMENT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0
 # something, however they are written. It may be more than there is, never surely all.
 KEYS = ("hooks", "mcpServers", "permissionMode", "initialPrompt", "allowed-tools")
 KEY = re.compile(r"(?<![\w-])(hooks|mcp[-_]?servers|permission[-_]?mode|initial[-_]?prompt|allowed[-_]?tools)[\"']?\s*:", re.I)
-HEAD_LINE = re.compile(r"^---[ \t]*\r?$", re.M)
-# A key can be another one's value, or be written with numbers of characters.
-ALIAS = re.compile(r"\*[\w-]+\s*:")
-QUOTED = re.compile(r"\"\s*:")
-COMMAND = re.compile(r"(?<!\S)(!`|```+!)")
+# Whatever stands before it, and in the head too: where that ends is not the same for everybody.
+COMMAND = re.compile(r"!`|```!")
+# There are too many ways to write a key so that nobody finds it. So a head has to be written
+# in the few plain ways that nearly all are, or it is called unclear.
+HEAD_OF_TEXT = re.compile(r"---\n((?:.*\n)*?)---(?:\n|\Z)")
+# It looks like a head, and may be one for Claude Code or not.
+NEARLY = re.compile(r"\W*---")
+KNOWN = frozenset(
+    """name description when_to_use argument-hint arguments disable-model-invocation user-invocable allowed-tools
+    disallowed-tools model effort context agent background hooks paths shell metadata license compatibility
+    tools disallowedTools permissionMode maxTurns autoCompactWindow skills mcpServers memory omitClaudeMd
+    isolation color initialPrompt experimental
+    version author homepage repository title category tags""".split()
+)
+# What a reader may take for the end of a line, or nobody sees.
+ODD = re.compile("[\0-\x09\x0b-\x1f\x7f-\xa0\u2028-\u202e\u2060-\u206f\u200b\u200e\u200f\ufeff]")
+QUOTED = r"""(?:"(?:[^"\\]|\\["\\/nt]|\\u[0-9a-fA-F]{4})*"|'(?:[^']|\'\')*')"""
+ITEM = rf"""(?:{QUOTED}|(?!- )[^\s"'\[\]{{}},&*!|>%@`#?:][^"'\[\]{{}},#]*)"""
+# In one line: quoted, a list, or text that begins with nothing that has a meaning.
+VALUE = re.compile(
+    rf"""{QUOTED}|\{{\}}|\[ *(?:{ITEM}(?:, *{ITEM})*)?\](?: *[\[<(].*)?|(?![-?:] )[^\s"'\[\]{{}},&*!|>%@`#].*"""
+)
+LINE = re.compile(r"( *)((?:- +)?)(?:([A-Za-z0-9_][\w./-]*):(?: +|$))?(.*)", re.A)
 CHECKSUM = re.compile(rb"([0-7]{6})\0 |([0-7]{7})[\0 ]")
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -287,10 +305,15 @@ def is_there(path):
 
 
 def is_empty(path):
-    """Also if it is not there."""
+    """Also if it is not there, or has only folders: we may have made them before we were killed."""
     try:
         with folder(path) as descriptor:
-            return not os.listdir(descriptor)
+            for name in os.listdir(descriptor):
+                if not stat.S_ISDIR(os.stat(name, dir_fd=descriptor, follow_symlinks=False).st_mode):
+                    return False
+                if not is_empty(f"{path}/{name}"):
+                    return False
+            return True
     except FileNotFoundError:
         return True
 
@@ -1061,8 +1084,8 @@ class Placing(Log):
         for."""
         missing = set()
         for path in {os.path.dirname(place) for place in places}:
-            # What is behind a link is not placed, which is found out later.
-            with contextlib.suppress(Blocked):
+            # What is behind a link, or may not be entered, is not placed, which is found out later.
+            with contextlib.suppress(Blocked, PermissionError):
                 while path and path not in missing and not is_there(path):
                     missing.add(path)
                     path = os.path.dirname(path)
@@ -1152,7 +1175,7 @@ class Placing(Log):
         found = self.look(entries, places) if kind != "instructions" else [OTHER]
         project = self.move.state["project"]
         if kind == "memory":
-            if OURS in found or name in self.making or is_empty(name):
+            if OURS in found or is_empty(name):
                 return places, found, None
             if set(found) == {SAME}:
                 return places, found, same
@@ -1162,7 +1185,7 @@ class Placing(Log):
                 own = f"{name}/from-{project}" + (f"-{number}" if number > 1 else "")
                 places = [f"{own}/{os.path.basename(entry.path)}" for entry in entries]
                 found = self.look(entries, places)
-                if OURS in found or own in self.making or is_empty(own):
+                if OURS in found or is_empty(own):
                     return places, found, None
                 if set(found) == {SAME}:
                     return places, found, same
@@ -1176,10 +1199,9 @@ class Placing(Log):
             return places, found, kept
         if set(found) == {SAME}:
             return places, found, same
-        # The folder of a conversation is announced before anybody has looked what is there.
-        is_begun = OURS in found or (kind == "skill" and name in self.making)
-        # Half of one skill and half of another would be neither.
-        if not is_begun and (OTHER in found or (kind == "skill" and not is_empty(name))):
+        # Half of one skill and half of another would be neither. That a folder was noted says
+        # nothing: somebody may have made it before us.
+        if OURS not in found and (OTHER in found or (kind == "skill" and not is_empty(name))):
             return places, found, kept
         return places, found, None
 
@@ -1335,22 +1357,48 @@ def brings(kind, entries):
 def brought_by(kind, entry):
     with open(entry.staged, "rb") as file:
         data = file.read(BRINGS)
-    text = data.decode("utf-8", "replace").lstrip("\ufeff").lstrip()
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
     # Read as far as it can be; the rest may be anything.
     found = {"unclear"} if entry.size > BRINGS or "\ufffd" in text else set()
-    head, body = "", text
-    if HEAD_LINE.match(text):
-        end = HEAD_LINE.search(text, 3)
-        head, body = (text[3 : end.start()], text[end.end() :]) if end else (text, text)
-    words = {re.sub("[-_]", "", key).lower(): key for key in KEYS}
-    found |= {words[re.sub("[-_]", "", key).lower()] for key in KEY.findall(head)}
-    escaped = head.find("\\")
-    if ALIAS.search(head) or (escaped >= 0 and '"' in head[:escaped] and QUOTED.search(head, escaped)):
+    head = HEAD_OF_TEXT.match(text)
+    if head:
+        head = head[1]
+        if not is_plain(head):
+            found.add("unclear")
+    elif NEARLY.match(text):
         found.add("unclear")
+        head = text
+    words = {re.sub("[-_]", "", key).lower(): key for key in KEYS}
+    found |= {words[re.sub("[-_]", "", key).lower()] for key in KEY.findall(head or "")}
     # Claude Code runs them before Claude sees the text. In an agent they are only text.
-    if kind != "agent" and COMMAND.search(body):
+    if kind != "agent" and COMMAND.search(text):
         found.add("commands")
     return found
+
+
+def is_plain(head):
+    """Whether each line is of the few kinds by which nothing can be hidden. Whatever has to
+    be understood first is not."""
+    if ODD.search(head) or "---" in head:
+        return False
+    # Text goes on in all lines that are further to the right than this.
+    text = key = None
+    for line in head.splitlines():
+        indent, dash, name, value = LINE.fullmatch(line.rstrip(" ")).groups()
+        if not line.strip() or (text is not None and len(indent) > text):
+            continue
+        text = None
+        if not indent and not dash:
+            if name not in KNOWN:
+                return False
+            key = name
+        elif key is None or (name is None and re.search(r":( |$)", value)):
+            return False
+        if name and value in ("|", ">", "|-", ">-", "|+", ">+"):
+            text = len(indent + dash)
+        elif not VALUE.fullmatch(value) and not (name and not value):
+            return False
+    return True
 
 
 def items_from(move, start):

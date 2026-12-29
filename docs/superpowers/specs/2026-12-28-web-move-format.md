@@ -98,14 +98,45 @@ words too, and finds them by these rules:
 | `permissionMode` | the head | how much an agent may do without asking |
 | `initialPrompt` | the head | what an agent does first when it is the main one. Commands in it run |
 | `allowed-tools` | the head | tools that are not asked for, `Bash` for example |
-| `commands` | the text of a skill or a command | ``!`…` `` at the start of a line or after a space, or a block that begins with ```` ```! ````: runs before Claude reads the text |
+| `commands` | the text of a skill or a command | ``!`…` `` or a block that begins with ```` ```! ````: runs before Claude reads the text |
 | `programs` | the list | a file with `run` |
-| `unclear` | | it could not be read to its end: over 1 MiB, not UTF-8, or keys in a spelling that hides them |
+| `unclear` | the head | it may have any of these: it is not written in the plain way below, or the file is over 1 MiB or not UTF-8 |
 
-It is read in the file itself for agents and commands, and in each `SKILL.md` of a skill, in any case of letters. The head is
-between the first line `---` and the next one, or everything if there is no next one. A key counts at any depth, in small
-or capital letters, quoted or not, with `-`, `_` or nothing between its words. This finds rather too much, such as a key
-in a comment. The keys are those of Claude Code 2.1.358 and its description of December 2026.
+It is read in the file itself for agents and commands, and in each `SKILL.md` of a skill, in any case of letters. First
+`\r\n` becomes `\n`; nothing else is changed or left out, no mark at the beginning either.
+
+**Commands** are looked for in the whole text, the head too, whatever stands before them.
+
+**The head.** If the text begins exactly with the line `---`, it goes to the next line that begins with `---`, which has
+to be exactly that too. If it does not begin so, but has `---` with only spaces, signs or invisible characters before it,
+or if the end is missing, the whole text is searched as a head, and it is `unclear`. Any other text has no head.
+
+**The keys** of the table count anywhere in the head, at any depth, in small or capital letters, quoted or not, with
+`-`, `_` or nothing between their words, if a colon follows. This finds rather too much, such as a key in a comment.
+
+**`unclear`.** There are too many ways to write a key for looking for each. So a head is only clear if it is written in
+the few ways that nearly all are:
+
+- No `---` in it, no control character, tab, or no-break space, and none that is invisible or ends a line for some
+  (`ODD` in the program).
+- Each line is empty, or one of these, with spaces before it only if it belongs to a key above it:
+  - a key, a colon, and nothing or a space and a value. Without spaces before it, the key has to be known: those of
+    skills, commands and agents, and `version`, `author`, `homepage`, `repository`, `title`, `category`, `tags`. Below
+    another key it may be any of `A-Z a-z 0-9 _ . / -`.
+  - `- ` and a value, or a key with a value
+  - with spaces before it, a value alone: a text that goes on. It has no colon with a space or nothing behind it.
+- A value is one of these, on its line:
+  - text that does not begin with one of ``" ' [ ] { } , & * ! | > % @ ` #``, nor with `-`, `?` or `:` and a space
+  - all of it in `'…'`, with each `'` in it doubled, or in `"…"` with no other `\` than `\" \\ \/ \n \t \uXXXX`
+  - `{}`, or `[…]` with such values and commas, without `#`, brackets or braces in them. A text may follow that begins with
+    `[`, `<` or `(`, as in `argument-hint: [name] [--all]`.
+  - `|` or `>`, also with `-` or `+`: then all lines further to the right than their key are text.
+
+Of 470 different skills, agents and commands of public plugins, 14 are `unclear` by this (3 %), mostly for a key of their
+own. Whoever changes the rules changes them here, in the program and in the app: `test_a_head_that_is_not_plain_is_unclear`
+and its neighbours have the cases.
+
+The keys are those of Claude Code 2.1.358 and its description of December 2026.
 
 **`brings` is a help and no protection.** Nothing there does not mean harmless. Not seen are:
 
@@ -113,7 +144,7 @@ in a comment. The keys are those of Claude Code 2.1.358 and its description of D
 - which hooks, servers and tools they are: only that there are some
 - other files of a skill, also those that its text refers to
 - a harmless looking agent or skill with the name of a built-in one, which takes its place
-- the keys that a later Claude Code gets
+- what a known key means to a later Claude Code. One that is new to this list makes the head `unclear`
 - an agent that names skills (`skills`) or tools (`tools`), and one that keeps a memory (`memory`)
 
 Folders such as `.claude-plugin`, which would make a plugin of a skill, are refused, as is everything that begins with a dot.
@@ -276,7 +307,7 @@ last. Files belong to `claude` with the mode 600, or 700 if they can be run; fol
 | The same conversation | `same`. If its subagents or long outputs are missing here, they are added |
 | Another state of it | `kept`, with everything that belongs to it |
 | A memory in the same folder | `same` if it has the same files. Otherwise beside, in `memory/from-PROJECT/` (or `-2`, `-3` …), with one line at the end of `MEMORY.md`, or `left-out` |
-| A skill, agent, command or plan of this name | `same` or `kept`, a skill as a whole |
+| A skill, agent, command or plan of this name | `same` or `kept`, a skill as a whole. Only if somebody adds files to a skill or a memory after a part of ours is in it, because placing was cut off there, both are in one folder. Nothing is overwritten then either, and `take-back` leaves what has changed |
 | Instructions | Always beside, as `CLAUDE.from-PROJECT.md`. Claude does not read that by itself |
 
 The line in `MEMORY.md` is the only change to a file that was there:
