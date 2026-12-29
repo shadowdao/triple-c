@@ -1133,6 +1133,7 @@ waking! {
     a_sleeping_backend_is_woken_before_claude_starts
     somebody_need_not_wait_for_a_sleeping_backend
     the_tab_of_a_new_terminal_says_that_its_backend_is_woken
+    nobody_gets_a_terminal_that_they_did_not_wait_for
     a_backend_is_woken_from_the_settings_of_a_system
     typing_after_a_pause_wakes_the_backend
 }

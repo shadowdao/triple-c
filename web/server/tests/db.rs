@@ -1362,7 +1362,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let (_, order) = readme.split_once("take the newest first: ").unwrap();
     let (order, _) = order.split_once(". ").unwrap();
     let order: Vec<_> = order.split(',').map(|name| name.trim()).collect();
-    assert_eq!(order.len(), 14, "{order:?}");
+    assert_eq!(order.len(), 15, "{order:?}");
 
     let pool = common::test_db().await;
     empty(&pool).await;
@@ -1383,6 +1383,9 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     // From those after 32 only a backup leads back.
     up_to(&|version, _| version != 30 && version <= 32).await;
     up_to(&|version, _| version <= 32).await;
+    // This one does not mind that those between are not there.
+    let has_way_back = |version: i64| version <= 32 || version == 37;
+    up_to(&|version, _| has_way_back(version)).await;
     // Something of each, as far as that does not have to be gone before.
     run(
         &pool,
@@ -1409,6 +1412,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let mut gone = Vec::new();
     for name in order {
         let (migration, back) = match name {
+            "waking the computer of a backend" => ("waking", command(WAKING_BACK)),
             "emergencies" => ("emergencies", common::before_emergencies()),
             "the editor" => ("editor", command(EDITOR_BACK)),
             "this server's own voice" => ("own voice", command(OWN_BACK)),
@@ -1433,7 +1437,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
         let done = run(&pool, &back).await;
         done.unwrap_or_else(|error| panic!("{name}: {error}"));
         gone.push(migration);
-        up_to(&|version, description| version <= 32 && !gone.contains(&description)).await;
+        up_to(&|version, description| has_way_back(version) && !gone.contains(&description)).await;
         let kept = "SELECT (SELECT count(*) FROM backends), (SELECT count(*) FROM systems)";
         let kept = sqlx::query_as::<_, (i64, i64)>(kept);
         assert_eq!(kept.fetch_one(&pool).await.unwrap(), (3, 1), "{name}");

@@ -72,9 +72,12 @@ async fn set_up(socket: Option<&Path>) -> Setup {
     setup
 }
 
+/// What must never leave the service for a look.
+const KEY: &str = "not-a-real-key";
+
 async fn add(by: &Client, name: &str, scope: &str, mac: Option<&str>) -> Uuid {
     let body = json!({ "scope": scope, "kind": "ollama", "name": name, "address": ADDRESS,
-        "model": "m", "mac_address": mac });
+        "model": "m", "mac_address": mac, "key": KEY });
     let reply = by.send(Method::POST, "/api/backends", Some(body)).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
     serde_json::from_value(reply.json()["id"].clone()).unwrap()
@@ -117,6 +120,16 @@ async fn a_backend_is_woken_until_it_answers_to_the_system() {
     for count in 1..=3 {
         assert_eq!(said(&ann, &setup, json!({})).await, state("silent"));
         assert_eq!(helper.asked(), count);
+    }
+    // The agent does not count it as a use, or a page would keep the system running.
+    {
+        let tmux = setup.fake.tmux();
+        let is_look = |(_, command): &&(String, Vec<String>)| command.iter().any(|w| w == "curl");
+        let looks: Vec<_> = tmux.commands.iter().filter(is_look).collect();
+        assert_eq!((looks.len(), tmux.looks.1), (3, 3));
+        // Neither the key nor the hardware address goes to the system, and so to nobody there.
+        let given = format!("{:?} {:?}", tmux.commands, tmux.environments);
+        assert!(!given.contains(KEY) && !given.contains(MAC), "{given}");
     }
     // An answer is one, whatever it says.
     for code in ["401", "404", "200"] {

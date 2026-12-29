@@ -164,7 +164,8 @@ fn command(address: &str) -> Vec<String> {
         "-q",
         // The brackets of an IPv6 address are no pattern.
         "--globoff",
-        // A certificate that is not good is an answer too, and nothing secret is sent.
+        // A certificate that is not good is an answer too: whoever has it is awake. That is safe
+        // only because nothing secret is sent. The key of the backend must never be added here.
         "--insecure",
         "--silent",
         "--output",
@@ -244,6 +245,54 @@ mod tests {
         let packet = Mac::parse("00:00:5e:00:53:af").unwrap().packet();
         assert_eq!(packet[..6], [0xff; 6]);
         assert_eq!(packet[6..], [0, 0, 0x5e, 0, 0x53, 0xaf].repeat(16));
+    }
+
+    #[test]
+    fn curl_is_asked_for_a_short_look_and_nothing_else() {
+        let address = "https://[2001:db8::7]:11434/v1";
+        let command = command(address);
+        // The user's settings for curl could add anything, and only the first word keeps them out.
+        assert_eq!(command[..6], ["timeout", "-k", "1", "8", "curl", "-q"]);
+        let has = |words: &[&str]| command.windows(words.len()).any(|there| there == words);
+        for needed in [
+            &["--proto", "=http,https"][..],
+            &["--connect-timeout", "4"],
+            &["--max-time", "6"],
+            &["--output", "/dev/null"],
+            &["--write-out", "%{http_code}"],
+            &["--globoff"],
+            &["--insecure"],
+        ] {
+            assert!(has(needed), "{needed:?}");
+        }
+        assert_eq!(command[command.len() - 2..], ["--url", address]);
+        // With `--insecure` it goes to whoever is there, so it must not have more to say.
+        for secret in [
+            "-H",
+            "--header",
+            "-u",
+            "--user",
+            "--oauth2-bearer",
+            "-K",
+            "--config",
+        ] {
+            assert!(!has(&[secret]), "{secret}");
+        }
+        // It ends by itself before nobody waits for it any more.
+        assert!(Duration::from_secs(8 + 1) < LOOK_TIMEOUT);
+    }
+
+    /// The time is not real.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_that_says_nothing_is_not_waited_for() {
+        let place = tempfile::tempdir().unwrap();
+        let socket = place.path().join("wake.sock");
+        // It takes the question, and that is all.
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mac = Mac::parse("00:00:5e:00:53:af").unwrap();
+        let sent = timeout(3 * HELPER_TIMEOUT, send(&socket, mac)).await;
+        assert_eq!(sent, Ok(Err(NotSent::NoHelper)));
     }
 
     #[test]

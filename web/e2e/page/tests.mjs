@@ -15438,7 +15438,7 @@ const TESTS = {
     await begin("first");
     await sees(page, "Waking up House, this can take a minute or two.");
     check(created() === 0, "Claude did not wait");
-    await until("it is attached", async () => (await page.locator("#title").textContent()) === "first", 20_000);
+    await until("it is attached", async () => (await page.locator("#title").textContent()) === "first");
     check(looks().length === 2 && looks().every(({ backend }) => backend === sleeper), JSON.stringify(looks()));
     check(created() === 1, `${created()} terminals were asked for`);
 
@@ -15481,9 +15481,14 @@ const TESTS = {
     const waits = "Waking up House, this can take a minute or two.";
     await sees(page, waits);
     // It is given up, and then nobody goes on asking.
-    await button(page, "Cancel").click();
-    await page.clock.runFor(5000);
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+    await button(page, "Cancel").click({ isAtOnce: true });
+    // At once: no time goes by here.
     await until("it is over", async () => (await page.getByText(waits).count()) === 0);
+    await button(page, "New terminal").click({ isAtOnce: true });
+    check((await button(page, "Create terminal").count()) === 1, "the form still waits");
+    await page.clock.resume();
+    await button(page, "Cancel").click();
     const before = looks().length;
     await page.clock.runFor(20_000);
     await isThrough(page);
@@ -15495,9 +15500,8 @@ const TESTS = {
         "it gives up",
         async () => {
           await page.clock.runFor(2500);
-          return page.getByText("House did not answer within three minutes.").isVisible();
+          return page.getByText(/^House did not answer within three minutes\..*whether this system can reach its address/).isVisible();
         },
-        40_000,
       );
     };
     await button(page, "New terminal").click();
@@ -15516,6 +15520,17 @@ const TESTS = {
     await button(page, "Start anyway").click();
     await isAt(page, "patient");
     check(created() === 1, "it was not created once");
+
+    // The system may not reach it at all, so nobody has to wait for the end.
+    await page.goto(`${way.origin}/terminal`);
+    await button(page, "New terminal").click();
+    await nameField(page).fill("hasty");
+    await button(page, "Create terminal").click();
+    await sees(page, waits);
+    await page.clock.runFor(1000);
+    await button(page, "Start anyway").click();
+    await isAt(page, "hasty");
+    check(created() === 2, "it was not created once");
 
     // Why nobody can be woken is said at once.
     const problem = "the part of Triple-C that wakes computers does not answer: an admin must look at it";
@@ -15544,13 +15559,13 @@ const TESTS = {
     await sees(closed, waits);
     await closed.close();
     await page.bringToFront();
-    await until("it is given up", () => page.getByText("The terminal was not created: its tab was closed.").isVisible(), 20_000);
+    await until("it is given up", () => page.getByText("The terminal was not created: its tab was closed.").isVisible());
     check(created() === 0, "it was created for nobody");
 
     const tab = await begin("kept");
     await sees(tab, waits);
     says = "answers";
-    await until("the terminal is there", async () => (await tab.locator("#title").textContent().catch(() => "")) === "kept", 20_000);
+    await until("the terminal is there", async () => (await tab.locator("#title").textContent().catch(() => "")) === "kept");
 
     // What to do is offered there too.
     way.meddle = saysOfSleeper(path, () => "silent", "nobody can");
@@ -15560,6 +15575,48 @@ const TESTS = {
     await isAt(third, "third");
   },
 
+  // A look can take long, and whatever it ends with: whoever has gone gets no terminal.
+  async nobody_gets_a_terminal_that_they_did_not_wait_for(world) {
+    const { way, context } = world;
+    const { path, created, looks } = await withSleeper(world);
+    const held = [];
+    way.meddle = (asked) => (asked.path === path ? new Promise((resolve) => held.push(resolve)) : undefined);
+    const ends = [
+      { status: 503, body: { error: "the system did not answer" } },
+      { status: 200, body: { state: "answers", problem: null } },
+    ];
+    // In the page itself, and then with a tab.
+    for (const [at, answer] of ends.entries()) {
+      const page = await world.open();
+      await page.evaluate(() => (window.open = () => null));
+      await button(page, "New terminal").click();
+      await nameField(page).fill("unwanted");
+      await button(page, "Create terminal").click();
+      await until("it is looked", () => held.length === 2 * at + 1);
+      await sees(page, "Looking whether House answers.");
+      await button(page, "Cancel").click();
+      await button(page, "New terminal").click();
+      check((await button(page, "Create terminal").count()) === 1, "the form still waits");
+      held.at(-1)(answer);
+      await isThrough(page);
+      await page.close();
+
+      const other = await world.open();
+      await button(other, "New terminal").click();
+      await nameField(other).fill("unwanted");
+      const [tab] = await Promise.all([context.waitForEvent("page"), button(other, "Create terminal").click()]);
+      await until("it is looked", () => held.length === 2 * at + 2);
+      await tab.close();
+      // Before the page looks whether the tab is there.
+      held.at(-1)(answer);
+      await sees(other, "The terminal was not created: its tab was closed.");
+      await isThrough(other);
+      await other.close();
+    }
+    check(created() === 0, `${created()} were created`);
+    check(looks().length === 4, `it was looked ${looks().length} times`);
+  },
+
   async a_backend_is_woken_from_the_settings_of_a_system(world) {
     const { way, api } = world;
     const { box, sleeper, path, looks } = await withSleeper(world);
@@ -15567,11 +15624,35 @@ const TESTS = {
     way.meddle = saysOfSleeper(path, () => (looks().length < 2 ? "silent" : "answers"));
     await button(page, "Wake up").click();
     await sees(page, "Waking up House, this can take a minute or two.");
-    await until("it is awake", () => page.getByText("House answers.").isVisible(), 20_000);
+    await until("it is awake", () => page.getByText("House answers.").isVisible());
+    // Only an answer is one.
+    for (const [state, words] of [
+      ["unknown", "This system cannot tell whether House answers."],
+      ["none", "House cannot be woken any more: it was changed or removed meanwhile."],
+    ]) {
+      way.meddle = saysOfSleeper(path, () => state);
+      await button(page, "Wake up").click();
+      await sees(page, words);
+      check(!(await page.getByText("House answers.", { exact: true }).isVisible()), `it is said to answer: ${state}`);
+    }
+    // Whoever leaves the page has nobody woken any more.
+    const still = await world.open(settingsOf(box), true);
+    way.meddle = saysOfSleeper(path, () => "silent");
+    await button(still, "Wake up").click();
+    await sees(still, "Waking up House, this can take a minute or two.");
+    await still.evaluate(() => (location.hash = "#backends"));
+    await isAt(still, "Backends");
+    const before = looks().length;
+    for (let at = 0; at < 4; at += 1) {
+      await still.clock.runFor(5000);
+      await isThrough(still);
+    }
+    check(looks().length <= before + 1, "it went on");
+    await still.close();
     // For Claude there is nobody to wake.
     await backendField(page).selectOption("Claude");
     await button(page, "Save backend").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check(!(await button(page, "Wake up").isVisible()), "Claude could be woken");
     // Its address is entered in the form of the backend, and can be taken away.
     await page.goto(`${way.origin}/terminal#backends`);
@@ -15650,6 +15731,20 @@ const TESTS = {
     await page.clock.runFor(5000);
     await sees(page, "House answers.");
 
+    // Whoever leaves the terminal has nobody woken any more.
+    says = "silent";
+    await page.clock.runFor(6 * 60_000);
+    await page.keyboard.type("y");
+    await sees(page, "Waking up House, this can take a minute or two.");
+    await page.evaluate(() => (location.hash = ""));
+    await isAt(page, "Systems");
+    const before = looks().length;
+    for (let at = 0; at < 4; at += 1) {
+      await page.clock.runFor(5000);
+      await isThrough(page);
+    }
+    check(looks().length <= before + 1, "it went on");
+
     // One with Claude asks nothing at all about backends.
     const asked = way.asked.length;
     const other = await world.open(`#terminal=${box}/${plain.id}`);
@@ -15669,6 +15764,7 @@ const OPEN_TABS = new Set([
   "a_new_terminal_gets_the_tab_that_was_opened_for_it",
   "without_tabs_a_terminal_is_shown_in_the_page",
   "the_tab_of_a_new_terminal_says_that_its_backend_is_woken",
+  "nobody_gets_a_terminal_that_they_did_not_wait_for",
   "an_address_that_is_brought_waits_for_a_click",
   "a_page_is_offered_and_opened_by_a_press", "a_sign_in_that_ends_on_the_system_is_finished_from_its_offer",
   "a_sign_in_that_the_extension_brings_is_handed_over_by_itself",

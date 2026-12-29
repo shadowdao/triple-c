@@ -384,6 +384,40 @@ mod tests {
         helper.abort();
     }
 
+    /// Nobody can keep it busy, or have it keep much.
+    #[tokio::test]
+    async fn it_reads_and_waits_only_so_long() {
+        let place = tempfile::tempdir().unwrap();
+        let socket = place.path().join("wake.sock");
+        let settings = || Settings {
+            socket: socket.clone(),
+            broadcast: Some(vec![Ipv4Addr::LOCALHOST]),
+            ports: [9, 7],
+        };
+        // A line without an end is not read to its end.
+        let (mut asker, asked) = UnixStream::pair().unwrap();
+        asker.write_all(&[b'0'; 100]).await.unwrap();
+        let (given, lately) = (settings(), Lately::default());
+        let read = timeout(LONG, answer(asked, &given, &lately)).await;
+        assert!(read.is_ok(), "it reads on");
+
+        // As many as it takes at once say nothing. They have to go, and then others have their turn.
+        let helper = tokio::spawn(run(settings(), std::future::pending()));
+        let start = Instant::now();
+        let mut silent = Vec::new();
+        while silent.len() < MOST_AT_ONCE {
+            match UnixStream::connect(&socket).await {
+                Ok(stream) => silent.push(stream),
+                Err(_) => sleep(Duration::from_millis(20)).await,
+            }
+            assert!(start.elapsed() < LONG, "it does not listen");
+        }
+        let mut last = silent.pop().unwrap();
+        let ended = timeout(LONG, last.read_to_string(&mut String::new())).await;
+        assert!(ended.is_ok(), "it waits for whoever says nothing");
+        helper.abort();
+    }
+
     #[tokio::test]
     async fn what_the_network_does_not_take_is_said() {
         let settings = Settings {

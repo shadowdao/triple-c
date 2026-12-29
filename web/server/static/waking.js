@@ -12,39 +12,63 @@ const WAKE_FOR = 3 * 60 * 1000;
 const WAKE_AFTER = 5 * 60 * 1000;
 const TYPES = new Set(["keydown", "paste", "compositionend"]);
 
+// After how long a look is worth a word.
+const LOOK_IS_LONG = 1000;
+
 const isWaking = ({ name }) => `Waking up ${name}, this can take a minute or two.`;
 const doesNotWake = ({ name }) =>
-  `${name} did not answer within three minutes. Look whether its computer has power, is connected by cable and lets itself be woken.`;
+  `${name} did not answer within three minutes. Look whether its computer has power, is connected by cable and lets itself be woken, ` +
+  "and whether this system can reach its address: a firewall may be in the way, and a system at AWS usually does not reach a private network.";
+// What came of it, by the `state` that the service says.
+const WOKEN = {
+  answers: ({ name }) => `${name} answers.`,
+  unknown: ({ name }) => `This system cannot tell whether ${name} answers.`,
+  none: ({ name }) => `${name} cannot be woken any more: it was changed or removed meanwhile.`,
+};
 
-// Asks until the backend answers, as long as it `isWanted`. `path` is the system's. `sleeps` is
-// called whenever nobody answers. Returns `isUp`, `isStopped`, or why it goes on no longer: a
-// `problem`, or an `error` if nothing could be asked.
-async function wakeBackend(path, { id, ...backend }, isWanted, sleeps) {
+// What `promise` gives, or nothing once `signal` says that nobody waits for it any more.
+function unlessOver(promise, signal) {
+  return new Promise((resolve, reject) => {
+    promise.then(resolve, reject);
+    if (signal?.aborted) resolve();
+    signal?.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+// Asks as long as nobody answers, it `isWanted` and `signal` does not end it. `path` is the
+// system's. `sleeps` is called whenever nobody answers. Returns the `state` in which there is
+// nothing more to wait for, `isStopped`, or why it goes on no longer: a `problem`, or an
+// `error` if nothing could be asked. Without any of them nobody is signed in any more.
+async function wakeBackend(path, { id, ...backend }, isWanted, sleeps, signal) {
   const end = Date.now() + WAKE_FOR;
+  const isStopped = () => signal?.aborted || !isWanted();
   for (let isFirst = true; ; isFirst = false) {
     const began = Date.now();
     let answer = null;
     try {
-      answer = await change("POST", `${path}/backend/wake`, { backend: id });
+      answer = await unlessOver(change("POST", `${path}/backend/wake`, { backend: id }), signal);
     } catch (error) {
+      // First: an error starts Claude all the same, but not for somebody who has gone.
+      if (isStopped()) return { isStopped: true };
       if (isFirst || !isPassing(error)) return { error };
       answer = { state: "silent" };
     }
-    if (!isWanted()) return { isStopped: true };
-    // Null: nobody is signed in any more, which the page says.
-    if (answer?.state !== "silent") return { isUp: true };
+    if (isStopped()) return { isStopped: true };
+    if (answer?.state !== "silent") return { state: answer?.state };
     if (answer.problem) return { problem: `${backend.name} does not answer, and ${answer.problem}.` };
     if (Date.now() >= end) return { problem: doesNotWake(backend) };
     sleeps();
-    await new Promise((resolve) => setTimeout(resolve, Math.max(1000, began + WAKE_EVERY - Date.now())));
-    if (!isWanted()) return { isStopped: true };
+    const pause = Math.max(1000, began + WAKE_EVERY - Date.now());
+    await unlessOver(new Promise((resolve) => setTimeout(resolve, pause)), signal);
+    if (isStopped()) return { isStopped: true };
   }
 }
 
 // Before Claude starts on a system with the backend `id`, if that can be woken. Says how it goes
 // before `problem` and in the `tab` that is open for the terminal, if there is one. Resolves with
 // whether to start it. That is at once if there is nothing to wake, and otherwise once the backend
-// answers or somebody does not want to wait. Not if `signal` says so, or the tab is closed.
+// answers or somebody does not want to wait: the system may not reach it, however awake it is.
+// Not if `signal` says so, or the tab is closed.
 async function wakeFirst(path, id, problem, tab, signal) {
   const backend = usableBackends.find((one) => one.id === id);
   if (!backend?.can_wake) return true;
@@ -56,45 +80,59 @@ async function wakeFirst(path, id, problem, tab, signal) {
   // For the focus, if the button that has it goes.
   note.tabIndex = -1;
   problem.before(note);
-  const say = (text) => {
-    if (note.textContent !== text) note.replaceChildren(Object.assign(document.createElement("p"), { textContent: text }));
-    tab?.say(text);
+  // What somebody has decided, which ends what goes on.
+  let over = new AbortController();
+  let wanted = null;
+  const decide = (what) => {
+    wanted ??= what;
+    over.abort();
   };
+  let said = "";
+  const say = (text, buttons) => {
+    if (said === text) return;
+    said = text;
+    const hadFocus = note.contains(document.activeElement);
+    note.replaceChildren();
+    added(note, "p", text);
+    tab?.say(text);
+    const since = performance.now();
+    const actions = added(note, "div", "", "actions");
+    for (const [label, what] of buttons) {
+      const button = addedButton(actions, label, "", () => isTooSoon(button, since) || decide(what));
+      tab?.offer(label, () => decide(what));
+    }
+    if (hadFocus) note.focus();
+  };
+  const START = ["Start anyway", "start"];
+  const goesOn = () => say(isWaking(backend), [START]);
+  const stop = () => decide("nothing");
+  signal.addEventListener("abort", stop);
+  const watching = setInterval(() => isWanted() || stop(), 500);
+  const isLong = setTimeout(() => said || say(`Looking whether ${backend.name} answers.`, [START]), LOOK_IS_LONG);
   try {
     while (true) {
-      const { isUp, isStopped, problem: why, error } = await wakeBackend(path, backend, isWanted, () => say(isWaking(backend)));
-      // What is wrong is said by what comes next.
-      if (isUp || error) return true;
-      const wanted = isStopped ? "nothing" : await askWhetherToWait(why, say, note, tab, isWanted);
-      if (wanted === "start") return true;
-      if (wanted === "nothing") {
+      const { isStopped, problem: why } = await wakeBackend(path, backend, isWanted, goesOn, over.signal);
+      // Whatever else is wrong is said by what comes next.
+      if (!isStopped && !why) return true;
+      if (why) {
+        say(why, [["Try again", "again"], START]);
+        await unlessOver(new Promise(() => {}), over.signal);
+      }
+      if (wanted === "start" && isWanted()) return true;
+      if (wanted !== "again" || !isWanted()) {
         if (tab?.isClosed() && !signal.aborted) problem.textContent = "The terminal was not created: its tab was closed.";
         return false;
       }
-      if (note.contains(document.activeElement)) note.focus();
-      say(isWaking(backend));
+      wanted = null;
+      over = new AbortController();
+      goesOn();
     }
   } finally {
+    clearInterval(watching);
+    clearTimeout(isLong);
+    signal.removeEventListener("abort", stop);
     note.remove();
   }
-}
-
-// Which button somebody presses, here or in the tab.
-function askWhetherToWait(why, say, note, tab, isWanted) {
-  say(why);
-  return new Promise((resolve) => {
-    const since = performance.now();
-    const watching = setInterval(() => isWanted() || decide("nothing"), 500);
-    const decide = (wanted) => {
-      clearInterval(watching);
-      resolve(wanted);
-    };
-    const actions = added(note, "div", "", "actions");
-    for (const [text, wanted] of [["Try again", "again"], ["Start anyway", "start"]]) {
-      const button = addedButton(actions, text, "", () => isTooSoon(button, since) || decide(wanted));
-      tab?.offer(text, () => decide(wanted));
-    }
-  });
 }
 
 // The button for the backend that a system has, which `current` gives. Returns what shows it anew.
@@ -108,12 +146,13 @@ function addWakeButton(place, path, current, mine) {
     button.ariaDisabled = "true";
     problem.textContent = "";
     done.textContent = `Looking whether ${backend.name} answers.`;
-    const { isUp, isStopped, problem: why, error } = await wakeBackend(path, backend, isWanted, () =>
+    const { state, isStopped, problem: why, error } = await wakeBackend(path, backend, isWanted, () =>
       setText(done, isWaking(backend)),
     );
     button.ariaDisabled = null;
-    done.textContent = isUp ? `${backend.name} answers.` : "";
+    done.textContent = WOKEN[state]?.(backend) ?? "";
     if (isStopped) return;
+    if (!state && !why && !error) return askToSignIn(problem);
     problem.textContent = error ? `It cannot be woken now: ${error.message}.` : (why ?? "");
   });
   const problem = addProblem(cell);
@@ -154,10 +193,10 @@ async function wakeQuietly(mine) {
   if (!backend?.can_wake) return;
   let isSaid = false;
   const path = mine.path.replace(/\/terminals\/.*$/, "");
-  const { isUp, problem } = await wakeBackend(path, backend, () => shown === mine, () => {
+  const { state, problem } = await wakeBackend(path, backend, () => shown === mine, () => {
     if (!isSaid) sayBriefly(mine, isWaking(backend), "wait");
     isSaid = true;
   });
-  if (isUp && isSaid) sayBriefly(mine, `${backend.name} answers.`, "news");
+  if (isSaid && WOKEN[state]) sayBriefly(mine, WOKEN[state](backend), state === "answers" ? "news" : "wait");
   if (problem) sayBriefly(mine, problem, "wait");
 }

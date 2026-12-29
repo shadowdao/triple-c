@@ -583,18 +583,24 @@ the kinds `ollama` and `compatible` with a hardware address.
 not work, and between VLANs only if the router is set up to pass it on. The computer should be connected by **cable: over Wi-Fi most
 cannot be woken**.
 
+**So far this has not been tried with a computer that really sleeps**, only that the packets are right and arrive in networks of
+containers. The steps for the computer have not been tried either. Those for Windows, Linux and macOS follow the documentation of
+Microsoft, ethtool and Apple; the names in a BIOS are the usual ones, and differ. If something is other than here, the
+documentation of your computer counts.
+
 **Prepare the computer:**
 
 1. In its BIOS or UEFI, switch on what is called *Wake on LAN*, *Power on by PCI-E* or similar, and switch off *ErP*, *EuP* or
    *Deep Sleep*, which take the power from the network card.
 2. In its system, let the network card wake it:
    - **Windows:** in the Device Manager, in the properties of the network card, allow it under *Power Management* to wake the
-     computer, only by a *magic packet*, and switch on *Wake on Magic Packet* under *Advanced*. If it is to be woken after it was
-     shut down, also switch off *fast startup* in the power options.
+     computer, only by a *magic packet*, and switch on *Wake on Magic Packet* under *Advanced*. Let it
+     sleep or hibernate: Microsoft supports no waking after a shutdown. Some computers can do it all the same, if *fast
+     startup* is switched off in the power options.
    - **Linux:** `sudo ethtool -s eth0 wol g`, with the name of your card. Often that is gone after a restart, so make it
      permanent where your system sets up its network. `sudo ethtool eth0` then says `Wake-on: g`.
-   - **macOS:** switch on *Wake for network access* in the settings for energy. A Mac wakes from sleep, but not when it is
-     shut down.
+   - **macOS:** switch on *Wake for network access* in the settings for energy, on a MacBook under *Battery > Options*. That is
+     for a Mac that sleeps, not for one that is shut down.
 3. Let the model server start by itself with the computer, before anybody signs in if it is shut down in between, and let the
    systems reach it: its own firewall has to let them in, and Ollama has to listen on more than `localhost` (`OLLAMA_HOST=0.0.0.0`).
 4. Note its hardware address, also called MAC address, of the card with the cable: `ipconfig /all` on Windows, `ip link` on Linux.
@@ -610,7 +616,10 @@ cannot be woken**.
 
 This starts a small helper from the same image, because the service itself is in a network of Docker's that such a packet does not
 leave. The helper is in the network of this machine, but opens no port there: only the service can speak to it, through a file in
-a volume. It sends wake-up packets and can do nothing else, has no rights, and takes a few MB of memory. It may send one packet to
+a volume. The program sends wake-up packets and does nothing else, runs without root and capabilities, and takes a few MB of
+memory. **If somebody took it over all the same**, they could reach what this machine reaches in its networks, also programs
+that listen only on its `localhost`, which the service itself cannot. That is why it is a container of its own that takes
+nothing but a hardware address. It may send one packet to
 the same computer in 2 seconds, and 120 a minute in all. An update by the updater does not exchange it, which does no harm.
 
 **If the computer does not wake up:** `docker compose logs wake` says which address a packet was sent for, and to where. By itself
@@ -618,13 +627,19 @@ the helper sends to each network that this machine is in, but those of Docker. I
 in `.env`, separated by commas, such as `TCW_WAKE_BROADCAST=192.0.2.255`, and run `docker compose up -d`. Then try with another
 program from this machine, such as `wakeonlan`: if that does not wake it either, it is the computer or its network.
 
+**If it is awake, and the page still says that it wakes it up**, the system does not reach it: for the page both look the same. The
+firewall of the computer or of the network may keep the system out, [private addresses](#add-a-platform) may not be
+allowed for its platform, and a system at AWS usually does not reach a network at home. Try it in a shell of that system:
+`curl -v http://192.0.2.7:11434`, with the address of the backend. For such systems choose another backend. **Start anyway** is
+there from the beginning.
+
 What to know:
 
 - **Whether the backend answers is asked from the system**, with `curl` at its address, because often only systems may reach it.
   Any answer will do, also an error such as 401 or 404, but not 502, 503 or 504, which a proxy gives for a server that is off.
-  No key is sent. If the system cannot tell, nobody waits.
-- The page sends again every few seconds until there is an answer. After three minutes it asks whether to try again or to start
-  Claude Code anyway. If the page is closed, nothing goes on.
+  No key is sent, and so a certificate that is not trusted counts as an answer too. If the system cannot tell, nobody waits.
+- The page sends again every few seconds until there is an answer, or somebody presses **Start anyway**. After three minutes it gives
+  up, and offers to try again. If the page is closed, nothing goes on.
 - **A terminal that is only open keeps no computer awake**, and nothing asks regularly. But Claude Code at work does not keep it
   awake for sure either: set the computer so that it does not sleep while the model server works.
 - Whoever may use a backend may wake it. Nobody can name another address when waking, only the saved one is used. But everybody can
@@ -632,9 +647,10 @@ What to know:
 - The hardware address is shown to those who can change the backend, and to admins. That somebody woke a computer is in the activity
   log as `wake_backend`, once in 10 minutes for each person and backend.
 
-In the API it is the `mac_address` of a backend. `can_wake` says whether there is one and the helper is set up. A program wakes it
+In the API it is the `mac_address` of a backend. `can_wake` says whether there is one and the helper is set up. The page wakes it
 with `POST /api/systems/{id}/backend/wake` and `{}`, or `{"backend": "ID"}` for another one than the system's, and asks again every
-five seconds as long as `state` in the answer is `silent`. `problem` then says why no packet was sent.
+five seconds as long as `state` in the answer is `silent`. `problem` then says why no packet was sent. This needs the session of a person: it is in no area of an
+[API token](#api-tokens-for-programs), as systems are not.
 
 ### Settings for Claude Code
 
