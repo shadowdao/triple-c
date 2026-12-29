@@ -10,6 +10,9 @@ Your [variables and secrets](#variables-and-secrets) are there too, and the
 [notes](#shared-memory) that your agents keep for each other. `/admin` is for admins. All of it, and
 the rest, is in the JSON API under `/api/`.
 
+**Setting it up: [web/docs/deploy.md](docs/deploy.md)**, from the first command to the first system.\
+**Using it: [web/docs/user-guide.md](docs/user-guide.md).** This file is the reference.
+
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
 
@@ -1042,7 +1045,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Backends**: those [for everybody and for teams](#backends-ollama-litellm-and-amazon-bedrock).
 - **Variables**: [variables and secrets](#variables-and-secrets) for everybody and of all teams, and which
   are required. An admin's own are on the page of systems.
-- **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
+- **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced, and who may use [the editor](#the-editor).
 - **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
   All notes of a team can be deleted here, which its own deletion needs.
 - **Voice**: whether the containers for [dictation](#dictation) and for [this server's own voice](#this-servers-own-voice) answer, where they are and what is wrong with them, who may dictate, and who may have answers [read aloud](#reading-aloud), and by which voices.
@@ -1057,7 +1060,7 @@ page looks again by itself only while something is under way, and for some minut
 that counts as use of the session. **Refresh** shows what there is now.
 
 Everything on it can also be done through the API, with `tcw` from [above](#block-a-user). Users are
-blocked, and teams managed, only there so far.
+blocked only there so far.
 
 ### API tokens for programs
 
@@ -2970,6 +2973,8 @@ The service expects a proxy that:
   no notes. A system that connects to another address than the public one asks there for `/mcp` too;
 - lets the desktop app reach **`/api/move`** in the same way, with bodies of up to 512 KiB, if people are to copy projects into their
   systems: see [what a proxy has to let through](#what-a-proxy-has-to-let-through);
+- **takes bodies of 4 MB**, for [dictation](#dictation). nginx refuses more than 1 MB with status 413 unless
+  `client_max_body_size` says otherwise, which is a recording of about half a minute;
 - **limits `/auth/` for each client address.** Anybody can call it. The service has a limit of its
   own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
   progress; more are answered with status 429. Without a limit for each address, one client can
@@ -3016,6 +3021,7 @@ server {
     ssl_certificate     /etc/nginx/tls/triple-c.crt;
     ssl_certificate_key /etc/nginx/tls/triple-c.key;
     client_header_timeout 10s;
+    client_max_body_size 5m;       # dictation sends up to 4 MB, and nginx allows 1 by itself
 
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -3625,8 +3631,10 @@ Back up two things, **and keep them apart**: together they reveal every stored s
 1. The database:
 
    ```sh
-   docker compose exec -T db pg_dump -U tcw -d tcw -Fc > tcw-$(date +%F).dump
+   (umask 077; docker compose exec -T db pg_dump -U tcw -d tcw -Fc > tcw-$(date +%F).dump)
    ```
+
+   Nobody else can read the file then. [Notes](#shared-memory) are in it in the clear.
 
 2. The master key, `secrets/master_key`, once: it does not change.
 
