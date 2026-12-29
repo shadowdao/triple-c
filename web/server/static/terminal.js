@@ -41,6 +41,15 @@ const KINDS = new Map([
 const SET_UP_KIND = "setup";
 // The longest name of a terminal that the service takes.
 const MAX_NAME = 80;
+// How long it is said that something was copied.
+const SAID_FOR = 5 * 1000;
+// How long after a press or a key a program may put something into the clipboard.
+const COPIES_FOR = 5 * 1000;
+// As xterm.js tells it, which selects with another key there while a program has the mouse.
+const SELECTS_WITH = /^Mac/.test(navigator.platform) ? "Option" : "Shift";
+const COPIES_WITH = SELECTS_WITH === "Option" ? "Cmd+C" : "Ctrl+C";
+// How long a text that the browser did not let this page copy is kept for a key.
+const KEPT_FOR = 60 * 1000;
 
 // The colours of the desktop app's terminals.
 const THEME = {
@@ -84,7 +93,7 @@ let listing = null;
 let drafts = [];
 
 // `tone` is how it looks: "ok", "busy", "wait" (it goes on by itself) or "stop"
-// (it does not).
+// (it does not). "news" is as "ok", below the bar.
 function say(text, tone = "") {
   noteMoves(() => {
     element("status").textContent = text;
@@ -152,6 +161,7 @@ setInterval(() => {
 function newTerminal(path) {
   const term = new Terminal({
     scrollback: 10000,
+    macOptionClickForcesSelection: true,
     theme: THEME,
     fontFamily: FONT,
     fontSize: isNarrow.matches ? 12 : 14,
@@ -165,7 +175,65 @@ function newTerminal(path) {
   term.onBinary((text) => sendTyped(mine, Uint8Array.from(text, (c) => c.charCodeAt(0))));
   term.onResize(() => sendSize(mine));
   listenForPages(mine);
+  listenForCopies(mine);
   return mine;
+}
+
+// A program that takes the mouse, as Claude Code does, selects by itself and sends what it
+// copied with this sequence, twice through tmux. But any text that is printed can hold it: so
+// it is taken only shortly after a press or a key on this page, and said each time. The browser
+// counts a press from its beginning, and one can drag for longer.
+let lastPress = -Infinity;
+for (const kind of ["pointerdown", "pointerup", "keydown"]) {
+  window.addEventListener(kind, () => (lastPress = performance.now()), { capture: true, passive: true });
+}
+
+function listenForCopies(mine) {
+  mine.term.parser.registerOscHandler(52, (data) => {
+    const text = readCopy(data);
+    if (text && shown === mine && performance.now() - lastPress < COPIES_FOR) copy(mine, text);
+    return true;
+  });
+}
+
+// Null if it asks for what is in the clipboard, which nobody is told, or is for another one.
+function readCopy(data) {
+  const [, where, sent] = data.match(/^([^;]*);(.*)$/s) ?? [];
+  if (!sent || (where && !where.includes("c"))) return null;
+  try {
+    const text = new TextDecoder().decode(Uint8Array.from(atob(sent), (c) => c.charCodeAt(0)));
+    // What it is pasted into could take the first for keys. The others only turn a text round, so
+    // that it is read as another one.
+    return text.replace(/(?![\t\n\r])\p{Cc}|\p{Bidi_Control}/gu, "");
+  } catch {
+    return null;
+  }
+}
+
+async function copy(mine, text, isKey = false) {
+  const count = [...text].length;
+  mine.toCopy = null;
+  try {
+    await navigator.clipboard.writeText(text);
+    sayBriefly(mine, `Copied ${count} ${count === 1 ? "character" : "characters"}.`, "news");
+  } catch {
+    if (isKey) {
+      return sayBriefly(mine, `This browser does not let the page copy. Hold ${SELECTS_WITH} while you drag, then press ${COPIES_WITH}.`, "wait");
+    }
+    // Some let a page do it only while a key is pressed, or just after a press began.
+    mine.toCopy = { text, until: performance.now() + KEPT_FOR };
+    sayBriefly(mine, "The browser did not let this page copy. Press Ctrl+Shift+C to copy it.", "wait");
+  }
+}
+
+// In place of "Attached.", and only while that is so.
+function sayBriefly(mine, text, tone) {
+  if (shown !== mine || !mine.works) return;
+  say(text, tone);
+  clearTimeout(mine.brief);
+  mine.brief = setTimeout(() => {
+    if (shown === mine && mine.works && element("status").textContent === text) say("Attached.", "ok");
+  }, SAID_FOR);
 }
 
 function attach(mine) {
@@ -1036,7 +1104,12 @@ function addCreation(place, path, system, load, latest) {
   place.append(form);
 }
 
-// Ctrl+C copies what is selected, and otherwise goes to the terminal. Ctrl+V
+// In a Cyrillic or Greek layout it is the key that has the C on it.
+function isC({ key, code }) {
+  return key.toLowerCase() === "c" || (code === "KeyC" && !/^[a-z]$/i.test(key));
+}
+
+// Ctrl+C copies what is selected, and otherwise goes to the terminal. Ctrl+Shift+C only copies. Ctrl+V
 // pastes. The browser does both, if xterm.js leaves the key alone.
 // Ctrl+Shift+Up leaves the terminal, which takes every other key, Tab too. Only while
 // there is a box below it, Ctrl+Shift+Down goes there.
@@ -1067,9 +1140,18 @@ function isForTerminal({ term, kind }, event) {
     }
     return false;
   }
+  // As in other terminals. The browser would open its tools for developers.
+  if (isC(event) && ctrlKey && shiftKey && !altKey && !metaKey) {
+    event.preventDefault();
+    if (event.type !== "keydown" || event.repeat) return false;
+    if (term.hasSelection()) copy(shown, term.getSelection(), true);
+    else if (performance.now() < shown.toCopy?.until) copy(shown, shown.toCopy.text, true);
+    else sayBriefly(shown, `Nothing is selected here. If a program uses the mouse, hold ${SELECTS_WITH} while you drag.`, "wait");
+    return false;
+  }
   const isControl = event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
   if (event.type !== "keydown" || !isControl) return true;
-  if (event.key === "c" && term.hasSelection()) {
+  if (isC(event) && term.hasSelection()) {
     // After the copying, so that the next Ctrl+C interrupts.
     setTimeout(() => term.clearSelection());
     return false;
