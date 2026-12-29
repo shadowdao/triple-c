@@ -217,7 +217,7 @@ async fn claude_asks_the_page_for_an_address_that_ends_on_the_system() {
     let browser = "BROWSER=/usr/local/bin/triple-c-open";
     given.env.push(browser.to_owned().into());
     given.env.push("HOME=/tmp".to_owned().into());
-    let created = terminals::create(&client, id, Kind::Bash, "work", &given).await;
+    let created = terminals::create(&client, id, Kind::Bash, None, "work", &given).await;
     created.unwrap();
     let tmux = format!("tmux -L triple-c-{}", id.0);
     let attach = ExecSpec {

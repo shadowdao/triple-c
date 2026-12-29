@@ -128,9 +128,16 @@ async fn the_shell_has_the_variable_and_ps_does_not_show_it() {
     let given = given(&[("APP_TOKEN", MARKER), ("LONG", &long)]);
     let watch = Watch::start();
     let id = TerminalId(Uuid::new_v4());
-    soon(terminals::create(&client, id, Kind::Bash, "work", &given))
-        .await
-        .unwrap();
+    soon(terminals::create(
+        &client,
+        id,
+        Kind::Bash,
+        None,
+        "work",
+        &given,
+    ))
+    .await
+    .unwrap();
 
     // In capitals, so that what is typed is not taken for what is answered.
     types(&client, id, "echo \"${APP_TOKEN^^} ${#LONG} $TERM\"").await;
@@ -559,9 +566,16 @@ async fn a_machine_is_set_up_in_a_terminal_that_stays() {
     ]);
     let watch = Watch::start();
     let id = TerminalId(Uuid::new_v4());
-    soon(terminals::create(&client, id, Kind::Setup, "Setup", &given))
-        .await
-        .unwrap();
+    soon(terminals::create(
+        &client,
+        id,
+        Kind::Setup,
+        None,
+        "Setup",
+        &given,
+    ))
+    .await
+    .unwrap();
 
     let screen = shows(&client, id, "ended with code 1").await;
     let marker = MARKER.to_uppercase();
@@ -736,6 +750,7 @@ async fn a_program_asks_each_attached_page_once() {
         &client,
         id,
         Kind::Bash,
+        None,
         "work",
         &given(&[]),
     ))
@@ -896,9 +911,16 @@ async fn only_a_program_that_listens_there_is_said_to_wait() {
     put(&client, "signs_in.py", SIGNS_IN).await;
     let id = TerminalId(Uuid::new_v4());
     let none = given(&[]);
-    soon(terminals::create(&client, id, Kind::Bash, "work", &none))
-        .await
-        .unwrap();
+    soon(terminals::create(
+        &client,
+        id,
+        Kind::Bash,
+        None,
+        "work",
+        &none,
+    ))
+    .await
+    .unwrap();
     let mut one = page(&client, id).await;
     one.until("a prompt", |page| !page.drawn().is_empty()).await;
     for (way, is_waited_for) in [
