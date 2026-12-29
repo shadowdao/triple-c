@@ -21,7 +21,10 @@
   let tellExtension;
   const extension = new Promise((resolve) => (tellExtension = resolve));
 
-  // Whether the computers of backends can be woken here, once that is known.
+  // Whether the computers of backends can be woken here. Not either as long as it is not
+  // known, which can be for ever: what somebody starts does not wait for it.
+  globalThis.isWakingSetUp = false;
+  // The same for what can be said later, once it is known.
   let tellWaking;
   globalThis.canWakeBackends = new Promise((resolve) => (tellWaking = resolve));
 
@@ -88,7 +91,8 @@
       if (me.is_admin) addAdminLink();
       setProposals(me.proposals);
       tellExtension(me.extension[kindOfBrowser()]);
-      tellWaking(me.wakes_backends);
+      isWakingSetUp = me.wakes_backends === true;
+      tellWaking(isWakingSetUp);
     } catch (error) {
       // Signing out must be possible all the same.
       document.getElementById("who").textContent = "Account";

@@ -553,6 +553,8 @@ const withSleeper = async ({ way, create, api, context }) => {
   const created = () => count(way, "POST", `/api/systems/${box}/terminals`);
   return { box, sleeper, path, created, looks: () => bodies(way, "POST", path) };
 };
+// Before that a page starts Claude without a look, as it does where nobody set it up.
+const knowsOfWaking = (page) => until("the page knows that it can wake", () => page.evaluate(() => isWakingSetUp));
 // What the service would say of it.
 const saysOfSleeper = (path, state, problem = null) => (asked) =>
   asked.path === path ? { status: 200, body: { state: state(), problem } } : undefined;
@@ -13123,6 +13125,7 @@ const TESTS = {
     const waits = "Waking up House, this can take a minute or two.";
     way.meddle = saysOfSleeper(path, () => "silent");
     const page = await world.open();
+    await knowsOfWaking(page);
     // Close and Escape end it, and nothing is opened.
     const ends = [() => button(dialog(page), "Close").click(), () => page.keyboard.press("Escape")];
     for (const end of ends) {
@@ -13155,6 +13158,7 @@ const TESTS = {
     // Nobody has to wait.
     way.meddle = saysOfSleeper(path, () => "silent");
     await page.goto(`${way.origin}/terminal`);
+    await knowsOfWaking(page);
     await continueButton(page).click();
     await conversationRow(page, "Without a title").click();
     await sees(page, waits);
@@ -13182,6 +13186,7 @@ const TESTS = {
     };
     const waits = "Waking up House, this can take a minute or two.";
     const page = await openSettled(world);
+    await knowsOfWaking(page);
     const goOn = async () => {
       await atCopy(page, "Show what came").click();
       await inDialog(page, "Continue <b>Fix</b> the login").click();
@@ -13225,6 +13230,54 @@ const TESTS = {
     check(!(await page.getByText(waits).isVisible()), "it is still said to be woken");
     await inDialog(page, "Close").click();
     await dialog(page).waitFor({ state: "detached" });
+  },
+
+  // Nobody set waking up here, so nothing is asked for it, also if the page knows no backends.
+  async without_waking_nothing_is_asked_before_claude_starts(world) {
+    const { way } = world;
+    const { box, created } = await withSleeper(world);
+    const page = await world.context.newPage();
+    const reads = () => count(way, "GET", "/api/backends");
+    // The first fails, and the next ones never end.
+    way.meddle = ({ path }) => {
+      if (path !== "/api/backends") return undefined;
+      return reads() < 2 ? { status: 503, body: { error: "not now" } } : "hang";
+    };
+    await page.goto(`${way.origin}/terminal`);
+    await until("the first has failed", () => reads() === 1);
+    await continueButton(page).click();
+    await conversationRow(page, "<b>Fix</b> the login").click();
+    await isAt(page, "<b>Fix</b> the login");
+    check(reads() === 1, `the backends were read ${reads()} times`);
+    check(!way.asked.some(({ path }) => path === `/api/systems/${box}/backend/wake`), "somebody was to be woken");
+
+    // The form looks for backends to offer, and waits for that no more than before.
+    await page.goto(`${way.origin}/terminal`);
+    await button(page, "New terminal").click();
+    await nameField(page).fill("usual");
+    await button(page, "Create terminal").click();
+    await isAt(page, "usual");
+    check(created() === 2, `${created()} were created`);
+  },
+
+  // Nobody knows then whether it is set up, so all is as without it.
+  async claude_starts_also_if_it_is_not_known_whether_waking_is_set_up(world) {
+    const { way } = world;
+    const { path, created, looks } = await withSleeper(world);
+    const page = await world.context.newPage();
+    for (const [at, answer] of [{ status: 500, body: { error: "no" } }, "hang"].entries()) {
+      way.meddle = (asked) => (asked.path === "/api/me" ? answer : saysOfSleeper(path, () => "silent")(asked));
+      await page.goto(`${way.origin}/terminal`);
+      await continueButton(page).click();
+      await conversationRow(page, at === 0 ? "<b>Fix</b> the login" : "Without a title").click();
+      await isAt(page, at === 0 ? "<b>Fix</b> the login" : "Conversation");
+      await page.goto(`${way.origin}/terminal`);
+      await button(page, "New terminal").click();
+      await nameField(page).fill(`usual ${at}`);
+      await button(page, "Create terminal").click();
+      await isAt(page, `usual ${at}`);
+    }
+    check(created() === 4 && looks().length === 0, `${created()} were created, after ${looks().length} looks`);
   },
 
   async without_tabs_a_terminal_is_shown_in_the_page({ way, context, open, create, api }) {
@@ -16737,6 +16790,7 @@ const TESTS = {
     const { way, api, create } = world;
     const { box, sleeper, path, created, looks } = await withSleeper(world);
     const page = await world.open();
+    await knowsOfWaking(page);
     const begin = async (name) => {
       await button(page, "New terminal").click();
       await nameField(page).fill(name);
@@ -16752,16 +16806,19 @@ const TESTS = {
 
     // One that answers is used at once, and with another backend or a shell nobody looks.
     await page.goto(`${way.origin}/terminal`);
+    await knowsOfWaking(page);
     await begin("second");
     await isAt(page, "second");
     check(looks().length === 3, "it was not looked at once");
     await page.goto(`${way.origin}/terminal`);
+    await knowsOfWaking(page);
     await button(page, "New terminal").click();
     await backendField(page).selectOption("Claude");
     await nameField(page).fill("third");
     await button(page, "Create terminal").click();
     await isAt(page, "third");
     await page.goto(`${way.origin}/terminal`);
+    await knowsOfWaking(page);
     await button(page, "New terminal").click();
     await page.getByRole("radio", { name: "Shell" }).check();
     await nameField(page).fill("fourth");
@@ -16773,6 +16830,7 @@ const TESTS = {
     way.meddle = (asked) =>
       asked.path === path ? { status: 503, body: { error: "the system did not answer" } } : undefined;
     await page.goto(`${way.origin}/terminal`);
+    await knowsOfWaking(page);
     await begin("fifth");
     await isAt(page, "fifth");
     check((await api("GET", `/api/systems/${box}/terminals`)).length === 5, "not all are there");
@@ -16782,6 +16840,7 @@ const TESTS = {
     const { way } = world;
     const { path, created, looks } = await withSleeper(world);
     const page = await world.open("", true);
+    await knowsOfWaking(page);
     way.meddle = saysOfSleeper(path, () => "silent");
     await button(page, "New terminal").click();
     await nameField(page).fill("patient");
@@ -16831,6 +16890,7 @@ const TESTS = {
 
     // The system may not reach it at all, so nobody has to wait for the end.
     await page.goto(`${way.origin}/terminal`);
+    await knowsOfWaking(page);
     await button(page, "New terminal").click();
     await nameField(page).fill("hasty");
     await button(page, "Create terminal").click();
@@ -16844,6 +16904,7 @@ const TESTS = {
     const problem = "the part of Triple-C that wakes computers does not answer: an admin must look at it";
     way.meddle = saysOfSleeper(path, () => "silent", problem);
     await page.goto(`${way.origin}/terminal`);
+    await knowsOfWaking(page);
     await button(page, "New terminal").click();
     await nameField(page).fill("other");
     await button(page, "Create terminal").click();
@@ -16854,6 +16915,7 @@ const TESTS = {
     const { way, context } = world;
     const { path, created } = await withSleeper(world);
     const page = await world.open();
+    await knowsOfWaking(page);
     const begin = async (name) => {
       if (!(await nameField(page).isVisible())) await button(page, "New terminal").click();
       await nameField(page).fill(name);
@@ -16896,6 +16958,7 @@ const TESTS = {
     // In the page itself, and then with a tab.
     for (const [at, answer] of ends.entries()) {
       const page = await world.open();
+      await knowsOfWaking(page);
       await page.evaluate(() => (window.open = () => null));
       await button(page, "New terminal").click();
       await nameField(page).fill("unwanted");
@@ -16910,6 +16973,7 @@ const TESTS = {
       await page.close();
 
       const other = await world.open();
+      await knowsOfWaking(other);
       await button(other, "New terminal").click();
       await nameField(other).fill("unwanted");
       const [tab] = await Promise.all([context.waitForEvent("page"), button(other, "Create terminal").click()]);
@@ -16929,6 +16993,7 @@ const TESTS = {
     const { way, api } = world;
     const { box, sleeper, path, looks } = await withSleeper(world);
     const page = await world.open(settingsOf(box));
+    await knowsOfWaking(page);
     way.meddle = saysOfSleeper(path, () => (looks().length < 2 ? "silent" : "answers"));
     await button(page, "Wake up").click();
     await sees(page, "Waking up House, this can take a minute or two.");
@@ -16945,6 +17010,7 @@ const TESTS = {
     }
     // Whoever leaves the page has nobody woken any more.
     const still = await world.open(settingsOf(box), true);
+    await knowsOfWaking(still);
     way.meddle = saysOfSleeper(path, () => "silent");
     await button(still, "Wake up").click();
     await sees(still, "Waking up House, this can take a minute or two.");
@@ -16964,6 +17030,7 @@ const TESTS = {
     check(!(await button(page, "Wake up").isVisible()), "Claude could be woken");
     // Its address is entered in the form of the backend, and can be taken away.
     await page.goto(`${way.origin}/terminal#backends`);
+    await knowsOfWaking(page);
     await page.getByRole("link", { name: /House/ }).first().click();
     const mac = field(page, "Hardware address (optional)");
     await mac.waitFor();
@@ -17012,6 +17079,7 @@ const TESTS = {
     let says = "answers";
     way.meddle = saysOfSleeper(path, () => says);
     const page = await world.open(`#terminal=${box}/${id}`, true);
+    await knowsOfWaking(page);
     await isAttached(page);
     await until("it is known what it is", async () => (await page.locator("#place").textContent()) === "Claude Code with House on box");
     await page.clock.runFor(10_000);
@@ -17056,6 +17124,7 @@ const TESTS = {
     // One with Claude asks nothing at all about backends.
     const asked = way.asked.length;
     const other = await world.open(`#terminal=${box}/${plain.id}`);
+    await knowsOfWaking(other);
     await isAttached(other);
     await until("it is known what it is", async () => (await other.locator("#place").textContent()) === "Claude Code on box");
     await other.locator("#terminal textarea").focus();
