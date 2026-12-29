@@ -49,6 +49,7 @@ const FAST: Timing = Timing {
     look: Duration::from_millis(20),
     again: Duration::from_millis(20),
     longest: Duration::from_millis(100),
+    felt: Duration::from_secs(20),
 };
 
 pub(super) fn memory() -> Keep {
@@ -559,6 +560,78 @@ async fn a_service_that_names_a_time_is_left_alone_for_so_long() {
     // Not from the start: what comes before takes its time as well.
     assert!(refused.elapsed() >= Duration::from_millis(1700));
     app.done().await;
+}
+
+/// Sends so many MiB, and says what pieces came: their sizes in KiB, and the milliseconds
+/// from one to the next.
+async fn pieces(service: &Service, timing: Timing, size: usize) -> (Vec<usize>, Vec<u128>) {
+    let mut app = App::new();
+    let store = app.world.store.clone();
+    app.copies = Copies::for_tests(store, memory(), timing, Arc::new(|_, _| {}));
+    // It does not get smaller by packing.
+    let noise: String = (0..size << 15)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect();
+    let path = format!("{FOLDER}/{FIRST}/tool-results/toolu_02.txt");
+    app.world.write(&path, noise);
+    app.sign_in(&service.line()).await.unwrap();
+    app.start().await;
+    app.done().await;
+    let inner = service.inner();
+    let sizes = inner.pieces.iter().map(|(size, _)| size >> 10).collect();
+    let between = inner.pieces.windows(2);
+    let between = between.map(|two| two[1].1.duration_since(two[0].1).as_millis());
+    (sizes, between.collect())
+}
+
+#[tokio::test]
+async fn it_goes_as_fast_as_the_service_says() {
+    // An older one says nothing, and allows 600 requests a minute.
+    let service = Service::start().await;
+    let (sizes, between) = pieces(&service, FAST, 4).await;
+    assert!(sizes.len() >= 5 && sizes[0] == 512, "{sizes:?}");
+    // The way there takes a little more or less each time.
+    let all: u128 = between.iter().sum();
+    assert!(all + 50 >= 105 * between.len() as u128, "{between:?}");
+
+    let service = Service::start().await;
+    service.inner().says = Some((26, 0));
+    let (_, between) = pieces(&service, FAST, 4).await;
+    assert!(between.iter().any(|one| *one < 90), "{between:?}");
+
+    // Neither without a pause nor hardly at all, whatever it says.
+    for (says, least, most) in [(0, 10, 500), (1 << 40, 900, 20_000)] {
+        let service = Service::start().await;
+        service.inner().says = Some((says, 0));
+        let (_, between) = pieces(&service, FAST, 2).await;
+        // The first piece went before it had said anything.
+        let one = between[1..].iter().min().unwrap();
+        assert!((least..most).contains(one), "{says}: {between:?}");
+    }
+}
+
+#[tokio::test]
+async fn pieces_are_small_while_somebody_types_and_feels_them() {
+    let felt = Timing {
+        felt: Duration::from_millis(50),
+        ..FAST
+    };
+    let service = Service::start().await;
+    {
+        let mut inner = service.inner();
+        (inner.says, inner.takes) = (Some((20, 10)), Duration::from_millis(100));
+    }
+    let (sizes, _) = pieces(&service, felt, 4).await;
+    assert_eq!(sizes[0], 512, "{sizes:?}");
+    // The answer to the tenth says that nobody types any more.
+    assert!(sizes[1..10].iter().all(|size| *size == 32), "{sizes:?}");
+    assert_eq!(sizes[10], 512, "{sizes:?}");
+
+    // Over a line on which nobody feels them they stay as they are.
+    let service = Service::start().await;
+    service.inner().says = Some((20, usize::MAX));
+    let (sizes, _) = pieces(&service, FAST, 4).await;
+    assert!(sizes[..4].iter().all(|size| *size == 512), "{sizes:?}");
 }
 
 #[tokio::test]
