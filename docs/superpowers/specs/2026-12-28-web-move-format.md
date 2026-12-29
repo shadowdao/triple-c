@@ -76,6 +76,7 @@ Each following line, one per file:
 - `RESULT`: 1 to 200 of `A-Z a-z 0-9 _ . -`, the first being a letter, a digit or `_`.
 - `NAME`: 1 to 200 bytes of UTF-8. Not beginning with `.`, `-` or a space, not ending with a space, without `/`, `\` and
   characters of the Unicode categories Cc, Cf, Cs, Co, Zl and Zp. This leaves out `.git`, `.env` and everything hidden.
+  Only the file at the end of a path in a skill may be `.env.example`, `.env.sample` or `.env.template`.
 - A path has at most 1,000 bytes. None may be there twice in a move, or be a file here and a folder there. Within a bundle
   this is seen while unpacking, between bundles only at `place`, and then only `cancel` is left. So what is in a bundle
   that is unpacked must not come in another one, also if the app works out its bundles anew after a restart.
@@ -89,7 +90,7 @@ A conversation that is still being written goes up to its last whole line, and n
 Hooks, settings, MCP servers and plugins do not come as files. But **skills, agents and commands can bring the same**, and
 they are taken as they are. So the app has to show each of them by name, with what it brings, and get a yes for them
 **before anything is sent**. The page shows the same afterwards, from `brings` in `state MOVE items`. The app uses these
-words too, and finds them by these rules:
+words too, and finds them by these rules (`app/src-tauri/src/move_to_web/brings.rs`):
 
 | Word | Seen in | What it means |
 |---|---|---|

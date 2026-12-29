@@ -106,6 +106,8 @@ MOMENT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0
 # something, however they are written. It may be more than there is, never surely all.
 KEYS = ("hooks", "mcpServers", "permissionMode", "initialPrompt", "allowed-tools")
 KEY = re.compile(r"(?<![\w-])(hooks|mcp[-_]?servers|permission[-_]?mode|initial[-_]?prompt|allowed[-_]?tools)[\"']?\s*:", re.I)
+# Without case, the pattern takes these for the plain letters.
+ALIKE = str.maketrans("\u0130\u0131\u017f", "iis")
 # Whatever stands before it, and in the head too: where that ends is not the same for everybody.
 COMMAND = re.compile(r"!`|```!")
 # There are too many ways to write a key so that nobody finds it. So a head has to be written
@@ -388,7 +390,9 @@ def where(path):
         if first in ("plans", "agents", "commands") and path.endswith(".md") and all(map(is_name, rest)):
             if 1 <= len(rest) <= (1 if first == "plans" else 6):
                 return first[:-1], path
-        if first == "skills" and 2 <= len(rest) <= 8 and all(map(is_name, rest)):
+        # Of what is hidden only the examples, in which there is nothing.
+        is_sample = rest[-1:] and rest[-1] in (".env.example", ".env.sample", ".env.template")
+        if first == "skills" and 2 <= len(rest) <= 8 and all(map(is_name, rest[:-1] if is_sample else rest)):
             return "skill", "/".join(parts[:2])
     return refuse("the name of a file is not one that may be copied")
 
@@ -1436,7 +1440,7 @@ def brought_by(kind, entry):
         found.add("unclear")
         head = text
     words = {re.sub("[-_]", "", key).lower(): key for key in KEYS}
-    found |= {words[re.sub("[-_]", "", key).lower()] for key in KEY.findall(head or "")}
+    found |= {words[re.sub("[-_]", "", key.translate(ALIKE)).lower()] for key in KEY.findall(head or "")}
     # Claude Code runs them before Claude sees the text. In an agent they are only text.
     if kind != "agent" and COMMAND.search(text):
         found.add("commands")

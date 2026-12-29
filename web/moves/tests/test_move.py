@@ -226,6 +226,7 @@ class Format(Test):
             f"projects/{'a' * 208}/{FIRST}.jsonl", f"projects/-/{FIRST}.jsonl",
             f"{FOLDER}/memory/Straße nach Hause (2).md", f"{FOLDER}/memory/日本語.md", f"{FOLDER}/memory/_a.md",
             "plans/über-uns.md", "skills/a b/c d/e.tar.gz", "agents/x/y.md", "commands/z.md",
+            "skills/a b/.env.example", "skills/a b/c d/.env.sample", "skills/a b/.env.template",
         ]  # fmt: skip
         self.copy([File(name, name.encode()) for name in names], memory="leave")
         self.assertEqual(files(self.claude), {name: name.encode() for name in names})
@@ -1027,6 +1028,12 @@ class Items(Test):
         ):  # fmt: skip
             with self.subTest(text):
                 self.assertEqual(self.brings("agents/a.md", text.encode()), ["hooks", "unclear"])
+
+    def test_a_key_in_letters_that_only_look_alike_is_found(self):
+        """The pattern takes them for the plain ones, without case. One of them must not end the whole copy."""
+        for key, word in (("hook\u017f", "hooks"), ("\u0130nitialPrompt", "initialPrompt"), ("in\u0131tial-prompt", "initialPrompt")):
+            with self.subTest(key):
+                self.assertEqual(self.brings("agents/a.md", f"---\n{key}: a\n---\n".encode()), [word, "unclear"])
 
     def test_what_begins_without_a_head_is_clear(self):
         for text in ("# Title\n\n---\nhooks: {}\n---\n", "Text --- more\n", "- a\n- b\n", "日本\n---\n"):
