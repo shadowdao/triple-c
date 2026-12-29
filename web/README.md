@@ -3631,8 +3631,10 @@ Back up two things, **and keep them apart**: together they reveal every stored s
 1. The database:
 
    ```sh
-   docker compose exec -T db pg_dump -U tcw -d tcw -Fc > tcw-$(date +%F).dump
+   (umask 077; docker compose exec -T db pg_dump -U tcw -d tcw -Fc > tcw-$(date +%F).dump)
    ```
+
+   Nobody else can read the file then. [Notes](#shared-memory) are in it in the clear.
 
 2. The master key, `secrets/master_key`, once: it does not change.
 

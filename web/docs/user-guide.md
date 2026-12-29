@@ -5,7 +5,7 @@ that is yours alone, with a terminal, Git, Docker and the usual tools. The machi
 close the browser, and so does Claude.
 
 This guide is for people who use the service. [For managers and admins](#for-managers-and-admins) says what
-they do on the page. Setting the service up is another matter: see the [README](../README.md#set-up). Some parts
+they do on the page. Setting the service up is another matter: see [Deploying the service](deploy.md). Some parts
 appear only if whoever runs the service has set them up. In the examples the service is at `https://triple-c.example.com`.
 
 - [The first quarter of an hour](#the-first-quarter-of-an-hour)
