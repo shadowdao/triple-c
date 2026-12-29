@@ -15,7 +15,7 @@ pub const MOST_DOUBTED: u64 = 64 << 10;
 /// Any part behind a dot: `server.key.bak` too.
 #[rustfmt::skip]
 const ENDINGS: &[&str] = &[
-    "pem", "key", "p8", "p12", "pfx", "pkcs12", "jks", "keystore", "ppk", "kdb", "kdbx", "env",
+    "pem", "key", "p8", "p12", "pfx", "pkcs12", "pkcs8", "pk8", "der", "jks", "jceks", "bks", "keystore", "ppk", "kdb", "kdbx", "env",
     "netrc", "gpg", "pgp", "asc", "agekey", "keytab", "ovpn", "tfstate", "tfvars", "jwt",
 ];
 
@@ -69,9 +69,16 @@ const TOOLS: &[&str] = &[
     "aws", "ssh", "gnupg", "gpg", "kube", "docker", "azure", "gcloud",
 ];
 
-/// Files that show what the real one looks like.
+/// Files that show what the real one looks like, and are called exactly so.
+#[rustfmt::skip]
 const SAMPLES: &[&str] = &[
-    "example", "examples", "sample", "samples", "template", "tmpl", "tpl",
+    ".env.example", ".env.sample", ".env.template", "env.example", "env.sample", "env.template",
+];
+
+/// Anywhere in a name, these are one of keys. `key` is only one at the end of a word.
+#[rustfmt::skip]
+const PARTS: &[&str] = &[
+    "env", "pass", "pwd", "secret", "cred", "token", "cookie", "auth", "netrc", "private",
 ];
 
 /// In design, a token is a colour or a size.
@@ -92,44 +99,70 @@ pub fn in_path(parts: &[&str]) -> Option<usize> {
     like_a_key(parts).filter(|_| !is_doubtful(parts))
 }
 
-/// Its name is one of keys, but most likely it has none: an example, a
-/// `Dockerfile`, the colours of a design. It goes if it was looked into and
-/// nothing was found.
+/// Its name is one of keys, but it is on the short list of those that most
+/// likely have none: an example for `.env`, a `Dockerfile`, a compose file, the
+/// colours of a design. It goes if [`super::doubt`] finds nothing in it.
+/// Everything that is not on the list stays.
 pub fn is_doubtful(parts: &[&str]) -> bool {
     let Some((file, folders)) = parts.split_last() else {
         return false;
     };
+    let small = file.to_lowercase();
     let folder_of = |name: &&str| words(&without_copy(&name.to_lowercase())).concat();
-    let file = without_copy(&file.to_lowercase());
-    let all = words(&file);
     let mut of_folders = folders
         .iter()
         .map(folder_of)
         .filter(|name| FOLDERS.contains(&name.as_str()))
         .peekable();
-    let is_design = all.iter().any(|word| DESIGN.contains(&word.as_str()));
-    if of_folders.peek().is_some() {
-        let is_tokens = of_folders.all(|name| matches!(name.as_str(), "token" | "tokens"));
-        return is_tokens && is_design && !is_a_key(&file);
-    }
-    let pieces: Vec<&str> = file.split('.').collect();
-    let is_sample = pieces.iter().enumerate().any(|(at, piece)| {
-        let is_outer = at == 0 || at + 2 >= pieces.len();
-        let words = words(piece);
-        let is_one = |word: Option<&String>| word.is_some_and(|w| SAMPLES.contains(&w.as_str()));
-        is_outer && (is_one(words.first()) || is_one(words.last()))
-    });
-    let is_docker = folders.last().map(folder_of).as_deref() == Some("docker")
-        && (pieces.contains(&"dockerfile") || all.iter().any(|word| word == "compose"));
-    let without_tokens: Vec<&str> = all
+    let is_beside_keys = of_folders.peek().is_some();
+    let is_in_tokens = of_folders.all(|name| matches!(name.as_str(), "token" | "tokens"));
+    let last = folders.last().map(|name| name.to_lowercase());
+    let last = last.as_deref().unwrap_or("");
+    let is_listed = if is_beside_keys {
+        is_in_tokens && is_of_design(file)
+    } else if last == "docker" {
+        is_of_docker(file)
+    } else {
+        let is_tools = TOOLS.contains(&without_copy(last).as_str());
+        !is_tools && (SAMPLES.contains(&small.as_str()) || is_of_design(file))
+    };
+    is_listed && like_a_key(parts).is_some()
+}
+
+/// `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` and so on. A
+/// `compose.env` or `compose.secrets.yml` has the real ones.
+fn is_of_docker(file: &str) -> bool {
+    let small = file.to_lowercase();
+    let is_file = small
+        .strip_prefix("dockerfile")
+        .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+    let is_compose = (small.ends_with(".yml") || small.ends_with(".yaml"))
+        && words(&small).iter().any(|word| word == "compose");
+    (is_file || is_compose) && !names_a_key(file)
+}
+
+/// `colors.json` in `tokens`, `design-tokens.json`.
+fn is_of_design(file: &str) -> bool {
+    let words = words_of(file);
+    let others: Vec<&str> = words
         .iter()
         .map(String::as_str)
         .filter(|word| !matches!(*word, "token" | "tokens"))
         .collect();
-    let is_design = is_design
-        && file.ends_with(".json")
-        && !is_a_key(&(without_tokens[..without_tokens.len() - 1].join("-") + ".json"));
-    like_a_key(parts).is_some() && (is_sample || is_docker || is_design)
+    file.to_lowercase().ends_with(".json")
+        && others.iter().any(|word| DESIGN.contains(word))
+        && !names_a_key(&others.join("."))
+}
+
+/// Stricter than [`is_a_key`]: it is about names that would go otherwise.
+fn names_a_key(name: &str) -> bool {
+    let small = name.to_lowercase();
+    PARTS.iter().any(|part| small.contains(part))
+        || is_a_key(name)
+        || words_of(name).iter().any(|word| {
+            let word = word.as_str();
+            ENDINGS.contains(&word) || word.ends_with("key") || word.ends_with("keys")
+        })
 }
 
 fn like_a_key(parts: &[&str]) -> Option<usize> {
@@ -154,17 +187,7 @@ fn is_text(name: &str) -> bool {
 }
 
 fn is_a_key(name: &str) -> bool {
-    // `accessKeys` are two words.
-    let mut spaced = String::new();
-    let mut was_small = false;
-    for c in name.chars() {
-        if was_small && c.is_uppercase() {
-            spaced.push('_');
-        }
-        was_small = c.is_lowercase();
-        spaced.push(c);
-    }
-    let split = without_copy(&spaced.to_lowercase());
+    let split = without_copy(&spaced(name).to_lowercase());
     let whole = without_copy(&name.to_lowercase());
     let mut parts = whole.split('.');
     let first = parts.next().unwrap_or("");
@@ -194,6 +217,25 @@ fn is_a_key(name: &str) -> bool {
                 two[0] == *one && two[1].strip_suffix('s').unwrap_or(&two[1]) == *other
             })
         })
+}
+
+/// `accessKeys` are two words.
+fn spaced(name: &str) -> String {
+    let mut spaced = String::new();
+    let mut was_small = false;
+    for c in name.chars() {
+        if was_small && c.is_uppercase() {
+            spaced.push('_');
+        }
+        was_small = c.is_lowercase();
+        spaced.push(c);
+    }
+    spaced
+}
+
+/// In small letters.
+pub fn words_of(name: &str) -> Vec<String> {
+    words(&spaced(name).to_lowercase())
 }
 
 fn words(name: &str) -> Vec<String> {
@@ -294,6 +336,12 @@ const SECRETS: &[&str] = &[
 ];
 /// Such tokens open nothing.
 const NO_SECRETS: &[&str] = &["nexttoken", "pagetoken", "continuationtoken", "synctoken"];
+
+/// In small letters and digits only.
+pub fn is_name_of_secret(name: &str) -> bool {
+    SECRETS.iter().any(|end| name.ends_with(end))
+        && !NO_SECRETS.iter().any(|end| name.ends_with(end))
+}
 
 /// A private key, a token that begins as those of the usual services do, or a
 /// value that looks made by chance behind the name of a secret. What is
@@ -426,9 +474,7 @@ fn is_secret_value(text: &[u8], at: usize) -> bool {
     {
         name.insert(0, byte.to_ascii_lowercase().into());
     }
-    if !SECRETS.iter().any(|end| name.ends_with(end))
-        || NO_SECRETS.iter().any(|end| name.ends_with(end))
-    {
+    if !is_name_of_secret(&name) {
         return false;
     }
     let behind = &text[at..text.len().min(at + 30)];
@@ -457,63 +503,152 @@ fn has_password(text: &[u8]) -> bool {
         .is_some_and(|(_, password)| is_by_chance(password))
 }
 
+/// Whatever has one of these, and only words besides, was never a real one.
+#[rustfmt::skip]
 const EXAMPLES: &[&str] = &[
-    "example",
-    "placeholder",
-    "changeme",
-    "replace",
-    "insert",
-    "dummy",
-    "redacted",
-    "your",
+    "example", "placeholder", "changeme", "replace", "insert", "dummy", "redacted", "your",
+];
+/// These say it, too, but are also in what people think of.
+const LIKELY_EXAMPLES: &[&str] = &["here", "fake", "sample", "foo"];
+/// Names of secrets, and what stands beside them. Alone they say nothing.
+#[rustfmt::skip]
+const FILLERS: &[&str] = &[
+    "password", "pass", "pwd", "passwd", "passphrase", "secret", "token", "key", "api", "apikey",
+    "access", "private", "client", "credential", "credentials", "db", "database", "user",
+    "username", "my", "the", "a", "some", "enter", "put", "goes", "value", "string", "change",
+    "me", "api03",
 ];
 
-/// All of the same, or in order, or it says itself that it is an example.
-fn is_harmless(piece: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    /// It says that it is an example.
+    Example,
+    LikelyExample,
+    /// `1234567890`, `abcdef`
+    Row,
+    /// `example123`
+    ExampleWithRow,
+    Word,
+    Filler,
+}
+
+/// The rest of it behind letters or digits that are all the same or in order,
+/// three at least.
+fn without_row(text: &str) -> Option<&str> {
+    let text_bytes = text.as_bytes();
+    let run = |follows: fn(u8, u8) -> bool| {
+        1 + text_bytes
+            .windows(2)
+            .take_while(|two| follows(two[0], two[1]))
+            .count()
+    };
+    let most = run(|one, other| one == other).max(run(|one, other| {
+        other == one.wrapping_add(1) || (one == b'9' && other == b'0')
+    }));
+    (most >= 3 && text.len() >= most).then(|| &text[most..])
+}
+
+/// Letters as people write them: `word`, `Word`, `WORD` or `TwoWords`, but not
+/// `aYoUrB`.
+fn is_word(piece: &str) -> bool {
+    let of_one_kind = |piece: &str| {
+        piece.chars().all(|c| c.is_ascii_lowercase())
+            || piece.chars().all(|c| c.is_ascii_uppercase())
+    };
+    let is_example = EXAMPLES
+        .iter()
+        .any(|word| piece.to_ascii_lowercase().starts_with(word));
+    let longest = if is_example { 40 } else { 15 };
+    let parts = spaced(piece);
+    (1..=longest).contains(&piece.len())
+        && piece.chars().all(|c| c.is_ascii_alphabetic())
+        && (of_one_kind(piece)
+            || parts
+                .split('_')
+                .all(|part| part.len() >= 2 && part[1..].chars().all(|c| c.is_ascii_lowercase())))
+}
+
+fn piece_of(piece: &str) -> Option<Piece> {
     let small = piece.to_ascii_lowercase();
-    let (mut longest, mut same, mut before) = (0, 0, None);
-    for c in small.chars() {
-        same = if before == Some(c) { same + 1 } else { 1 };
-        longest = longest.max(same);
-        before = Some(c);
+    let same = small.len() >= 3 && small.bytes().all(|byte| byte == small.as_bytes()[0]);
+    if same
+        || (is_word(piece)
+            && EXAMPLES
+                .iter()
+                .any(|word| small.starts_with(word) || small.ends_with(word)))
+    {
+        return Some(Piece::Example);
     }
-    let is_one = longest >= 3 && longest * 2 >= small.len();
-    is_one
-        || EXAMPLES.iter().any(|word| small.contains(word))
-        || ["12345678", "23456789", "abcdefgh"]
-            .iter()
-            .any(|row| small.contains(row))
+    if FILLERS.contains(&small.as_str()) {
+        return Some(Piece::Filler);
+    }
+    if LIKELY_EXAMPLES.contains(&small.as_str()) {
+        return Some(Piece::LikelyExample);
+    }
+    let example = EXAMPLES.iter().find_map(|word| small.strip_prefix(word));
+    let mut rest = example.unwrap_or(&small);
+    while let Some(shorter) = without_row(rest) {
+        rest = shorter;
+    }
+    if rest.is_empty() {
+        return Some(match example {
+            Some(_) => Piece::ExampleWithRow,
+            None => Piece::Row,
+        });
+    }
+    is_word(piece).then_some(Piece::Word)
 }
 
-/// Long, and not only of one kind of letters.
-fn is_mixed(piece: &str) -> bool {
-    let has = |is: fn(&char) -> bool| usize::from(piece.chars().any(|c| is(&c)));
-    let kinds =
-        has(char::is_ascii_uppercase) + has(char::is_ascii_lowercase) + has(char::is_ascii_digit);
-    piece.len() >= 12 && kinds >= 2
+/// None if there is something in it that could be a real one.
+fn pieces_of(value: &str) -> Option<Vec<Piece>> {
+    value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|piece| !piece.is_empty())
+        .map(piece_of)
+        .collect()
 }
 
-/// Something in it says so, and nothing in it could still be a real one.
+/// What stands behind the beginning of a token is made up as a whole. A real
+/// one can have `your` in it by chance.
 fn is_made_up(value: &str) -> bool {
     // As in the manuals of AWS.
-    if value.trim_end_matches('=').ends_with("EXAMPLEKEY") || value.contains(JWT_EXAMPLE) {
-        return true;
+    let is_of_manual = value.trim_end_matches('=').ends_with("EXAMPLEKEY")
+        || (value.len() == 16 && value.ends_with("EXAMPLE"))
+        || value.contains(JWT_EXAMPLE);
+    is_of_manual
+        || pieces_of(value).is_some_and(|pieces| {
+            pieces
+                .iter()
+                .any(|piece| !matches!(piece, Piece::Word | Piece::Filler))
+        })
+}
+
+/// The same for a value that somebody could have thought of: `12345678` is a
+/// password.
+pub fn is_placeholder(value: &str) -> bool {
+    let Some(pieces) = pieces_of(value) else {
+        return false;
+    };
+    if pieces.is_empty() {
+        return value
+            .chars()
+            .all(|c| matches!(c, '.' | '*' | '\u{2026}' | '-' | '_'));
     }
-    let pieces = || {
-        value
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|piece| !piece.is_empty())
-    };
-    let says_so = |piece: &str| {
-        let small = piece.to_ascii_lowercase();
-        is_harmless(piece) || matches!(small.as_str(), "here" | "fake" | "sample" | "foo")
-    };
-    pieces().any(says_so) && !pieces().any(|piece| is_mixed(piece) && !is_harmless(piece))
+    let is_row = |piece: &Piece| matches!(piece, Piece::Row | Piece::ExampleWithRow);
+    !pieces.iter().any(is_row)
+        && (pieces.contains(&Piece::Example) || !pieces.contains(&Piece::Word))
+}
+
+/// As between `<` and `>`.
+pub fn is_only_words(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|piece| !piece.is_empty())
+        .all(is_word)
 }
 
 /// Nobody thought of this: it changes all the time between large and small
 /// letters and digits. `SecurePass123` does not.
-fn is_by_chance(value: &str) -> bool {
+pub fn is_by_chance(value: &str) -> bool {
     let is_code = value.contains(['(', ')', '[', ']', '{', '}', '<', '>'])
         || value.starts_with(['$', '%', '*', '&', '@'])
         || value.contains("://");

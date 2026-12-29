@@ -1178,8 +1178,10 @@ never a "move".
   `tests/secrets.rs` has a mark in every kind of secret. Add new kinds there.
 - **`keys.rs` says what looks like a key in a skill, an agent or a command**, by name (also of folders, and of copies such
   as `credentials.json.bak`) and by content (private keys, tokens with known beginnings, values made by chance behind the name of a secret). When in
-  doubt it stays, and the inventory names it with its skill. Plain examples (`your_…`, `EXAMPLE`) are no keys, and an
-  `env.example`, a `Dockerfile` or the colours of a design go if they are small and nothing is found in them. Change a
+  doubt it stays, and the inventory names it with its skill. Plain examples (`your_…`, `EXAMPLE`) are no keys, but only if the
+  whole token is one: chance writes `your` too. Names of keys that may go are a **short list** (`is_doubtful`: `.env.example` and its likes, a
+  `Dockerfile`, a compose file, the colours of a design), never "all but", and only as a small UTF-8 text in which `doubt.rs`, the stricter search, finds
+  no value either. Change a
   rule only with tests in both directions, and try it with many real skills. A skill whose set of files is another one than at the choice stays as a whole.
 - **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:
   the container can lie about both. What is over a limit is an error or a number that is shown, never cut in silence.
@@ -1201,7 +1203,8 @@ never a "move".
 - **Never "done" while something that was agreed is missing**: `place_all` stops before anything gets into its place
   (`Halt::Missing`), and going on needs the number of files that somebody was shown.
 - **What came of it is written down before `finish`** (`done.json`, `Copies::placed`), since the pass is good for nothing
-  after that. Cancel then asks the service, and says "done" if everything is in its place there.
+  after that. Cancel then asks the service, and says "done" if everything is in its place there. A `copy_pass_ended` instead of the
+  answer to `finish` is not "done" (`Problem::end_unseen`): the copy may have been taken back in that moment.
 - **Whoever is on the way is not the service.** Only a 401 with `"code": "copy_pass_ended"` ends the pass and
   what lies here; every other 401 is waited for like a break, and never means that Cancel has worked. A word of the
   service becomes a code only through `client::word`. Only what is more than ever before counts as progress.

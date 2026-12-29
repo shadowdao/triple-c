@@ -31,6 +31,7 @@ pub mod brings;
 pub mod client;
 pub mod copies;
 pub mod copying;
+mod doubt;
 pub mod error;
 pub mod git;
 mod inside;

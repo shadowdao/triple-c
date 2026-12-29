@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::about::{is_doubtful, is_main, is_read};
 use super::brings::{self, Word, Words};
+use super::doubt;
 use super::error::MoveError;
 use super::inside::{self, broken, Inside};
 use super::keys;
@@ -706,7 +707,7 @@ impl Taken {
             // The name was one of keys, and nothing was found in it then.
             let is_unsure = *kind == Kind::Skill
                 && is_doubtful(&entry.path)
-                && (entry.size > keys::MOST_DOUBTED || keys::is_packed(&beginning));
+                && (entry.size > keys::MOST_DOUBTED || !doubt::is_clear(&beginning));
             if is_unsure || keys::in_text(&beginning) {
                 with_key.insert(entry.path.clone());
             }

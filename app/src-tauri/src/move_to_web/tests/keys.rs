@@ -1,6 +1,7 @@
 //! Keys in skills, agents and commands, by their names and by what is in them.
 
 use super::*;
+use crate::move_to_web::doubt::is_clear;
 use crate::move_to_web::keys::{blanked, in_path, in_text, is_doubtful, is_opaque, is_packed};
 
 /// Letters as if made by chance, the same each time.
@@ -96,6 +97,18 @@ fn files_of_keys_and_their_copies_are_known_by_name() {
         // Not every example, and not every file of a design.
         "secrets/example.json", "tokens/alice.json", "tokens/theme-secret.json", "oauth-tokens.json", "design-secrets.json", "docker/config.json",
         "tokens/colors/credentials.json",
+        // Stores of keys, whatever else their name says.
+        "example.p12", "example.com.pfx", "sample-keystore.jks", "example.kdbx", "template.der", "template.jceks", "sample.bks", "example.pk8",
+        "docker/Dockerfile.p12", "docker/compose.key.yml", "tokens/dark.p12", "tokens/dark.jks.json", "design-tokens.key.json",
+        // In `docker` these are the real ones.
+        "docker/compose.env", "docker/docker-compose.env", "docker/.env.compose", "docker/compose.secrets.yml", "docker/Dockerfile.env",
+        "docker/.env.example", "docker/compose.env.yml", "docker/compose-environment.yaml", "docker/compose.passwords.yml", "docker/compose-pwd.yml",
+        "docker/composeApiKey.yml", "docker/compose.yml.env", "docker/compose.json", "docker/compose", "docker/Dockerfile.secret", "docker/Dockerfile-token",
+        "docker/config.example.json", "secrets/docker/Dockerfile", "docker.bak/Dockerfile", "docker/mydockerfile", "docker/compose-mykey.yml", "docker/compose-pem.yml",
+        "docker/compose.kubeconfig.yml", "docker/dockerfiles.csv",
+        // What is no more on the short list.
+        "example.env", "prod.env.example", ".env.example.bak", "env.example.json", "credentials.json.example", "credentials.example.json", "secrets.yaml.template",
+        "id_rsa.sample", "aws/template.yaml", "aws/.env.example", "aws/dark-tokens.json", "tokens/light", "tokens/font.yaml", "tokens/dark.json.bak", "design-tokens-pass.json",
     ];
     for name in keys {
         let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
@@ -116,9 +129,9 @@ fn files_of_keys_and_their_copies_are_known_by_name() {
     }
     // These go if nothing is found in them.
     for name in [
-        ".env.example", "env.example", "example.env", "env.sample", "env.template", "credentials.json.example", "credentials.example.json", "secrets.yaml.template",
-        "id_rsa.sample", "aws/template.yaml", "docker/Dockerfile", "docker/dev.Dockerfile", "docker/docker-compose.yml", "tokens/colors.json", "tokens/dark/theme.json",
-        "design-tokens.json", "color.tokens.json",
+        ".env.example", ".env.sample", ".env.template", "env.example", "env.sample", "env.template", "a/b/.env.example", "docker/Dockerfile", "docker/Dockerfile.dev",
+        "a/docker/dockerfile-slim", "docker/docker-compose.yml", "docker/compose.yaml", "docker/compose.override.yml", "docker/dev-compose.yml",
+        "tokens/colors.json", "tokens/dark/theme.json", "tokens/dark.json", "design-tokens.json", "color.tokens.json",
     ] {
         let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
         assert!(in_path(&parts).is_none() && is_doubtful(&parts), "{name}");
@@ -126,6 +139,164 @@ fn files_of_keys_and_their_copies_are_known_by_name() {
     // A name that is a token itself.
     let name = format!("{}.txt", tokens()[0]);
     assert_eq!(in_path(&["peel", "a", &name]), Some(2));
+}
+
+/// In a file whose name is one of keys, more is a finding than elsewhere.
+#[test]
+fn a_file_with_a_doubtful_name_is_only_clear_without_any_value() {
+    let long = chance(32);
+    let found = [
+        "POSTGRES_PASSWORD=Sommer2024!",
+        "SMTP_PASS=Sommer2024",
+        "db_pwd: Sommer2024",
+        "DB_PWD=x",
+        "STRIPE_KEY=abc",
+        "ENCRYPTION_KEY=\"correct horse\"",
+        "signingKey: 'abc'",
+        "\"encryption-key\" : \"abc\"",
+        "export API_KEY = abc",
+        "# API_KEY=abc",
+        "API_KEY_2=abc",
+        "DB_PASSWORD_PROD=abc",
+        "PASSWORD=12345678",
+        "PASSWORD=postgres",
+        "PASSWORD=#Sommer2024",
+        "PASSWORD=$2y$05$abcdefgh",
+        "PASSWORD=$ommer",
+        "PASSWORD=${PASSWORD:-Sommer2024}",
+        "PASSWORD=${A}Sommer",
+        "PASSWORD=${PASSWORD-Sommer2024}",
+        "command: run ${PASSWORD:-Sommer2024} now",
+        "PASSWORD=пароль",
+        "PASSWORD=your-пароль",
+        "PASSWORD=yourSommer2024",
+        "PASSWORD=example-Sommer2024",
+        "PASSWORD=<Sommer2024>",
+        "PASSWORD=changeme Sommer2024",
+        "PASSWORD=!!??",
+        "PASSWORD=\"\n",
+        "password:\n  Sommer2024\n",
+        "password: |\n  Sommer2024\n",
+        "passwords:\n  - Sommer2024\n",
+        "{\"password\":\n\"Sommer2024\"}",
+        "keys: [\"your-key\", \"abc\"]",
+        "keys: [\n\"abc\"]",
+        "{\\\"password\\\":\\\"Sommer2024\\\"}",
+        "A=1\r\nPASSWORD=Sommer2024\r\n",
+        "# a\rENV API_KEY abc",
+        "keys: [\"your-key\", \"Sommer\"]",
+        "ENV API_KEY abc",
+        "RUN login --password Sommer2024",
+        "machine git.example.org login me password Sommer2024",
+        "machine git.example.org\n  login me\n  password Sommer2024",
+        "Authorization: Basic c29tbWVy",
+        "curl -H \"Authorization: Bearer abc\"",
+        "URL=redis://:Sommer2024@db:6379",
+        "URL=postgres://app:Sommer@db/x",
+        "SECRET_KEY_BASE=abc",
+    ];
+    for text in found.map(String::from).into_iter().chain([
+        format!("{{\"t\": \"{long}\"}}"),
+        format!(".example.org\tTRUE\t/\tTRUE\t1900000000\tid\t{long}"),
+        format!("admin:$2y$05${long}"),
+        format!("anything {}", "0a1b2c3d".repeat(4)),
+        // In short lines, which count for nothing elsewhere.
+        format!("-----BEGIN {} KEY-----\nabc\ndef", "PRIVATE"),
+    ]) {
+        assert!(!is_clear(text.as_bytes()), "{text}");
+    }
+    for data in [
+        &b"\xff\xfeA\0=\0"[..],
+        b"A=\xe9t\xe9",
+        b"A=1\0",
+        b"PK\x03\x04",
+        b"\x30\x82\x04\xa4",
+    ] {
+        assert!(!is_clear(data), "{data:?}");
+    }
+
+    for text in [
+        "",
+        "PASSWORD=\nAPI_KEY=\n",
+        "API_KEY=\"\"",
+        "API_KEY=   # from the console",
+        "API_KEY=your-key-here",
+        "API_KEY=your_github_token  # forty letters",
+        "API_KEY=\"YOUR API KEY\"",
+        "API_KEY=<your-key>",
+        "API_KEY=<password>",
+        "API_KEY=changeme",
+        "API_KEY=change-me",
+        "API_KEY=xxxxxxxxxxxx",
+        "API_KEY=sk-xxxxxxxx",
+        "API_KEY=sk-ant-api03-your-key-goes-here",
+        "API_KEY=...",
+        "API_KEY=********",
+        "DB_PASSWORD=password",
+        "PASSWORD=${POSTGRES_PASSWORD}",
+        "PASSWORD=${POSTGRES_PASSWORD:?is missing}",
+        "PASSWORD=${POSTGRES_PASSWORD:-}",
+        "PASSWORD=${POSTGRES_PASSWORD:-changeme}",
+        "PASSWORD=$POSTGRES_PASSWORD",
+        "RUN TOKEN=$TOKEN npm ci",
+        "token: {{ .Values.token }}",
+        "usePassword: false",
+        "Authorization: Bearer <token>",
+        "curl -H \"Authorization: Bearer $TOKEN\"",
+        "URL=postgres://user:password@localhost:5432/app",
+        "URL=postgres://localhost:5432/app",
+        "PORT=5432\nLOG_LEVEL=debug\nPUBLIC_URL=https://example.com",
+        "secrets:\n  - db_password\n",
+        "secrets:\n  db_password:\n    file: ./db.txt\n",
+        "FROM node:22-slim@sha256:0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d0a1b2c3d\nARG API_KEY\nENV PATH=/usr/local/bin:$PATH",
+        "{\"color\": {\"key\": {\"value\": \"#1A2b3C\"}, \"dark\": \"{color.red.500}\"}}",
+        "# Get your API key: https://console.vendor.io/settings/keys",
+    ] {
+        assert!(is_clear(text.as_bytes()), "{text}");
+    }
+    // Each of the words by which a value is known as a token elsewhere.
+    for token in tokens() {
+        assert!(!is_clear(token.as_bytes()), "{token}");
+    }
+}
+
+/// Chance writes `your` too.
+#[test]
+fn a_token_is_only_made_up_if_all_of_it_is() {
+    let real = chance(24);
+    for text in [
+        format!("ghp_{}yOur{}", &real[..12], &real[12..]),
+        format!("ghp_example{real}"),
+        format!("glpat-{}-your-{}", &real[..8], &real[8..16]),
+        format!("glpat-your-{}", &real[..15]),
+        format!("hf_{real}dummy{}", &real[..8]),
+        format!("AK¦IA{}", "Q3YOUR7PLM2XKD5T"),
+        format!("AIza{real}insert{}", &real[..8]),
+        format!("sk-ant-api03-placeholder-{real}"),
+        format!("ghp_{real}12345678"),
+        format!("ghp_{real}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+        format!(
+            "-----BEGIN {} KEY-----\n{}YOUR{}\n",
+            "PRIVATE",
+            real,
+            chance(36)
+        ),
+        format!("password = {}Your{}", &real[..12], &real[12..]),
+    ] {
+        let text = text.replace('¦', "");
+        assert!(in_text(text.as_bytes()), "{text}");
+    }
+    for text in [
+        "gh¦p_yourtokenyourtokenyourtoken",
+        "gh¦p_YourGithubTokenGoesHere",
+        "gh¦p_abcdefghijklmnopqrstuvwxyz1234567890",
+        "sk-ant-api03-xxxxxxxxxxxxxxxxxxxxxxxx",
+        "gl¦pat-INSERT-YOUR-TOKEN-HERE",
+        "hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    ] {
+        let text = text.replace('¦', "");
+        assert!(!in_text(text.as_bytes()), "{text}");
+    }
 }
 
 #[test]
@@ -398,9 +569,21 @@ async fn what_has_the_name_of_a_key_goes_if_there_is_none_in_it() {
     }
     for (name, data) in [
         ("env.sample", token.clone().into_bytes()),
+        ("a/.env.sample", b"DB_PWD=Sommer2024\n".to_vec()),
+        (
+            "docker/compose.yml",
+            b"db_pwd: Sommer2024 tcw-mark\n".to_vec(),
+        ),
+        (
+            "tokens/dark.json",
+            format!("{{\"t\":\"{}\"}}", chance(16)).into_bytes(),
+        ),
         // Nobody can say that there is none in these.
-        ("big.env.example", vec![b'x'; (64 << 10) + 1]),
-        ("zip.env.example", b"PK\x03\x04tcw-mark".to_vec()),
+        ("env.example", vec![b'x'; (64 << 10) + 1]),
+        ("env.template", b"PK\x03\x04tcw-mark".to_vec()),
+        ("c/env.template", b"A=\xff\xfe\n".to_vec()),
+        ("example.p12", b"tcw-mark".to_vec()),
+        ("docker/compose.env", b"tcw-mark".to_vec()),
         (".env.example.local", b"tcw-mark".to_vec()),
         ("tokens/alice.json", b"tcw-mark".to_vec()),
         (".env.example/a.md", b"tcw-mark".to_vec()),
@@ -432,8 +615,10 @@ async fn what_has_the_name_of_a_key_goes_if_there_is_none_in_it() {
     assert_eq!(
         stays,
         [
-            (".env.example.local", Why::Hidden), ("b/.env.example/", Why::Hidden), ("big.env.example", Why::Key),
-            ("env.sample", Why::HasKey), ("tokens/alice.json", Why::Key), ("zip.env.example", Why::HasKey),
+            (".env.example.local", Why::Hidden), ("a/.env.sample", Why::HasKey), ("b/.env.example/", Why::Hidden),
+            ("c/env.template", Why::Key), ("docker/compose.env", Why::Key), ("docker/compose.yml", Why::HasKey),
+            ("env.example", Why::Key), ("env.sample", Why::HasKey), ("env.template", Why::Key), ("example.p12", Why::Key),
+            ("tokens/alice.json", Why::Key), ("tokens/dark.json", Why::HasKey),
         ]
     );
     let mut copying = world.begin().await;
@@ -442,7 +627,12 @@ async fn what_has_the_name_of_a_key_goes_if_there_is_none_in_it() {
     assert_eq!(stayed(&copying), []);
 
     // And it is looked at again.
-    for data in [token.into_bytes(), vec![b'x'; (64 << 10) + 1]] {
+    for data in [
+        token.into_bytes(),
+        vec![b'x'; (64 << 10) + 1],
+        b"DB_PWD=Sommer2024\n".to_vec(),
+        b"A=\xff\n".to_vec(),
+    ] {
         let world = World::filled();
         world.write(clean[0], "KEY=\n");
         let mut copying = world.begin().await;

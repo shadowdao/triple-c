@@ -8,6 +8,7 @@ use base64::Engine;
 use serde_json::Value;
 
 use super::brings::{self, Word, Words};
+use super::doubt;
 use super::error::MoveError;
 use super::inside::{self, broken, read_all, Inside};
 use super::keys;
@@ -444,7 +445,13 @@ pub async fn look_into(
                     .read_to_end(&mut beginning)
                     .map_err(broken)?;
                 let is_packed = keys::is_packed(&beginning);
-                if keys::in_text(&beginning) || (is_packed && is_doubtful(&head.path)) {
+                if is_doubtful(&head.path) && !doubt::is_text(&beginning) {
+                    unsure.push(head.path);
+                    return Ok(());
+                }
+                if keys::in_text(&beginning)
+                    || (is_doubtful(&head.path) && !doubt::is_clear(&beginning))
+                {
                     bad.push(head.path);
                     return Ok(());
                 }
@@ -457,9 +464,9 @@ pub async fn look_into(
                 }
                 Ok(())
             })?;
-            Ok((words, missing, bad, packed))
+            Ok((words, missing, bad, packed, unsure))
         };
-        (words, missing, bad, packed) = inside
+        (words, missing, bad, packed, unsure) = inside
             .run(inside::PACK, &arguments, input, go_through)
             .await?
             .0;
