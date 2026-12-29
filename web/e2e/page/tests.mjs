@@ -12388,10 +12388,27 @@ const TESTS = {
     await copyHere(page).click();
     await sees(page, "This one has to come to its end first.");
     check((await dialog(page).getByRole("button").count()) === 1, "there is more to press than Close");
-    now = [{ ...placing, state: "finished", work: null, placed: BROUGHT }];
-    await sees(page, "The copy from before is not in the way any more.");
+    const done = { ...placing, state: "finished", work: null, placed: BROUGHT };
+    now = [done];
+    await sees(page, "The copy from before is not in the way any more: its project was copied here.");
     await inDialog(page, "Get a new code").waitFor();
     await inDialog(page, "Close").click();
+
+    // All of it came while somebody read that it would be removed.
+    const [ended, asked] = [count(way, "DELETE", `${path}/${COPY}`), count(way, "POST", path)];
+    for (const [later, says] of [[placing, "This one has to come to its end first."], [done, "its project was copied here."]]) {
+      now = [copyOf("open", { arrived: 40e6 })];
+      await copyHere(page).click();
+      await sees(page, "If you cancel this one, what has come of it is removed from the system.");
+      // Between two looks: nothing but the press shows it.
+      await page.waitForResponse((answer) => new URL(answer.url()).pathname === path);
+      now = [later];
+      await inDialog(page, "Cancel it and get a new code").click();
+      await sees(page, says);
+      await inDialog(page, "Close").click();
+    }
+    check(count(way, "DELETE", `${path}/${COPY}`) === ended, "a copy that had come was ended");
+    check(count(way, "POST", path) === asked, "a code was asked for");
 
     // One that is stuck.
     now = [copyOf("cancelled", { is_placing: true, work: "place", failure: { work: "place", error: "no-room", needed: 3e9, free: 5e8 } })];
@@ -12562,7 +12579,14 @@ const TESTS = {
     await until("only the other is there", async () => (await page.locator(".copy").count()) === 1);
     await isWithin(page, "the page after hiding");
     await shots(page, "copy-hidden");
-    now = now.slice(0, 1);
+    // Somebody is needed for it: it is there again, and nothing says that it is hidden.
+    const [first, second] = now;
+    now = [{ ...first, is_placing: true, failure: { work: "take-back", error: "failed" } }, second];
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.locator(".copy-title").getByText("The copy could not be taken back").waitFor();
+    check(!(await page.getByText("Hidden in this browser.").isVisible()), "it is still said to be hidden");
+    await hasFocus(page, "Copy a project here…");
+    now = [first];
     await page.reload();
     await page.locator(".system").getByRole("button", { name: /^New terminal/ }).waitFor();
     await until("it was looked at", () => page.evaluate((path) => performance.getEntriesByName(location.origin + path).length > 0, path));
@@ -12656,6 +12680,9 @@ const TESTS = {
       ["cancelled-failed", "cancelled", failure("unpack", "refused"), "A copy was cancelled", ["Nothing of it was put into its place.", "Before that it could not go on. The system did not take what came"], "Hide"],
       ["ended-failed", "ended", failure("unpack", "damaged"), "A copy has ended before it was finished", ["What came is damaged."], "Hide"],
       ["lost", "ended", failure("place", "gone"), "A copy has ended before it was finished", ["The system does not know this copy any more", "nobody can tell whether some of it was put into its place"], "Hide"],
+      // Placing had not begun: nothing has its place, and that is known.
+      ["not-placed", "cancelled", failure("place", "refused", { why: "a file is there twice" }), "A copy was cancelled", ["Nothing of it was put into its place.", "Before that it could not go on. The system did not take what came"], "Hide"],
+      ["went-back", "ended", failure("place", "went-back"), "A copy has ended before it was finished", ["Nothing of it was put into its place.", "The system has less of this copy than before"], "Hide"],
       ["taking-back", "finished", { ...stuck, placed: BROUGHT, work: "take-back" }, "The copy is being taken back", [], ""],
       ["not-back", "finished", { ...stuck, placed: BROUGHT, ...failure("take-back", "failed") }, "The copy could not be taken back", ["until you try again"], "Show what came, Take back"],
       ["never-back", "finished", { ...stuck, placed: BROUGHT, ...failure("take-back", "gone") }, "The copy could not be taken back", ["It cannot be taken back any more."], "Hide"],
@@ -12674,7 +12701,7 @@ const TESTS = {
       check(!/undefined|null|NaN|\bmove\b/i.test(all), `${shot}: ${all}`);
       const isBad = await found.locator(".copy-title").evaluate((one) => one.classList.contains("is-bad"));
       check(isBad === ["cannot", "stuck", "stuck-over", "not-back"].includes(shot), `${shot}: ${isBad ? "" : "not "}said to be bad`);
-      if (more.failure?.why) check((await found.locator(".said").textContent()) === HOSTILE, "what the system says is another text");
+      if (more.failure?.why) check((await found.locator(".said").textContent()) === more.failure.why, "what the system says is another text");
       if (["comes", "stopped", "cannot", "stuck", "done", "back"].includes(shot)) {
         await isWithin(page, shot);
         await shots(page, `copy-${shot}`);
@@ -12739,6 +12766,19 @@ const TESTS = {
     await dialog(page).waitFor({ state: "detached" });
     await sees(page, "A copy was cancelled");
     check(count(way, "DELETE", `${path}/${COPY}`) === 2, "it was not asked for twice");
+
+    // Whether anything has its place is only unknown if the system does not know the copy.
+    for (const [error, says, not] of [
+      ["refused", "Nothing was put into its place yet.", "Nobody can tell"],
+      ["gone", "Nobody can tell whether some of it was put into its place. If so, it stays there.", "Nothing was put"],
+    ]) {
+      now = [copyOf("open", { arrived: 40e6, failure: { work: "place", error } })];
+      await page.reload();
+      await atCopy(page, "Cancel the copy").click();
+      await sees(page, says);
+      check(!(await dialog(page).textContent()).includes(not), `${error}: "${not}" is said`);
+      await inDialog(page, "Let it go on").click();
+    }
 
     now = [copyOf("finished", { placed: BROUGHT })];
     await page.reload();
