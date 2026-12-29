@@ -10887,8 +10887,6 @@ const TESTS = {
     await isSecret(page, passphrase);
     check((await key.getAttribute("aria-description")).startsWith("It begins with"), "the key has lost its hint");
     check((await passphrase.getAttribute("aria-description")) === "It is used once, now, and not kept.", "the passphrase has lost its hint");
-    // Not one that has its successor already: the form would go on with one that nobody sees.
-    await key.evaluate((one) => [emptySecret(one), emptySecret(one)]);
     await fill(page, others);
     const before = sent().length;
     await button(page, "Add").click();
@@ -10900,6 +10898,8 @@ const TESTS = {
     await sees(page, why);
     await key.fill("x");
     await isNowhere(page, why);
+    // Not one that has its successor already: the form would go on with one that nobody sees.
+    await key.evaluate((one) => [emptySecret(one), emptySecret(one)]);
     await page.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from(file) });
     await sees(page, "The file was read.");
     check((await key.inputValue()) === file, "something else was read");
