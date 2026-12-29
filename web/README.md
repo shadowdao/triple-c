@@ -2683,8 +2683,8 @@ guarantee: somebody who hides something can do so. Conversations, notes and plan
    app, under "Copy to Triple-C Web" in the menu of the project. **The line is shown once.** It is taken out of the page when the dialog
    is closed, the page is left, or somebody signs out. The code itself stays good for its 10 minutes: *Withdraw the code*, at the
    system, ends it before.
-2. As soon as the app has signed in, the dialog and the system say how it goes on. The dialog can be closed. How much has
-   come is said in bytes as they were sent, packed. How much there is in all is known only before packing, so there is no percentage.
+2. As soon as the app has signed in, the dialog and the system say how it goes on. The dialog can be closed. The page says how much has
+   come. The app sends it packed, and only knows before packing how much there is in all, so there is no percentage.
 3. **"Show what came"** lists all of it. At the top is what **can run something**, with what each brings. Then come the
    conversations, with title, folder and time of the last message, notes and instructions, what was left as it was here and why, and what is not in its
    place. If there were notes for the folder already, those that came are beside them, and the list says where.
@@ -2700,7 +2700,11 @@ guarantee: somebody who hides something can do so. Conversations, notes and plan
 | The copy cannot go on | It says why. The app can try it again, or cancel it |
 | The project is being put into its place | Wait: it is too late to cancel |
 | The copy could not be put into its place | *Try again*, or *Take back* what is in its place already |
-| A project was copied here | *Show what came*, *Take back* |
+| A project was copied here | *Show what came*, *Take back*, *Hide* |
+| A copy was cancelled, has ended or was taken back | *Hide* |
+
+**"Hide"** takes a copy that is over out of the list of systems, in this browser. It is still under "Earlier copies" in the settings of the
+system, with *Show what came* and *Take back*. One that begins to do something again, or needs somebody, is shown again.
 
 **"Take back"** removes what came and nobody has changed since, for 30 days. A conversation that was continued here stays, and so does
 what was here before. **One that is open in Claude, but in which nothing was written since the copy, is removed too**: close it first, or write

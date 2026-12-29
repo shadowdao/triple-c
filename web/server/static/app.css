@@ -2608,6 +2608,10 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   background: var(--bg-secondary);
 }
 
+.copies .hint a {
+  color: var(--accent);
+}
+
 .copies .more .rows {
   margin-top: var(--space-2);
 }

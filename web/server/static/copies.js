@@ -19,6 +19,11 @@ const CODE_LASTS = 10 * 60 * 1000;
 const DAY = 24 * 3600 * 1000;
 // So many rows of a group are shown at first.
 const MOST_ROWS = 100;
+// A system that never comes to the end of its list is not asked for ever.
+const MOST_PAGES = 2000;
+// Those that nobody wants to see in the list any more, by ID, in this browser.
+const HIDDEN_COPIES = "hidden-copies";
+const MOST_HIDDEN = 200;
 
 const THE_APP = "In Triple-C on your computer, open the menu of the project and press “Copy to Triple-C Web”.";
 const GIVE_TO_NOBODY =
@@ -101,6 +106,23 @@ const isHalfPlaced = (copy) => copy.is_placing && !copy.placed && !copy.back;
 const isStuck = (copy) => isHalfPlaced(copy) && Boolean(copy.failure);
 const isComing = (copy) => copy.state === "waiting" || copy.state === "open" || Boolean(copy.work) || isHalfPlaced(copy);
 const isQuiet = ({ used_at }, now) => now - new Date(used_at) > QUIET;
+// Whether something went wrong that somebody can do something about, or that is still tried.
+// That it had failed once is kept also of one that has ended since.
+const isInTrouble = (copy) =>
+  Boolean(copy.failure) &&
+  !copy.back &&
+  (copy.failure.work === "take-back" ? copy.failure.error !== "gone" : copy.state === "open" || isHalfPlaced(copy));
+
+function hiddenCopies() {
+  try {
+    const found = JSON.parse(localStorage.getItem(HIDDEN_COPIES));
+    return Array.isArray(found) ? found : [];
+  } catch {
+    return [];
+  }
+}
+const hideCopy = (id) => localStorage.setItem(HIDDEN_COPIES, JSON.stringify([id, ...hiddenCopies()].slice(0, MOST_HIDDEN)));
+
 // Whether something may happen within seconds.
 function isGoingOn(copy, { now, trouble }) {
   if (!isComing(copy) || copy.failure || trouble || (copy.placed && !copy.work)) return false;
@@ -124,7 +146,7 @@ function describeCopy(copy, { now: at, trouble }) {
     texts: texts.filter(Boolean),
     said: failure?.why ?? "",
     can,
-    isBad: Boolean(failure) && !back,
+    isBad: isInTrouble(copy),
   });
   const waits = trouble && `This waits: ${sentence(trouble.error)}`;
   if (back) {
@@ -152,7 +174,7 @@ function describeCopy(copy, { now: at, trouble }) {
         came ? `It has brought ${came}.` : "It has brought nothing new.",
         same && `Here already, and the same: ${same}.`,
         kept && `Left as it was here: ${kept}.`,
-        failed && `Not in its place: ${failed}.`,
+        failed && `${failed} could not be put into place. “Show what came” says why.`,
         "What you do here from now on does not show up on the computer, nor the other way round.",
       ],
       { show: true, back: true },
@@ -183,8 +205,8 @@ function describeCopy(copy, { now: at, trouble }) {
       const next = "The app can try this again. If that does not help, cancel the copy and begin another.";
       return is("The copy cannot go on", [whyItFailed(failure), next], { cancel: true });
     }
-    const whole = copy.bytes ? ` All of it is up to ${amount(copy.bytes)}, before it is packed.` : "";
-    const come = copy.arrived > 0 ? `${amount(copy.arrived)} have come.${whole}` : `Nothing has come yet.${whole}`;
+    // Not of how much: that is only known before it is packed, which is many times as much.
+    const come = copy.arrived > 0 ? `${amount(copy.arrived)} have come so far.` : "Nothing has come yet.";
     if (copy.files === null && !work) {
       const lost = `The app has signed in on ${moment(copy.started_at)} and has not said since what it copies. If it does not know of this copy, cancel it here and get a new code. Otherwise go on in the app, before ${last}.`;
       if (isQuiet(copy, now)) return is("A copy has not begun", [waits, lost], { cancel: true });
@@ -197,9 +219,15 @@ function describeCopy(copy, { now: at, trouble }) {
     }
     return is("A project is being copied here", [waits, come, !waits && "Keep Triple-C open on your computer."], { cancel: true });
   }
-  if (state === "cancelled") return is("A copy was cancelled", ["Nothing of it was put into its place."]);
-  const ended = "The app did not go on in time, or the system or its owner was shut out meanwhile. Nothing of it was put into its place.";
-  return is("A copy has ended before it was finished", [ended]);
+  // The system knew nothing of it any more when it was to be placed.
+  const isLost = failure?.work === "place";
+  const nothing = isLost
+    ? `${whyItFailed(failure)} So nobody can tell whether some of it was put into its place. If so, it stays there.`
+    : "Nothing of it was put into its place.";
+  const before = failure && !isLost && `Before that it could not go on. ${whyItFailed(failure)}`;
+  if (state === "cancelled") return is("A copy was cancelled", [nothing, before]);
+  const ended = "The app did not go on in time, or the system or its owner was shut out meanwhile.";
+  return is("A copy has ended before it was finished", [ended, nothing, before]);
 }
 
 // How a copy is, in words. What is there stays there: a button must not change under a
@@ -231,7 +259,8 @@ function watchCopies(path) {
   const askNow = async () => {
     try {
       const answer = await ask(path);
-      if (listing !== mine || !answer) return;
+      if (listing !== mine) return;
+      if (!answer) return leave();
       const { now, ...before } = found ?? {};
       const { now: later, ...after } = answer;
       same = JSON.stringify(before) === JSON.stringify(after) ? same + 1 : 0;
@@ -242,6 +271,10 @@ function watchCopies(path) {
       failures += 1;
     }
     for (const { tell } of told) tell();
+  };
+  // Nobody is signed in, or somebody else.
+  const leave = () => {
+    for (const { onLeave } of told) onLeave?.();
   };
   // Looks now. Resolves once something is known that was asked for after the call.
   const look = () => {
@@ -261,15 +294,20 @@ function watchCopies(path) {
     clearTimeout(timer);
     if (listing !== mine || document.hidden || running) return;
     const waits = [...told].map(({ waitsFor }) => waitsFor?.()).filter(Boolean);
-    // Of a system that is away nothing changes until it is back.
-    const isWorthIt = isThere && isConnected && (error || found?.moves.some(isComing));
+    // Also of a system that is away: a copy can end without it.
+    const isWorthIt = isThere && (error || found?.moves.some(isComing));
     if (waits.length === 0 && !isWorthIt) return;
-    const isLively = waits.length > 0 || found?.moves.some((copy) => isGoingOn(copy, found));
+    const isLively = waits.length > 0 || (isConnected && found?.moves.some((copy) => isGoingOn(copy, found)));
     const isSoon = waits.includes("the app") || (same < COPY_CALM && isLively);
     const usual = isSoon ? COPY_SOON : COPY_LATER;
     const wait = failures > 0 ? Math.min(COPY_LATER, COPY_SOON * 2 ** failures) : usual;
     // Nothing is asked while the user is signed out.
-    timer = setTimeout(() => (isSignedOut() ? plan() : look()), wait * (0.75 + Math.random() / 2));
+    const goOn = () => {
+      if (!isSignedOut()) return look();
+      leave();
+      plan();
+    };
+    timer = setTimeout(goOn, wait * (0.75 + Math.random() / 2));
   };
   const comeBack = () => {
     // Gone with its system.
@@ -284,15 +322,16 @@ function watchCopies(path) {
     now: () => found,
     error: () => error,
     // `waitsFor` says what somebody sits before it for, if so: "the app", which has to come
-    // within minutes, or "more". Returns what ends it.
-    listen: (tell, waitsFor = null) => {
-      const one = { tell, waitsFor };
+    // within minutes, or "more". `onLeave` is for when nobody is signed in any more. Returns
+    // what ends it.
+    listen: (tell, waitsFor = null, onLeave = null) => {
+      const one = { tell, waitsFor, onLeave };
       told.add(one);
       return () => told.delete(one);
     },
     // Whether there can be any, and whether the system is connected.
     setThere: (isNow, isConnectedNow) => {
-      const isNew = isNow && (!isThere || (isConnectedNow && !isConnected));
+      const isNew = isNow && (!isThere || isConnectedNow !== isConnected);
       [isThere, isConnected] = [isNow, isConnectedNow];
       if (isNew) look();
     },
@@ -300,8 +339,9 @@ function watchCopies(path) {
 }
 
 // Adds them to a system below `above`, and the button for a new one to its `actions`. Returns
-// what shows them as the system is now.
-function addCopies(above, actions, system) {
+// what shows them as the system is now. In the list somebody can hide one, which is with the
+// earlier ones in the settings of the system then.
+function addCopies(above, actions, system, isInList) {
   const { id, name } = system;
   const path = `/api/systems/${encodeURIComponent(id)}/moves`;
   const watch = watchCopies(path);
@@ -316,6 +356,11 @@ function addCopies(above, actions, system) {
   const news = added(part, "p", "", "unheard");
   news.role = "status";
   const old = added(part, "p", "", "none");
+  const whereTo = added(part, "p", "Hidden in this browser. It is still under “Earlier copies” in ", "hint");
+  const toSettings = added(whereTo, "a", `the settings of ${name}`);
+  toSettings.href = `#system=${encodeURIComponent(id)}`;
+  whereTo.append(".");
+  whereTo.hidden = true;
   const open = added(part, "div", "", "rows");
   const earlier = added(part, "details", "", "more");
   const summary = added(earlier, "summary", "");
@@ -325,19 +370,39 @@ function addCopies(above, actions, system) {
 
   const ofCopy = (copy) => `${path}/${encodeURIComponent(copy.id)}`;
   const run = (method, where) => async () => {
-    const answer = await change(method, where);
-    if (answer) await watch.look();
-    return answer;
+    try {
+      const answer = await change(method, where);
+      if (answer) await watch.look();
+      return answer;
+    } catch (error) {
+      // It is another thing now than what is shown.
+      if (error.status === 404 || error.status === 409) await watch.look();
+      if (isGone(error)) error.message = "this copy has ended meanwhile";
+      throw error;
+    }
   };
   const cancel = (copy) =>
     confirmFirst({
       title: `Cancel the copy into ${name}?`,
-      texts: ["What has come so far is removed from the system, and the app cannot go on with it.", `Nothing was put into its place yet. ${UNTOUCHED}`],
+      texts: [
+        "What has come so far is removed from the system, and the app cannot go on with it.",
+        copy.failure?.work === "place"
+          ? `Nobody can tell whether some of it was put into its place. If so, it stays there. ${UNTOUCHED}`
+          : `Nothing was put into its place yet. ${UNTOUCHED}`,
+      ],
       action: "Cancel the copy",
       // Two that say "Cancel" would mean opposite things.
       otherwise: "Let it go on",
       doing: "Cancelling",
-      run: run("DELETE", ofCopy(copy)),
+      run: async () => {
+        // The app may have gone on while this was read, and then it is not what was asked for.
+        await watch.look();
+        const by = watch.now()?.moves.find((one) => one.id === copy.id);
+        if (by?.is_placing || by?.placed) {
+          throw new Error("everything has come meanwhile and is put into its place. You can take it back after that");
+        }
+        return run("DELETE", ofCopy(copy))();
+      },
     });
   // Takes a copy back, once somebody has read what that means.
   const take = (copy) => {
@@ -387,6 +452,17 @@ function addCopies(above, actions, system) {
         // Nothing is lost by it.
         once(one, "Withdrawing", problem, "The code was not withdrawn", run("DELETE", ofCopy(copy)), watch.look);
       }),
+      add("hide", "Hide", () => {
+        try {
+          hideCopy(copy.id);
+        } catch {
+          problem.textContent = "It cannot be hidden, since this browser keeps nothing for this page.";
+          return;
+        }
+        whereTo.hidden = false;
+        noteMoves(draw);
+        toSettings.focus();
+      }),
     ]);
     const update = (now, words) => {
       copy = now;
@@ -395,7 +471,8 @@ function addCopies(above, actions, system) {
       setText(since, now.state === "waiting" ? "" : `Begun on ${moment(now.started_at ?? now.created_at)}.`);
       const had = [...all.values()].find((one) => one === document.activeElement);
       const before = [...all.values()].map((one) => one.hidden).join();
-      for (const [key, one] of all) one.hidden = !words.can[key];
+      const can = { ...words.can, hide: isInList && !isComing(copy) && !isInTrouble(copy) };
+      for (const [key, one] of all) one.hidden = !can[key];
       const end = all.get("cancel");
       const label = now.state === "waiting" ? "Withdraw the code" : "Cancel the copy";
       if (end.ariaDisabled !== "true" && end.textContent !== label) {
@@ -408,9 +485,9 @@ function addCopies(above, actions, system) {
     return { row, update };
   };
 
-  const isOpen = (copy, index, now) => {
-    if (isComing(copy) || (copy.failure && !copy.back)) return true;
-    return index === 0 && now - new Date(copy.ended_at ?? copy.created_at) < DAY;
+  const isOpen = (copy, index, now, hidden) => {
+    if (isComing(copy) || isInTrouble(copy)) return true;
+    return index === 0 && !hidden.includes(copy.id) && now - new Date(copy.ended_at ?? copy.created_at) < DAY;
   };
   let wasSaid = null;
   const draw = () => {
@@ -418,10 +495,13 @@ function addCopies(above, actions, system) {
     if (!found) return;
     const error = watch.error();
     const now = new Date(found.now);
-    const has = found.moves.length > 0;
-    part.hidden = !has;
+    const hidden = hiddenCopies();
+    const isAway = (copy) => isInList && hidden.includes(copy.id) && !isComing(copy) && !isInTrouble(copy);
+    const shownOnes = found.moves.filter((copy) => !isAway(copy));
+    const has = shownOnes.length > 0;
+    part.hidden = !has && whereTo.hidden;
     setText(old, error && has ? `What you see of copies may be old: ${error.message}. It is tried again.` : "");
-    const ids = new Set(found.moves.map((copy) => copy.id));
+    const ids = new Set(shownOnes.map((copy) => copy.id));
     for (const [id, { row }] of rows) {
       if (ids.has(id)) continue;
       if (row.contains(document.activeElement)) (button.hidden ? element("title") : button).focus();
@@ -430,17 +510,17 @@ function addCopies(above, actions, system) {
     }
     const counts = new Map([[open, 0], [closed, 0]]);
     let said = "";
-    found.moves.forEach((copy, index) => {
+    for (const copy of shownOnes) {
       const one = rows.get(copy.id) ?? addRow(copy);
       rows.set(copy.id, one);
       const words = describeCopy(copy, found);
       one.update(copy, words);
-      const list = isOpen(copy, index, now) ? open : closed;
+      const list = isOpen(copy, found.moves.indexOf(copy), now, hidden) ? open : closed;
       const at = counts.get(list);
       counts.set(list, at + 1);
       if (list.children[at] !== one.row) list.insertBefore(one.row, list.children[at] ?? null);
       if (list === open && !said) said = words.title;
-    });
+    }
     earlier.hidden = counts.get(closed) === 0;
     setText(summary, `Earlier copies (${counts.get(closed)})`);
     if (wasSaid !== null && said !== wasSaid) setText(news, said && `${name}: ${said}.`);
@@ -577,7 +657,7 @@ function askForCopy(system, path, watch, takeBack) {
     } catch (error) {
       if (!isHere()) return;
       setText(note, "");
-      const isKnown = error.isUnknown ? "It is not known whether this was done" : failed;
+      const isKnown = error.said ?? (error.isUnknown ? "It is not known whether this was done" : failed);
       problem.textContent = `${isKnown}: ${error.message}.`;
       showButtons(anew);
     } finally {
@@ -664,8 +744,14 @@ function askForCopy(system, path, watch, takeBack) {
         });
         if (!answer) return isSignedOut() ? orSignIn(null) : null;
         inTheWay = null;
+        words.hidden = true;
         setText(note, "Getting a code.");
-        await make();
+        try {
+          await make();
+        } catch (error) {
+          const code = error.isUnknown ? "it is not known whether there is a new code" : "there is no new code";
+          throw Object.assign(error, { said: `The copy from before has ended, but ${code}` });
+        }
       }),
     ),
   );
@@ -703,10 +789,10 @@ function askForCopy(system, path, watch, takeBack) {
     const copy = watch.now()?.moves.find(({ id }) => id === (inTheWay ?? copyId));
     return copy && isComing(copy) && !copy.placed ? "more" : null;
   };
-  const stop = watch.listen(draw, waitsFor);
   // A browser may keep the page as it is, to go back to it.
   const leaveIt = () => isWaiting && isOver("The line is not shown any more. If the app does not have it, get a new code.");
   for (const kind of ["pagehide", "signedout"]) window.addEventListener(kind, leaveIt);
+  const stop = watch.listen(draw, waitsFor, leaveIt);
   // At once, however it is closed: what listens for "close" runs a little later.
   dialog.addEventListener("beforetoggle", ({ newState }) => newState === "closed" && forget());
   dialog.addEventListener("close", () => {
@@ -726,6 +812,7 @@ function askForCopy(system, path, watch, takeBack) {
 // The groups of what came, by what somebody wants to know of it.
 const isBrought = ({ status }) => status === "placed";
 const GROUPS_THAT_CAME = [
+  { title: "Taken back, and not here any more", has: ({ back }) => back === "removed" },
   {
     title: "These can run something",
     about: "Claude uses them as if you had written them here. This is what was seen in them. It is no guarantee that there is nothing else.",
@@ -737,7 +824,7 @@ const GROUPS_THAT_CAME = [
   { title: "Plans, skills, agents and commands", has: isBrought },
   { title: "Left as it was here", has: ({ status }) => status === "kept" },
   { title: "Here already, and the same", has: ({ status }) => status === "same" },
-  { title: "Not in its place", has: () => true },
+  { title: "Could not be put into place", has: () => true },
 ];
 
 function whatOf(item) {
@@ -771,6 +858,7 @@ function showWhatCame(system, path, isConnected) {
   let shownAt = -Infinity;
   const items = [];
   let next = 0;
+  let pages = 0;
   const isHere = () => listing === mine && dialog.open;
 
   const goOn = async (button, item) => {
@@ -865,6 +953,7 @@ function showWhatCame(system, path, isConnected) {
   };
   // All of it is asked for before anything is shown: whatever can run something is at the top.
   const load = async () => {
+    let isLost = false;
     problem.textContent = "";
     again.hidden = true;
     setText(note, "Asking the system what came.");
@@ -876,22 +965,28 @@ function showWhatCame(system, path, isConnected) {
           askToSignIn(problem, `It cannot be listed what came: ${whyNobody()}.`);
           break;
         }
-        items.push(...found.items);
-        // One that leads nowhere is the end.
-        next = found.next > next ? found.next : null;
+        for (const item of found.items) items.push(item);
+        pages += 1;
+        if (found.next !== null && (!(found.next > next) || found.items.length === 0 || pages >= MOST_PAGES)) {
+          problem.textContent = "The system does not come to the end of its list. This may be only a part of it.";
+          next = null;
+        } else next = found.next;
         if (next !== null) setText(note, `${items.length} so far.`);
       }
     } catch (error) {
       if (!isHere()) return;
       const old = items.length > 0 ? " This is only a part of it." : "";
-      problem.textContent = `It cannot be listed what came: ${error.message}.${old}`;
+      // The service's own words for that are for the app.
+      isLost = error.code === "begin_again";
+      const why = isLost ? "the system does not know this copy any more, such as after going back to a snapshot" : error.message;
+      problem.textContent = `It cannot be listed what came: ${why}.${old}`;
     }
     draw();
     dialog.scrollTop = 0;
     shownAt = performance.now();
     const isAll = next === null;
-    again.hidden = isAll;
-    setText(note, isAll && items.length === 0 ? "Nothing came." : "");
+    again.hidden = isAll || isLost;
+    setText(note, isAll && items.length === 0 && !problem.textContent ? "Nothing came." : "");
   };
   const again = addedButton(actions, "Try again", "", () => {
     close.focus();

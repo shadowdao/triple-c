@@ -12418,6 +12418,165 @@ const TESTS = {
     await inDialog(page, "Close").click();
   },
 
+  async a_code_that_cannot_be_had_after_a_copy_was_ended_is_said_rightly(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}/moves`;
+    const page = await openSettled(world);
+    await copyHere(page).click();
+    check((await useCode(await lineIn(page))) === 201, "the code is not good");
+    await sees(dialog(page), "The app has signed in");
+    await inDialog(page, "Close").click();
+    await copyHere(page).click();
+    way.meddle = (asked) =>
+      asked.method === "POST" && asked.path === path ? { status: 429, body: { error: "too many changes" }, headers: { "retry-after": "7" } } : undefined;
+    await inDialog(page, "Cancel it and get a new code").click();
+    await sees(page, "The copy from before has ended, but there is no new code: too many changes (in 7 s).");
+    check(!(await dialog(page).getByText("The app has signed in").isVisible()), "it looks as if the copy were there");
+    way.meddle = () => undefined;
+    await inDialog(page, "Get a new code").click();
+    await lineIn(page);
+
+    // A click that was meant for something else ends nothing.
+    const refused = [copyOf("open")];
+    way.meddle = (asked) => {
+      if (asked.method === "GET" && asked.path === path) return copiesAre(refused);
+      return asked.method === "DELETE" ? { status: 503, body: { error: "the database does not answer" } } : undefined;
+    };
+    const still = await openStill(world, "/terminal");
+    await copyHere(still).waitFor();
+    await still.clock.runFor(1000);
+    await copyHere(still).click({ isAtOnce: true });
+    await countsLater(still, way, button(dialog(still), "Cancel it and get a new code"), `DELETE ${path}/${COPY}`);
+    await sees(still, "The copy from before is still there: the database does not answer.");
+  },
+
+  async a_line_goes_with_the_session_of_whoever_asked_for_it(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}/moves`;
+    const page = await openSettled(world);
+    await copyHere(page).click();
+    const code = (await lineIn(page)).split("#")[1];
+    // It is over, and no other tab says so.
+    way.meddle = (asked) => (asked.path === path ? { status: 401 } : undefined);
+    await until("the line is gone", async () => !(await page.content()).includes(code));
+    await isNowhere(page, code);
+  },
+
+  async copies_of_a_system_that_is_away_are_still_looked_at(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}/moves`;
+    let [now, trouble, isAway] = [[copyOf("open", { arrived: 40e6 })], null, false];
+    way.meddle = (asked) => {
+      if (asked.path === path) return copiesAre(now, trouble);
+      if (asked.path === `${path}/${COPY}` && asked.method === "DELETE") return { status: 404, body: { error: "not found" } };
+      if (asked.path !== "/api/systems" || !isAway) return undefined;
+      return (text) => JSON.stringify(JSON.parse(text).map((one) => ({ ...one, state: "unreachable", connected: false })));
+    };
+    const page = await openStill(world, "/terminal");
+    await atCopy(page, "Cancel the copy").waitFor();
+    check(await copyHere(page).isVisible(), "no other can be copied");
+    // Lets the time of the page go on until this is so.
+    const passes = (what, isSo, most) =>
+      (async () => {
+        for (let at = 0; at < most; at += 1) {
+          if (await isSo()) return;
+          await page.clock.runFor(1000);
+          await page.evaluate(() => fetch("/api/me").then((one) => one.text()));
+        }
+        check(await isSo(), `not within ${most} s of the page: ${what}`);
+      })();
+    [isAway, trouble] = [true, { code: "not_connected", error: "the system is not connected" }];
+    await copyHere(page).focus();
+    await passes("it is away", async () => !(await copyHere(page).isVisible()), 120);
+    check((await page.evaluate(() => document.activeElement.id)) === "title", "the focus is lost");
+    await passes("that is said", () => page.getByText("This waits: The system is not connected.").isVisible(), 5);
+    // It ends meanwhile, without the system.
+    now = [copyOf("ended")];
+    await passes("its end is said", () => page.locator(".copy-title").getByText("A copy has ended before it was finished").isVisible(), 60);
+
+    // Nobody can go on with a conversation of it.
+    now = [copyOf("finished", { placed: BROUGHT })];
+    const items = [{ kind: "conversation", name: `projects/x/${FIRST_CONVERSATION}`, status: "placed", files: 1, bytes: 1, about: { cwd: "/workspace", title: "Talk", last: ago(1), scripted: false } }];
+    const meddle = way.meddle;
+    way.meddle = (asked) => (asked.path.startsWith(`${path}/${COPY}/items`) ? { status: 200, body: { items, next: null } } : meddle(asked));
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    const show = button(page, copyAction("Show what came"));
+    await show.waitFor();
+    await page.clock.runFor(1000);
+    await show.click({ isAtOnce: true });
+    await dialog(page).getByText("Talk", { exact: true }).waitFor();
+    check((await dialog(page).getByRole("button", { name: /^Continue/ }).count()) === 0, "it can be continued although the system is away");
+    await button(dialog(page), "Close").click({ isAtOnce: true });
+
+    // What is not there any more is not only called not found.
+    now = [copyOf("open", { arrived: 40e6 })];
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    const cancel = button(page, copyAction("Cancel the copy"));
+    await cancel.waitFor();
+    await page.clock.runFor(1000);
+    await cancel.click({ isAtOnce: true });
+    await dialog(page).waitFor();
+    await page.clock.runFor(1000);
+    let asked = 0;
+    const last = way.meddle;
+    way.meddle = (one) => {
+      if (one.method === "DELETE") now = [copyOf("ended")];
+      else if (one.path === path) asked += 1;
+      return last(one);
+    };
+    await button(dialog(page), "Cancel the copy").click({ isAtOnce: true });
+    await sees(page, "This was not done: this copy has ended meanwhile.");
+    check(asked >= 2, "it was not looked at again");
+    await page.locator(".copy-title").getByText("A copy has ended before it was finished").waitFor();
+  },
+
+  async a_copy_that_is_over_can_be_hidden(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}/moves`;
+    let now = [copyOf("finished", { placed: BROUGHT }), copyOf("cancelled", { id: COPY.replace(/1$/, "2") })];
+    way.meddle = (asked) => (asked.path === path ? copiesAre(now) : undefined);
+    const page = await openSettled(world);
+    await atCopy(page, "Hide").click();
+    await sees(page, "Hidden in this browser. It is still under “Earlier copies” in the settings of box.");
+    await hasFocus(page, "the settings of box");
+    await until("only the other is there", async () => (await page.locator(".copy").count()) === 1);
+    await isWithin(page, "the page after hiding");
+    await shots(page, "copy-hidden");
+    now = now.slice(0, 1);
+    await page.reload();
+    await page.locator(".system").getByRole("button", { name: /^New terminal/ }).waitFor();
+    await until("it was looked at", () => page.evaluate((path) => performance.getEntriesByName(location.origin + path).length > 0, path));
+    await page.evaluate(() => fetch("/api/me").then((one) => one.text()));
+    check(!(await page.locator(".copies").isVisible()), "there is still something of it");
+    // Its settings have it, with all that can be done.
+    await page.getByRole("link", { name: "Settings of box" }).click();
+    await page.getByText("Earlier copies (1)").click();
+    await atCopy(page, "Show what came").waitFor();
+    await atCopy(page, "Take back").waitFor();
+    check((await page.getByRole("button", { name: /^Hide/ }).count()) === 0, "it can be hidden where it is kept");
+    await isWithin(page, "the settings with a hidden copy");
+    await shots(page, "copy-in-settings");
+    // If somebody is needed, it is there again.
+    now = [copyOf("finished", { is_placing: true, placed: BROUGHT, failure: { work: "take-back", error: "failed" } })];
+    await page.goBack();
+    await page.locator(".copy-title").getByText("The copy could not be taken back").waitFor();
+    // One that goes with the focus on it does not take that along.
+    await atCopy(page, "Take back").focus();
+    now = [];
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await until("it is gone", async () => (await page.locator(".copy").count()) === 0);
+    await hasFocus(page, "Copy a project here…");
+    // Whatever is there is no list.
+    await page.evaluate(() => localStorage.setItem("hidden-copies", "{"));
+    now = [copyOf("cancelled")];
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await atCopy(page, "Hide").waitFor();
+  },
+
   async getting_a_code_that_does_not_work_is_said(world) {
     const { way, create } = world;
     const id = await create("box");
@@ -12468,7 +12627,7 @@ const TESTS = {
       ["waits", "waiting", {}, "A code waits for the desktop app", ["It is good until"], "Withdraw the code"],
       ["signed-in", "open", { files: null, bytes: null }, "The app has signed in", ["It says next what it copies."], "Cancel the copy"],
       ["not-begun", "open", { files: null, bytes: null, ...quiet }, "A copy has not begun", ["cancel it here and get a new code"], "Cancel the copy"],
-      ["comes", "open", { arrived: 40e6 }, "A project is being copied here", ["39 MB have come. All of it is up to 191 MB, before it is packed.", "Keep Triple-C open"], "Cancel the copy"],
+      ["comes", "open", { arrived: 40e6 }, "A project is being copied here", ["39 MB have come so far.", "Keep Triple-C open"], "Cancel the copy"],
       ["unpacks", "open", { arrived: 40e6, work: "unpack" }, "A project is being copied here", ["The system unpacks and checks"], "Cancel the copy"],
       ["stopped", "open", { arrived: 40e6, ...quiet }, "A copy has stopped half way", ["The app was last here on", "Go on in the app, before"], "Cancel the copy"],
       ["away", "open", { arrived: 40e6 }, "A project is being copied here", ["This waits: The system is not connected."], "Cancel the copy", away],
@@ -12476,14 +12635,17 @@ const TESTS = {
       ["placing", "open", { ...stuck, work: "place" }, "The project is being put into its place", ["It is too late to cancel it."], ""],
       ["stuck", "open", { ...stuck, ...failure("place", "no-room", { needed: 3e9, free: 5e8 }) }, "The copy could not be put into its place", ["2.8 GB are needed, and 477 MB are free."], "Try again, Take back"],
       ["stuck-over", "cancelled", { ...stuck, work: "place", ...failure("place", "cut-off") }, "The copy could not be put into its place", ["It is also tried again once an hour by itself."], "Try again, Take back"],
-      ["done", "finished", { ...stuck, placed: BROUGHT }, "A project was copied here", ["It has brought 7 conversations, 1 folder with Claude's notes, and 2 plans.", "Left as it was here: 1 skill.", "Not in its place: 1 agent."], "Show what came, Take back"],
+      ["done", "finished", { ...stuck, placed: BROUGHT }, "A project was copied here", ["It has brought 7 conversations, 1 folder with Claude's notes, and 2 plans.", "Left as it was here: 1 skill.", "1 agent could not be put into place. “Show what came” says why."], "Show what came, Take back, Hide"],
       ["not-closed", "open", { ...stuck, placed: BROUGHT }, "A project was copied here", [], "Show what came, Take back"],
+      ["cancelled-failed", "cancelled", failure("unpack", "refused"), "A copy was cancelled", ["Nothing of it was put into its place.", "Before that it could not go on. The system did not take what came"], "Hide"],
+      ["ended-failed", "ended", failure("unpack", "damaged"), "A copy has ended before it was finished", ["What came is damaged."], "Hide"],
+      ["lost", "ended", failure("place", "gone"), "A copy has ended before it was finished", ["The system does not know this copy any more", "nobody can tell whether some of it was put into its place"], "Hide"],
       ["taking-back", "finished", { ...stuck, placed: BROUGHT, work: "take-back" }, "The copy is being taken back", [], ""],
       ["not-back", "finished", { ...stuck, placed: BROUGHT, ...failure("take-back", "failed") }, "The copy could not be taken back", ["until you try again"], "Show what came, Take back"],
-      ["never-back", "finished", { ...stuck, placed: BROUGHT, ...failure("take-back", "gone") }, "The copy could not be taken back", ["It cannot be taken back any more."], ""],
-      ["back", "finished", { ...stuck, placed: BROUGHT, back: { removed: 12, stayed: 1, unknown: 2 } }, "A copy was taken back", ["12 files were removed.", "1 thing stays, because it was changed since.", "It is not known what became of 2 more."], "Show what came"],
-      ["cancelled", "cancelled", {}, "A copy was cancelled", ["Nothing of it was put into its place."], ""],
-      ["ended", "ended", {}, "A copy has ended before it was finished", ["The app did not go on in time"], ""],
+      ["never-back", "finished", { ...stuck, placed: BROUGHT, ...failure("take-back", "gone") }, "The copy could not be taken back", ["It cannot be taken back any more."], "Hide"],
+      ["back", "finished", { ...stuck, placed: BROUGHT, back: { removed: 12, stayed: 1, unknown: 2 } }, "A copy was taken back", ["12 files were removed.", "1 thing stays, because it was changed since.", "It is not known what became of 2 more."], "Show what came, Hide"],
+      ["cancelled", "cancelled", {}, "A copy was cancelled", ["Nothing of it was put into its place."], "Hide"],
+      ["ended", "ended", {}, "A copy has ended before it was finished", ["The app did not go on in time"], "Hide"],
     ];
     for (const [shot, state, more, title, texts, wanted, why = null] of CASES) {
       [now, trouble] = [[copyOf(state, more)], why];
@@ -12494,6 +12656,8 @@ const TESTS = {
       const all = await found.textContent();
       for (const text of texts) check(all.includes(text), `${shot}: "${text}" is not in "${all}"`);
       check(!/undefined|null|NaN|\bmove\b/i.test(all), `${shot}: ${all}`);
+      const isBad = await found.locator(".copy-title").evaluate((one) => one.classList.contains("is-bad"));
+      check(isBad === ["cannot", "stuck", "stuck-over", "not-back"].includes(shot), `${shot}: ${isBad ? "" : "not "}said to be bad`);
       if (more.failure?.why) check((await found.locator(".said").textContent()) === HOSTILE, "what the system says is another text");
       if (["comes", "stopped", "cannot", "stuck", "done", "back"].includes(shot)) {
         await isWithin(page, shot);
@@ -12508,9 +12672,12 @@ const TESTS = {
       copyOf("cancelled", { id: COPY.replace(/1$/, "2"), created_at: ago(5) }),
       copyOf("finished", { placed: BROUGHT, ended_at: ago(3 * 24 * 60) }),
       copyOf("ended", { id: COPY.replace(/1$/, "3"), is_placing: true, work: "place", ...failure("place", "failed"), created_at: ago(9000) }),
+      // Nobody can do anything about these any more.
+      copyOf("cancelled", { id: COPY.replace(/1$/, "4"), ...failure("unpack", "refused"), ended_at: ago(5000) }),
+      copyOf("finished", { id: COPY.replace(/1$/, "5"), is_placing: true, placed: BROUGHT, ...failure("take-back", "gone"), ended_at: ago(9000) }),
     ];
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-    await page.getByText("Earlier copies (1)").click();
+    await page.getByText("Earlier copies (3)").click();
     await page.locator(".copies details").getByText("A project was copied here").waitFor();
     check((await page.locator(".copies > .rows .copy").count()) === 2, "not both are to be seen at once");
     await isWithin(page, "several copies");
@@ -12520,7 +12687,7 @@ const TESTS = {
     way.meddle = (asked) => (asked.path === path ? { status: 503, body: { error: "the database does not answer" } } : undefined);
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await sees(page, "What you see of copies may be old: the database does not answer. It is tried again.");
-    check((await page.locator(".copy").count()) === 3, "what was known is gone");
+    check((await page.locator(".copy").count()) === 5, "what was known is gone");
   },
 
   async cancelling_and_taking_back_ask_first_and_say_what_goes(world) {
@@ -12532,6 +12699,7 @@ const TESTS = {
     way.meddle = (asked) => {
       if (asked.path === path) return copiesAre(now);
       if (!asked.path.startsWith(`${path}/`)) return undefined;
+      if (asked.method === "DELETE" && !refusal) now = [copyOf("cancelled")];
       return refusal ?? { status: 202 };
     };
     const page = await openSettled(world);
@@ -12545,7 +12713,12 @@ const TESTS = {
     await inDialog(page, "Cancel the copy").click();
     await sees(page, "This was not done: it is being put into its place.");
     refusal = null;
-    now = [copyOf("cancelled")];
+    // All of it came while somebody read the question.
+    now = [copyOf("open", { is_placing: true, work: "place" })];
+    await inDialog(page, "Cancel the copy").click();
+    await sees(page, "This was not done: everything has come meanwhile and is put into its place. You can take it back after that.");
+    check(count(way, "DELETE", `${path}/${COPY}`) === 1, "it was cancelled although it is too late");
+    now = [copyOf("open", { arrived: 40e6 })];
     await inDialog(page, "Cancel the copy").click();
     await dialog(page).waitFor({ state: "detached" });
     await sees(page, "A copy was cancelled");
@@ -12603,6 +12776,8 @@ const TESTS = {
       thing("skill", "skills/odd", { status: "kept", why: "other" }),
       thing("agent", "agents/x.md", { status: "failed", why: "ENAMETOOLONG" }),
       thing("command", "commands/y.md", { status: "same" }),
+      talk(6, { back: "removed" }),
+      thing("skill", "skills/gone", { brings: ["programs"], back: "removed" }),
       // The last of all, and still the first that is seen.
       thing("skill", "skills/runs<script>", { brings: ["hooks", "programs", "from-later"] }),
     ];
@@ -12628,7 +12803,7 @@ const TESTS = {
     const heads = (await dialog(page).locator("h3").allTextContents()).join("; ");
     check(
       heads ===
-        "These can run something (1); Conversations (4); Claude's notes, and instructions (2); Plans, skills, agents and commands (1); Left as it was here (2); Here already, and the same (1); Not in its place (1)",
+        "Taken back, and not here any more (2); These can run something (1); Conversations (4); Claude's notes, and instructions (2); Plans, skills, agents and commands (1); Left as it was here (2); Here already, and the same (1); Could not be put into place (1)",
       heads,
     );
     const text = await dialog(page).textContent();
@@ -12647,6 +12822,9 @@ const TESTS = {
     check((await dialog(page).locator("script, b, i, img").count()) === 0, "a name was taken for HTML");
     // A mark that turns text around ends with the title.
     check((await dialog(page).locator("bdi", { hasText: "<img" }).count()) === 1, "a title is not on its own");
+    for (const [name, what] of [["/workspace/a <i>b</i>", "a folder"], ["projects/-workspace/memory/from-<b>x</b>", "where notes are"]]) {
+      check((await dialog(page).locator("bdi").getByText(name, { exact: true }).count()) > 0, `${what} is not on its own`);
+    }
     const goOn = dialog(page).getByRole("button", { name: /^Continue / });
     check((await goOn.count()) === 3, `${await goOn.count()} can be continued`);
     await hasFocus(page, "Close");
@@ -12677,6 +12855,28 @@ const TESTS = {
     check((await rows.count()) === 350, `${await rows.count()} rows`);
     check((await focused(page)).startsWith("Talk 100."), await focused(page));
     await inDialog(page, "Show more (800 left)").waitFor();
+    await inDialog(page, "Close").click();
+
+    // The service's words for this are for the app.
+    const answers = (answer) =>
+      (way.meddle = (asked) => {
+        if (asked.path === path) return copiesAre([copyOf("finished", { placed: BROUGHT })]);
+        return asked.path.startsWith(items) ? answer(Number(asked.path.split("from=")[1])) : undefined;
+      });
+    answers(() => ({ status: 409, body: { error: "announce it again", code: "begin_again" } }));
+    await show.click();
+    await sees(page, "It cannot be listed what came: the system does not know this copy any more, such as after going back to a snapshot.");
+    check((await dialog(page).getByRole("button", { name: "Try again" }).count()) === 0, "it can be tried again, which does not help");
+    await inDialog(page, "Close").click();
+    // One that leads nowhere, or on and on.
+    for (const next of [() => 0, (from) => from + 1]) {
+      const before = way.asked.length;
+      answers((from) => ({ status: 200, body: { items: next(1) === 0 ? [talk(1)] : [], next: next(from) } }));
+      await show.click();
+      await sees(page, "The system does not come to the end of its list. This may be only a part of it.");
+      check(way.asked.slice(before).filter((asked) => asked.path.startsWith(items)).length === 1, "it is asked on and on");
+      await inDialog(page, "Close").click();
+    }
   },
 
   async a_copied_conversation_goes_on_from_the_list_of_what_came(world) {
@@ -12693,14 +12893,21 @@ const TESTS = {
       if (asked.path === path) return copiesAre([copyOf("finished", { placed: BROUGHT })]);
       if (asked.path.startsWith(path)) return { status: 200, body: { items: [talk], next: null } };
       if (asked.path === talks && open) return { status: 200, body: { conversations: [{ id: FIRST_CONVERSATION, title: "x", folder: null, folder_is: null, at: ago(1), open: { terminal: open } }], are_all: true } };
-      return asked.method === "POST" && asked.path === terminals ? (refused ?? undefined) : undefined;
+      return asked.method === "POST" && asked.path === terminals ? (typeof refused === "function" ? refused() : (refused ?? undefined)) : undefined;
     };
     const page = await openSettled(world);
     const show = atCopy(page, "Show what came");
     const goOn = inDialog(page, "Continue <b>Fix</b> the login");
     await show.click();
-    refused = { status: 409, body: { error: "there are too many" } };
+    // What is being created is not left alone by a key.
+    let answer = null;
+    refused = () => new Promise((resolve) => (answer = resolve));
     await goOn.click();
+    await until("it is being created", () => answer !== null);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    check((await dialog(page).count()) === 1, "it can be left while the terminal is created");
+    answer({ status: 409, body: { error: "there are too many" } });
     await sees(page, "The terminal was not created: there are too many.");
     refused = null;
     await goOn.click();
@@ -12816,7 +13023,7 @@ const TESTS = {
       const sha256 = createHash("sha256").update(bundle).digest("hex");
       await well(app("POST", `/bundles/${number}`, { size: bundle.length, sha256 }));
       await well(app("PUT", `/bundles/${number}/0?bundle=${sha256}&sha256=${sha256}`, bundle));
-      if (number === 1) await sees(dialog(page), "KB have come.");
+      if (number === 1) await sees(dialog(page), "KB have come so far.");
       await well(app("POST", `/bundles/${number}/unpack`));
       await rest();
     }

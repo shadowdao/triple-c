@@ -352,7 +352,7 @@ function addSystem(place, first, heading = null, asked = null) {
     settings.href = `#system=${encodeURIComponent(first.id)}`;
     settings.ariaLabel = `Settings of ${first.name}`;
   }
-  const copies = addCopies(terminals, actions, first);
+  const copies = addCopies(terminals, actions, first, !heading);
 
   let listAgain = null;
   let lastStep = null;

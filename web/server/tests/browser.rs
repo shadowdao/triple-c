@@ -243,6 +243,10 @@ in_a_browser! {
     a_code_that_is_not_used_ends_and_is_not_shown_any_longer
     a_copy_that_is_in_the_way_is_said_and_can_be_ended
     getting_a_code_that_does_not_work_is_said
+    a_code_that_cannot_be_had_after_a_copy_was_ended_is_said_rightly
+    a_line_goes_with_the_session_of_whoever_asked_for_it
+    copies_of_a_system_that_is_away_are_still_looked_at
+    a_copy_that_is_over_can_be_hidden
     each_state_of_a_copy_is_said_in_words
     cancelling_and_taking_back_ask_first_and_say_what_goes
     what_a_copy_has_brought_is_listed_as_text
