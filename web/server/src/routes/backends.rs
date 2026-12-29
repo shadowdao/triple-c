@@ -29,7 +29,7 @@ use crate::AppState;
 pub async fn list(State(state): State<AppState>, user: Principal) -> Result<Json<Value>, ApiError> {
     let teams = teams::for_user(&state.pool, &user).await?;
     let listed = backends::for_user(&state.pool, &user, &teams, Utc::now()).await?;
-    let each = listed.iter().map(shown);
+    let each = listed.iter().map(|one| shown(&state, &user, one));
     Ok(Json(each.collect()))
 }
 
@@ -57,6 +57,7 @@ pub struct New {
     small_model: Option<String>,
     region: Option<String>,
     role_arn: Option<String>,
+    mac_address: Option<String>,
     key: Option<Zeroizing<String>>,
 }
 
@@ -76,7 +77,8 @@ pub async fn create(
         new.small_model,
         new.region,
         new.role_arn,
-    )?;
+    )?
+    .with_mac(new.mac_address.as_deref())?;
     let mut tx = state.pool.begin().await.context(context)?;
     let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     backends::require_writer(&mut tx, &actor, scope, fields.kind).await?;
@@ -97,13 +99,14 @@ pub async fn create(
     let detail = values(scope, &fields);
     activity::record(&mut tx, entry(actor, "create_backend", &backend, detail)).await?;
     tx.commit().await.context(context)?;
-    let shown = shown(&Listed {
+    let listed = Listed {
         backend,
         can_use,
         is_allowed,
         can_manage: true,
         is_in_a_rule: false,
-    });
+    };
+    let shown = shown(&state, &user, &listed);
     Ok((StatusCode::CREATED, Json(shown)))
 }
 
@@ -123,7 +126,11 @@ pub struct Change {
     /// know of it would take the role away.
     #[serde(default, deserialize_with = "present")]
     role_arn: Option<Option<String>>,
-    /// Stays as it is if absent, and is removed by `null`.
+    /// Stays as it is if absent, and is removed by `null`. So whoever does not know of it does
+    /// not take it away.
+    #[serde(default, deserialize_with = "present")]
+    mac_address: Option<Option<String>>,
+    /// The same.
     #[serde(default, deserialize_with = "present")]
     key: Option<Option<Zeroizing<String>>>,
     /// These two cannot change. They may be repeated.
@@ -159,6 +166,8 @@ pub async fn update(
         change.region,
         change.role_arn.flatten(),
     )?;
+    let given_mac = change.mac_address;
+    let mut fields = fields.with_mac(given_mac.iter().flatten().next().map(String::as_str))?;
     let key = match &change.key {
         None => KeyChange::Keep,
         Some(None) => KeyChange::Remove,
@@ -174,6 +183,9 @@ pub async fn update(
         check_version(given, &old.version.to_string())?;
     }
     backends::require_writer(&mut tx, &actor, old.scope(), fields.kind).await?;
+    if given_mac.is_none() && fields.kind.has_computer() {
+        fields.mac_address = old.mac_address.clone();
+    }
     let is_kept = matches!(key, KeyChange::Keep);
     if is_kept && fields == old.fields() {
         return Ok(StatusCode::NO_CONTENT);
@@ -221,8 +233,11 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn shown(listed: &Listed) -> Value {
+fn shown(state: &AppState, to: &Principal, listed: &Listed) -> Value {
     let backend = &listed.backend;
+    // Whoever only uses it need not know which computer it is.
+    let mac = backend.mac_address.as_ref();
+    let mac = mac.filter(|_| listed.can_manage || to.sees_all());
     json!({
         "id": backend.id,
         "scope": backend.scope().name(),
@@ -234,6 +249,9 @@ fn shown(listed: &Listed) -> Value {
         "small_model": backend.small_model,
         "region": backend.region,
         "role_arn": backend.role_arn,
+        "mac_address": mac,
+        // Whether whoever uses it can wake its computer.
+        "can_wake": state.config.wake_socket.is_some() && backend.mac().is_some(),
         "has_key": backend.has_key,
         "version": backend.version.to_string(),
         "can_use": listed.can_use,
@@ -259,12 +277,20 @@ fn values(scope: Scope, fields: &Fields) -> Value {
             values["region"] = json!(fields.region);
             values["role_arn"] = json!(fields.role_arn);
         }
+        if let Some(mac) = &fields.mac_address {
+            values["mac_address"] = mac.as_str().into();
+        }
     }
     values
 }
 
 /// The entry for something `actor` did to `backend`.
-fn entry(actor: Principal, action: &'static str, backend: &Backend, detail: Value) -> Entry {
+pub(super) fn entry(
+    actor: Principal,
+    action: &'static str,
+    backend: &Backend,
+    detail: Value,
+) -> Entry {
     let label = match backend.scope() {
         Scope::User(_) => "a user's own backend".into(),
         Scope::Global | Scope::Team(_) => backend.name.clone(),

@@ -101,6 +101,7 @@ async fn fixture_for(
         | "/api/systems/{id}/ports"
         | "/api/systems/{id}/editor"
         | "/api/systems/{id}/sign-in"
+        | "/api/systems/{id}/backend/wake"
         | "/api/systems/{id}/terminals/{terminal}/message"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
         | "/api/systems/{id}/terminals/{terminal}/reading"
@@ -143,7 +144,7 @@ async fn fixture_for(
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 "/api/systems/{id}/ports" => json!({ "port": 3000 }),
-                "/api/systems/{id}/editor" => json!({}),
+                "/api/systems/{id}/editor" | "/api/systems/{id}/backend/wake" => json!({}),
                 "/api/systems/{id}/terminals/{terminal}/message" => {
                     json!({ "text": "hello", "send": true })
                 }
@@ -734,7 +735,7 @@ fn window() -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 11] = [
+const NOT_LIMITED: [&str; 12] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
     // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
@@ -748,6 +749,8 @@ const NOT_LIMITED: [&str; 11] = [
     // A page asks for it by itself, for each tab: 60 a minute, see `tests/ports.rs`. It is
     // in the log only once in 10 minutes.
     "POST /api/ports/{name}/enter",
+    // The same: see `tests/waking.rs`.
+    "POST /api/systems/{id}/backend/wake",
     // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
     // `tests/mcp.rs` and `tests/notes.rs`.
     "POST /mcp",
@@ -999,6 +1002,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}/updates",
         "GET /api/emergencies",
         "GET /api/systems/{id}/setup",
+        "POST /api/systems/{id}/backend/wake",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
         "GET /api/systems/{id}/ports",
@@ -1157,12 +1161,16 @@ async fn me_shows_the_signed_in_user() {
         "groups": ["admins", "ops"],
         "proposals": 0,
         "extension": { "chromium": null, "firefox": null },
+        "wakes_backends": false,
     });
     assert_eq!(reply.json(), expected);
 
     // Each where the setting says.
     let link = "https://store.example/chromium";
-    let settings = [("TCW_EXTENSION_CHROMIUM_URL", link)];
+    let settings = [
+        ("TCW_EXTENSION_CHROMIUM_URL", link),
+        ("TCW_WAKE_SOCKET", "/run/wake.sock"),
+    ];
     let router = triple_c_web::routes::router(common::state_with(pool.clone(), &settings));
     let client = Client::signed_in(&router, &pool, id).await;
     let me = client.get("/api/me").await.json();
@@ -1170,6 +1178,7 @@ async fn me_shows_the_signed_in_user() {
         me["extension"],
         json!({ "chromium": link, "firefox": null })
     );
+    assert_eq!(me["wakes_backends"], true);
 
     common::drop_test_db(pool).await;
 }

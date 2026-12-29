@@ -62,6 +62,7 @@ mod updates;
 mod users;
 mod voice;
 mod voice_services;
+mod waking;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
 pub(crate) use limit::AWS_LIMIT;
@@ -1355,6 +1356,18 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/backend",
                 Access::SignedIn,
                 put(systems::choose_backend),
+            )
+        },
+        // The page asks again and again until the backend answers.
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            is_use: false,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/backend/wake",
+                Access::SignedIn,
+                post(waking::wake),
             )
         },
         Route {

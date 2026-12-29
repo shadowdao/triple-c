@@ -62,6 +62,7 @@ pub mod terminals;
 pub mod updates;
 pub mod users;
 pub mod voice;
+pub mod wake;
 
 /// How long a request's body may take to arrive.
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);

@@ -59,6 +59,8 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     .execute(&pool)
     .await
     .unwrap();
+    // Waking came later.
+    go_back(&pool, WAKING_BACK, &["waking"]).await;
     let error = run(common::before_aws_systems()).await.unwrap_err();
     let error = error.to_string();
     assert!(error.contains("delete all systems at AWS first"), "{error}");
@@ -73,6 +75,63 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     // The version before starts, and the newer one again.
     before_aws_systems().run(&pool).await.unwrap();
     sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// The service that runs gets it on top of what it has, and can go back and forth again.
+#[tokio::test]
+async fn waking_comes_to_backends_in_use_and_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter().filter(|one| one.version < 37);
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let add = async |name: &str, kind: &str| {
+        let address = match kind {
+            "ollama_cloud" => "https://ollama.com",
+            _ => "http://192.0.2.7:11434",
+        };
+        let row = format!(
+            "INSERT INTO backends (id, scope, kind, name, address, model, sealed)
+             VALUES (gen_random_uuid(), 'global', '{kind}', '{name}', '{address}', 'm', '\\x01')"
+        );
+        run(&pool, &row).await.unwrap();
+    };
+    add("ollama", "ollama").await;
+    let before = shape(&pool).await;
+    let row = async || -> String {
+        let row = "SELECT b::text FROM backends b";
+        sqlx::query_scalar(row).fetch_one(&pool).await.unwrap()
+    };
+    let kept = row().await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_ne!(shape(&pool).await, before);
+        let wake = "UPDATE backends SET mac_address = '00:00:5e:00:53:01'";
+        run(&pool, wake).await.unwrap();
+        go_back(&pool, WAKING_BACK, &["waking"]).await;
+        assert_eq!(shape(&pool).await, before);
+        assert_eq!(row().await, kept);
+    }
+    sqlx::migrate!().run(&pool).await.unwrap();
+    add("compatible", "compatible").await;
+    add("cloud", "ollama_cloud").await;
+    let set = async |name: &str, mac: &str| {
+        let query = format!("UPDATE backends SET mac_address = '{mac}' WHERE name = '{name}'");
+        run(&pool, &query).await.map_err(|error| error.to_string())
+    };
+    set("compatible", "00:00:5e:00:53:01").await.unwrap();
+    for (name, wrong) in [
+        ("cloud", "00:00:5e:00:53:01"),
+        ("ollama", "00:00:5E:00:53:01"),
+        ("ollama", "00-00-5e-00-53-01"),
+        ("ollama", "00:00:5e:00:53"),
+        ("ollama", ""),
+    ] {
+        let error = set(name, wrong).await.unwrap_err();
+        assert!(error.contains("backends_mac_address"), "{error}");
+    }
     common::drop_test_db(pool).await;
 }
 
@@ -813,6 +872,7 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
+const WAKING_BACK: &str = "ALTER TABLE backends DROP COLUMN mac_address;";
 const EDITOR_BACK: &str = "DROP TABLE editor_rules;";
 const OWN_BACK: &str = "ALTER TABLE voice_rules DROP COLUMN own_voice;";
 const POLLY_BACK: &str = "DELETE FROM voice_services WHERE kind = 'polly';";

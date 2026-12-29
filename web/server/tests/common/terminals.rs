@@ -176,6 +176,11 @@ pub struct Tmux {
     /// Nothing listens in the agent's place as long as there is this file: the workspace is
     /// still starting.
     pub absent: Option<PathBuf>,
+    /// What curl says of a server when somebody asks whether it is up, and how it ends. As if
+    /// there were no curl if nobody has said so.
+    pub server: Option<(&'static str, i64)>,
+    /// The addresses at which that was asked.
+    pub asked_servers: Vec<String>,
     /// What the editor's script prints there, how it ends, and what it was asked to do.
     pub editor: (String, i64, Vec<String>),
     /// The answer to the next command says that it is there, and waits.
@@ -410,6 +415,11 @@ impl Fake {
             ["rm", "-rf", "--", folder] => {
                 assert!(folder.starts_with("/tmp/triple-c-pictures/"), "{folder}");
                 return (String::new(), 0);
+            }
+            ["timeout", "-k", "1", "8", "curl", "-q", .., "--url", address] => {
+                tmux.asked_servers.push(address.into());
+                let (code, exit) = tmux.server.unwrap_or(("", 127));
+                return (code.into(), exit);
             }
             ["timeout", "3", "bash", "-c", _, _, _] => {
                 return (String::new(), tmux.probe.unwrap_or(1))
