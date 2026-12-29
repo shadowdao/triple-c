@@ -240,8 +240,8 @@ fn a_file_with_a_doubtful_name_is_only_clear_without_any_value() {
         "API_KEY=changeme",
         "API_KEY=change-me",
         "API_KEY=xxxxxxxxxxxx",
-        "API_KEY=sk-xxxxxxxx",
-        "API_KEY=sk-ant-api03-your-key-goes-here",
+        "API_KEY=s¦k-xxxxxxxx",
+        "API_KEY=s¦k-ant-api03-your-key-goes-here",
         "API_KEY=...",
         "API_KEY=********",
         "DB_PASSWORD=password",
@@ -264,6 +264,8 @@ fn a_file_with_a_doubtful_name_is_only_clear_without_any_value() {
         "{\"color\": {\"key\": {\"value\": \"#1A2b3C\"}, \"dark\": \"{color.red.500}\"}}",
         "# Get your API key: https://console.vendor.io/settings/keys",
     ] {
+        // No scanner is to find a whole one in the source, not even one that is made up.
+        let text = text.replace('¦', "");
         assert!(is_clear(text.as_bytes()), "{text}");
     }
     // Each of the words by which a value is known as a token elsewhere.
@@ -354,13 +356,13 @@ fn a_token_is_only_made_up_if_all_of_it_is() {
     let real = chance(24);
     for text in [
         format!("ghp_{}yOur{}", &real[..12], &real[12..]),
-        format!("ghp_example{real}"),
+        format!("gh¦p_example{real}"),
         format!("glpat-{}-your-{}", &real[..8], &real[8..16]),
-        format!("glpat-your-{}", &real[..15]),
+        format!("gl¦pat-your-{}", &real[..15]),
         format!("hf_{real}dummy{}", &real[..8]),
         format!("AK¦IA{}", "Q3YOUR7PLM2XKD5T"),
         format!("AIza{real}insert{}", &real[..8]),
-        format!("sk-ant-api03-placeholder-{real}"),
+        format!("s¦k-ant-api03-placeholder-{real}"),
         format!("ghp_{real}12345678"),
         format!("ghp_{real}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
         format!(
@@ -378,9 +380,9 @@ fn a_token_is_only_made_up_if_all_of_it_is() {
         "gh¦p_yourtokenyourtokenyourtoken",
         "gh¦p_YourGithubTokenGoesHere",
         "gh¦p_abcdefghijklmnopqrstuvwxyz1234567890",
-        "sk-ant-api03-xxxxxxxxxxxxxxxxxxxxxxxx",
+        "s¦k-ant-api03-xxxxxxxxxxxxxxxxxxxxxxxx",
         "gl¦pat-INSERT-YOUR-TOKEN-HERE",
-        "hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "h¦f_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     ] {
         let text = text.replace('¦', "");
         assert!(!in_text(text.as_bytes()), "{text}");
@@ -405,7 +407,7 @@ fn keys_are_found_in_a_text() {
         "-----BEGIN PUBLIC KEY-----",
         "-----BEGIN CERTIFICATE-----",
         "Tokens begin with ghp_, sk-ant- or AKIA.",
-        "ghp_xxxx, sk-ant-..., npm_install_everything",
+        "gh¦p_xxxx, s¦k-ant-..., n¦pm_install_everything",
         "a task-force-of-many-people-in-one-room-or-two",
         "class=\"sk-loading-spinner-of-the-large-kind\"",
         "Keep the private key in a safe.",
@@ -414,18 +416,18 @@ fn keys_are_found_in_a_text() {
         "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
         "aws_secret_access_key = je7MtGbClwBF/2Zp9Utk/h3yCo8nvbEXAMPLEKEY",
         "AK¦IAXXXXXXXXXXXXXXXX",
-        "ghp_your_github_token",
-        "GITHUB_TOKEN=ghp_<your token of forty letters and digits>",
-        "ghp_example1234567890",
-        "sk-ant-api03-your-key-goes-here",
-        "sk-ant-placeholder-not-a-key",
-        "OPENAI_API_KEY=sk-proj-your-api-key-goes-here",
+        "gh¦p_your_github_token",
+        "GITHUB_TOKEN=gh¦p_<your token of forty letters and digits>",
+        "gh¦p_example1234567890",
+        "s¦k-ant-api03-your-key-goes-here",
+        "s¦k-ant-placeholder-not-a-key",
+        "OPENAI_API_KEY=s¦k-proj-your-api-key-goes-here",
         "SLACK_BOT_TOKEN=xo¦xb-your-bot-token",
         "xo¦xb-1234567890-your-token",
-        "sk_test_your_key_goes_here",
-        "tskey-auth-your-key-goes-here",
-        "whsec_your_signing_secret_here",
-        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0",
+        "s¦k_test_your_key_goes_here",
+        "t¦skey-auth-your-key-goes-here",
+        "w¦hsec_your_signing_secret_here",
+        "e¦yJhbGciOiJIUzI1NiJ9.e¦yJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0",
         // And what people write in manuals and programs.
         "\"password\": \"SecurePass123!\"",
         "\"password\": \"P@ssw0rd123!\"",
@@ -440,7 +442,7 @@ fn keys_are_found_in_a_text() {
         "secret: kubernetes-dashboard-csrf",
         "\"next_token\": \"Ab3dE6gH9jK2mN5pQ8rT\"",
         "postgres://user:password@localhost:5432/app",
-        "hvs.is_the_beginning_of_a_vault_token",
+        "h¦vs.is_the_beginning_of_a_vault_token",
     ] {
         // For the secret scan, which would take some of them for real ones.
         let text = text.replace('¦', "");
