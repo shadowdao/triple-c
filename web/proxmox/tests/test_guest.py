@@ -544,9 +544,12 @@ class GuestTest(unittest.TestCase):
                 self.refuses(machine)
 
     def test_a_disk_that_blkid_is_not_sure_of_is_not_formatted(self):
+        self.is_not_formatted_without_blkid(lambda: self.enrolled(new=True))
+
+    def is_not_formatted_without_blkid(self, make):
         for code in (1, 4, 8):
             with self.subTest(code):
-                machine = self.enrolled(new=True)
+                machine = make()
                 machine.path("bin/blkid").unlink()
                 machine.path("bin/blkid").write_text(f"#!/bin/sh\nexit {code}\n")
                 machine.path("bin/blkid").chmod(0o755)
@@ -739,6 +742,33 @@ class GuestTest(unittest.TestCase):
             if kind not in self.UNKNOWN:
                 with self.subTest(kind):
                     self.refuses(self.with_a_data_disk(kind))
+
+    def test_on_ec2_a_disk_that_blkid_is_not_sure_of_is_not_formatted(self):
+        self.is_not_formatted_without_blkid(lambda: self.with_a_data_disk("blank"))
+
+    def test_only_a_disk_of_ec2_need_not_be_zero(self):
+        # A VM on Proxmox can be given any name of a vendor.
+        machine = self.enrolled(new=True)
+        machine.path("sys/class/dmi/id/sys_vendor").write_text("Amazon EC2\n")
+        self.content(machine, "random bytes")
+        self.refuses(machine)
+
+    def test_names_of_files_that_a_repair_finds_are_not_said(self):
+        machine = self.enrolled(new=True)
+        self.assertEqual(machine.run("data"), 0, machine.output)
+        machine.restart()
+        machine.path("bin/fsck.ext4").unlink()
+        machine.path("bin/fsck.ext4").write_text(
+            "#!/bin/sh\necho \"Entry 'a-secret-name' CLEARED\"\n"
+            "echo \"Entry 'a-secret-name' CLEARED\" >&2\nexit 1\n")
+        machine.path("bin/fsck.ext4").chmod(0o755)
+        self.assertEqual(machine.run("data"), 0, machine.output)
+        self.assertNotIn("a-secret-name", machine.output)
+
+    def test_what_it_says_can_be_read_from_outside(self):
+        for name in ("enrol", "data", "workspace"):
+            unit = self.unit(f"triple-c-{name}.service")
+            self.assertEqual(unit["StandardOutput"], ["journal+console"])
 
     def test_on_ec2_a_disk_not_called_new_is_never_formatted(self):
         for kind in ("blank", *self.KINDS):

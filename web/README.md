@@ -1391,7 +1391,8 @@ service. `setup.sh access` asks for the ID of this installation, which the form 
    do. It is a dry run of what is sent for a system, for each size and subnet. A dry run looks at the permissions: whether the quotas of the account and AWS itself have room for a system
    shows only when one is made.
 5. Add **sizes**: one of the four machines that the policy allows, `m7i-flex.large`, `c7i-flex.large`, `t3.large` and `t3.medium`, with a disk of 1
-   to 200 GB. An account on the free plan of AWS can only have the first two.
+   to 200 GB. An account on the free plan of AWS can only have the first two. If `setup.sh access` ran when 50 GB were the most,
+   run it again before you add a larger one.
 6. **Check again, and open it.** It opens only after a check that found no error, of the settings and sizes as they are saved.
    After another setting or a new size nothing new can be created there until it was checked again; what there is goes on.
 

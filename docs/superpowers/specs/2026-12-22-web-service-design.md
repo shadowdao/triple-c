@@ -270,7 +270,8 @@ Adding a platform runs a check and lists each missing permission.
   on tmpfs, because the file itself arrives world-readable. Reading retries until it is complete.
 - Two disks: a disposable OS disk, and a data disk holding `/home/claude` and `/workspace`. The data
   disk is found by its slot. **It is formatted only when the service says it is new** and it also
-  looks blank: looking blank alone destroyed data in the spike.
+  looks blank: looking blank alone destroyed data in the spike. (At AWS a new disk reads as noise. There
+  it has to be called new, and nothing known may be on it.)
 - Updating replaces only the Docker container; the disks stay. The old container is kept until the
   new one is healthy, and is restored if it is not.
 - The system may use Docker freely: it is the VM's own Docker, not the host's.

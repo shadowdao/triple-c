@@ -43,7 +43,7 @@
         },
         "Bool": { "ec2:Encrypted": "true" },
         "NumericLessThanEquals": {
-          "ec2:VolumeSize": "50",
+          "ec2:VolumeSize": "200",
           "ec2:VolumeIops": "3000",
           "ec2:VolumeThroughput": "125"
         }

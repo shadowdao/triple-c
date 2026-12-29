@@ -242,8 +242,8 @@ def is_mounted():
 def data():
     system = enrolled()["system"]
     if not is_mounted():
-        disk = find_disk()
-        prepare(disk)
+        disk, is_ebs = find_disk()
+        prepare(disk, is_ebs)
         os.makedirs(DATA, exist_ok=True)
         run("mount", "-t", "ext4", "-o", "noatime", disk, DATA)
     try:
@@ -260,17 +260,20 @@ def is_on_ec2():
 
 
 def find_disk():
+    """The data disk, and whether it is one of EC2."""
     deadline = time.monotonic() + DISK_SECONDS
     while True:
+        is_ebs = False
         if os.path.exists(DISK):
             disk, trouble = DISK, None
         elif is_on_ec2():
             disk, trouble = find_ebs_disk()
+            is_ebs = True
         else:
             disk, trouble = None, "there is no data disk"
         if disk:
             # Everything from here on is about this very device.
-            return os.path.realpath(disk)
+            return os.path.realpath(disk), is_ebs
         if time.monotonic() > deadline:
             raise Stop(trouble)
         time.sleep(0.2)
@@ -308,28 +311,29 @@ def disk_of_root():
     return os.path.basename(path)
 
 
-def prepare(disk):
+def prepare(disk, is_ebs):
     """Leaves a filesystem of ours on the disk, or stops. This is the only place
     that formats, and it does so only if all three agree: the service called the
     disk new since this machine started, blkid finds nothing on it, and it is
     zero where filesystems and partition tables begin and end.
 
-    On EC2 the first two have to do: a new encrypted disk is not zero there, but
-    reads as noise. The service calls one new only in the first start of an
-    instance, and then it is the one that was made with it."""
+    For a disk of EC2 the first two have to do: a new encrypted one is not zero, but
+    reads as noise. The service calls it new only in the first start of an instance,
+    and then it is the one that was made with it."""
     code, text = output("blkid", "-p", "-o", "export", disk)
     if code == 0:
         found = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
         if found.get("TYPE") != "ext4" or found.get("LABEL") != LABEL:
             raise Stop("there is something else on the data disk; it is left as it is")
-        # 1: it repaired something.
-        if ask("fsck.ext4", "-p", disk) not in (0, 1):
+        # 1: it repaired something. What it says is not passed on: there are names of
+        # files in it, and this is read from outside the machine too.
+        if ask("fsck.ext4", "-p", disk, quiet=True) not in (0, 1):
             raise Stop("the filesystem on the data disk needs somebody to repair it")
         return
     # 2: it recognised nothing. Anything else: it could not tell.
     if code != 2:
         raise Stop(f"blkid cannot tell what is on the data disk ({code})")
-    if not is_on_ec2() and not is_blank(disk):
+    if not is_ebs and not is_blank(disk):
         raise Stop("there is something unknown on the data disk; it is left as it is")
     if not os.path.exists(MAY_FORMAT):
         raise Stop("nothing is on the data disk, but the service did not call it new")
