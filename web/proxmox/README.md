@@ -167,8 +167,8 @@ To see what they say, on the node:
 qm guest exec VMID -- journalctl -b --no-pager -n 50 -u 'triple-c*' -u docker
 ```
 
-**A disk with anything on it is never formatted.** It has to be blank, and the service must have called
-it new since the VM started. So if a VM is cut off in the second in which its new disk is being
+**A disk with anything on it is never formatted.** It has to be zero, and the service must have called
+it new since the VM started. (At AWS there is [another rule](../aws/README.md#in-a-system) for the first.) So if a VM is cut off in the second in which its new disk is being
 formatted, its creation fails, and the system has to be created again.
 
 A disk that carries another system's name is refused too, as is one that names none but has files.

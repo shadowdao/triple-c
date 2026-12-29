@@ -6,6 +6,8 @@ ConditionPathExists=/var/lib/triple-c/workspace.json
 StartLimitIntervalSec=0
 
 [Service]
+# So that it can be read from outside, where nobody signs in. No token is in it.
+StandardOutput=journal+console
 Type=oneshot
 RemainAfterExit=yes
 # Docker, and the data disk that it requires, are started from here and are no

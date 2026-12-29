@@ -4981,7 +4981,7 @@ const TESTS = {
     const machines = await sizes.getByLabel("Machine").locator("option").allTextContents();
     check(machines.length === 4 && machines[0] === "m7i-flex.large: 2 processor cores, 8 GB memory", machines.join());
     await sizes.getByLabel("Name").fill("Small");
-    await sizes.getByLabel("Disk in GB").fill("51");
+    await sizes.getByLabel("Disk in GB").fill("201");
     await button(sizes, "Add size").click();
     await mustFill(sizes.getByLabel("Disk in GB"));
     await sizes.getByLabel("Disk in GB").fill("30");
