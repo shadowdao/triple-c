@@ -1206,6 +1206,29 @@ class TakeBack(Test):
         self.assertEqual(self.works("take-back", MOVE)["back"], {"removed": 0, "stayed": 1})
         self.assertEqual(len(files(self.claude)), len(archives.first_bundle()))
 
+    def test_one_conversation_in_two_projects_keeps_the_parts_of_both(self):
+        """If it goes on elsewhere, nobody can tell which of them that was."""
+        here, there = f"projects/-a/{FIRST}", f"projects/-b/{FIRST}"
+        those = [
+            File(here + ".jsonl", b'{"a":1}\n'), File(here + "/tool-results/long.txt", b"long"),
+            File(there + ".jsonl", b'{"b":1}\n'), File(there + "/tool-results/long.txt", b"other"),
+        ]  # fmt: skip
+        named = f"projects/-a/{SECOND}.jsonl"
+        for is_moved in (False, True):
+            for order in (those, those[2:] + those[:2]):
+                with self.subTest(is_moved=is_moved, first=order[0].path):
+                    self.copy(order)
+                    if is_moved:
+                        (self.claude / "projects/-c").mkdir()
+                        (self.claude / those[0].path).rename(self.claude / f"projects/-c/{FIRST}.jsonl")
+                    else:
+                        self.write(named, f'{{"reads":"{here}/tool-results/long.txt"}}\n'.encode())
+                    before = files(self.claude)
+                    self.assertEqual(self.works("take-back", MOVE)["back"], {"removed": 0, "stayed": 2})
+                    self.assertEqual(files(self.claude), before)
+                    shutil.rmtree(self.claude)
+                    self.fresh()
+
     def test_what_somebody_has_removed_is_no_obstacle(self):
         self.copy(archives.first_bundle(), archives.second_bundle())
         (self.claude / FOLDER / f"{FIRST}.jsonl").unlink()

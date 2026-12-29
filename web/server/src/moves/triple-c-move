@@ -1615,7 +1615,8 @@ def gone_on_elsewhere(log, since):
     ours, ids = {}, {}
     for name, item in log.items.items():
         if item["kind"] == "conversation":
-            ids[os.path.basename(name).encode()] = name
+            # One can be in several projects. Then nobody can tell which of them is meant.
+            ids.setdefault(os.path.basename(name).encode(), set()).add(name)
             ours[name + ".jsonl"] = item["parts"][-1:] or [None]
     found = set()
     if not ids:
@@ -1632,10 +1633,10 @@ def gone_on_elsewhere(log, since):
                         continue
                     own = file[:-6].encode()
                     if own in ids:
-                        found.add(ids[own])
+                        found |= ids[own]
                     for one in ids_in(file, descriptor, since, pattern):
                         if one in ids and one != own:
-                            found.add(ids[one])
+                            found |= ids[one]
     return found
 
 

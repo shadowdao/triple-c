@@ -2763,7 +2763,7 @@ touched, and one that was cut off without a failure is placed to its end.
 
 ### What administrators see
 
-In the activity log are, with who and which system: `create_move_code`, `start_move`, `finish_move`, `cancel_move`, `retry_move` (the owner had placing tried again), `take_back_move` (with `"by": "service"` if [the service did that by itself](#if-something-gets-in-the-way)), and
+In the activity log are, with who and which system: `create_move_code`, `start_move`, `finish_move`, `cancel_move`, `retry_move` (the owner had placing tried again), `take_back_move` (with `"by": "service"`, once for each copy, if [the service did that by itself](#if-something-gets-in-the-way)), and
 `ended_moves` when an admin ended them. `place_move` says how many files and bytes there were, and how many things of each kind were
 placed, were there already or failed. If unpacking, placing or taking back fails, there is an entry `unpack_move`, `place_move`
 or `take_back_move` with the result `failed` and one word for the reason, but only the first time. **Neither the name of the project

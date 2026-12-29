@@ -324,7 +324,7 @@ the time of the file.
 subagents, a skill, a memory. If one file of it differs, or one was added, all of it stays. Claude Code changes a
 conversation already when it is opened. One also stays if a conversation that was written to since names its ID: with
 another account Claude Code goes on in a copy, which still reads the long outputs of the first. The same is so if a file
-with its ID lies in the folder of another project. What counts as added is everything in the folder of a conversation, a skill or a
+with its ID lies in the folder of another project. If the copy has this ID in several projects, all of them stay. What counts as added is everything in the folder of a conversation, a skill or a
 memory that this move did not put there, also what was there before; only empty folders that it made do not count.
 
 It also works from `placing`, if that cannot come to its end. What has its place without being noted is then found by the

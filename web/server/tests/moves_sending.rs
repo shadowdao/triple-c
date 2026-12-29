@@ -1634,7 +1634,8 @@ async fn stuck(world: &World) -> std::path::PathBuf {
 async fn taken_back_by_itself(world: &World) -> usize {
     let log = world.log().await;
     let of = log.iter().filter(|(action, ..)| action == "take_back_move");
-    of.filter(|(_, result, detail)| result == "ok" && *detail == json!({ "by": "service" }))
+    let detail = json!({ "by": "service", "move": MOVE });
+    of.filter(|(_, result, said)| result == "ok" && *said == detail)
         .count()
 }
 
@@ -1681,6 +1682,81 @@ async fn a_copy_that_nobody_knows_and_that_cannot_be_taken_back_says_why() {
     assert_eq!(taken_back_by_itself(&world).await, 1);
     assert!(world.mover.files().is_empty());
     world.finish().await;
+}
+
+/// Then nothing in the system changes, and the only failure there is an older one.
+#[tokio::test]
+async fn taking_back_that_cannot_even_begin_is_said_and_written_down_once() {
+    let world = World::new().await;
+    stuck(&world).await;
+    let own = world.mover.own(MOVE);
+    // As if nothing could be written there, also for root.
+    let in_the_way = ["state.json.new", "failed.json.new"];
+    for name in in_the_way {
+        std::fs::create_dir(own.join(name)).unwrap();
+    }
+    world.run("DELETE FROM moves").await;
+    let next = App::started(&world.setup.router, &world.client, world.system).await;
+    // It may only just have been started.
+    refused(&next.plan().await, 503, "other_copy");
+    for _ in 0..3 {
+        let reply = plan_until(&next, StatusCode::CONFLICT).await;
+        refused(&reply, 409, "other_copy_failed");
+        assert_eq!(reply.json()["reason"], "failed");
+    }
+    assert_eq!(taken_back_by_itself(&world).await, 1);
+    for name in in_the_way.into_iter().chain(["log"]) {
+        std::fs::rename(own.join(name), own.join(format!("{name}-away"))).unwrap();
+    }
+    soon(async {
+        while next.plan().await.status != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert_eq!(taken_back_by_itself(&world).await, 1);
+    world.finish().await;
+}
+
+/// After an older database was put back, which still wants something else of it.
+#[tokio::test]
+async fn a_copy_that_was_taken_back_is_not_asked_for_again() {
+    for work in ["unpack", "place"] {
+        for is_done in [false, true] {
+            for state in ["open", "ended"] {
+                let world = World::new().await;
+                let app = world.unpacked().await;
+                world.mover.begin_placing(MOVE, 2);
+                let log = world.mover.own(MOVE).join("log");
+                if !is_done {
+                    std::fs::create_dir(&log).unwrap();
+                }
+                let back = world.mover.run(&["take-back", MOVE]).await;
+                assert_eq!(back["ok"], is_done, "{back}");
+                if !is_done {
+                    std::fs::rename(&log, log.with_extension("away")).unwrap();
+                }
+                world
+                    .run(&format!(
+                        "UPDATE moves SET work = '{work}', is_placing = '{work}' = 'place',
+                             bundle_sha256 = repeat('a', 64), bundle_size = 5, state = '{state}',
+                             ended_at = CASE WHEN '{state}' = 'ended' THEN now() END,
+                             pass_hash = CASE WHEN '{state}' = 'open' THEN pass_hash END"
+                    ))
+                    .await;
+                world.until("back IS NOT NULL").await;
+                assert_eq!(
+                    world.one("work IS NULL AND NOT is_placing AND failure IS NULL AND ended_at IS NOT NULL").await,
+                    true
+                );
+                let now = if state == "open" { "cancelled" } else { state };
+                assert_eq!(world.one("state").await, now);
+                assert!(!app.is_let_in().await);
+                assert!(world.mover.files().is_empty());
+                world.finish().await;
+            }
+        }
+    }
 }
 
 /// Killed as it began to be taken back. What had failed before is no failure of that.
