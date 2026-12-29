@@ -509,10 +509,15 @@ async fn a_service_that_names_a_time_is_left_alone_for_so_long() {
         headers: vec![("retry-after", "2".to_string())],
         is_done: false,
     });
-    let started = std::time::Instant::now();
     app.begun(&service).await;
+    service.until("PUT /plan").await;
+    let refused = std::time::Instant::now();
+    while service.count("PUT /plan") < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Not from the start: what comes before takes its time as well.
+    assert!(refused.elapsed() >= Duration::from_millis(1700));
     app.done().await;
-    assert!(started.elapsed() >= Duration::from_secs(2));
 }
 
 #[tokio::test]
@@ -732,6 +737,17 @@ async fn a_system_that_has_less_than_before_is_not_filled_with_a_hole() {
         app.stopped().await,
         ("lost-track".to_string(), [false, true, false])
     );
+}
+
+#[tokio::test]
+async fn a_service_that_claims_to_have_more_than_was_sent_is_not_believed() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    let more = json!({"files": 9, "bytes": 9, "unpacked": u32::MAX});
+    service.instead("GET /", u32::MAX, 200, more);
+    app.start().await;
+    assert_eq!(app.stopped().await.0, "lost-track");
 }
 
 // ── ending it ────────────────────────────────────────────────────────────────
