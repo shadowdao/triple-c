@@ -249,7 +249,7 @@ class SetupTest(PartsTest):
         # What a stolen key could otherwise make expensive.
         disks = statements["RunOnlyWithSmallEncryptedDisks"]["Condition"]
         self.assertEqual(disks["NumericLessThanEquals"], {
-            "ec2:VolumeSize": "50", "ec2:VolumeIops": "3000", "ec2:VolumeThroughput": "125"})
+            "ec2:VolumeSize": "200", "ec2:VolumeIops": "3000", "ec2:VolumeThroughput": "125"})
         self.assertEqual(disks["StringEquals"]["ec2:VolumeType"], "gp3")
         self.assertEqual(statements["RunOnlyMarkedSmallInstances"]["Condition"]["StringEquals"]["ec2:Tenancy"],
                          "default")

@@ -4,6 +4,8 @@ Description=Triple-C: take the enrolment file
 StartLimitIntervalSec=0
 
 [Service]
+# So that it can be read from outside, where nobody signs in. No token is in it.
+StandardOutput=journal+console
 Type=oneshot
 ExecStart=/usr/local/lib/triple-c/triple-c-guest enrol
 ExecStartPost=/usr/bin/systemctl --no-block start triple-c-workspace.service

@@ -544,9 +544,12 @@ class GuestTest(unittest.TestCase):
                 self.refuses(machine)
 
     def test_a_disk_that_blkid_is_not_sure_of_is_not_formatted(self):
+        self.is_not_formatted_without_blkid(lambda: self.enrolled(new=True))
+
+    def is_not_formatted_without_blkid(self, make):
         for code in (1, 4, 8):
             with self.subTest(code):
-                machine = self.enrolled(new=True)
+                machine = make()
                 machine.path("bin/blkid").unlink()
                 machine.path("bin/blkid").write_text(f"#!/bin/sh\nexit {code}\n")
                 machine.path("bin/blkid").chmod(0o755)
@@ -717,17 +720,62 @@ class GuestTest(unittest.TestCase):
         self.assertEqual(machine.run("data", wait=20), 0, machine.output)
         timer.join()
 
-    def test_on_ec2_the_conditions_for_formatting_are_the_same(self):
-        for kind in self.KINDS:
-            with self.subTest(kind):
-                machine = self.on_ec2({"nvme0n1": self.EBS, "nvme1n1": self.EBS})
-                machine.disk = machine.path("dev/nvme1n1")
-                self.content(machine, kind)
-                self.refuses(machine)
+    # What nothing recognises. A new encrypted disk of EC2 is not zero, but noise.
+    UNKNOWN = ("random bytes", "one byte at 63 MiB", "one byte at the end")
+
+    def with_a_data_disk(self, kind):
         machine = self.on_ec2({"nvme0n1": self.EBS, "nvme1n1": self.EBS})
         machine.disk = machine.path("dev/nvme1n1")
-        machine.path("run/triple-c/may-format").unlink()
+        self.content(machine, kind)
+        return machine
+
+    def test_on_ec2_a_new_disk_need_not_be_zero(self):
+        for kind in ("blank", *self.UNKNOWN):
+            with self.subTest(kind):
+                machine = self.with_a_data_disk(kind)
+                self.assertEqual(machine.run("data"), 0, machine.output)
+                self.assert_formatted(machine, "nvme1n1")
+                self.assertEqual(machine.read("data/.triple-c/system"), SYSTEM)
+
+    def test_on_ec2_a_disk_with_something_on_it_is_not_formatted(self):
+        for kind in self.KINDS:
+            if kind not in self.UNKNOWN:
+                with self.subTest(kind):
+                    self.refuses(self.with_a_data_disk(kind))
+
+    def test_on_ec2_a_disk_that_blkid_is_not_sure_of_is_not_formatted(self):
+        self.is_not_formatted_without_blkid(lambda: self.with_a_data_disk("blank"))
+
+    def test_only_a_disk_of_ec2_need_not_be_zero(self):
+        # A VM on Proxmox can be given any name of a vendor.
+        machine = self.enrolled(new=True)
+        machine.path("sys/class/dmi/id/sys_vendor").write_text("Amazon EC2\n")
+        self.content(machine, "random bytes")
         self.refuses(machine)
+
+    def test_names_of_files_that_a_repair_finds_are_not_said(self):
+        machine = self.enrolled(new=True)
+        self.assertEqual(machine.run("data"), 0, machine.output)
+        machine.restart()
+        machine.path("bin/fsck.ext4").unlink()
+        machine.path("bin/fsck.ext4").write_text(
+            "#!/bin/sh\necho \"Entry 'a-secret-name' CLEARED\"\n"
+            "echo \"Entry 'a-secret-name' CLEARED\" >&2\nexit 1\n")
+        machine.path("bin/fsck.ext4").chmod(0o755)
+        self.assertEqual(machine.run("data"), 0, machine.output)
+        self.assertNotIn("a-secret-name", machine.output)
+
+    def test_what_it_says_can_be_read_from_outside(self):
+        for name in ("enrol", "data", "workspace"):
+            unit = self.unit(f"triple-c-{name}.service")
+            self.assertEqual(unit["StandardOutput"], ["journal+console"])
+
+    def test_on_ec2_a_disk_not_called_new_is_never_formatted(self):
+        for kind in ("blank", *self.KINDS):
+            with self.subTest(kind):
+                machine = self.with_a_data_disk(kind)
+                machine.path("run/triple-c/may-format").unlink()
+                self.refuses(machine)
 
     def test_on_ec2_the_data_is_found_again_when_the_names_have_changed(self):
         machine = self.on_ec2({"nvme0n1": self.EBS, "nvme1n1": self.EBS})
