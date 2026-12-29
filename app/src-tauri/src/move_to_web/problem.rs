@@ -249,6 +249,7 @@ fn room(needed: Option<u64>, free: Option<u64>) -> String {
         (Some(needed), Some(free)) => {
             format!(" {} are needed, and {} are free.", size(needed), size(free))
         }
+        (Some(needed), None) => format!(" {} are needed.", size(needed)),
         _ => String::new(),
     };
     format!("There is not enough room in the system.{numbers} Make some there, then continue. Nothing has to be sent again.")

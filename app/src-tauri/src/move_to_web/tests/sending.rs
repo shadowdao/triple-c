@@ -840,6 +840,46 @@ async fn a_full_system_stops_it_and_it_can_be_continued() {
     app.done().await;
 }
 
+/// The system only says what the next piece needs. Whoever made just that much
+/// would be stopped again a moment later.
+#[tokio::test]
+async fn a_full_system_names_the_room_for_all_that_is_still_to_come() {
+    let service = Service::start().await;
+    let app = App::new();
+    let full = json!({"code": "no_room", "needed": 512 << 10, "free": 0});
+    service.instead("PUT /bundles/2", 1, 507, full);
+    let fulls = [
+        (
+            json!({"work": "unpack", "error": "no-room", "needed": 1000, "free": 7}),
+            "256.0 MB are needed, and 7 B are free",
+        ),
+        (
+            json!({"work": "unpack", "error": "no-room"}),
+            "256.0 MB are needed. Make",
+        ),
+    ];
+    app.begun(&service).await;
+    let text = |view| match view {
+        View::Stopped { problem, .. } => problem.text,
+        other => panic!("{other:?}"),
+    };
+    let first = text(app.ended().await);
+    assert!(
+        first.contains("256.0 MB are needed, and 0 B are free"),
+        "{first}"
+    );
+    for (full, words) in fulls {
+        service.instead("GET /", 1, 200, json!({"files": 9, "unpacked": 1}));
+        let failed = json!({"files": 9, "unpacked": 1, "failure": full});
+        service.instead("GET /", 1, 200, failed);
+        app.resume().await;
+        let text = text(app.ended().await);
+        assert!(text.contains(words), "{text}");
+    }
+    app.resume().await;
+    app.done().await;
+}
+
 #[tokio::test]
 async fn a_pass_that_has_ended_takes_everything_here_with_it() {
     let service = Service::start().await;

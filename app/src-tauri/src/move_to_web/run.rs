@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::client::{Client, Item, Placed, Refusal, Shown, Work};
+use super::client::{Client, Failure, Item, Placed, Refusal, Shown, Work};
 use super::copying::{Bundle, Copying, Missing, Stayed, StayedWhy, MOST_PIECE};
 use super::error::MoveError;
 use super::inside::Inside;
@@ -75,6 +75,8 @@ const TRIES: u32 = 5;
 const MOST_NAMES: usize = 200;
 const MOST_ITEMS: usize = 200_000;
 const MOST_PAGES: usize = 1_000;
+/// `LEAST_FREE` of the program in the system.
+const STAYS_FREE: u64 = 256 << 20;
 /// Between two reports of a number that only grows.
 const REPORT_EVERY: Duration = Duration::from_millis(400);
 /// Before that, a guess at the time would jump about.
@@ -223,6 +225,8 @@ pub struct Run<S> {
     /// The most that was unpacked, and whether it was being placed. Only what is
     /// more than ever before is progress; a service can say anything else.
     best: Option<(u32, bool)>,
+    /// Bytes that the system has unpacked.
+    unpacked: u64,
 }
 
 impl<S: Source> Run<S> {
@@ -245,6 +249,7 @@ impl<S: Source> Run<S> {
             interrupted: 0,
             planned: 0,
             best: None,
+            unpacked: 0,
         }
     }
 
@@ -329,7 +334,11 @@ impl<S: Source> Run<S> {
             // Something was lost on the way. The rest would fail in the same way again.
             let is_worth_it = matches!(failure.error.as_str(), "incomplete" | "damaged");
             if !is_worth_it || self.failures > TRIES {
-                return Err(stop(Problem::failed(&failure)));
+                return Err(stop(Problem::failed(&Failure {
+                    // Without a number the disk was full in the middle of a file.
+                    needed: Some(self.room(failure.needed.unwrap_or(0))),
+                    ..failure
+                })));
             }
         }
         if shown.unpacked > open.made() {
@@ -339,6 +348,7 @@ impl<S: Source> Run<S> {
             open.has_arrived(number)?;
         }
         self.now.done = open.bytes_of(shown.unpacked);
+        self.unpacked = self.now.done;
         if open.bundles() == Some(shown.unpacked) {
             return self.place_all(open, shown.unpacked).await;
         }
@@ -575,9 +585,23 @@ impl<S: Source> Run<S> {
         }
     }
 
+    /// The system names what its next step needs. Whoever makes just that much
+    /// room would be stopped again at the next one.
+    fn room(&self, step: u64) -> u64 {
+        let rest = self.now.all.saturating_sub(self.unpacked);
+        step.max(rest + rest / 10 + STAYS_FREE)
+    }
+
     fn halt(&self, refusal: &Refusal) -> Halt {
         log::warn!("Copy to Triple-C Web: stopped: {}", refusal);
-        let problem = Problem::lasting(refusal);
+        let problem = match refusal {
+            Refusal::Said(said) if said.needed.is_some() => {
+                let mut said = said.clone();
+                said.needed = said.needed.map(|needed| self.room(needed));
+                Problem::lasting(&Refusal::Said(said))
+            }
+            _ => Problem::lasting(refusal),
+        };
         match (refusal, refusal.code()) {
             (Refusal::NotLetIn, _) => Halt::Over(problem),
             (_, Some("other_plan" | "wrong_plan" | "too_much")) => Halt::Stuck(problem),
