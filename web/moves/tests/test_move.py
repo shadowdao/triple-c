@@ -1027,6 +1027,12 @@ class Items(Test):
             with self.subTest(text):
                 self.assertEqual(self.brings("agents/a.md", text.encode()), ["hooks", "unclear"])
 
+    def test_a_key_in_letters_that_only_look_alike_is_found(self):
+        """The pattern takes them for the plain ones, without case. One of them must not end the whole copy."""
+        for key, word in (("hook\u017f", "hooks"), ("\u0130nitialPrompt", "initialPrompt"), ("in\u0131tial-prompt", "initialPrompt")):
+            with self.subTest(key):
+                self.assertEqual(self.brings("agents/a.md", f"---\n{key}: a\n---\n".encode()), [word, "unclear"])
+
     def test_what_begins_without_a_head_is_clear(self):
         for text in ("# Title\n\n---\nhooks: {}\n---\n", "Text --- more\n", "- a\n- b\n", "日本\n---\n"):
             with self.subTest(text):
