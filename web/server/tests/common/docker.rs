@@ -219,25 +219,26 @@ impl Service {
 
     /// It believes `proxies`.
     pub fn start(&mut self, proxies: &str) {
-        let child = Command::new(env!("CARGO_BIN_EXE_triple-c-web"))
-            .env_clear()
-            .env("TCW_PUBLIC_URL", format!("https://{}", self.host))
-            .env("TCW_LISTEN", self.listen.to_string())
-            .env("TCW_DATABASE_URL", &self.database)
-            .env("TCW_OIDC_ISSUER", "https://id.example.com")
-            .env("TCW_OIDC_CLIENT_ID", "triple-c")
-            .env("TCW_OIDC_CLIENT_SECRET", "unused")
-            .env(
-                "TCW_MASTER_KEY",
-                "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
-            )
-            .env("TCW_ADMIN_GROUP", "admins")
-            .env("TCW_TRUSTED_PROXIES", proxies)
-            // Empty is the same as unset.
-            .env("TCW_PORTS_DOMAIN", self.ports.as_deref().unwrap_or(""))
-            .stdout(Stdio::inherit())
-            .spawn()
-            .expect("cannot run the service");
+        let child =
+            super::ends_with_the_test(&mut Command::new(env!("CARGO_BIN_EXE_triple-c-web")))
+                .env_clear()
+                .env("TCW_PUBLIC_URL", format!("https://{}", self.host))
+                .env("TCW_LISTEN", self.listen.to_string())
+                .env("TCW_DATABASE_URL", &self.database)
+                .env("TCW_OIDC_ISSUER", "https://id.example.com")
+                .env("TCW_OIDC_CLIENT_ID", "triple-c")
+                .env("TCW_OIDC_CLIENT_SECRET", "unused")
+                .env(
+                    "TCW_MASTER_KEY",
+                    "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+                )
+                .env("TCW_ADMIN_GROUP", "admins")
+                .env("TCW_TRUSTED_PROXIES", proxies)
+                // Empty is the same as unset.
+                .env("TCW_PORTS_DOMAIN", self.ports.as_deref().unwrap_or(""))
+                .stdout(Stdio::inherit())
+                .spawn()
+                .expect("cannot run the service");
         self.running = Some(child);
     }
 

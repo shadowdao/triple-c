@@ -66,7 +66,9 @@ pub fn open_here(command: Vec<String>) -> Result<AttachedExec, MoveError> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        // Not killed: that would only hit `timeout`, and what it watches over
+        // would go on for ever. As in a container, it ends with its input, also
+        // if this program is killed.
         .spawn()
         .unwrap();
     let id = uuid::Uuid::new_v4().to_string();
@@ -106,13 +108,11 @@ async fn forward(
 ) {
     let mut data = vec![0; 8192];
     while let Ok(size @ 1..) = from.read(&mut data).await {
-        if to
+        // As Docker and the agent do, it reads on when nobody listens any more: a
+        // program does not notice.
+        let _ = to
             .send(kind(bytes::Bytes::copy_from_slice(&data[..size])))
-            .await
-            .is_err()
-        {
-            break;
-        }
+            .await;
     }
 }
 

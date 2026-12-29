@@ -21,8 +21,9 @@ use super::rules::{shown, Kind, Place, Why};
 /// plans, which can be anywhere in it.
 const ENDS: &str = r#"
 cd "$H/.claude" 2>/dev/null || exit 4
+input "$3"
 {
-  head -c "$3" | while IFS= read -r p; do
+  printf '%s\n' "$names" | while IFS= read -r p; do
     [ -f "$p" ] && [ ! -L "$p" ] || continue
     printf '%s\t' "$p"
     { head -c 131072 "$p"; echo; tail -c 131072 "$p"; } 2>/dev/null | gzip -1 | base64 -w0

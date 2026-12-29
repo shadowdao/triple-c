@@ -3,6 +3,7 @@
 // Each test binary compiles its own copy and uses only some of it.
 #![allow(dead_code)]
 
+use std::process::Command;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -61,6 +62,21 @@ pub mod tts;
 pub mod updates;
 
 const URL_VARIABLE: &str = "TCW_TEST_DATABASE_URL";
+
+/// For a program that would go on for ever: it is killed with the test that starts
+/// it, also when the whole run is.
+/// Linux goes by the thread that starts it, not by the program: only to be called
+/// on the test's own thread, not in `tokio::spawn` or `spawn_blocking`, whose thread
+/// can end before the test does.
+pub fn ends_with_the_test(command: &mut Command) -> &mut Command {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use rustix::process::{set_parent_process_death_signal, Signal};
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| Ok(set_parent_process_death_signal(Some(Signal::KILL))?));
+    }
+    command
+}
 
 /// The service's own origin in tests.
 pub const ORIGIN: &str = "https://tcw.example.com";
