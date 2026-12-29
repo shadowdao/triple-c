@@ -6,6 +6,7 @@
 const KINDS_OF_SECRETS = new Map([
   ["anthropic_api_key", "API key for Claude"],
   ["bedrock", "AWS credential for Claude on Bedrock"],
+  ["ssh_key", "SSH key"],
   ["git", "Git access"],
   ["env", "Variable"],
 ]);
@@ -369,20 +370,79 @@ const whereIs = ({ kind, region }) =>
 
 // Secrets
 
-function describeSecret({ kind, scope, meta, variable }) {
-  const of = { env: variable ?? meta?.variable, git: meta?.host }[kind];
-  const what = KINDS_OF_SECRETS.get(kind) ?? kind;
-  return `${of ? `${what} ${kind === "git" ? `to ${of}` : of}` : what}, ${SCOPES.get(scope) ?? scope}.`;
+function listInWords(words) {
+  return words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words.at(-1)}` : words.join();
 }
 
-// `usable` is what the user may choose from, and `listed` what a system has.
-// Returns what gives the IDs of those that are chosen.
-function addSecrets(place, usable, listed = []) {
+// Which servers an SSH key is for, as the service says it in one of its lists.
+const serversOf = ({ kind, servers, meta }) => (kind === "ssh_key" ? (servers ?? meta) : null);
+
+function describeSecret(secret) {
+  const { kind, scope, meta, variable } = secret;
+  const hosts = serversOf(secret)?.hosts;
+  const of = { env: variable ?? meta?.variable, git: meta?.host, ssh_key: hosts && listInWords(hosts) }[kind];
+  const what = KINDS_OF_SECRETS.get(kind) ?? kind;
+  const between = { git: "to ", ssh_key: "for " }[kind] ?? "";
+  return `${of ? `${what} ${between}${of}` : what}, ${SCOPES.get(scope) ?? scope}.`;
+}
+
+// The lines of a `known_hosts` file that came with a key.
+function addHostKeys(place, { host_keys }) {
+  if (host_keys.length === 0) return;
+  const more = added(place, "details", "", "more");
+  const lines = host_keys.length === 1 ? "the host key" : `the ${host_keys.length} host keys`;
+  added(more, "summary", `Show ${lines} that it brings along`);
+  added(more, "p", "By these your systems know the servers. Whoever has the other half of one can pass for that server.", "hint");
+  const text = added(more, "pre", host_keys.join("\n"), "value");
+  text.ariaLabel = "Host keys";
+  text.role = "region";
+  text.tabIndex = 0;
+}
+
+// Of a shared SSH key that is for more servers than when it was chosen: both, side by side.
+// Returns what says whether it is chosen again.
+function addServersThenAndNow(place, secret, isChosen) {
+  const box = added(place, "div", "", "attention then-and-now");
+  added(box, "p", `The servers of ${secret.name} were changed after you chose it. Terminals get it again once you agree to what stands under “Now”.`);
+  const both = added(box, "div", "", "pair");
+  const [before, now] = [secret.chosen_for, serversOf(secret)];
+  for (const [title, servers, other] of [
+    ["When you chose it", before, null],
+    ["Now", now, before],
+  ]) {
+    const side = added(both, "div", "");
+    added(side, "h3", title);
+    if (servers.hosts.length === 0) added(side, "p", "Not known.", "none");
+    const list = added(side, "ul", "");
+    for (const [lines, what] of [
+      [servers.hosts, "hosts"],
+      [servers.host_keys, "host_keys"],
+    ]) {
+      for (const line of lines) {
+        const item = added(list, "li", "", what);
+        if (other && !other[what].includes(line)) added(item, "strong", "New: ");
+        item.append(what === "hosts" ? line : `Host key ${line}`);
+      }
+    }
+  }
+  const again = addChoice(box, "checkbox", "Choose it again", "For the servers under “Now”. If they are changed once more, you are asked once more.");
+  again.ariaLabel = `Choose it again: ${secret.name}`;
+  const show = () => (box.hidden = !isChosen());
+  show();
+  return { isAgain: () => !box.hidden && again.checked, show };
+}
+
+// `usable` is what the user may choose from, `listed` what a system has, and `kept` has the
+// IDs of what was chosen before in a new form.
+// Returns what gives the IDs of those that are chosen, and what gives the versions of the
+// shared SSH keys that somebody has looked at here: the service wants to know that they have.
+function addSecrets(place, usable, listed = [], kept = []) {
   const known = new Map(listed.map((secret) => [secret.id, secret]));
   // Whoever manages those of a team need not be in it.
   const all = [...listed, ...usable.filter(({ id, can_use }) => can_use && !known.has(id))];
   all.sort((one, other) => (one.name ?? "\uffff").localeCompare(other.name ?? "\uffff"));
   const chosen = new Map();
+  const seen = new Map();
   if (all.length === 0) added(place, "p", "You have no variables or secrets to choose from.", "none");
   for (const secret of all) {
     const { id, name, kind, scope, required, on_all_systems, withheld, remark } = secret;
@@ -396,15 +456,32 @@ function addSecrets(place, usable, listed = []) {
     const toAll = required ? "Every system is given it." : on_all_systems && "It is on all your systems.";
     const about = [name && describeSecret(secret), toAll].filter(Boolean).join(" ");
     const input = addChoice(place, "checkbox", name ?? NOT_SEEN, about, notes.join(" "));
-    input.checked = isKept || isGivenToAll;
+    input.checked = isKept || isGivenToAll || kept.includes(id);
     // One that was chosen can always be left out.
     input.disabled = isGivenToAll || (isShared && !isKept);
     chosen.set(id, () => (isGivenToAll ? isKept : input.checked));
+    if (kind !== "ssh_key" || scope === "user") continue;
+    addHostKeys(place, serversOf(secret));
+    if (isGivenToAll) continue;
+    const other = isKept && secret.chosen_for && addServersThenAndNow(place, secret, () => input.checked);
+    if (other) input.addEventListener("input", other.show);
+    const isLookedAt = () => input.checked && (!isKept || Boolean(other?.isAgain()));
+    seen.set(id, () => isLookedAt() && secret.version);
   }
   const hint = added(place, "p", "They are added and changed under ", "hint");
   added(hint, "a", "Variables and secrets").href = "#variables";
   hint.append(".");
-  return () => [...chosen].filter(([, is]) => is()).map(([id]) => id);
+  return {
+    chosen: () => [...chosen].filter(([, is]) => is()).map(([id]) => id),
+    seen: () => Object.fromEntries([...seen].map(([id, version]) => [id, version()]).filter(([, version]) => version)),
+  };
+}
+
+// Which of these that somebody has looked at are others by now, and all that there are.
+async function findChanged(seen) {
+  const now = Object.keys(seen).length > 0 && (await ask("/api/secrets").catch(() => null));
+  const changed = (now || []).filter(({ id, version }) => id in seen && seen[id] !== version);
+  return { now, changed, names: listInWords(changed.map(({ name }) => `“${name}”`)) };
 }
 
 // Says which of the chosen secrets it is that the service does not find.
@@ -629,10 +706,9 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
   const backend = addBackendChoice(ofBackend);
   // Without any there is nothing to choose.
   ofBackend.parentElement.hidden = !backend.isOffered();
-  const chosen = addSecrets(
-    addPart(form, "Secrets (optional)", "Keys and tokens that its terminals are given. You can change this later."),
-    secrets,
-  );
+  const ofSecrets = addPart(form, "Secrets (optional)", "Keys and tokens that its terminals are given. You can change this later.");
+  let ofForm = addSecrets(ofSecrets, secrets);
+  const chosen = () => ofForm.chosen();
   const setUp = addSetUp(addPart(form, "Repositories and set-up (optional)", REPOSITORIES));
 
   const end = added(form, "div", "", "end");
@@ -662,6 +738,15 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
   let isUnknown = false;
   const onError = async (error) => {
     isUnknown ||= error.isUnknown;
+    const { now, changed, names } = error.status === 409 ? await findChanged(ofForm.seen()) : { changed: [] };
+    if (changed.length > 0) {
+      if (listing !== mine) return;
+      const kept = chosen().filter((id) => !changed.some((secret) => secret.id === id));
+      ofSecrets.replaceChildren();
+      ofForm = addSecrets(ofSecrets, now, [], kept);
+      problem.textContent = `The system was not created: whoever manages ${names} has changed it meanwhile, so it is not chosen any more. Look at it under Secrets, and choose it there if you still want it.`;
+      return;
+    }
     if (error.status === 404) {
       return (await sayBackendIsGone(problem, backend)) || sayWhichIsGone(problem, chosen(), secrets);
     }
@@ -685,7 +770,7 @@ function addCreationForm(place, sizes, allowance, secrets, mine) {
     if (isTooSoon(submit)) return;
     const create = async () => {
       const size_id = new FormData(form).get("size");
-      const wanted = { name: name.value, size_id, secret_ids: chosen(), ...setUp() };
+      const wanted = { name: name.value, size_id, secret_ids: chosen(), seen: ofForm.seen(), ...setUp() };
       if (backend.isOffered()) wanted.backend_id = backend.value();
       const created = await change("POST", "/api/systems", wanted);
       if (created && listing === mine) goToList();
@@ -814,9 +899,9 @@ function addChosenSecrets(place, path, mine, first) {
       const [usable, given] = found;
       part.replaceChildren();
       const choices = added(part, "div", "", "fields");
-      const chosen = addSecrets(choices, usable, given.secrets);
+      const { chosen, seen } = addSecrets(choices, usable, given.secrets);
       hasChanges = false;
-      watch(choices, chosen, (isChanged) => (hasChanges = isChanged));
+      watch(choices, () => [chosen(), seen()], (isChanged) => (hasChanges = isChanged));
       added(part, "p", given.note, "hint");
       const problem = addProblem(part);
       const done = added(part, "p", "", "done");
@@ -833,7 +918,7 @@ function addChosenSecrets(place, path, mine, first) {
         if (isSo) version = now.version;
         return isSo;
       };
-      const send = () => change("PUT", `${path}/secrets`, { secret_ids: chosen(), version });
+      const send = () => change("PUT", `${path}/secrets`, { secret_ids: chosen(), seen: seen(), version });
       const put = async () => {
         try {
           return await send();
@@ -845,9 +930,13 @@ function addChosenSecrets(place, path, mine, first) {
       const save = addedButton(part, "Save secrets", "", async () => {
         if (isTooSoon(save)) return;
         done.textContent = "";
-        const isSaved = await once(save, "Saving", problem, "The secrets were not saved", put, (error) => {
+        const isSaved = await once(save, "Saving", problem, "The secrets were not saved", put, async (error) => {
           if (error.status === 404) return sayWhichIsGone(problem, chosen(), [...given.secrets, ...usable]);
-          if (error.status === 409) return offerOther(problem, `${path}/secrets`, version, loadOther);
+          if (error.status !== 409) return undefined;
+          const { changed, names } = await findChanged(seen());
+          if (changed.length === 0) return offerOther(problem, `${path}/secrets`, version, loadOther);
+          problem.textContent = `Nothing was saved, because whoever manages ${names} has changed it meanwhile. Look at it again first. `;
+          return addedButton(problem, "Load what is saved", "", loadOther);
         });
         if (!isSaved || listing !== mine) return;
         // Which are withheld may be different now.

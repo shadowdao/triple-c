@@ -184,6 +184,9 @@ in_a_browser! {
     a_variable_that_somebody_else_changed_is_not_overwritten
     systems_say_what_they_are_given_and_lead_to_the_variables
     variables_fit_a_small_screen_and_are_only_text
+    an_ssh_key_is_made_let_in_changed_replaced_and_deleted
+    a_private_key_is_in_the_page_only_until_it_is_sent
+    ssh_keys_fit_a_small_screen_and_are_only_text
     notifications_are_turned_on_tried_changed_and_turned_off
     the_menu_of_the_account_says_nothing_of_ones_rights
     signing_out_ends_the_notifications_of_a_browser
@@ -601,6 +604,12 @@ async fn a_backend_that_is_gone_says_so_and_another_can_be_chosen() {
 #[ignore = "needs a browser: run web/e2e/page/run.sh"]
 async fn variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for() {
     browse_in_groups("variables_of_teams_and_for_everybody_are_kept_by_whom_they_are_for").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_shared_key_is_chosen_for_the_servers_that_somebody_sees() {
+    browse_in_groups("a_shared_key_is_chosen_for_the_servers_that_somebody_sees").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

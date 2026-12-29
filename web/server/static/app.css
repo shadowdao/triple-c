@@ -1688,6 +1688,28 @@ ul.rows {
   white-space: pre-wrap;
 }
 
+/* The servers of a shared SSH key when it was chosen, and now. */
+.then-and-now {
+  width: 100%;
+  margin-top: 0;
+}
+
+.then-and-now .pair {
+  margin: var(--space-3) 0;
+}
+
+.then-and-now h3 {
+  font-size: var(--text-small);
+}
+
+.then-and-now .host_keys {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+
+.then-and-now strong {
+  color: var(--warning);
+}
+
 .row .seen a {
   color: var(--accent);
 }

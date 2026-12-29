@@ -453,7 +453,7 @@ pub async fn secrets(
         "secrets": each,
         "version": version_of_secrets(chosen),
         "note": "A change reaches only terminals that are opened after it. Those that are open \
-                 keep what they were given.",
+                 keep what they were given, but for SSH keys: these change for the whole system.",
     })))
 }
 
