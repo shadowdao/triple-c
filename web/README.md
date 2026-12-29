@@ -1533,6 +1533,21 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
   terminal is shown in the same window. Going back leads to the list.
 - A terminal has an address, `/terminal#terminal=SYSTEM/TERMINAL`, which works only for its owner. Loading the
   tab again, or signing in again in it, leads to the same terminal.
+- **"Continue a conversation"**, beside "New terminal", lists the conversations with Claude that are on the system, the
+  newest first, with their title or first words, their folder and their age. Choose one, and Claude goes on with it in a
+  new terminal, in the folder where it was begun. If that folder is not there any more, or is neither in `/workspace` nor
+  in `/home/claude`, it goes on in `/workspace`. The terminal gets the backend of the system and the permission mode of
+  your settings.
+  - One that is open already leads to its terminal. Two terminals with the same conversation would not see what the
+    other one does, and only one of the two would be there later.
+  - Conversations of scheduled tasks and of other programs (`claude -p`) are not listed. There are at most 50; in a
+    terminal of Claude Code, `/resume` leads to the others.
+  - If you have signed in to another Claude account since, Claude Code asks first. Choose "Copy to … and continue": only
+    pressing Enter ends it. The copy is a conversation of its own, and the first one stays.
+  - Claude Code itself removes conversations that were not used for 30 days, unless `cleanupPeriodDays` in its settings
+    says otherwise.
+  - The service reads the list on the system when you ask for it, and neither keeps nor logs it. If one of your variables
+    sets `CLAUDE_CONFIG_DIR`, the conversations are in another place and are not listed.
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
