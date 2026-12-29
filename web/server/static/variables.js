@@ -19,8 +19,13 @@ const LONGEST_REQUEST = 400 * 1024;
 
 const WHEN_IT_COUNTS =
   "A change reaches only terminals that are opened after it. Those that are open keep the old value until they are ended.";
+const WHEN_A_KEY_COUNTS =
+  "A system gets what is changed here when the next terminal is opened there, and then it holds for all terminals of that system.";
 const WHO_CAN_READ = "Whoever uses a system can read everything that it is given, also what is hidden here.";
 const SEEN_HERE = "Its value can be seen here";
+// In two parts, or whatever looks for keys in files would take this for one.
+const KEY_BEGINS = ["-----BEGIN OPENSSH", "PRIVATE KEY-----"].join(" ");
+const LONGEST_KEY = 16 * 1024;
 const VISIBLE_TO = {
   own: "For what is no secret, such as NODE_ENV=development. Only you see it.",
   shared: "For what is no secret, such as NODE_ENV=development. Everybody who can use it sees it.",
@@ -28,10 +33,6 @@ const VISIBLE_TO = {
 
 const inBytes = (text) => new TextEncoder().encode(text).length;
 const countOfVariables = (number) => `${number} ${number === 1 ? "variable" : "variables"}`;
-
-function listInWords(words) {
-  return words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words.at(-1)}` : words.join();
-}
 
 // What there is
 
@@ -89,6 +90,7 @@ function secretInWords({ kind, name, meta }) {
   if (kind === "env") return meta.variable === name ? `${what}.` : `${what} ${meta.variable}.`;
   if (kind === "git") return `${what} to ${meta.host} as ${meta.username}.`;
   if (kind === "bedrock") return `${what}, region ${meta.region}.`;
+  if (kind === "ssh_key") return `${what} for ${listInWords(meta.hosts)}.`;
   return `${what}.`;
 }
 
@@ -101,18 +103,52 @@ const seenOfSecret = ({ kind, name, meta, required, visible, on_all_systems }) =
 // What became of the last lines that were pasted: said once, above the lists.
 let lastPasted = null;
 
+const TYPES_OF_KEYS = new Map([
+  ["ed25519", "Ed25519"],
+  ["ecdsa", "ECDSA"],
+  ["rsa", "RSA"],
+]);
+const keyInWords = ({ type, bits, fingerprint }) =>
+  `${TYPES_OF_KEYS.get(type) ?? type}${type === "ed25519" ? "" : ` with ${bits} bits`}, ${fingerprint}`;
+
+// The public half of an SSH key, to take it to the other side.
+function addPublicKey(place, name, { public_key }, key) {
+  const text = added(place, "pre", public_key, "value");
+  text.ariaLabel = `Public key of ${name}`;
+  text.role = "region";
+  text.tabIndex = 0;
+  const said = document.createElement("p");
+  said.className = "done";
+  said.role = "status";
+  const copy = addKeyed(place, "Copy public key", "", key, async () => {
+    putText(said, "");
+    try {
+      await navigator.clipboard.writeText(text.textContent);
+      said.textContent = "Copied.";
+    } catch {
+      getSelection().selectAllChildren(text);
+      said.textContent = "It could not be copied. It is selected now: copy it with the keys or the menu of your browser.";
+    }
+  });
+  copy.ariaLabel = `Copy public key of ${name}`;
+  place.append(said);
+  return copy;
+}
+
 // Draws the lists, and returns what shows them as they are later.
 function addVariables(place, isForAdmins, askFor, changeFor) {
   const intro = added(place, "div", "", "intro");
   added(
     intro,
     "p",
-    "Systems give these to their terminals: variables, and what signs in to Claude or to git.",
+    "Systems give these to their terminals: variables, and what signs in to Claude, to git or to other servers.",
   );
-  added(intro, "p", WHEN_IT_COUNTS, "seen");
+  added(intro, "p", `${WHEN_IT_COUNTS} Only SSH keys change for the whole system, with the next terminal that is opened there.`, "seen");
   added(intro, "p", WHO_CAN_READ, "seen");
   if (lastPasted) addPasted(place, lastPasted);
   lastPasted = null;
+  const ofDeleted = added(place, "div", "");
+  const onDeleted = (secret) => secret.kind === "ssh_key" && addDeletedKey(ofDeleted, secret);
   const showLists = addArea(place, (area, found) => {
     const places = placesOfVariables(found, isForAdmins);
     for (const where of places) {
@@ -120,7 +156,7 @@ function addVariables(place, isForAdmins, askFor, changeFor) {
       const secrets = found.secrets.filter((secret) => isOfPlace(where, secret));
       if (secrets.length === 0) added(part, "p", where.none, "none");
       const rows = added(part, "ul", "", "rows");
-      for (const secret of secrets) addSecretRow(rows, secret, found, askFor, changeFor);
+      for (const secret of secrets) addSecretRow(rows, secret, found, askFor, changeFor, onDeleted);
       const actions = added(part, "div", "", "actions");
       for (const [text, hash, label] of [
         ["Add one", "new-variable", "Add a variable or secret"],
@@ -162,26 +198,62 @@ function addPasted(place, { count, left }) {
   addLeftOut(section, left);
 }
 
-function addSecretRow(rows, secret, found, askFor, changeFor) {
-  const { id, name, visible, value, can_use, can_manage } = secret;
+// The service has it no more, but the other side still lets it in.
+function addDeletedKey(place, { id, name, meta }) {
+  const section = added(place, "section", "", "attention fields");
+  const said = added(section, "p", `${name} was deleted.`, "done");
+  said.role = "status";
+  added(section, "p", `To end it for certain, remove this public key at the other server. It was for ${listInWords(meta.hosts)}. Its fingerprint is ${meta.fingerprint}.`);
+  addPublicKey(section, name, meta, `copy-deleted:${id}`);
+  const close = addedButton(section, "Close", "", () => {
+    section.remove();
+    element("title").focus();
+  });
+  close.ariaLabel = `Close what is said about ${name}`;
+}
+
+function addSecretRow(rows, secret, found, askFor, changeFor, onDeleted = () => {}) {
+  const { id, kind, name, meta, visible, value, can_use, can_manage } = secret;
   const row = added(rows, "li", "", "row");
   const words = added(row, "div", "");
   added(words, "span", name, "title");
   const isSeen = typeof value === "string";
-  const about = isSeen ? "Its value:" : visible ? "" : "Its value is hidden.";
+  const isKey = kind === "ssh_key";
+  const about = isSeen ? "Its value:" : visible ? "" : isKey ? "Its private half is hidden." : "Its value is hidden.";
   added(words, "p", `${secretInWords(secret)} ${about}`.trim(), "seen");
   if (isSeen) added(words, "pre", value, "value");
   else if (visible && can_use) added(words, "p", "Its value cannot be shown now. If this stays so, save it again.", "why");
+  if (isKey) {
+    added(words, "p", `${meta.made_here ? "Made here. " : ""}${keyInWords(meta)}`, "seen");
+    addPublicKey(words, name, meta, `copy:${id}`);
+    addHostKeys(words, meta);
+  }
   if (!can_use) added(words, "p", `You cannot use it yourself at the moment${visible ? ", so its value is not shown to you" : ""}.`, "seen");
   addWhere(words, secret, found);
+  for (const { systems } of isKey ? (secret.chosen_for ?? []) : []) addOutgrown(words, systems, found);
   if (!can_manage) return;
   const actions = added(row, "div", "", "actions");
   const link = added(actions, "a", "Change", "button");
   link.href = `#variable=${encodeURIComponent(id)}`;
   link.ariaLabel = `Change ${name}`;
   link.dataset.key = `change:${id}`;
-  const remove = addKeyed(actions, "Delete", "", `delete:${id}`, () => deleteSecret(secret, askFor, changeFor));
+  const remove = addKeyed(actions, "Delete", "", `delete:${id}`, () => deleteSecret(secret, askFor, changeFor, onDeleted));
   remove.ariaLabel = `Delete ${name}`;
+}
+
+// Of a shared SSH key: which of one's systems do not get it, because it is for more servers now.
+function addOutgrown(place, systems, found) {
+  const line = added(place, "p", "Its servers were changed after you chose it, so it is not given to ", "why");
+  addLinksTo(line, found.systems.filter(({ id }) => systems.includes(id)));
+  line.append(". Look at them there, and choose it again if you agree.");
+}
+
+function addLinksTo(line, systems) {
+  systems.forEach(({ id, name }, index) => {
+    if (index > 0) line.append(index === systems.length - 1 ? " and " : ", ");
+    // It is another page than the one for admins.
+    added(line, "a", name).href = `/terminal#system=${encodeURIComponent(id)}`;
+  });
 }
 
 // Which systems have it. Of a shared one, only one's own are known.
@@ -194,11 +266,7 @@ function addWhere(place, { scope, required, on_all_systems, systems }, found) {
     return added(place, "p", "On none of your systems yet. Choose it in the settings of a system.", "seen");
   }
   const line = added(place, "p", scope === "user" ? "On " : "Of your systems, on ", "seen");
-  names.forEach(({ id, name }, index) => {
-    if (index > 0) line.append(index === names.length - 1 ? " and " : ", ");
-    // It is another page than the one for admins.
-    added(line, "a", name).href = `/terminal#system=${encodeURIComponent(id)}`;
-  });
+  addLinksTo(line, names);
   line.append(".");
   return line;
 }
@@ -265,11 +333,19 @@ function addGiven(place) {
 }
 
 // Asks before one is deleted, and says it if it is another one by then.
-function deleteSecret(seen, askFor, changeFor) {
-  const { id, name, scope, kind } = seen;
+function deleteSecret(seen, askFor, changeFor, onDeleted) {
+  const { id, name, scope, kind, meta } = seen;
+  const isOwn = scope === "user";
+  const ofKey = kind === "ssh_key" && [
+    isOwn
+      ? "Systems do not get this key any more. One that is running keeps it until you open another terminal there, or restart it."
+      : "No system gets this key any more, whoever chose it. One that is running keeps it until its owner opens another terminal there, or restarts it.",
+    `Whoever has copied it can still use it. To end it for certain, remove the public key at the other server: ${meta.fingerprint}, used for ${listInWords(meta.hosts)}.`,
+    "Its public key stays in view until you close it.",
+  ];
   confirmFirst({
     title: `Delete ${name}?`,
-    texts: [
+    texts: ofKey || [
       scope === "user" ? "Your systems are not given it any more." : "No system is given it any more, whoever chose it.",
       "Terminals that are open keep it until they are ended.",
       (scope !== "user" || kind !== "env") &&
@@ -281,7 +357,9 @@ function deleteSecret(seen, askFor, changeFor) {
     run: async () => {
       const { version } = seen;
       try {
-        return await changeFor("DELETE", `/api/secrets/${encodeURIComponent(id)}`, { version });
+        const isDone = await changeFor("DELETE", `/api/secrets/${encodeURIComponent(id)}`, { version });
+        if (isDone !== null) onDeleted(seen);
+        return isDone;
       } catch (error) {
         if (isGone(error)) return true;
         if (error.status !== 409) throw error;
@@ -317,20 +395,19 @@ function addTextField(place, title, value, hint = "", more = {}) {
   return input;
 }
 
-function addHiddenField(place, title) {
+// `use` here and below: see `hideWhatIsIn`.
+function addHiddenField(place, title, use) {
   const input = addTextField(place, title, "");
-  hideWhatIsIn(input);
-  return input;
+  hideWhatIsIn(input, use);
 }
 
 // A field with several lines, since some values have them. An input would put them all
 // into one without a word.
-function addValueField(place, title, rows) {
+function addValueField(place, title, rows, use) {
   const field = addField(place, title, "textarea");
   field.rows = rows;
-  hideWhatIsIn(field);
+  hideWhatIsIn(field, use);
   maskWhatIsIn(field, true);
-  return field;
 }
 
 // Shows the form for the secret with this ID, or for a new one for `key`, in `place`.
@@ -347,7 +424,7 @@ function addVariablePage(place, found, { id = null, key = null, isForAdmins }, m
   const form = added(place, "form", "", "parts");
   const part = addPart(form, `${secret ? (KINDS_OF_SECRETS.get(secret.kind) ?? secret.kind) : "Variable or secret"} ${where.whom}`, [
     where.about,
-    secret && WHEN_IT_COUNTS,
+    secret && (secret.kind === "ssh_key" ? WHEN_A_KEY_COUNTS : WHEN_IT_COUNTS),
     WHO_CAN_READ,
   ].filter(Boolean));
   part.classList.add("variable");
@@ -358,9 +435,12 @@ function addVariablePage(place, found, { id = null, key = null, isForAdmins }, m
   const submit = added(actions, "button", secret ? "Save" : "Add", "primary");
   added(actions, "a", "Cancel", "button").href = "#variables";
   watch(form, fields.entered);
+  // What a new SSH key is saved as.
+  let made = null;
   const save = async () => {
     const wanted = fields.value();
-    if (!secret) return changeFor("POST", "/api/secrets", { ...where.more, ...wanted });
+    made = null;
+    if (!secret) return (made = await changeFor("POST", "/api/secrets", { ...where.more, ...wanted }));
     const { version } = secret;
     try {
       return await changeFor("PUT", `/api/secrets/${encodeURIComponent(id)}`, { ...wanted, version });
@@ -386,14 +466,18 @@ function addVariablePage(place, found, { id = null, key = null, isForAdmins }, m
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (isTooSoon(submit)) return;
+    const hasNewKey = fields.hasNewKey();
     const isSaved = await once(submit, "Saving", problem, "It was not saved", save, (error) => {
       if (!error.isOther) return;
       problem.textContent = `Nothing was saved: ${error.message}. What you have entered is still here. `;
       addedButton(problem, "Load what is saved", "", loadOther);
     });
-    if (!isSaved) return;
-    for (const field of form.querySelectorAll(".secret")) field.value = "";
-    if (listing === mine) onSaved();
+    if (!isSaved) return fields.forget();
+    for (const field of form.querySelectorAll(".secret")) emptySecret(field);
+    if (hasNewKey && secret) made = await load().then((all) => all?.secrets.find((one) => one.id === id), () => null);
+    if (listing !== mine) return;
+    if (hasNewKey && made?.meta) showNewKey(place, made, secret, onSaved);
+    else onSaved();
   });
   return submit;
 }
@@ -445,14 +529,21 @@ function addSecretFields(part, secret, where, isAdmin) {
   part.append(area);
   const forAll = addForAll(part, secret, where, isAdmin);
   const draw = () => {
-    for (const field of area.querySelectorAll(".secret")) field.value = "";
+    for (const field of area.querySelectorAll(".secret")) emptySecret(field);
     area.replaceChildren();
-    now = kind === "env" ? addVariableFields(area, secret, where) : addCredentialFields(area, secret, kind);
+    now =
+      kind === "env"
+        ? addVariableFields(area, secret, where)
+        : kind === "ssh_key"
+          ? addSshKeyFields(area, secret, where)
+          : addCredentialFields(area, secret, kind);
   };
   draw();
   return {
     value: () => ({ ...now.value(), ...forAll() }),
     entered: () => [kind, now.entered(), forAll()],
+    forget: () => now.forget?.(),
+    hasNewKey: () => now.hasNewKey?.() ?? false,
   };
 }
 
@@ -464,7 +555,8 @@ function addVariableFields(place, secret, { isShared, isRestricted }) {
     isRestricted ? refusedToManagers() : "Letters, digits and underscores, such as DATABASE_URL.",
     { pattern: A_VARIABLE, maxLength: 128 },
   );
-  const field = addValueField(place, "Value", 3);
+  let field;
+  addValueField(place, "Value", 3, (now) => (field = now));
   const hint = added(place, "p", "", "hint");
   const note = added(place, "p", "", "seen");
   const again = added(place, "p", "", "why");
@@ -505,7 +597,7 @@ function addVariableFields(place, secret, { isShared, isRestricted }) {
     );
     field.ariaDescription = `${again.textContent} ${hint.textContent}`.trim();
   };
-  for (const input of [variable, field, visible]) input.addEventListener("input", show);
+  for (const input of [variable, field.closest("label"), visible]) input.addEventListener("input", show);
   show();
 
   const value = () => {
@@ -556,7 +648,8 @@ function addCredentialFields(place, secret, kind) {
   const { seen, hidden } = PARTS_OF_CREDENTIALS.get(kind) ?? { seen: [], hidden: [] };
   const name = addTextField(place, "Name", secret?.name, "", { maxLength: 128 });
   const plain = seen.map(([field, title, hint]) => [field, addTextField(place, title, secret?.meta[field], hint)]);
-  const secrets = hidden.map(([field, title]) => [field, addHiddenField(place, title)]);
+  const secrets = hidden.map(([field]) => [field, null]);
+  for (const [at, [, title]] of hidden.entries()) addHiddenField(place, title, (now) => (secrets[at][1] = now));
   if (kind === "bedrock") {
     const instead = added(place, "p", "It is in the terminal as it is, so programs there can read and keep it. ", "why");
     instead.append("A ");
@@ -575,7 +668,7 @@ function addCredentialFields(place, secret, kind) {
     putText(words, !secret ? "" : !isNeeded() ? kept : isOther() && !isTyped() ? `Enter the ${titles} again, because what is above is changed.` : "");
     for (const [, input] of secrets) input.ariaDescription = words.textContent;
   };
-  for (const [, input] of [...plain, ...secrets]) input.addEventListener("input", show);
+  for (const [, input] of [...plain, ...secrets]) input.closest("label").addEventListener("input", show);
   show();
   const value = () => {
     const wanted = { name: name.value };
@@ -585,6 +678,187 @@ function addCredentialFields(place, secret, kind) {
   };
   const entered = () => [name.value, ...plain.map(([, input]) => input.value), ...secrets.map(([, input]) => input.value !== "")];
   return { value, entered };
+}
+
+// The fields of an SSH key. A private one is read in the browser, sent once, and then it is in
+// no field any more, whatever the answer is.
+function addSshKeyFields(place, secret, { isShared }) {
+  added(place, "p", "Your systems sign in with it elsewhere: to git over SSH, or to a server.", "seen");
+  if (isShared) {
+    added(
+      place,
+      "p",
+      "Everybody who can use this key can copy it, and the other server cannot tell who it was. Use one that may do little, such as a deploy key for one repository.",
+      "why",
+    );
+  }
+  const [ofKey, others] = [0, 1].map(() => document.createElement("div"));
+  ofKey.className = others.className = "fields";
+  // What is changed most often first.
+  place.append(...(secret ? [others, ofKey] : [ofKey, others]));
+
+  const name = addTextField(others, "Name", secret?.name, "", { maxLength: 128 });
+  const addLines = (title, lines, hint) => {
+    const field = addField(others, title, "textarea", hint);
+    Object.assign(field, { rows: 3, autocomplete: "off", spellcheck: false, autocorrect: false, autocapitalize: "off" });
+    field.value = lines?.join("\n") ?? "";
+    return field;
+  };
+  const hosts = addLines(
+    "For these hosts",
+    secret?.meta.hosts,
+    "One on each line, as you type it after ssh or as it is in the address of a repository, such as github.com. With *. before it, a name counts for all below it.",
+  );
+  hosts.required = true;
+  const hostKeys = addLines(
+    "Host keys (optional)",
+    secret?.meta.host_keys,
+    "Lines as in a known_hosts file, by which the servers are known. GitHub, GitLab.com and Bitbucket are known already. For another one without a line here, connect once in a terminal and answer the question.",
+  );
+  if (secret && isShared) {
+    added(others, "p", "If you add hosts or host keys, whoever has chosen this key is not given it until they have looked at them and choose it again.", "why");
+  }
+
+  if (secret) {
+    added(ofKey, "h3", "The key");
+    added(ofKey, "p", keyInWords(secret.meta), "seen");
+    addPublicKey(ofKey, secret.name, secret.meta, `copy:${secret.id}`);
+  }
+  let how = secret ? "keep" : "make";
+  const choices = added(ofKey, "fieldset", "", "choices");
+  added(choices, "legend", secret ? "Keep or replace it" : "Where it comes from", "title");
+  const recommended = "It is Ed25519, and nobody has had it before. You are shown its public half.";
+  for (const [value, title, about] of [
+    secret && ["keep", "Keep this key", ""],
+    ["make", secret ? "Replace it with a new key" : "Make a new key (recommended)", recommended],
+    ["have", secret ? "Replace it with one that I have" : "Use one that I have", "From a file or pasted. Better make a new one here if you can: it can do no more than what you let it in for."],
+  ].filter(Boolean)) {
+    const input = addChoice(choices, "radio", title, about);
+    input.name = "how";
+    input.checked = value === how;
+    input.addEventListener("change", () => {
+      how = value;
+      show();
+    });
+  }
+
+  const pasted = added(ofKey, "div", "", "fields");
+  const chooser = document.createElement("input");
+  chooser.type = "file";
+  chooser.hidden = true;
+  chooser.ariaLabel = "File with the private key";
+  const said = document.createElement("p");
+  said.className = "seen";
+  said.role = "status";
+  // Goes up with whatever makes a file that is still being read one that nobody wants.
+  let reading = 0;
+  const stopReading = () => {
+    reading += 1;
+    putText(said, "");
+  };
+  let key;
+  addValueField(pasted, "Private key", 4, (now) => {
+    key = now;
+    stopReading();
+  });
+  const hint = added(pasted, "p", `It begins with ${KEY_BEGINS}. Better choose the file than paste it: this page cannot empty your clipboard.`, "hint");
+  key.ariaDescription = hint.textContent;
+  addedButton(pasted, "Choose a file", "", () => chooser.click());
+  pasted.append(chooser, said);
+  chooser.addEventListener("change", async () => {
+    const [file] = chooser.files;
+    // Or the same one could not be chosen again. What it was called is of no use here.
+    chooser.value = "";
+    if (!file) return;
+    stopReading();
+    const mine = reading;
+    const isWanted = () => mine === reading && pasted.isConnected;
+    if (file.size > LONGEST_KEY) return putText(said, "This file is too long for a key. Nothing was read.");
+    try {
+      const text = await file.text();
+      if (!isWanted()) return;
+      key.value = text;
+      key.dispatchEvent(new Event("input", { bubbles: true }));
+      said.textContent = "The file was read. It is sent when you save.";
+    } catch {
+      if (isWanted()) putText(said, "This file could not be read.");
+    }
+  });
+  key.closest("label").addEventListener("input", stopReading);
+  let passphrase;
+  addHiddenField(pasted, "Passphrase, if it has one", (now) => (passphrase = now));
+  passphrase.required = false;
+  const isOnce = added(pasted, "p", "It is used once, now, and not kept.", "hint");
+  passphrase.ariaDescription = isOnce.textContent;
+  added(pasted, "p", "You cannot see this key here again, and neither can an administrator. It is kept without its passphrase, encrypted by this service.", "seen");
+  const note = added(ofKey, "p", "", "why");
+  note.role = "status";
+
+  const empty = () => {
+    for (const field of [key, passphrase]) emptySecret(field);
+  };
+  const show = () => {
+    pasted.hidden = how !== "have";
+    key.required = how === "have";
+    if (how !== "have") empty();
+    putText(note, secret && how !== "keep" ? "The present key still works at the other side until you remove its public half there. The new one has to be added there." : "");
+  };
+  show();
+  const linesOf = (field) => field.value.split("\n").map((line) => line.trim()).filter(Boolean);
+  const servers = () => ({ hosts: linesOf(hosts), host_keys: linesOf(hostKeys) });
+  const asSaved = secret && JSON.stringify({ hosts: secret.meta.hosts, host_keys: secret.meta.host_keys });
+  const value = () => {
+    const ssh_key = {};
+    // Together: a host key has to be of one of the hosts.
+    const now = servers();
+    if (JSON.stringify(now) !== asSaved) Object.assign(ssh_key, { hosts: now.hosts, host_keys: now.host_keys.join("\n") });
+    if (how === "make") ssh_key.make = true;
+    if (how === "have") ssh_key.private_key = key.value;
+    if (how === "have" && passphrase.value !== "") ssh_key.passphrase = passphrase.value;
+    const isAny = Object.keys(ssh_key).length > 0;
+    return isAny ? { name: name.value, ssh_key } : { name: name.value };
+  };
+  return {
+    value,
+    entered: () => [how, name.value, hosts.value, hostKeys.value, key.value !== "", passphrase.value !== ""],
+    hasNewKey: () => how !== "keep",
+    forget: () => {
+      const hadOne = key.value !== "" || passphrase.value !== "";
+      empty();
+      if (hadOne) said.textContent = "The key and its passphrase were taken out of this page when they were sent. To try again, choose the file or paste it once more.";
+    },
+  };
+}
+
+// What to do with a key that was just made or saved. `old` is what it takes the place of.
+function showNewKey(place, { name, meta, scope, on_all_systems, required }, old, onDone) {
+  place.replaceChildren();
+  element("title").textContent = name;
+  setTitle(name);
+  const part = addPart(added(place, "div", "", "parts"), "Now let it in at the other side", [
+    "The other server lets in whoever has the private half of this key.",
+    WHO_CAN_READ,
+  ]);
+  const said = added(part, "p", old ? "The key was replaced." : meta.made_here ? "The key was made." : "The key was saved.", "done");
+  said.role = "status";
+  added(part, "p", keyInWords(meta), "seen");
+  addPublicKey(part, name, meta, "copy");
+  added(part, "p", "Add this public key at the other side: on GitHub under Settings, SSH and GPG keys; on a server as a line in ~/.ssh/authorized_keys.");
+  if (old) {
+    added(part, "p", `The old key still works there until you remove it: ${old.meta.fingerprint}.`, "why");
+  }
+  const isGiven = scope === "user" ? on_all_systems : required;
+  const from = "Terminals that you open from now on have it.";
+  if (old || isGiven) added(part, "p", old && !isGiven ? "Systems that have chosen it get the new one with the next terminal that is opened there." : from);
+  else added(part, "p", scope === "user" ? "Then choose it in the settings of a system. Terminals that you open there afterwards have it." : "Whoever wants it chooses it in the settings of their system.");
+  const host = meta.hosts.find((one) => !one.startsWith("*."));
+  if (host) {
+    const isGit = /^(github\.com|gitlab\.com|bitbucket\.org)$/.test(host);
+    const line = added(part, "p", "Try it in a terminal there: ");
+    added(line, "code", isGit ? `ssh -T git@${host}` : `ssh USER@${host}`);
+  }
+  addedButton(part, "Done", "primary", onDone);
+  element("title").focus();
 }
 
 // Several at once
@@ -739,7 +1013,8 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
     WHO_CAN_READ,
   ].filter(Boolean));
   part.classList.add("variable");
-  const field = addValueField(part, "Lines", 10);
+  let field;
+  addValueField(part, "Lines", 10, (now) => (field = now));
   field.required = true;
   const visible = addChoice(
     part,
@@ -821,7 +1096,7 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
     ...forAll(),
     variables: read.found.map(({ name, value }) => ({ variable: name, value })),
   });
-  for (const input of [field, visible]) input.addEventListener("input", show);
+  for (const input of [field.closest("label"), visible]) input.addEventListener("input", show);
   // A browser may keep the page as it is when it is left. The field is emptied then, and
   // nothing may be kept of it here either.
   for (const kind of ["pagehide", "signedout"]) {
@@ -838,7 +1113,7 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
     const send = () => changeFor("POST", "/api/secrets/several", bodyOf());
     const isSaved = await once(submit, "Adding", problem, "None of them was added", send);
     if (!isSaved) return;
-    field.value = "";
+    emptySecret(field);
     read = null;
     // Said where the page goes on, or a line would be lost without a word.
     lastPasted = { count, left };

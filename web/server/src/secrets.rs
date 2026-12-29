@@ -218,6 +218,13 @@ pub trait SecretStore {
     /// secret by its id alone.
     fn get(&self, id: Uuid) -> impl Future<Output = Result<SecretValue>> + Send;
 
+    /// The same as part of `tx`, for a change that leaves some of it as it is.
+    fn get_for_change(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+    ) -> impl Future<Output = Result<SecretValue>> + Send;
+
     /// The same for a list, and only if the secret is visible and still has this version:
     /// what was seen of it before does not say that it is not hidden by now.
     fn visible(
@@ -237,6 +244,17 @@ pub struct DbSecretStore {
 impl DbSecretStore {
     pub fn new(pool: PgPool, sealer: Arc<Sealer>) -> DbSecretStore {
         DbSecretStore { pool, sealer }
+    }
+
+    async fn read(&self, db: impl PgExecutor<'_>, id: Uuid) -> Result<SecretValue> {
+        let sealed: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT sealed FROM secrets WHERE id = $1")
+                .bind(id)
+                .fetch_optional(db)
+                .await
+                .with_context(|| format!("cannot read secret {id}"))?;
+        let sealed = sealed.ok_or_else(|| anyhow!("there is no secret {id}"))?;
+        self.open(id, &sealed)
     }
 
     fn open(&self, id: Uuid, sealed: &[u8]) -> Result<SecretValue> {
@@ -274,14 +292,15 @@ impl SecretStore for DbSecretStore {
     }
 
     async fn get(&self, id: Uuid) -> Result<SecretValue> {
-        let sealed: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT sealed FROM secrets WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .with_context(|| format!("cannot read secret {id}"))?;
-        let sealed = sealed.ok_or_else(|| anyhow!("there is no secret {id}"))?;
-        self.open(id, &sealed)
+        self.read(&self.pool, id).await
+    }
+
+    async fn get_for_change(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+    ) -> Result<SecretValue> {
+        self.read(&mut **tx, id).await
     }
 
     async fn visible(&self, id: Uuid, version: i32) -> Result<Option<SecretValue>> {
@@ -374,6 +393,30 @@ pub async fn for_user(
             }
         })
         .collect())
+}
+
+/// The most of [`choices`] that are looked up.
+const MOST_CHOICES: i64 = 20;
+
+/// Which servers `user` has chosen a shared SSH key for, and on which of their systems. A few
+/// at most: each can be 10 KiB, and a system says it of its own ones.
+pub async fn choices(
+    pool: &PgPool,
+    user: Uuid,
+    secret: Uuid,
+) -> Result<Vec<(Option<Value>, Vec<Uuid>)>> {
+    sqlx::query_as(
+        "SELECT c.chosen_for, array_agg(y.id ORDER BY y.id)
+         FROM system_secrets c JOIN systems y ON y.id = c.system_id
+         WHERE c.secret_id = $1 AND y.owner_id = $2
+         GROUP BY c.chosen_for ORDER BY min(y.id::text) LIMIT $3",
+    )
+    .bind(secret)
+    .bind(user)
+    .bind(MOST_CHOICES)
+    .fetch_all(pool)
+    .await
+    .context("cannot look up what a secret was chosen for")
 }
 
 #[derive(sqlx::FromRow)]

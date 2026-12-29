@@ -391,8 +391,8 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
   for (const input of [model, small]) input.readOnly = isFixed;
   if (isFixed) putHint(small, IS_FIXED);
   const ofKey = added(part, "div", "", "fields");
-  const key = addBackendInput(ofKey, "Key", "", "", { required: false });
-  hideWhatIsIn(key);
+  let key;
+  hideWhatIsIn(addBackendInput(ofKey, "Key", "", "", { required: false }), (now) => (key = now));
   const hint = added(ofKey, "p", "", "hint");
   const again = added(ofKey, "p", "", "why");
   again.role = "status";
@@ -440,7 +440,7 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     without.closest("label").hidden = !hadKey || isCloud;
     if (isCloud || isBedrock) without.checked = false;
     key.disabled = without.checked || isBedrock;
-    if (key.disabled) key.value = "";
+    if (key.disabled) emptySecret(key);
     const isNeeded = hadKey && isMoved && !without.checked;
     key.required = isNeeded || (isCloud && !hadKey);
     const what = isOtherAddress ? "address" : "type";
@@ -575,11 +575,11 @@ function addBedrockFields({ help, placeOfRegion, place }, backend, { isShared, m
     }
   }
   const ofKey = added(place, "div", "", "fields");
-  const parts = ["Access key ID", "Secret access key"].map((title) => {
+  const parts = [];
+  for (const [at, title] of ["Access key ID", "Secret access key"].entries()) {
     const input = addBackendInput(ofKey, title, "", "", { required: false });
-    hideWhatIsIn(input);
-    return input;
-  });
+    hideWhatIsIn(input, (now) => (parts[at] = now));
+  }
   const hint = added(ofKey, "p", "", "hint");
   const again = added(place, "p", "", "why");
   again.role = "status";
@@ -610,7 +610,7 @@ function addBedrockFields({ help, placeOfRegion, place }, backend, { isShared, m
     region.disabled = !isShown;
     for (const input of parts) {
       input.disabled = !isShown || isKeyless;
-      if (input.disabled) input.value = "";
+      if (input.disabled) emptySecret(input);
     }
     const isTyped = parts.some((input) => input.value !== "");
     for (const input of parts) input.required = isTyped || !canKeep;

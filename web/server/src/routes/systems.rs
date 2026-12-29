@@ -31,6 +31,7 @@ use crate::platforms::{self, Kind};
 use crate::reconcile::request_stop;
 use crate::secrets::{Scope, SecretView};
 use crate::snapshots;
+use crate::ssh_keys;
 use crate::systems::{self, Listed, System, SystemId};
 use crate::AppState;
 
@@ -293,6 +294,9 @@ pub struct New {
     size_id: Uuid,
     #[serde(default)]
     secret_ids: Vec<Uuid>,
+    /// As in [`Choice`].
+    #[serde(default)]
+    seen: injection::Seen,
     /// Claude if there is none.
     backend_id: Option<Uuid>,
     #[serde(default)]
@@ -313,7 +317,9 @@ pub async fn create(
     let mut tx = begin.context("cannot create a system")?;
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     state.activity_limit.change(user.id, Instant::now())?;
-    let chosen = injection::choose(&mut tx, user.id, &new.secret_ids, Utc::now()).await?;
+    let chosen =
+        injection::choose(&mut tx, user.id, &new.secret_ids, &new.seen, Utc::now()).await?;
+    injection::check_seen(&chosen, &new.seen, &[])?;
     let backend = find_backend(&mut tx, user.id, new.backend_id).await?;
     let unknown = || ApiError::Invalid("there is no such size".into());
     // One that is kept from the user is the same to them.
@@ -334,7 +340,7 @@ pub async fn create(
     machines::admit_data(&mut tx, &platform, user.id, size.data_gib).await?;
     let system = systems::create(&mut tx, user.id, &name).await?;
     machines::add(&mut tx, system.id, &platform, &size).await?;
-    injection::save(&mut tx, system.id, &chosen).await?;
+    injection::save(&mut tx, system.id, &chosen, &new.seen).await?;
     set_up.save(&mut tx, system.id).await?;
     systems::set_backend(&mut tx, system.id, new.backend_id).await?;
     let actor = Actor::from(user);
@@ -433,6 +439,11 @@ pub async fn secrets(
             "chosen": listed.chosen,
             "withheld": listed.withheld,
             "remark": listed.remark,
+            // For `seen` in a choice.
+            "version": secret.map(|s| s.version.to_string()),
+            // Of an SSH key: which it is for, and which it was chosen for if that is less.
+            "servers": secret.filter(|s| s.kind == "ssh_key").map(|s| ssh_keys::servers(&s.meta)),
+            "chosen_for": listed.chosen_for,
         })
     });
     let each: Vec<Value> = each.collect();
@@ -442,7 +453,7 @@ pub async fn secrets(
         "secrets": each,
         "version": version_of_secrets(chosen),
         "note": "A change reaches only terminals that are opened after it. Those that are open \
-                 keep what they were given.",
+                 keep what they were given, but for SSH keys: these change for the whole system.",
     })))
 }
 
@@ -450,6 +461,11 @@ pub async fn secrets(
 #[serde(deny_unknown_fields)]
 pub struct Choice {
     secret_ids: Vec<Uuid>,
+    /// The versions of those of them that were looked at, each as the list has it. A shared SSH
+    /// key has to be among these to be chosen, and to be given again once its servers were
+    /// changed.
+    #[serde(default)]
+    seen: injection::Seen,
     /// That of the choice that this one replaces.
     version: String,
 }
@@ -466,11 +482,14 @@ pub async fn choose_secrets(
     let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
     state.activity_limit.change(user.id, Instant::now())?;
-    let chosen = injection::choose(&mut tx, user.id, &new.secret_ids, Utc::now()).await?;
+    let chosen =
+        injection::choose(&mut tx, user.id, &new.secret_ids, &new.seen, Utc::now()).await?;
     systems::lock(&mut tx, system.id).await?;
     let before = injection::chosen(&mut *tx, system.id).await?;
-    check_version(&new.version, &version_of_secrets(before))?;
-    injection::save(&mut tx, system.id, &chosen).await?;
+    let before: Vec<_> = before.into_iter().map(|(id, _)| id).collect();
+    check_version(&new.version, &version_of_secrets(before.clone()))?;
+    injection::check_seen(&chosen, &new.seen, &before)?;
+    injection::save(&mut tx, system.id, &chosen, &new.seen).await?;
     activity::record(&mut tx, choice(user.into(), &system, &chosen)).await?;
     tx.commit().await.context(context)?;
     Ok(StatusCode::NO_CONTENT)
@@ -613,6 +632,7 @@ async fn went(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
             "at": last.at.to_rfc3339(),
             "terminal": last.terminal,
             "problem": last.problem,
+            "ssh_key_problem": last.ssh_key_problem,
             "backend_problem": last.backend_problem,
             "settings_problem": last.settings_problem,
             "was_left_out": last.was_left_out,

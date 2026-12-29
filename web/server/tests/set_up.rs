@@ -180,6 +180,7 @@ async fn a_machine_is_ready_also_without_its_set_up() {
     for (broken, problem) in [
         ("new-session", "could not start"),
         ("git", "old git tokens"),
+        ("ssh keys", "old SSH keys"),
     ] {
         let site = Site::new().await;
         let ann = site.setup.ann().await;
@@ -460,6 +461,7 @@ async fn after_the_last_try_there_is_a_last_look() {
     let old = setup.fake.tmux().sessions.keys().next().unwrap().clone();
     setup.fake.tmux().commands.clear();
     setup.fake.tmux().git_exit = Some(4);
+    setup.fake.tmux().ssh_keys_exit = Some(6);
     setup.fake.tmux().broken = Some("new-session");
     run(&ann, system).await;
     until(|| {
@@ -483,6 +485,8 @@ async fn after_the_last_try_there_is_a_last_look() {
     // Nor is what it goes without.
     let problem = last["problem"].as_str().unwrap();
     assert!(problem.contains(".gitconfig.lock"), "{problem}");
+    let problem = last["ssh_key_problem"].as_str().unwrap();
+    assert!(problem.contains("another account"), "{problem}");
     setup.finish().await;
 }
 
@@ -526,8 +530,8 @@ async fn a_rule_that_comes_meanwhile_is_there_before_the_script_runs() {
     let (mut asked_for, mut go_on) = setup.fake.hold();
     run(&ann, system).await;
     let worker = worker(&setup);
-    // The list, git, and then the settings.
-    for _ in 0..2 {
+    // The list, git, the SSH keys, and then the settings.
+    for _ in 0..3 {
         asked_for.await.unwrap();
         let next = setup.fake.hold();
         go_on.send(()).unwrap();

@@ -2,7 +2,7 @@
 // done for each start, with a service of its own: see
 // ../../server/tests/browser.rs.
 
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { button, check, dialog, elsewhere, focused, isRead, LONGEST, pause, sees, setHidden, start, state, until } from "./browser.mjs";
@@ -178,6 +178,26 @@ const isNowhere = async (page, secret) => {
 
 // Nobody reads on the screen what is in it, and the browser keeps none of it and
 // tells no other service. It offers to keep what is in a field for passwords.
+// Enters it, takes it out and enters it again: only then has a browser something to undo.
+const enterTwice = async (page, input, text) => {
+  await input.focus();
+  for (let at = 0; at < 2; at += 1) {
+    for (const press of ["Control+A", "Delete"]) await page.keyboard.press(press);
+    await page.keyboard.insertText(text);
+  }
+  check((await input.inputValue()) === text, "it was not entered");
+};
+const staysEmpty = async (page, input, when) => {
+  check((await input.inputValue()) === "", `it is still there ${when}`);
+  await input.focus();
+  for (const press of ["Control+Z", "Control+Shift+Z"]) {
+    for (let at = 0; at < 5; at += 1) {
+      await page.keyboard.press(press);
+      check((await input.inputValue()) === "", `${press} brings it back ${when}`);
+    }
+  }
+};
+
 const isSecret = async (page, input, type = "text") => {
   await input.fill("fake-secret");
   const found = await input.evaluate((one) => {
@@ -212,8 +232,9 @@ const isSecret = async (page, input, type = "text") => {
   check((await page.evaluate(() => globalThis.taken)) === "", "it can be copied");
   check((await input.inputValue()) === "fake-secret", "it can be cut");
   // A browser may keep the page as it is when it is left.
+  await enterTwice(page, input, "fake-secret");
   await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
-  check((await input.inputValue()) === "", "it stays in a page that is left");
+  await staysEmpty(page, input, "in a page that is left");
 };
 
 // The version of some limits is no other's.
@@ -235,13 +256,13 @@ const fitsIn = async (page, width) => {
 };
 
 // Pictures to look at, for whoever wants some.
-const shots = async (page, name) => {
+const shots = async (page, name, height = 720) => {
   if (!process.env.SHOTS) return;
   const before = page.viewportSize();
   for (const colorScheme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme });
     for (const width of [320, 1280]) {
-      await page.setViewportSize({ width, height: 720 });
+      await page.setViewportSize({ width, height });
       await page.screenshot({ path: `${process.env.SHOTS}/${name}-${width}-${colorScheme}.png`, fullPage: true });
     }
   }
@@ -993,6 +1014,35 @@ const partOf = (page, title) => page.locator(".part", { has: page.getByRole("hea
 const reads = (place, text) =>
   until(`"${text}" is there`, async () => (await place.innerText()).replaceAll(/\s+/g, " ").includes(text));
 const secretCalled = async (api, name) => (await api("GET", "/api/secrets")).find((one) => one.name === name);
+
+// An Ed25519 key as `ssh-keygen` writes it, made anew each time. `marks` are lines that no
+// other key has.
+const newSshKey = () => {
+  const text = (what) => {
+    const bytes = Buffer.from(what);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(bytes.length);
+    return Buffer.concat([length, bytes]);
+  };
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const [half, seed] = [publicKey.export({ format: "jwk" }).x, privateKey.export({ format: "jwk" }).d].map((one) => Buffer.from(one, "base64url"));
+  const open = Buffer.concat([text("ssh-ed25519"), text(half)]);
+  const check = randomBytes(4);
+  const hidden = Buffer.concat([check, check, open, text(Buffer.concat([seed, half])), text("")]);
+  const filled = Buffer.concat([hidden, Buffer.from(Array.from({ length: (8 - (hidden.length % 8)) % 8 }, (_, index) => index + 1))]);
+  const one = Buffer.from([0, 0, 0, 1]);
+  const all = Buffer.concat([Buffer.from("openssh-key-v1\0"), text("none"), text("none"), text(""), one, text(open), text(filled)]);
+  const lines = all.toString("base64").match(/.{1,70}/g);
+  // In parts: whatever looks for keys in files would take it for one.
+  const line = (word) => ["-----", word, " OPENSSH ", "PRIVATE KEY", "-----"].join("");
+  return {
+    file: [line("BEGIN"), ...lines, line("END"), ""].join("\n"),
+    marks: lines.slice(1),
+    public: `ssh-ed25519 ${open.toString("base64")}`,
+  };
+};
+const radio = (page, name) => page.getByRole("radio", { name });
+const versionOf = async (api, id) => (await api("GET", "/api/secrets")).find((one) => one.id === id).version;
 
 // It may say more after it. Not a hint that ends with "after it is saved.", which is there before too.
 const saysSaved = (page) => until('it says "Saved."', () => page.getByText(/^Saved\./).first().isVisible());
@@ -6226,10 +6276,12 @@ const TESTS = {
     check(!(await keep.isVisible()), "there is something to choose before it is needed");
 
     // Refused for something else.
-    await token.fill(PLATFORM.token);
+    await enterTwice(page, token, PLATFORM.token);
     await field(form, "Last VMID").fill("100");
     await save.click();
     await sees(page, "The API token is not kept here: enter it again, or choose to keep the present one.");
+    await staysEmpty(page, token, "after a refusal");
+    await field(form, "Last VMID").fill("100");
     await field(form, "Last VMID").fill(String(PLATFORM.vmid_last));
     await isNotSent("after a refusal");
     await keep.check();
@@ -10586,6 +10638,507 @@ const TESTS = {
     check((await inForm.isChecked()) && (await inForm.isDisabled()), "it can be left out of a new one");
   },
 
+  async an_ssh_key_is_made_let_in_changed_replaced_and_deleted({ way, api, open, create, context }) {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const copied = (page) => page.evaluate(() => navigator.clipboard.readText());
+    const box = await create("box");
+    const page = await open("#new-variable=own");
+    await radio(page, /^SSH key/).check();
+    check(await radio(page, /^Make a new key/).isChecked(), "a new one is not what is recommended");
+    check(!(await field(page, "Private key").isVisible()), "one is asked for");
+    await fill(page, { Name: "work", "For these hosts": "github.com\n\n git.example.com ", "Host keys (optional)": "" });
+    await shots(page, "ssh-key-new", 1700);
+    await button(page, "Add").click();
+
+    // Its public half is to be taken to the other side.
+    await isAt(page, "work");
+    await hasFocus(page, "title");
+    const { id, meta } = await secretCalled(api, "work");
+    const [sent] = bodies(way, "POST", "/api/secrets");
+    const wanted = { scope: "user", name: "work", ssh_key: { hosts: ["github.com", "git.example.com"], host_keys: "", make: true }, on_all_systems: false };
+    check(JSON.stringify(sent) === JSON.stringify(wanted), `sent: ${JSON.stringify(sent)}`);
+    await sees(page, "The key was made.");
+    await sees(page, meta.fingerprint);
+    await sees(page, "Then choose it in the settings of a system.");
+    await sees(page, "ssh -T git@github.com");
+    await shots(page, "ssh-key-made", 1000);
+    await button(page, "Copy public key of work").click();
+    await sees(page, "Copied.");
+    check((await copied(page)) === meta.public_key, "something else was copied");
+    await button(page, "Done").click();
+    await isAt(page, "Variables and secrets");
+    const row = listRow(page, "work");
+    await reads(row, "SSH key for github.com and git.example.com. Its private half is hidden. Made here. Ed25519, SHA256:");
+    check((await row.locator("pre").textContent()) === meta.public_key, "it has another public half");
+    // Where the browser lets nobody copy, it is selected.
+    await page.evaluate(() => (navigator.clipboard.writeText = () => Promise.reject(new Error("no"))));
+    await button(row, "Copy public key of work").click();
+    await reads(row, "It could not be copied. It is selected now");
+    check((await page.evaluate(() => String(getSelection()))).trim() === meta.public_key, "something else is selected");
+
+    // Other hosts, and the key stays.
+    const other = newSshKey();
+    const line = `git.example.com ${other.public}`;
+    await linkTo(page, "Change work").click();
+    await isAt(page, "work");
+    check((await field(page, "For these hosts").inputValue()) === "github.com\ngit.example.com", "the hosts are others");
+    await field(page, "For these hosts").fill("git.example.com\n*.lan");
+    await field(page, "Host keys (optional)").fill(`gitlab.com ${other.public}`);
+    await button(page, "Save").click();
+    await sees(page, "It was not saved: line 1 of the host keys names something that is no host of this key");
+    await field(page, "Host keys (optional)").fill(line);
+    await shots(page, "ssh-key-change", 1700);
+    await button(page, "Save").click();
+    await isAt(page, "Variables and secrets");
+    const path = `/api/secrets/${id}`;
+    const { version, ...change } = bodies(way, "PUT", path).at(-1);
+    const hosts = { hosts: ["git.example.com", "*.lan"], host_keys: line };
+    check(JSON.stringify(change) === JSON.stringify({ name: "work", ssh_key: hosts, on_all_systems: false }), `sent: ${JSON.stringify(change)}`);
+    await reads(row, "SSH key for git.example.com and *.lan.");
+    await row.getByText("Show the host key that it brings along").click();
+    await reads(row, line);
+    // Only the name.
+    await linkTo(page, "Change work").click();
+    await field(page, "Name").fill("forge");
+    await choiceOf(page, ON_ALL).check();
+    await button(page, "Save").click();
+    await reads(listRow(page, "forge"), "On all your systems, also on later ones.");
+    check(!("ssh_key" in bodies(way, "PUT", path).at(-1)), "the key was sent as changed");
+    check((await secretCalled(api, "forge")).meta.fingerprint === meta.fingerprint, "it is another key");
+
+    // Another key for the same hosts.
+    await linkTo(page, "Change forge").click();
+    await radio(page, /^Replace it with a new key/).check();
+    await sees(page, "The present key still works at the other side until you remove its public half there.");
+    await button(page, "Save").click();
+    await sees(page, "The key was replaced.");
+    await sees(page, `The old key still works there until you remove it: ${meta.fingerprint}.`);
+    await sees(page, "Terminals that you open from now on have it.");
+    await sees(page, "ssh USER@git.example.com");
+    await button(page, "Done").click();
+    const now = await secretCalled(api, "forge");
+    check(now.meta.fingerprint !== meta.fingerprint && String(now.meta.hosts) === "git.example.com,*.lan", "it was not replaced as it should be");
+
+    // A system says what it gets, and it can be left out nowhere else.
+    await reads(partOf(page, "What a system gets"), "forge SSH key for git.example.com and *.lan, yours. Given.");
+    const ofBox = await open(settingsOf(box));
+    await reads(partOf(ofBox, "Secrets"), "forge SSH key for git.example.com and *.lan, yours. It is on all your systems.");
+
+    // Deleted here, and still let in at the other side.
+    await button(page, "Delete forge").click();
+    await sees(dialog(page), "One that is running keeps it until you open another terminal there, or restart it.");
+    await sees(dialog(page), `To end it for certain, remove the public key at the other server: ${now.meta.fingerprint}, used for git.example.com and *.lan.`);
+    await shots(page, "ssh-key-delete", 1000);
+    await pause(600);
+    await button(dialog(page), "Delete it").click();
+    await until("it is gone", async () => (await listRow(page, "forge").count()) === 0);
+    const left = page.locator("section.attention");
+    await reads(left, "forge was deleted. To end it for certain, remove this public key at the other server.");
+    check((await left.locator("pre").textContent()) === now.meta.public_key, "it is another key");
+    await shots(page, "ssh-key-deleted", 1700);
+    await button(left, "Close what is said about forge").click();
+    check((await left.count()) === 0, "it is still there");
+    await hasFocus(page, "title");
+  },
+
+  async a_private_key_is_in_the_page_only_until_it_is_sent({ way, api, open }) {
+    const [mine, other] = [newSshKey(), newSshKey()];
+    const page = await open("#new-variable=own");
+    await radio(page, /^SSH key/).check();
+    await radio(page, /^Use one that I have/).check();
+    const [key, passphrase] = [field(page, "Private key"), field(page, "Passphrase, if it has one")];
+    await isSecret(page, key, null);
+    await isSecret(page, passphrase);
+    await isNowhere(page, "fake-secret");
+    await sees(page, "You cannot see this key here again, and neither can an administrator.");
+    const add = button(page, "Add");
+    await fill(page, { Name: "work", "For these hosts": "git.example.com" });
+    await add.click();
+    await mustFill(key);
+
+    // From a file, without its name.
+    const chooser = page.locator("input[type=file]");
+    const choose = (buffer) => chooser.setInputFiles({ name: "id_of_ann", mimeType: "", buffer: Buffer.from(buffer) });
+    await choose("x".repeat(16 * 1024 + 1));
+    await sees(page, "This file is too long for a key. Nothing was read.");
+    await choose(mine.file);
+    await sees(page, "The file was read.");
+    check((await key.inputValue()) === mine.file, "something else was read");
+    check((await chooser.inputValue()) === "", "the page keeps the file");
+    check(!(await page.locator("#systems").innerText()).includes(mine.marks[0]), "it can be seen");
+    await shots(page, "ssh-key-pasted", 1700);
+    // It goes with the choice, too.
+    await radio(page, /^Make a new key/).check();
+    await isNowhere(page, mine.marks[0]);
+    await radio(page, /^Use one that I have/).check();
+    check((await key.inputValue()) === "", "it came back");
+
+    // An answer that says no: what is no secret is still there.
+    const isGone = async (where, ...secrets) => {
+      for (const one of secrets) await isNowhere(where, one);
+      check((await key.inputValue()) + (await passphrase.inputValue()) === "", "a field still has it");
+    };
+    way.meddle = ({ path, method }) =>
+      path === "/api/secrets" && method === "POST" ? { status: 400, body: { error: "the passphrase of the private key is wrong" } } : undefined;
+    await key.fill(mine.file);
+    await passphrase.fill("fake-passphrase");
+    await add.click();
+    await sees(page, "It was not saved: the passphrase of the private key is wrong.");
+    const { ssh_key } = bodies(way, "POST", "/api/secrets").at(-1);
+    check(ssh_key.private_key === mine.file && ssh_key.passphrase === "fake-passphrase", "something else was sent");
+    await isGone(page, ...mine.marks, "fake-passphrase");
+    await sees(page, "To try again, choose the file or paste it once more.");
+    await shots(page, "ssh-key-refused", 1700);
+    check((await field(page, "For these hosts").inputValue()) === "git.example.com", "the hosts are gone");
+    // The same if nobody knows what became of it.
+    way.meddle = ({ path, method }) => (path === "/api/secrets" && method === "POST" ? "lose" : undefined);
+    await field(page, "Name").fill("lost");
+    await key.fill(mine.file);
+    await add.click();
+    await until("something is said", async () => (await page.locator("form .problem").innerText()) !== "");
+    await isGone(page, ...mine.marks);
+    way.meddle = () => undefined;
+    await field(page, "Name").fill("work");
+
+    // The service itself says what is wrong, and quotes nothing.
+    await key.fill(other.public);
+    await add.click();
+    await sees(page, "It was not saved: ");
+    await key.fill(mine.file);
+    await add.click();
+    await isAt(page, "work");
+    await sees(page, "The key was saved.");
+    for (const mark of mine.marks) await isNowhere(page, mark);
+    const { meta } = await secretCalled(api, "work");
+    check(meta.public_key.startsWith(mine.public) && meta.made_here === false, "it is another key");
+    await page.reload();
+    await listRow(page, "work").or(page.locator("form")).first().waitFor();
+    for (const mark of mine.marks) await isNowhere(page, mark);
+
+    // Going away and back, inside the page and out of it.
+    await page.goto(`${way.origin}/terminal#variables`);
+    await linkTo(page, "Change work").click();
+    await radio(page, /^Replace it with one that I have/).check();
+    await key.fill(other.file);
+    await linkTo(page, "Cancel").click();
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "Variables and secrets");
+    await page.goBack();
+    await isAt(page, "work");
+    for (const mark of other.marks) await isNowhere(page, mark);
+    await radio(page, /^Replace it with one that I have/).check();
+    await key.fill(other.file);
+    await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+    await isGone(page, ...other.marks);
+    await key.fill(other.file);
+    await button(page, "Save").click();
+    await sees(page, "The key was replaced.");
+    for (const mark of other.marks) await isNowhere(page, mark);
+    check((await secretCalled(api, "work")).meta.public_key.startsWith(other.public), "it was not replaced");
+  },
+
+  async a_private_key_that_was_taken_out_does_not_come_back({ way, open }) {
+    const { file, marks } = newSshKey();
+    const words = "fake-passphrase";
+    const page = await open("#new-variable=own");
+    const kind = (name) => radio(page, name).check();
+    const [ofSsh, ofGit, have, make] = [/^SSH key/, /^Git access/, /^Use one that I have/, /^Make a new key/];
+    await kind(ofSsh);
+    await kind(have);
+    const [key, passphrase] = [field(page, "Private key"), field(page, "Passphrase, if it has one")];
+    const others = { Name: "work", "For these hosts": "git.example.com" };
+    const refusal = { status: 400, body: { error: "the passphrase of the private key is wrong" } };
+    way.meddle = ({ path, method }) => (path === "/api/secrets" && method === "POST" ? refusal : undefined);
+    const sent = () => bodies(way, "POST", "/api/secrets");
+    const happens = (event) => page.evaluate((name) => void window.dispatchEvent(new Event(name)), event);
+    const isFocused = (input) => input.evaluate((one) => one === document.activeElement);
+    for (const [when, empty] of [
+      [
+        "after a refusal",
+        async () => {
+          const before = sent().length;
+          await isRead(page);
+          await page.keyboard.press("Enter");
+          await sees(page, "It was not saved: the passphrase of the private key is wrong.");
+          await sees(page, "To try again, choose the file or paste it once more.");
+          const { private_key, passphrase: other } = sent().at(-1).ssh_key;
+          check(sent().length === before + 1 && private_key === file && other === words, "something else was sent");
+        },
+      ],
+      ["after signing out in another tab", () => happens("signedout")],
+      ["in a page that is left", () => happens("pagehide")],
+      ["after another choice", async () => (await kind(make), await kind(have))],
+      ["after another type", async () => (await kind(ofGit), await kind(ofSsh), await kind(have))],
+    ]) {
+      await fill(page, others);
+      await enterTwice(page, key, file);
+      await enterTwice(page, passphrase, words);
+      const isHere = !/choice|type/.test(when);
+      await empty();
+      if (isHere) check(await isFocused(passphrase), `the focus is lost ${when}`);
+      // Not Ctrl+Z in one of the others: that takes back what is entered there.
+      await staysEmpty(page, key, when);
+      await staysEmpty(page, passphrase, when);
+      for (const one of [...marks, words]) await isNowhere(page, one);
+    }
+
+    // The new fields are as the old ones were.
+    await isSecret(page, key, null);
+    await isSecret(page, passphrase);
+    check((await key.getAttribute("aria-description")).startsWith("It begins with"), "the key has lost its hint");
+    check((await passphrase.getAttribute("aria-description")) === "It is used once, now, and not kept.", "the passphrase has lost its hint");
+    await fill(page, others);
+    const before = sent().length;
+    await button(page, "Add").click();
+    await mustFill(key);
+    check(sent().length === before, "it was sent without a key");
+    await enterTwice(page, key, file);
+    await happens("signedout");
+    const why = "This was emptied because you signed out in another tab.";
+    await sees(page, why);
+    await key.fill("x");
+    await isNowhere(page, why);
+    // Not one that has its successor already: the form would go on with one that nobody sees.
+    await key.evaluate((one) => [emptySecret(one), emptySecret(one)]);
+    await page.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from(file) });
+    await sees(page, "The file was read.");
+    check((await key.inputValue()) === file, "something else was read");
+    await fill(page, others);
+    way.meddle = () => undefined;
+    await button(page, "Add").click();
+    await sees(page, "The key was saved.");
+  },
+
+  async a_file_that_nobody_wants_any_more_lands_in_no_field({ way, open }) {
+    const [mine, other] = [newSshKey(), newSshKey()];
+    const page = await open("#new-variable=own");
+    // Reading takes as long as the test wants, as from a slow drive.
+    await page.evaluate(() => {
+      const { text } = Blob.prototype;
+      globalThis.held = [];
+      Blob.prototype.text = function () {
+        return new Promise((resolve, reject) => {
+          globalThis.held.push(async (isGood) => (isGood ? resolve(await text.call(this)) : reject(new Error("gone"))));
+        });
+      };
+    });
+    const letRead = async (at, isGood = true) => {
+      await page.evaluate(async ([at, isGood]) => {
+        await globalThis.held[at](isGood);
+        // What waits for it goes on first.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }, [at, isGood]);
+    };
+    const reads = () => page.evaluate(() => globalThis.held.length);
+    const choose = async ({ file }) => {
+      const before = await reads();
+      await page.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from(file) });
+      await until("it is being read", async () => (await reads()) === before + 1);
+      return before;
+    };
+    const kind = (name) => radio(page, name).check();
+    const [ofSsh, ofGit, have, make] = [/^SSH key/, /^Git access/, /^Use one that I have/, /^Make a new key/];
+    await kind(ofSsh);
+    await kind(have);
+    const key = field(page, "Private key");
+    const refusal = { status: 400, body: { error: "this is not a private key" } };
+    way.meddle = ({ path, method }) => (path === "/api/secrets" && method === "POST" ? refusal : undefined);
+    const happens = (event) => page.evaluate((name) => void window.dispatchEvent(new Event(name)), event);
+    for (const [when, empty] of [
+      [
+        "a refusal",
+        async () => {
+          await fill(page, { Name: "work", "For these hosts": "git.example.com" });
+          await button(page, "Add").click();
+          await sees(page, "It was not saved: this is not a private key.");
+        },
+        "typed",
+      ],
+      ["signing out in another tab", () => happens("signedout")],
+      ["the page was left", () => happens("pagehide")],
+      ["another choice", async () => (await kind(make), await kind(have))],
+      ["another type", async () => (await kind(ofGit), await kind(ofSsh), await kind(have))],
+    ]) {
+      for (const isGood of [true, false]) {
+        // One that is typed before the file is chosen can be sent while that is read.
+        if (when === "a refusal") await key.fill("typed");
+        const at = await choose(mine);
+        await empty();
+        await letRead(at, isGood);
+        check((await key.inputValue()) === "", `the file is in the field after ${when}`);
+        for (const mark of mine.marks) await isNowhere(page, mark);
+        for (const words of ["The file was read.", "This file could not be read."]) await isNowhere(page, words);
+      }
+    }
+
+    // What was entered or chosen last counts, whatever is read last.
+    const typed = await choose(mine);
+    await key.fill("typed");
+    await letRead(typed);
+    check((await key.inputValue()) === "typed", "the file took the place of what was typed after it");
+    const [first, second] = [await choose(mine), await choose(other)];
+    await letRead(second);
+    await sees(page, "The file was read.");
+    await letRead(first);
+    check((await key.inputValue()) === other.file, "the first file took the place of the second");
+    // One that is too long is a choice too.
+    const third = await choose(mine);
+    await page.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from("x".repeat(16 * 1024 + 1)) });
+    await sees(page, "This file is too long for a key. Nothing was read.");
+    await letRead(third);
+    check((await key.inputValue()) === other.file, "the file before one that is too long was taken");
+
+    // Nor in the field of a form that was left.
+    const last = await choose(mine);
+    const old = await key.elementHandle();
+    await linkTo(page, "Cancel").click();
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "Variables and secrets");
+    await letRead(last);
+    check(!(await old.evaluate((one) => one.value)).includes(mine.marks[0]), "it is in a form that was left");
+    await page.goBack();
+    await kind(ofSsh);
+    await kind(have);
+    check((await key.inputValue()) === "", "it is there after going back");
+  },
+
+  async a_shared_key_is_chosen_for_the_servers_that_somebody_sees(world) {
+    const { way, api, open, create } = world;
+    const own = way.session;
+    const asAdmin = async (run) => {
+      way.session = process.env.ADMIN_SESSION;
+      try {
+        return await run();
+      } finally {
+        way.session = own;
+      }
+    };
+    const [first, second] = [newSshKey(), newSshKey()].map((one) => `git.example.com ${one.public}`);
+    const { id: team } = await asAdmin(() => api("POST", "/api/teams", { name: "Dev", oidc_group: "developers", manager_group: null }));
+    // Through the page of admins, who are warned.
+    way.session = process.env.ADMIN_SESSION;
+    const admin = await openAsAdmin(world, `#new-variable=${team}`);
+    await radio(admin, /^SSH key/).check();
+    await sees(admin, "Everybody who can use this key can copy it, and the other server cannot tell who it was.");
+    await fill(admin, { Name: "deploy", "For these hosts": "git.example.com", "Host keys (optional)": first });
+    await button(admin, "Add").click();
+    await sees(admin, "Whoever wants it chooses it in the settings of their system.");
+    await button(admin, "Done").click();
+    await reads(listRow(admin, "deploy"), "SSH key for git.example.com.");
+    way.session = own;
+    const { id } = await secretCalled(api, "deploy");
+    const widen = (hosts, keys) => asAdmin(() => api("PUT", `/api/secrets/${id}`, { name: "deploy", ssh_key: { hosts, host_keys: keys } }));
+
+    // The choice says which servers were in view, also for a new system.
+    const box = await create("box");
+    const path = `/api/systems/${box}/secrets`;
+    const page = await open(settingsOf(box));
+    const part = partOf(page, "Secrets");
+    const deploy = part.getByRole("checkbox", { name: /^deploy/ });
+    await reads(part, "deploy SSH key for git.example.com, from your team.");
+    await part.getByText("Show the host key that it brings along").click();
+    await reads(part, first);
+    const version = await versionOf(api, id);
+    // Somebody changes it before it is saved.
+    await deploy.check();
+    await widen(["git.example.com", "box.example.com"], first);
+    await button(page, "Save secrets").click();
+    await reads(part, "Nothing was saved, because whoever manages “deploy” has changed it meanwhile. Look at it again first.");
+    check(JSON.stringify(bodies(way, "PUT", path).at(-1).seen) === JSON.stringify({ [id]: version }), "it says that something else was seen");
+    await button(part, "Load what is saved").click();
+    await reads(part, "deploy SSH key for git.example.com and box.example.com, from your team.");
+    await deploy.check();
+    await button(page, "Save secrets").click();
+    await saysSaved(page);
+    check((await api("GET", path)).secrets[0].withheld === null, "it is not given");
+
+    // More servers than somebody has agreed to: both are shown, and nothing is given until then.
+    await widen(["git.example.com", "*.example.org"], `${first}\n${second}`);
+    await page.reload();
+    const box_of = part.locator(".then-and-now");
+    await reads(part, "Not given to terminals: its servers were changed by whoever manages it: look at them and choose it again.");
+    const sides = box_of.locator(".pair > div");
+    const listOfSide = async (index) => (await sides.nth(index).locator("li").allTextContents()).join("|");
+    check((await listOfSide(0)) === `git.example.com|box.example.com|Host key ${first}`, `then: ${await listOfSide(0)}`);
+    check((await listOfSide(1)) === `git.example.com|New: *.example.org|Host key ${first}|New: Host key ${second}`, `now: ${await listOfSide(1)}`);
+    await shots(page, "ssh-key-then-and-now", 2600);
+    const list = await open("#variables");
+    await reads(partOf(list, "Shared with you"), "Its servers were changed after you chose it, so it is not given to box. Look at them there, and choose it again if you agree.");
+    // Whoever saves something else has not agreed.
+    await part.getByRole("checkbox", { name: /^First/ }).check();
+    await button(page, "Save secrets").click();
+    await saysSaved(page);
+    check(JSON.stringify(bodies(way, "PUT", path).at(-1).seen) === "{}", "it says that it was seen");
+    // Only what is chosen can be chosen again.
+    await deploy.uncheck();
+    check(!(await box_of.isVisible()), "it is still asked");
+    await deploy.check();
+    const again = part.getByRole("checkbox", { name: "Choose it again: deploy" });
+    await again.focus();
+    await page.keyboard.press("Space");
+    await button(page, "Save secrets").click();
+    await saysSaved(page);
+    check((await box_of.count()) === 0, "it is still asked");
+    check((await api("GET", path)).secrets.every(({ withheld }) => withheld === null), "it is not given");
+
+    // The same in the form for a new system.
+    const form = await open("#new");
+    const inForm = form.getByRole("checkbox", { name: /^deploy/ });
+    await fill(form, { Name: "other" });
+    await inForm.check();
+    await form.getByRole("checkbox", { name: /^Second/ }).check();
+    await widen(["git.example.com"], second);
+    await button(form, "Create system").click();
+    await sees(form, "The system was not created: whoever manages “deploy” has changed it meanwhile, so it is not chosen any more.");
+    check(!(await inForm.isChecked()) && (await form.getByRole("checkbox", { name: /^Second/ }).isChecked()), "the choice is another one");
+    await inForm.check();
+    await button(form, "Create system").click();
+    await isAt(form, "Systems");
+    const { seen } = bodies(way, "POST", "/api/systems").at(-1);
+    check(JSON.stringify(seen) === JSON.stringify({ [id]: await versionOf(api, id) }), `seen: ${JSON.stringify(seen)}`);
+  },
+
+  async ssh_keys_fit_a_small_screen_and_are_only_text({ api, open, create }) {
+    const box = await create("box");
+    const hosts = [`${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.example.com`, "*.example.org"];
+    const host_keys = `x.example.org ${newSshKey().public}`;
+    const long = `<img src=x onerror=alert(1)>${"w".repeat(70)}`;
+    const { id } = await api("POST", "/api/secrets", { scope: "user", name: long, on_all_systems: true, ssh_key: { make: true, hosts, host_keys } });
+    const page = await open("#variables");
+    await page.setViewportSize({ width: 320, height: 800 });
+    await listRow(page, long).first().waitFor();
+    await page.getByText("Show the host key").first().click();
+    await fitsIn(page, 320);
+    for (const part of [`#variable=${id}`, settingsOf(box), "#new-variable=own"]) {
+      await page.evaluate((hash) => (location.hash = hash), part);
+      if (part === "#new-variable=own") {
+        await radio(page, /^SSH key/).check();
+        await radio(page, /^Use one that I have/).check();
+      } else await page.getByText(hosts[0]).or(field(page, "For these hosts")).first().waitFor();
+      await fitsIn(page, 320);
+    }
+    check((await page.locator("img[src=x]").count()) === 0, "it is markup");
+    // Without a mouse: from the kind to the end of the form, and the file is chosen by a button.
+    await radio(page, /^SSH key/).focus();
+    const names = [];
+    for (let presses = 0; presses < 9; presses += 1) {
+      await page.keyboard.press("Tab");
+      names.push(await page.evaluate(() => document.activeElement.labels?.[0]?.querySelector(".title").textContent ?? document.activeElement.textContent));
+    }
+    const wanted = [
+      "Use one that I have",
+      "Private key",
+      "Choose a file",
+      "Passphrase, if it has one",
+      "Name",
+      "For these hosts",
+      "Host keys (optional)",
+      "On all my systems",
+      "Add",
+    ];
+    check(String(names) === String(wanted), `the keys lead to ${names}`);
+  },
+
   async variables_fit_a_small_screen_and_are_only_text({ api, open, create }) {
     await create("a-system-with-a-name-that-is-as-long-as-names-of-systems-can-be-here");
     const long = `<img src=x onerror=alert(1)>${"w".repeat(70)}`;
@@ -11979,6 +12532,13 @@ const TESTS = {
         : undefined;
     await isClosed(await submit());
     await sees(page, '"second" was created, but without your git secrets: it is not there.');
+    way.meddle = ({ method, path: asked }) =>
+      method === "POST" && asked === path
+        ? (text) => JSON.stringify({ ...JSON.parse(text), ssh_key_problem: "there is no <b>ssh</b>" })
+        : undefined;
+    await fill("keyless");
+    await isClosed(await submit());
+    await sees(page, '"keyless" was created, but without your SSH keys: there is no <b>ssh</b>.');
     // It works without the shared memory, which is said here, and only once.
     way.meddle = ({ method, path: asked }) =>
       method === "POST" && asked === path
@@ -16567,6 +17127,7 @@ const TESTS = {
     await add.click();
     await mustFill(field(page, "Name"));
     await field(page, "Name").fill("Home");
+    await isSecret(page, field(page, "Key of ElevenLabs"));
     await field(page, "Key of ElevenLabs").fill("not-a-real-key-either");
     await part.getByText("Region, model and what it keeps").click();
     await listOf(page, "Region").selectOption("in the EU");

@@ -322,7 +322,7 @@ nobody may set `PATH`, `HOME`, `TERM`, `TMUX`, `TMUX_TMPDIR` or names starting w
 ### Variables and secrets
 
 **Variables and secrets** in the menu of the account has one's own: environment variables, Claude API
-keys, Bedrock credentials and access to git. Whoever manages a team has the team's there as well, and
+keys, Bedrock credentials, access to git, and [SSH keys](#ssh-keys) for other servers. Whoever manages a team has the team's there as well, and
 admins have those of all teams and for everybody on [their page](#the-page-for-admins). It also says what
 a system gets, what it does not get, and why.
 
@@ -353,7 +353,7 @@ owner may use then:
 
 - API keys, Bedrock credentials and variables are in the environment of that terminal and of nothing
   else. A changed or withdrawn secret reaches only terminals that are opened after it: **open ones
-  keep the old value** until they are ended.
+  keep the old value** until they are ended. SSH keys change for the whole system, [see there](#ssh-keys).
 - Git tokens are for HTTPS, in a file in the system's memory (`/dev/shm/triple-c-git`), which is
   written anew before each terminal. A withdrawn token is gone with the next one. A helper of the
   user's own that saves passwords, such as `store` or `cache`, does not get them from git 2.46 or
@@ -383,6 +383,73 @@ another, with the `version` that this answer has, as `{"version": "…"}`: if so
 since, nothing runs, and the answer has status 409. Repositories that are there already are left alone.
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
+
+### SSH keys
+
+With an SSH key your systems sign in elsewhere: to git over SSH, or to a server. It is one of the kinds under **Variables and
+secrets**, for oneself, for a team or for everybody.
+
+**To set one up:**
+
+1. Press **Add one** and choose **SSH key**. **Make a new key** is best: nobody has had it before, and it can do no more than what
+   you let it in for. Or use one that you have, from a file or pasted: Ed25519, ECDSA or RSA, in the format of OpenSSH. If it has a
+   passphrase, that is used once to open it, and not kept.
+2. Enter the hosts that it is for, as you type them after `ssh` or as they are in the address of a repository, one on each line.
+   `*.example.com` is for all names below `example.com`.
+3. Press **Copy public key**, and add it at the other side: on GitHub under *Settings > SSH and GPG keys*, on a server as a line in
+   `~/.ssh/authorized_keys`.
+4. Choose it in the settings of a system, unless it is on all of yours, and open a terminal there. Try it with
+   `ssh -T git@github.com`, or `ssh USER@HOST`.
+
+**By which key a server is known.** GitHub, GitLab.com and Bitbucket are known already, also under their names for port 443
+(`ssh.github.com`, `altssh.gitlab.com`, `altssh.bitbucket.org`). For another server, connect once in a terminal and answer the
+question of `ssh`; scripts and agents cannot answer it. Or enter its line of a `known_hosts` file under **Host keys**, which whoever runs
+the server can give you. `ssh-keyscan HOST` prints one too, but only of whoever answers there: compare it.
+
+**What to know:**
+
+- **The private half cannot be seen again** here, not by an administrator either. It is stored encrypted, without its passphrase.
+  Whoever uses a system that gets the key can read and copy it there.
+- **Whoever runs the server or a platform can get at the keys.** The server has the database and the master key that opens it. And whoever
+  runs the Proxmox or the AWS account can read the memory of the systems there.
+- **On a system it is only in memory**, in `/dev/shm/triple-c-keys`, and never on the disk, in a snapshot or in `~/.ssh`. Before each
+  terminal, exactly the keys that its owner may use then are put there. So a change counts for the whole system with the
+  next terminal, also in those that are open.
+- **After a restart of a system its scheduled jobs have no keys until somebody opens a terminal there.** The same is so for all that
+  starts by itself.
+- `ssh`, `git`, `scp`, `sftp` and `rsync` find the key by the host, also in scripts. What does not read the configuration for everybody goes without:
+  **`sudo ssh`**, since root is somebody else, and **`ssh -F FILE`**, which reads only that file. Name the key there, with
+  `-i /dev/shm/triple-c-keys/NAME`; `ls /dev/shm/triple-c-keys` has the names.
+- Hosts count as they are typed. If your `~/.ssh/config` has an alias, add the alias to the hosts of the key.
+- Your own keys in `~/.ssh` are tried after these. If you have keys of other names there, name them in `~/.ssh/config`.
+- **Several keys for one host** are tried one after the other. Many servers give up after six. And of host keys, those of all keys for that
+  host count, also when you sign in with a key of your own, and even if your own `known_hosts` says something else.
+- A system gets at most 20 of them, and a key can have 20 hosts. If all together are for too many, `ssh` learns of none, and the new terminal says so.
+- **Deleting a key here does not end it.** Whoever has copied it can still use it: remove its public half at the other server. The page
+  shows it once more after deleting. The same is so for the old one if you replace a key.
+
+**Keys of a team or for everybody.** All who can use such a key can copy it, and the other server cannot tell who it was. So use one that may
+do little, such as a deploy key for one repository. Its hosts and host keys are shown where it is chosen. **If whoever manages it adds some later,
+those who have chosen it are not given it any more** until they have looked at both, tick **Choose it again** in the settings of their system and save. A key
+that an administrator requires is given to every system without that question.
+
+**If a terminal says that it is without your SSH keys**, it says why too, and works for the rest. No terminal opens only where a withdrawn key could
+still be used, and it says which of these it is:
+
+- Old keys cannot be removed from the memory of the system: restart it.
+- `/etc/ssh` on the system still names a withdrawn key and cannot be changed. A restart does not help, since that is on its disk:
+  repair or rebuild the system.
+
+**For administrators:** `ssh` on a system learns of the keys from `/etc/ssh/ssh_config.d/50-triple-c.conf`, `/etc/ssh/triple-c_known_hosts` and
+`/etc/ssh/triple-c_known_hosts.d`, which this service writes as root. Nothing secret is in them. Before a new version of this service is released,
+the keys of the three companies in `server/src/ssh_keys/known_hosts` are to be compared with what they publish: the addresses are in `hosts.rs` beside it.
+
+In the API a key is made with `POST /api/secrets` and
+`{"scope": "user", "name": "work", "ssh_key": {"make": true, "hosts": ["github.com"], "host_keys": ""}}`, or with `private_key` and
+`passphrase` instead of `make`. The answer and the lists have the public half, the fingerprint and the hosts under `meta`. What is left out
+of `ssh_key` in `PUT /api/secrets/{id}` stays. Whoever chooses a shared key in `PUT /api/systems/{id}/secrets` or `POST /api/systems` says
+which version of it they have looked at, as `"seen": {"ID": "VERSION"}` with the `version` from the list: otherwise the answer has status 400, or 409 if it
+is another one by now.
 
 ### Backends: Ollama, LiteLLM and Amazon Bedrock
 
@@ -584,10 +651,10 @@ the kinds `ollama` and `compatible` with a hardware address.
 not work, and between VLANs only if the router is set up to pass it on. The computer should be connected by **cable: over Wi-Fi most
 cannot be woken**.
 
-**So far this has not been tried with a computer that really sleeps**, only that the packets are right and arrive in networks of
-containers. The steps for the computer have not been tried either. Those for Windows, Linux and macOS follow the documentation of
-Microsoft, ethtool and Apple; the names in a BIOS are the usual ones, and differ. If something is other than here, the
-documentation of your computer counts.
+**So far this has been tried with one computer**: a Linux PC on a cable, which was switched off and answered 60 seconds after the
+first packet. Windows and macOS have not been tried. The steps for them follow the documentation of Microsoft and Apple, those for Linux
+that of ethtool; the names in a BIOS are the usual ones, and differ. If something is other than here, the documentation of your
+computer counts.
 
 **Prepare the computer:**
 
@@ -3596,28 +3663,34 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**To go back to the version from before SSH keys**, no backup is needed, as long as no later version has changed the
+database. Stop the service (`docker compose stop web`), and in the database run
+`DELETE FROM secrets WHERE kind = 'ssh_key'; ALTER TABLE system_secrets DROP COLUMN chosen_for; ALTER TABLE secrets DROP CONSTRAINT secrets_kind_check, ADD CONSTRAINT secrets_kind_check CHECK (kind IN ('anthropic_api_key', 'bedrock', 'git', 'env')); DELETE FROM _sqlx_migrations WHERE description = 'ssh keys';`.
+Then get the older source and run `docker compose up -d --build`. The SSH keys that were saved are lost, also those that were
+made here and are nowhere else. Systems that are running keep them in memory until they are restarted.
+
 **To go back to the version from before [waking the computer of a backend](#waking-the-computer-of-a-backend)**, no backup is
-needed, as long as no later version has changed the database. Stop the service (`docker compose stop web`), and in the database run
+needed, as long as no later version has changed the database, or what it changed is taken back: first SSH keys, as above. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE backends DROP COLUMN mac_address; DELETE FROM _sqlx_migrations WHERE description = 'waking';`.
 If the [helper](#waking-the-computer-of-a-backend) runs, end it with `docker compose stop wake` and take `compose.wake.yml` out of
 `COMPOSE_FILE`. Then get the older source and run `docker compose up -d --build`. The hardware addresses of backends are lost, and
 nothing else.
 
 **To go back to the version whose copies from the desktop app had only a code and a pass**, but could not send anything yet, no backup is
-needed, as long as no later version has changed the database, or what it changed is taken back: first the hardware addresses of
+needed, as long as no later version has changed the database, or what it changed is taken back: first SSH keys and the hardware addresses of
 backends, as above. Cancel or finish all copies first: what they left in a system is else
 removed only by the next copy into it. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE moves DROP COLUMN plan_files, DROP COLUMN plan_bytes, DROP COLUMN unpacked, DROP COLUMN sent, DROP COLUMN bundle_sha256, DROP COLUMN bundle_size, DROP COLUMN received, DROP COLUMN work, DROP COLUMN tries, DROP COLUMN begun_at, DROP COLUMN failed_at, DROP COLUMN look_at, DROP COLUMN is_placing, DROP COLUMN left_over, DROP COLUMN failure, DROP COLUMN failure_noted, DROP COLUMN placed, DROP COLUMN back; DELETE FROM _sqlx_migrations WHERE description = 'move progress';`.
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before copies from the desktop app** ("Copy to Triple-C Web"), no backup is needed, as long as
-no later version has changed the database, or what it changed is taken back: first the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
+no later version has changed the database, or what it changed is taken back: first SSH keys, the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
 `DROP TABLE moves; DELETE FROM _sqlx_migrations WHERE description = 'moves';`.
 Then get the older source and run `docker compose up -d --build`. Copies that were not finished cannot go on, and which there were is
 only in the activity log.
 
 **To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first the hardware addresses of backends and the two of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+database, or what it changed is taken back: first SSH keys, the hardware addresses of backends and the two of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
 `triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
 service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
 
@@ -3657,7 +3730,7 @@ AWS first**, and look in the console: a restored database does not know them. Th
 so for every version before it: the ways below begin only once a database is restored that does not have the change. An update from a version
 before platforms at AWS brings both changes at once, and then only the backup leads back.
 
-**If you go back by more than one of the ways in this file**, take the newest first: waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: SSH keys, waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.

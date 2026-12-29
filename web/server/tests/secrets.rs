@@ -234,6 +234,8 @@ async fn each_kind_is_stored_and_read_back() {
             } => vec![access_key_id, secret_access_key],
             SecretValue::Git { token, .. } => vec![token],
             SecretValue::Env { value, .. } => vec![value],
+            // See ssh_keys.rs beside this.
+            SecretValue::SshKey(_) => unreachable!(),
         };
         assert_eq!((stored.kind(), stored.meta()), (kind, meta));
         assert!(fields.iter().all(|field| field.as_str() == MARKER));

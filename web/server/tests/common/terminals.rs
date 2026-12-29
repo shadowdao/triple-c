@@ -101,6 +101,14 @@ pub struct Tmux {
     pub git: Option<String>,
     /// How setting git up ends, if not well.
     pub git_exit: Option<i64>,
+    /// The files with SSH keys, by their names.
+    pub ssh_keys: BTreeMap<String, String>,
+    /// How writing them ends, if not well.
+    pub ssh_keys_exit: Option<i64>,
+    /// What tells "ssh" of them, and the keys of hosts, if they are there.
+    pub ssh: Option<(String, String)>,
+    /// How writing that ends, if not well.
+    pub ssh_exit: Option<i64>,
     /// What the service's file for Claude Code holds, if there is one.
     pub settings: Option<String>,
     /// How writing it ends, if not well.
@@ -460,6 +468,53 @@ impl Fake {
                 tmux.git = text.filter(|text| !text.is_empty()).map(String::from);
                 return (String::new(), 0);
             }
+            ["sh", "-c", script, "triple-c-keys"] if script.contains("TRIPLE_C_SSH_KEY_") => {
+                if tmux.broken == Some("ssh keys") {
+                    return ("it is broken".into(), 1);
+                }
+                let all = env
+                    .iter()
+                    .filter(|pair| pair.starts_with("TRIPLE_C_SSH_KEY_"));
+                let each = all.map(|pair| {
+                    let (_, text) = pair.split_once('=').unwrap();
+                    let (name, file) = text.split_once('\n').unwrap();
+                    (name.to_owned(), file.to_owned())
+                });
+                let all: BTreeMap<_, _> = each.collect();
+                let is_withdrawn = |config: &str| {
+                    let mut named = config.split("IdentityFile /dev/shm/triple-c-keys/").skip(1);
+                    all.is_empty() || named.any(|it| !all.contains_key(it.lines().next().unwrap()))
+                };
+                let says = match &tmux.ssh {
+                    Some((config, _)) if is_withdrawn(config) => "there\nthere\nread\nwithdrawn\n",
+                    Some(_) => "there\nthere\nread\n",
+                    None => "",
+                };
+                let code = tmux.ssh_keys_exit.unwrap_or(0);
+                tmux.ssh_keys = if code == 0 { all } else { BTreeMap::new() };
+                return (says.into(), code);
+            }
+            ["/bin/sh", "-c", script, "triple-c-ssh", _] => {
+                assert!(script.contains("TRIPLE_C_SSH_CONFIG"), "{script}");
+                if let Some(code) = tmux.ssh_exit {
+                    // Then it could be taken away at least.
+                    if code == 3 {
+                        tmux.ssh = None;
+                    }
+                    return ("it is broken".into(), code);
+                }
+                let of = |name| env.iter().find_map(|pair| pair.strip_prefix(name));
+                let texts = ["TRIPLE_C_SSH_CONFIG=", "TRIPLE_C_KNOWN_HOSTS="];
+                let [config, mut known] = texts.map(|name| of(name).unwrap_or("").to_owned());
+                assert_eq!(config.is_empty(), known.is_empty());
+                // Those of the keys, too.
+                let more = env
+                    .iter()
+                    .filter(|pair| pair.starts_with("TRIPLE_C_KNOWN_HOSTS_"));
+                known.extend(more.map(|pair| pair.split_once('\n').unwrap().1));
+                tmux.ssh = Some((config, known)).filter(|(config, _)| !config.is_empty());
+                return (String::new(), 0);
+            }
             ["/bin/sh", "-c", script, "triple-c-settings"] => {
                 assert!(script.contains("TRIPLE_C_SETTINGS"), "{script}");
                 if let Some(code) = tmux.settings_exit.filter(|code| *code != 4) {
@@ -657,9 +712,10 @@ async fn exec(
         return Ok(Json(answer));
     }
     // Only what the user of the system is not to change is done as root.
+    let of_root = ["triple-c-settings", "triple-c-pages", "triple-c-ssh"];
     let is_of_root = command
-        .last()
-        .is_some_and(|word| word == "triple-c-settings" || word == "triple-c-pages");
+        .get(3)
+        .is_some_and(|word| of_root.contains(&&**word));
     assert_eq!(user == "root", is_of_root, "{command:?}");
     if is_of_root && fake.tmux().is_not_root {
         return Err(StatusCode::FORBIDDEN);

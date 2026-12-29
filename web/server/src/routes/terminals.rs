@@ -64,6 +64,7 @@ use crate::pages;
 use crate::pictures;
 use crate::serve::Place;
 use crate::settings::Mode;
+use crate::ssh_keys::on_system;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
 use crate::updates::door::Shut;
@@ -236,7 +237,7 @@ pub async fn create(
         }
         None => None,
     };
-    let (git_problem, backend_problem, settings_problem, memory_problem) =
+    let (git_problem, ssh_key_problem, backend_problem, settings_problem, memory_problem) =
         see_through(async move {
             let _turn = turn;
             let (actor, system) = authorize(&state, &user, system.id).await?;
@@ -254,6 +255,7 @@ pub async fn create(
             );
             let mut given = given.await?;
             let git_problem = git_access::sync(&agent, &given.git).await?;
+            let ssh_key_problem = on_system::sync(&agent, &given.ssh_keys).await?;
             let settings_problem = given.settings.put(&agent, &mut given.env).await?;
             // Before it starts, for what asks for a page at once.
             pages::put(&agent).await;
@@ -307,6 +309,7 @@ pub async fn create(
             created?;
             Ok((
                 git_problem,
+                ssh_key_problem,
                 backend_problem,
                 settings_problem,
                 memory_problem,
@@ -316,6 +319,7 @@ pub async fn create(
     let created = json!({
         "id": terminal,
         "git_problem": git_problem,
+        "ssh_key_problem": ssh_key_problem,
         "backend_problem": backend_problem,
         "settings_problem": settings_problem,
         "memory_problem": memory_problem,

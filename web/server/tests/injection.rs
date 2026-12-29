@@ -827,10 +827,12 @@ async fn a_system_shows_what_it_gets_and_who_set_it() {
     let expected = json!([
         { "id": git, "name": "git", "kind": "git", "scope": "user", "team_id": null,
           "variable": null, "value_set_by": "ann@example.com", "required": false,
-          "on_all_systems": false, "chosen": true, "withheld": null, "remark": null },
+          "on_all_systems": false, "chosen": true, "withheld": null, "remark": null,
+          "version": "1", "servers": null, "chosen_for": null },
         { "id": id, "name": "ours", "kind": "env", "scope": "team", "team_id": world.team,
           "variable": "APP_TOKEN", "value_set_by": "lea@example.com", "required": false,
-          "on_all_systems": false, "chosen": true, "withheld": null, "remark": null },
+          "on_all_systems": false, "chosen": true, "withheld": null, "remark": null,
+          "version": "1", "servers": null, "chosen_for": null },
     ]);
     assert_eq!(shown["secrets"], expected);
     let note = shown["note"].as_str().unwrap();

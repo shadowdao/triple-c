@@ -21,6 +21,9 @@ path = "src/main.rs"
 [dependencies]
 aes-gcm = { version = "0.11", features = ["zeroize"] }
 anyhow = "1"
+# Whether the halves of an ECDSA key belong together: see `src/ssh_keys/read.rs`. The
+# TLS of reqwest has it already.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 base64 = "0.22"
 bytes = "1"
@@ -42,6 +45,9 @@ p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
 # Reads what EC2 answers: see `src/aws/ec2/xml.rs`.
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+# The same for an RSA key, and for the test provider's signing keys. openidconnect has it
+# already.
+rsa = "0.9"
 serde = { version = "1", features = ["derive"] }
 # "raw_value": what an agent sends is not made into a tree, which takes many times its
 # size.
@@ -49,6 +55,14 @@ serde_json = { version = "1", features = ["raw_value"] }
 sha2 = { version = "0.11", default-features = false }
 # For the size of a socket's buffers, and how long it waits for the other side.
 socket2 = { version = "0.6", features = ["all"] }
+# Reads and writes private keys: see `src/ssh_keys/read.rs`. Without its features for each
+# type it would not notice halves that do not belong together, but for Ed25519.
+ssh-key = { version = "0.7.1", default-features = false, features = [
+    "alloc",
+    "ecdsa",
+    "ed25519",
+    "encryption",
+] }
 sqlx = { version = "0.9", default-features = false, features = [
     "chrono",
     "json",
@@ -88,7 +102,6 @@ log = "0.4"
 rand = "0.8"
 # Makes the certificates of tests/live_connector.rs and tests/live_tls.rs.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-rsa = "0.9"
 # Raises the limit on open files, for tests that are a full service and all its
 # clients in one.
 rustix = { version = "1", default-features = false, features = ["process", "std"] }
@@ -100,4 +113,12 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 
 # Making an RSA key takes many seconds without optimisation.
 [profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+# And so does unlocking an SSH key.
+[profile.dev.package.bcrypt-pbkdf]
+opt-level = 3
+[profile.dev.package.blowfish]
+opt-level = 3
+[profile.dev.package.sha2]
 opt-level = 3

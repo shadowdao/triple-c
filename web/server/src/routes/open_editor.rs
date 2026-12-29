@@ -23,6 +23,7 @@ use crate::hosts::PortsDomain;
 use crate::injection::{self, Choice};
 use crate::ports;
 use crate::settings;
+use crate::ssh_keys;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::Kind;
 use crate::{git_access, machines, pages, AppState};
@@ -139,7 +140,11 @@ pub async fn open(
             Utc::now(),
         );
         let mut given = given.await?;
+        // A terminal that opens writes the same files.
+        let turn = state.terminals.turn(system.id).await;
         let git_problem = git_access::sync(&agent, &given.git).await?;
+        let ssh_key_problem = ssh_keys::on_system::sync(&agent, &given.ssh_keys).await?;
+        drop(turn);
         let settings_problem = given.settings.put(&agent, &mut given.env).await?;
         pages::put(&agent).await;
         let from = &state.config.editor_url;
@@ -167,6 +172,7 @@ pub async fn open(
         let answer = json!({
             "address": domain.origin(&open.name),
             "git_problem": git_problem,
+            "ssh_key_problem": ssh_key_problem,
             "backend_problem": backend_problem,
             "settings_problem": settings_problem,
         });

@@ -1,5 +1,7 @@
 //! Opening and ending the editor of a system, and how it is said to be.
 
+use std::time::Duration;
+
 use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
 use triple_c_web::editor::on_system::{command, Do, How};
@@ -163,8 +165,14 @@ async fn it_is_given_what_a_shell_is_and_only_when_it_is_opened() {
         assert!(is_there(&env), "{env:?}");
         assert!(!opens.iter().any(|word| word.contains("hello-from-a-test")));
         assert!(!is_there(&of("look").1) && !is_there(&of("stop").1));
-        // git has its logins, and the settings of Claude Code are there.
-        for name in ["triple-c-git", "triple-c-settings", "triple-c-pages"] {
+        // git has its logins, ssh its keys, and the settings of Claude Code are there.
+        let before = [
+            "triple-c-git",
+            "triple-c-keys",
+            "triple-c-settings",
+            "triple-c-pages",
+        ];
+        for name in before {
             let mut commands = words.clone().flatten();
             assert!(commands.any(|word| word == name), "{name}");
         }
@@ -172,6 +180,11 @@ async fn it_is_given_what_a_shell_is_and_only_when_it_is_opened() {
         let expected = command(Do::Open(How::default()), &RELEASES[0], &from, 27901);
         assert_eq!(opens, expected);
     }
+    // It opens without them too, and says so.
+    editor.fake.tmux().ssh_keys_exit = Some(6);
+    let opened = editor.does(OPEN, Some(json!({}))).await.json();
+    let problem = opened["ssh_key_problem"].as_str().unwrap();
+    assert!(problem.contains("another account"), "{problem}");
     editor.world.finish().await;
 }
 
@@ -417,5 +430,36 @@ async fn one_that_is_just_being_opened_is_cut_off_with_the_reason() {
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.json()["error"], Shut::Emergency.sentence());
     assert_eq!(editor.asked(), [""; 0]);
+    editor.world.finish().await;
+}
+
+/// Two that write the keys at once would each remove what the other is about to rename.
+#[tokio::test]
+async fn it_waits_for_a_terminal_that_is_being_created() {
+    let editor = Editor::new().await;
+    let (is_asked, go_on) = editor.fake.hold();
+    let path = format!("/api/systems/{}/terminals", editor.world.system.0);
+    let body = json!({ "kind": "bash", "name": "work" });
+    let client = &editor.world.client;
+    let creates = client.send(Method::POST, &path, Some(body));
+    let opens = async {
+        is_asked.await.unwrap();
+        let opens = editor.does(OPEN, Some(json!({})));
+        let mut opens = std::pin::pin!(opens);
+        // Time to do what it must not.
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut opens).await;
+        assert!(early.is_err());
+        let asks = |name: &str| {
+            let tmux = editor.fake.tmux();
+            let mut words = tmux.commands.iter().flat_map(|(_, command)| command);
+            words.any(|word| word == name)
+        };
+        assert!(!asks("triple-c-git") && !asks("triple-c-keys"));
+        go_on.send(()).unwrap();
+        opens.await
+    };
+    let (created, opened) = tokio::join!(creates, opens);
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert!(opened.status.is_success(), "{}", opened.text());
     editor.world.finish().await;
 }

@@ -197,7 +197,8 @@
     const answer = await ask("POST", { extension, ...how });
     if (!answer) return;
     if (answer.failed) return sayWhyNot(answer.failed);
-    problems = [answer.git_problem, answer.backend_problem, answer.settings_problem].filter(Boolean).map(sentence);
+    const { git_problem, ssh_key_problem, backend_problem, settings_problem } = answer;
+    problems = [git_problem, ssh_key_problem, backend_problem, settings_problem].filter(Boolean).map(sentence);
     follow();
   }
 
