@@ -13,6 +13,8 @@
 //! largest size and a time; and of its texts none gets into a sentence of ours.
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
@@ -42,8 +44,10 @@ const ANSWER: Duration = Duration::from_secs(90);
 /// The service gives a body 30 seconds, and the system some more.
 const PIECE: Duration = Duration::from_secs(60);
 const CONNECT: Duration = Duration::from_secs(15);
-/// The service takes 600 requests a minute.
-const PACE: Duration = Duration::from_millis(105);
+/// A service that does not say how fast it may go takes 600 requests a minute.
+const PACE: u64 = 105;
+/// Whatever else one says is taken for one of these.
+const PACES: RangeInclusive<u64> = 20..=1_000;
 /// Whoever says that we should wait longer is asked again all the same.
 const MOST_WAIT: Duration = Duration::from_secs(15 * 60);
 
@@ -336,6 +340,18 @@ pub struct Told {
 #[derive(Deserialize)]
 struct Received {
     received: u64,
+    /// So many milliseconds are to be between two requests.
+    pace: Option<u64>,
+    #[serde(default)]
+    typing: bool,
+}
+
+/// How much of a bundle is there.
+#[derive(Debug, Clone, Copy)]
+pub struct There {
+    pub received: u64,
+    /// Somebody types in the same system, and feels it if the line is full.
+    pub is_typing: bool,
 }
 
 pub struct Client {
@@ -344,6 +360,8 @@ pub struct Client {
     secret: Secret,
     /// When the next request may go.
     next: Mutex<Instant>,
+    /// Milliseconds from one to the next.
+    pace: AtomicU64,
 }
 
 fn http() -> Result<reqwest::Client, Refusal> {
@@ -364,6 +382,7 @@ impl Client {
             address,
             secret: pass,
             next: Mutex::new(Instant::now()),
+            pace: AtomicU64::new(PACE),
         })
     }
 
@@ -415,16 +434,20 @@ impl Client {
     }
 
     /// Says how much of the bundle is there already.
-    pub async fn announce(&self, bundle: &Bundle) -> Result<u64, Refusal> {
+    pub async fn announce(&self, bundle: &Bundle) -> Result<There, Refusal> {
         let path = format!("/bundles/{}", bundle.number);
         let about = json!({ "size": bundle.size, "sha256": bundle.sha256 });
         let request = self.request(Method::POST, &path).json(&about);
-        let there: Received = self.ask(request.timeout(ANSWER)).await?;
-        Ok(there.received)
+        Ok(self.there(self.ask(request.timeout(ANSWER)).await?))
     }
 
     /// Says how much of the bundle is there then.
-    pub async fn piece(&self, bundle: &Bundle, offset: u64, piece: Piece) -> Result<u64, Refusal> {
+    pub async fn piece(
+        &self,
+        bundle: &Bundle,
+        offset: u64,
+        piece: Piece,
+    ) -> Result<There, Refusal> {
         let path = format!("/bundles/{}/{offset}", bundle.number);
         let sums = [
             ("bundle", bundle.sha256.as_str()),
@@ -435,8 +458,17 @@ impl Client {
             .query(&sums)
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(piece.data);
-        let there: Received = self.ask(request.timeout(PIECE)).await?;
-        Ok(there.received)
+        Ok(self.there(self.ask(request.timeout(PIECE)).await?))
+    }
+
+    fn there(&self, said: Received) -> There {
+        let pace = said.pace.unwrap_or(PACE);
+        let pace = pace.clamp(*PACES.start(), *PACES.end());
+        self.pace.store(pace, Ordering::Relaxed);
+        There {
+            received: said.received,
+            is_typing: said.typing,
+        }
     }
 
     pub async fn unpack(&self, number: u32) -> Result<Shown, Refusal> {
@@ -486,7 +518,8 @@ impl Client {
         {
             let mut next = self.next.lock().await;
             tokio::time::sleep_until(*next).await;
-            *next = Instant::now() + PACE;
+            let pace = self.pace.load(Ordering::Relaxed);
+            *next = Instant::now() + Duration::from_millis(pace);
         }
         let answer = request.send().await.map_err(broken)?;
         let status = answer.status();

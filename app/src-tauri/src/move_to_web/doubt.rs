@@ -1,7 +1,8 @@
 //! The second search, for the few files whose name is one of keys and which may
-//! go all the same ([`keys::is_doubtful`]). They only go if there is no value
-//! at all behind the name of a secret, but one that is plainly a placeholder.
-//! Elsewhere that would find something in every manual.
+//! go all the same, or that people write passwords into ([`keys::is_doubtful`]).
+//! They only go if there is no value at all behind the name of a secret, but one
+//! that is plainly a placeholder. Elsewhere that would find something in every
+//! manual.
 
 use super::keys;
 
@@ -33,8 +34,117 @@ fn has_value(text: &str) -> bool {
     text.contains("PRIVATE KEY")
         || has_chance(text)
         || lines.iter().enumerate().any(|(at, line)| {
-            let next = lines.get(at + 1).copied();
-            has_word(line) || has_login(line) || in_line(line, next)
+            let below = &lines[at + 1..];
+            has_word(line)
+                || has_login(line)
+                || in_line(line, below)
+                || has_argument(line, below)
+                || has_pair(line, below)
+        })
+}
+
+/// Only with a space behind its sign: a password can begin with any of them, also
+/// with those of other kinds of comment, which are therefore never taken for one.
+fn is_comment(line: &str) -> bool {
+    let line = line.trim();
+    let rest = match line.strip_prefix("//") {
+        Some(rest) => rest,
+        None if line.starts_with('#') => line.trim_start_matches('#'),
+        None => return false,
+    };
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+/// `--port` and `-p`, but not `-Sommer2024`.
+fn is_flag(word: &str) -> bool {
+    let name = word.split('=').next().unwrap_or(word);
+    word.starts_with('-') && keys::is_only_words(name)
+}
+
+/// The next line that is no comment.
+fn next_of<'a>(below: &[&'a str]) -> Option<&'a str> {
+    below.iter().copied().find(|line| !is_comment(line))
+}
+
+/// `"--password", "VALUE"`, `[--password, VALUE]`, or one below the other.
+fn has_argument(line: &str, below: &[&str]) -> bool {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let is_quote = |c: char| matches!(c, '"' | '\'');
+    let mut start = 0;
+    line.split(|c| !is_part(c)).any(|run| {
+        let (from, end) = (start, start + run.len());
+        // What is between them is ASCII or not, but never without a length.
+        start = end + line[end..].chars().next().map_or(0, char::len_utf8);
+        let is_first =
+            !line[..from].ends_with(|c: char| c.is_alphanumeric() || ".:/=$".contains(c));
+        if !is_first || !run.starts_with('-') || !is_name(run) {
+            return false;
+        }
+        let rest = line[end..].trim_start_matches(is_quote).trim();
+        let value = match rest.strip_prefix(',') {
+            Some(more) if !more.trim().is_empty() => more.trim_start(),
+            // With spaces between it is `has_word`'s.
+            None if !matches!(rest, "" | "\\") => return false,
+            _ => {
+                let is_open = !rest.is_empty();
+                let next = next_of(below).unwrap_or("").trim();
+                match next.strip_prefix("- ") {
+                    Some(item) => item.trim_start(),
+                    None if is_open => next,
+                    None => return false,
+                }
+            }
+        };
+        let value = match value.chars().next().filter(|c| is_quote(*c)) {
+            Some(quote) => value[1..].split(quote).next().unwrap_or(""),
+            None => value
+                .split([',', ']'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches([' ', '\\']),
+        };
+        !is_flag(value) && !is_harmless(value)
+    })
+}
+
+/// `name: SMTP_PASS` with `value: VALUE` beside it.
+fn has_pair(line: &str, below: &[&str]) -> bool {
+    let Some(next) = next_of(below) else {
+        return pair_in(line);
+    };
+    // Those of two items are no pair.
+    let is_other = next.trim_start().starts_with(['-', '{']);
+    pair_in(line) || (!is_other && pair_in(&format!("{line}\n{next}")))
+}
+
+fn pair_in(text: &str) -> bool {
+    let behind = |names: &[&str]| {
+        text.match_indices([':', '=']).find_map(|(at, _)| {
+            let before = text[..at].trim_end_matches([' ', '"', '\'']);
+            let start = before
+                .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .map_or(0, |at| at + 1);
+            let name = before.get(start..)?.to_ascii_lowercase();
+            let rest = text[at + 1..].split('\n').next()?;
+            names.contains(&name.as_str()).then_some(rest)
+        })
+    };
+    let Some(name) = behind(&["name", "key", "variable"]) else {
+        return false;
+    };
+    let name = name.trim_start_matches([' ', '"', '\'']);
+    let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let name = &name[..name.find(|c| !is_part(c)).unwrap_or(name.len())];
+    is_name(name)
+        && behind(&["value"]).is_some_and(|value| {
+            let value = value.trim_end_matches([' ', ',']);
+            // That of the pair, not that of a `${NAME}`.
+            let is_closed = value.matches('}').count() > value.matches('{').count();
+            let value = value
+                .strip_suffix('}')
+                .filter(|_| is_closed)
+                .unwrap_or(value);
+            !is_harmless_behind(value, false)
         })
 }
 
@@ -59,7 +169,10 @@ fn has_word(line: &str) -> bool {
     (is_env && !words[1].contains('=') && !is_harmless(&words[2..].join(" ")))
         || words.windows(2).enumerate().any(|(at, two)| {
             let is_it = (is_netrc && (at == 0 || words.len() > 2) && two[0] == "password")
-                || (two[0].starts_with("--") && !two[1].starts_with('-') && is_name(two[0]));
+                || (two[0].starts_with("--")
+                    && !is_flag(two[1])
+                    && two[1] != "\\"
+                    && is_name(two[0]));
             is_it && !is_harmless(two[1].trim_matches(['"', '\'']))
         })
 }
@@ -77,7 +190,7 @@ fn has_login(line: &str) -> bool {
     })
 }
 
-fn in_line(line: &str, next: Option<&str>) -> bool {
+fn in_line(line: &str, below: &[&str]) -> bool {
     line.match_indices([':', '=']).any(|(at, sign)| {
         let before = &line[..at];
         if !is_name(before.trim_end_matches([' ', '\t', '"', '\'', '`', '\\', ']'])) {
@@ -95,33 +208,60 @@ fn in_line(line: &str, next: Option<&str>) -> bool {
             "=" => behind.strip_prefix('>').unwrap_or(behind),
             _ => behind,
         };
-        let is_comment = line.trim_start().starts_with(['#', '/']);
-        !is_harmless_behind(behind, is_comment)
-            || (sign == ":" && behind.trim().is_empty() && is_in_next(line, next))
+        let value = behind.trim();
+        !is_harmless_behind(behind, is_comment(line))
+            || (sign == ":" && (value.is_empty() || is_comment(value)) && is_below(line, below))
+            || (value == "\\" && next_of(below).is_some_and(goes_on))
     })
 }
 
-/// In YAML and JSON the value can be in the line below.
-fn is_in_next(line: &str, next: Option<&str>) -> bool {
+/// The line behind a `\`, unless it has a name of its own.
+fn goes_on(next: &str) -> bool {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let next = next.trim();
+    let is_other = next.split_once('=').is_some_and(|(name, value)| {
+        // What only ends with it is no name, but base64.
+        !name.is_empty()
+            && name.chars().all(is_part)
+            && !value.trim_matches(['=', ' ', '\\']).is_empty()
+    });
+    !is_other && !is_harmless_behind(next, false)
+}
+
+/// In YAML and JSON the value can be in the line below, or be a list there.
+fn is_below(line: &str, below: &[&str]) -> bool {
     let depth = |line: &str| line.len() - line.trim_start().len();
-    let Some(next) = next else {
-        return false;
-    };
-    let value = next.trim();
-    let is_below = depth(next) > depth(line) || value.starts_with(['"', '\'', '-']);
-    // Another name, or the end of this.
-    let is_other = value.ends_with(':')
-        || value.contains(": ")
-        || value.contains("\":")
-        || value.starts_with(['#', '{', '}', ']']);
-    is_below && !is_other && !is_harmless_behind(value.strip_prefix("- ").unwrap_or(value), false)
+    let mut lines = below.iter().filter(|line| !is_comment(line)).peekable();
+    let first = lines.peek().map_or(0, |line| depth(line));
+    // What is deeper than another name belongs to that.
+    let mut was_other = false;
+    lines
+        .take_while(|next| depth(next) > depth(line) || next.trim().starts_with(['"', '\'', '-']))
+        .any(|next| {
+            if was_other && depth(next) > first {
+                return false;
+            }
+            let value = next.trim();
+            // Another name, or the end of this.
+            was_other = value.ends_with(':')
+                || value.contains(": ")
+                || value.contains("\":")
+                || value.starts_with(['{', '}', ']']);
+            !was_other && !is_harmless_behind(value.strip_prefix("- ").unwrap_or(value), false)
+        })
 }
 
 /// What stands behind `:` or `=`, to the end of the line.
-fn is_harmless_behind(behind: &str, is_comment: bool) -> bool {
+fn is_harmless_behind(behind: &str, in_comment: bool) -> bool {
     let value = behind.trim();
-    if value.is_empty() || (value.starts_with('#') && behind.starts_with([' ', '\t'])) {
+    if value.is_empty()
+        || (is_comment(value) && value.starts_with('#') && behind.starts_with([' ', '\t']))
+    {
         return true;
+    }
+    // It goes on below.
+    if matches!(value, "\"\"\"" | "'''") {
+        return false;
     }
     if value.chars().nth(LONGEST).is_some() && !value.starts_with(['"', '\'', '`', '\\', '{']) {
         return false;
@@ -152,10 +292,10 @@ fn is_harmless_behind(behind: &str, is_comment: bool) -> bool {
     {
         return true;
     }
-    let value = value.split(" #").next().unwrap_or(value);
+    let value = value.split(" # ").next().unwrap_or(value);
     let value = value.trim_end_matches([' ', ',', ';', ')', ']', '"', '\'', '`', '\\']);
     let first = value.split_whitespace().next().unwrap_or("");
-    let is_page = is_comment
+    let is_page = in_comment
         && first.starts_with("https://")
         && !first.contains(['@', '?', '='])
         && !keys::is_opaque(first);
@@ -177,7 +317,7 @@ fn is_harmless(value: &str) -> bool {
         || value
             .strip_prefix('<')
             .and_then(|value| value.strip_suffix('>'))
-            .is_some_and(keys::is_only_words)
+            .is_some_and(|inner| !inner.starts_with('!') && keys::is_only_words(inner))
         || keys::is_placeholder(value)
 }
 
@@ -226,6 +366,18 @@ fn is_reference(value: &str) -> bool {
 const ENDS: &[&str] = &[
     "pass", "pwd", "pw", "key", "keys", "passwords", "secrets", "tokens", "keybase", "auth",
     "authorization", "cookie", "cookies", "salt", "passwort", "kennwort",
+    "passcode", "psk", "creds",
+];
+
+/// `PASSWORD_EU` and `TOKEN_GITHUB` are such names, too, but with one of these
+/// behind it, it is about something else.
+#[rustfmt::skip]
+const ABOUT: &[&str] = &[
+    "file", "files", "path", "dir", "folder", "name", "names", "url", "uri", "endpoint", "host", "port",
+    "server", "service", "provider", "store", "manager", "length", "len", "limit", "min", "max", "count",
+    "size", "type", "method", "algorithm", "ttl", "expiry", "expires", "expire", "expiration", "lifetime",
+    "duration", "seconds", "minutes", "hours", "days", "age", "policy", "enabled", "required", "field",
+    "header", "prefix", "issuer", "audience", "version", "reset", "stdin", "env", "var", "budget", "usage",
 ];
 
 /// `API_KEY_2` and `DB_PASSWORD_PROD` are such names, too.
@@ -255,5 +407,17 @@ fn is_name(text: &str) -> bool {
         words.pop();
     }
     let name = words.concat();
-    ENDS.iter().any(|end| name.ends_with(end)) || keys::is_name_of_secret(&name)
+    if ENDS.iter().any(|end| name.ends_with(end)) || keys::is_name_of_secret(&name) {
+        return true;
+    }
+    // `secrets-init:1.2` is a program.
+    !text[start..].contains('-')
+        && !words.iter().any(|word| ABOUT.contains(&word.as_str()))
+        && (1..words.len()).any(|many| {
+            let is_one = matches!(
+                words[many - 1].as_str(),
+                "pass" | "pwd" | "pw" | "passwort" | "kennwort" | "passcode" | "psk" | "creds"
+            );
+            is_one || keys::is_name_of_secret(&words[..many].concat())
+        })
 }

@@ -217,6 +217,8 @@ async fn two_workers_start_it_once() {
     slow.stop().await;
     other.stop().await;
     assert_eq!(cloud.count("StartInstances"), 1);
+    // The start does not wait for its connector, which calls by itself.
+    until(|| cloud.state().hub.is_connected(system)).await;
     cloud.assert_whole(system, "").await;
     cloud.finish().await;
 }

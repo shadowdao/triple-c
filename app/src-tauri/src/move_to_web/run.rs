@@ -38,6 +38,8 @@ pub struct Timing {
     pub again: Duration,
     /// The longest.
     pub longest: Duration,
+    /// A piece that takes longer than this is felt by somebody who types.
+    pub felt: Duration,
 }
 
 impl Default for Timing {
@@ -46,6 +48,7 @@ impl Default for Timing {
             look: Duration::from_secs(2),
             again: Duration::from_secs(2),
             longest: Duration::from_secs(60),
+            felt: Duration::from_millis(200),
         }
     }
 }
@@ -69,6 +72,10 @@ impl Notes {
 
 /// When a piece takes too long, or is too large for a proxy.
 const SMALL_PIECE: usize = 128 << 10;
+/// While somebody types in the system and a piece took longer than [`Timing::felt`], they
+/// are so small. Over a line of 20 Mbit a second this keeps a key waiting for some 10 ms, and
+/// one of [`MOST_PIECE`] for up to 60.
+const QUIET_PIECE: usize = 32 << 10;
 /// How often something is tried again that did not help.
 const TRIES: u32 = 5;
 /// The page shows so many names of a group.
@@ -162,6 +169,9 @@ pub enum Halt {
     Stuck(Problem),
     /// The service knows nothing of it any more.
     Over(Problem),
+    /// Everything was in its place, and then the service was not heard to end
+    /// it: it is there, or was taken back at that moment.
+    Unseen(Box<Outcome>),
 }
 
 fn stop(problem: impl Into<Problem>) -> Halt {
@@ -218,6 +228,8 @@ pub struct Run<S> {
     /// What had failed before somebody pressed "Continue" is tried again.
     is_first: bool,
     piece: usize,
+    /// Pieces are of [`QUIET_PIECE`] for now.
+    is_quiet: bool,
     in_vain: u32,
     failures: u32,
     interrupted: u32,
@@ -244,6 +256,7 @@ impl<S: Source> Run<S> {
             since: None,
             is_first: true,
             piece: MOST_PIECE,
+            is_quiet: false,
             in_vain: 0,
             failures: 0,
             interrupted: 0,
@@ -426,7 +439,7 @@ impl<S: Source> Run<S> {
         self.now.stage = Stage::Sending;
         self.report(None);
         let mut there = match self.patiently(u32::MAX, || client.announce(bundle)).await {
-            Ok(there) => there,
+            Ok(there) => there.received,
             Err(refusal) => return self.or_look(Err(refusal)),
         };
         self.since.get_or_insert((Instant::now(), before));
@@ -434,13 +447,20 @@ impl<S: Source> Run<S> {
         while there < bundle.size {
             self.now.done = before + part(bundle, there);
             self.report(None);
-            let size = self.piece;
-            let sent = {
-                let piece = copying.piece(bundle.number, there, size).await?;
-                client.piece(bundle, there, piece).await
+            let size = match self.is_quiet {
+                true => self.piece.min(QUIET_PIECE),
+                false => self.piece,
             };
+            let piece = copying.piece(bundle.number, there, size).await?;
+            let begun = Instant::now();
+            let sent = client.piece(bundle, there, piece).await;
             let now = match sent {
-                Ok(now) => now,
+                Ok(now) => {
+                    // How long a small one takes says nothing: so until nobody types any more.
+                    let is_felt = self.is_quiet || begun.elapsed() > self.job.timing.felt;
+                    self.is_quiet = now.is_typing && is_felt;
+                    now.received
+                }
                 Err(refusal) => {
                     if refusal.code() == Some("wrong_offset") {
                         stuck += 1;
@@ -468,7 +488,7 @@ impl<S: Source> Run<S> {
                     self.pause(&refusal, wait, stuck).await;
                     // Only the system knows what arrived.
                     match self.patiently(u32::MAX, || client.announce(bundle)).await {
-                        Ok(now) => there = now.min(bundle.size),
+                        Ok(now) => there = now.received.min(bundle.size),
                         Err(refusal) => return self.or_look(Err(refusal)),
                     }
                     continue;
@@ -561,13 +581,17 @@ impl<S: Source> Run<S> {
             Ok(()) => {}
             // The answer to an earlier one was lost, or it was taken back or cancelled
             // meanwhile. The pass says the same in both cases.
-            Err(Refusal::NotLetIn) => return Err(Halt::Over(Problem::end_unseen())),
+            Err(Refusal::NotLetIn) => return Err(Halt::Unseen(Box::new(outcome))),
             Err(refusal) if refusal.code() == Some("not_placed") => {
                 (self.job.placed)(None);
                 return Ok(Next::Turn);
             }
-            // All is in its place, and the service ends it by itself after a day.
-            Err(refusal) => log::warn!("Copy to Triple-C Web: the end was not told: {refusal}"),
+            // All was in its place, and the service ends it by itself after a day. It can
+            // have been taken back meanwhile, so this is not the same as an answer.
+            Err(refusal) => {
+                log::warn!("Copy to Triple-C Web: the end was not told: {refusal}");
+                return Err(Halt::Unseen(Box::new(outcome)));
+            }
         }
         // What lies here goes once it is written down what came of it: `Copies::ended`.
         Ok(Next::Done(outcome))

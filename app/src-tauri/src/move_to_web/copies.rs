@@ -156,6 +156,9 @@ pub enum View {
     Done {
         to: To,
         outcome: Box<Outcome>,
+        /// The service was not heard to say so: the copy may have been taken
+        /// back at that moment.
+        is_unseen: bool,
     },
 }
 
@@ -166,15 +169,19 @@ struct Done {
     to: To,
     address: String,
     outcome: Box<Outcome>,
+    #[serde(default)]
+    is_unseen: bool,
 }
 
 impl Done {
+    /// As long as nobody has heard the service.
     fn of(to: &To, address: &str, outcome: Outcome) -> Done {
         Done {
             version: VERSION,
             to: to.clone(),
             address: address.to_string(),
             outcome: Box::new(outcome),
+            is_unseen: true,
         }
     }
 }
@@ -413,6 +420,7 @@ impl Copies {
             let view = View::Done {
                 to: done.to,
                 outcome: done.outcome,
+                is_unseen: done.is_unseen,
             };
             return self.with(project_id, |entry| {
                 if entry.view == View::None {
@@ -829,7 +837,11 @@ impl Copies {
         };
         let view = match ended {
             Ok(outcome) => {
-                self.complete(project_id, Done::of(&to, &address, outcome));
+                self.complete(project_id, Done::of(&to, &address, outcome), true);
+                return;
+            }
+            Err(Halt::Unseen(outcome)) => {
+                self.complete(project_id, Done::of(&to, &address, *outcome), false);
                 return;
             }
             Err(Halt::Stop(problem)) => stopped(problem, true, true, false),
@@ -865,7 +877,11 @@ impl Copies {
     }
 
     /// All is there, and nothing of it is needed here any more.
-    fn complete(&self, project_id: &str, done: Done) -> View {
+    fn complete(&self, project_id: &str, done: Done, is_heard: bool) -> View {
+        let done = Done {
+            is_unseen: !is_heard,
+            ..done
+        };
         log::info!("Copy to Triple-C Web: done");
         // First this: after a crash in between, it is still known.
         let put_away = self.folder(project_id).and_then(|folder| {
@@ -884,6 +900,7 @@ impl Copies {
         let view = View::Done {
             to: done.to,
             outcome: done.outcome,
+            is_unseen: done.is_unseen,
         };
         self.show(project_id, view)
     }
@@ -940,19 +957,7 @@ impl Copies {
                     self.placed(project_id, None);
                 }
                 // As in `run::finish`: nobody here can know.
-                Err(Refusal::NotLetIn) => {
-                    self.put_away(project_id);
-                    let view = View::Stopped {
-                        to,
-                        problem: Problem::end_unseen(),
-                        can_continue: false,
-                        can_cancel: false,
-                        can_forget: true,
-                        missing: None,
-                    };
-                    return Ok(self.show(project_id, view));
-                }
-                _ => return Ok(self.complete(project_id, done)),
+                heard => return Ok(self.complete(project_id, done, heard.is_ok())),
             }
         }
         let cancelled = tokio::time::timeout(PATIENCE, client.cancel()).await;

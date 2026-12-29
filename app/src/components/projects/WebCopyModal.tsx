@@ -367,7 +367,7 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
       );
       break;
     case "done":
-      body = <WebCopyOutcomeStep to={view.to} outcome={view.outcome} />;
+      body = <WebCopyOutcomeStep to={view.to} outcome={view.outcome} isUnseen={view.is_unseen} />;
       footer = (
         <>
           <Button size="md" variant="ghost" onClick={close}>

@@ -340,7 +340,12 @@ pub fn run_vms(proxmox: &FakeProxmox, setup: &Setup) -> Arc<Mutex<Inside>> {
 /// What the template's programs do in a VM: enrol with each file that comes, and
 /// stay connected with the credential, which is on the OS disk. A connection
 /// that ends is made again, and a token that is refused is left out.
-async fn run_vm(started: Started, address: SocketAddr, well: Agent, inside: Arc<Mutex<Inside>>) {
+pub async fn run_vm(
+    started: Started,
+    address: SocketAddr,
+    well: Agent,
+    inside: Arc<Mutex<Inside>>,
+) {
     let off = started.off.clone();
     let work = async {
         let known = started.proxmox.file(started.vmid, CREDENTIAL_FILE);

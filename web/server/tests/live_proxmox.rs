@@ -154,6 +154,42 @@
 //!   for the five minutes of notice, but ends them in its database. Then the terminal is
 //!   closed, the package is installed, Ann gets in again, and the emergency ends by itself.
 //!
+//! # A copy
+//!
+//! `a_copy_from_first_to_last` takes the same variables, keeps the same rules and makes one VM. A
+//! made-up project of about 600 MB in a container of this Docker host is copied into it by the code of
+//! the desktop app ("Copy to Triple-C Web"), which is another program and has to be built before:
+//!
+//! ```sh
+//! (cd ../../app/src-tauri && cargo test --lib --locked --no-run)
+//! export TCW_LIVE_APP=…/app/src-tauri/target/debug/deps/triple_c_lib-…
+//! CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="prlimit --data=3221225472 -- timeout 3h" \
+//!     cargo test --locked --test live_proxmox a_copy_from_first_to_last -- --ignored --exact --nocapture
+//! ```
+//!
+//! - While it is sent, nothing gets through between the VM and the service for some time, and later the
+//!   service is stopped and started.
+//! - Every file is compared by its checksum, with its owner and its mode, before and after the VM is
+//!   stopped and started. "Show what came" has to list all of it.
+//! - The service has to list one conversation with its title and its folder, which the VM does not have.
+//!   `claude --resume` has to find it in a terminal, and not one that is not there. No credential is in the
+//!   VM, so Claude Code only says that nobody is signed in.
+//! - The copy is taken back, and Claude Code's folder has to be as it was before, with what was in it.
+//!   Then the project is copied once more, and the page's own terminal goes on with that conversation.
+//!
+//! It says how long each part took, and what the service, the VM and its disk needed. It needs 2 GB of free
+//! memory and 3 GB of disk here besides, and the workspace image. The app talks to the service on this machine
+//! without TLS, and the VM through HAProxy, as in the other tests.
+//!
+//! `the_test_of_a_copy_works_with_the_fake` does the same with a container in the place of the VM. It needs
+//! Docker, the image and `TCW_LIVE_APP`, so it too runs only when asked for:
+//!
+//! ```sh
+//! cargo test --locked --test live_proxmox the_test_of_a_copy -- --ignored --nocapture
+//! ```
+//!
+//! If it is killed, the containers `tcw-test-copy-…` end by themselves after four hours at the latest.
+//!
 //! # What it may do, and what it leaves
 //!
 //! Every call goes through [`Gate`], which lets through only what is on its list,
@@ -179,11 +215,11 @@
 //! Not checked, because it needs the datacenter's firewall and a VM that takes
 //! a wrong address: whether `ipfilter` stops that.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -195,10 +231,13 @@ use futures_util::{FutureExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::error::Elapsed;
 use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
+use triple_c_web::agent::{ExecSpec, MAX_OUTPUT};
 use triple_c_web::jobs::{JobTiming, Phase};
 use triple_c_web::machines::{self, leftover, MachineTiming, MachineWork};
 use triple_c_web::platforms::{self, ProxmoxPlatform, REQUIRED_ON_POOL};
@@ -216,11 +255,13 @@ use uuid::Uuid;
 mod common;
 
 use common::by_hand;
-use common::creation::{patient, run_vms, Inside};
+use common::container::{agent_in, Container};
+use common::creation::{patient, run_vm, run_vms, Inside};
 use common::gate::{Behind, Gate, Meddle, Rules, RULES};
 use common::jobs::{age, expire_leases, quick, Worker, HOUR};
 use common::journal::{Entry, Journal, MADE};
 use common::kit::{Kit, Stage};
+use common::line::Line;
 use common::page::{self, Page};
 use common::proxmox::{vmid, FakeProxmox, API_TOKEN, BRIDGE, NODE, POOL, STORAGE, TEMPLATE};
 use common::service::{Place, Service};
@@ -2153,6 +2194,678 @@ impl Live {
     }
 }
 
+/// The whole of `~/.claude` that a copy may change, by path: what each thing is with its mode,
+/// whose it is, and its checksum.
+type Listing = BTreeMap<String, (String, String, String)>;
+
+const LIST: &str = r#"
+import hashlib, json, os, pwd, stat
+os.chdir(os.path.expanduser("~/.claude"))
+def tell(path):
+    there = os.lstat(path)
+    kind = "file" if stat.S_ISREG(there.st_mode) else "folder" if stat.S_ISDIR(there.st_mode) else "other"
+    sum = ""
+    if kind == "file":
+        with open(path, "rb") as file:
+            sum = hashlib.file_digest(file, "sha256").hexdigest()
+    print(json.dumps([path, [f"{kind} {stat.S_IMODE(there.st_mode):o}", pwd.getpwuid(there.st_uid).pw_name, sum]]))
+    if kind == "folder":
+        for name in sorted(os.listdir(path)):
+            tell(f"{path}/{name}")
+for top in sorted(os.listdir(".")):
+    if top in ("projects", "skills", "agents", "commands", "plans") or top.startswith("CLAUDE"):
+        tell(top)
+"#;
+
+fn read_listing(text: &str) -> Listing {
+    let one = |line| serde_json::from_str::<(String, _)>(line).unwrap();
+    text.lines().map(one).collect()
+}
+
+/// What is in the VM before: notes for a folder that the project has notes for, too. Claude Code
+/// was there once, as it takes the rights of others to some folders away when it starts.
+const OWN_THINGS: &str = r"
+cd ~/.claude && mkdir -p projects/-workspace/memory skills/dig
+echo '- [Old](old.md)' > projects/-workspace/memory/MEMORY.md
+echo 'From before.' > projects/-workspace/memory/old.md
+printf -- '---\nname: dig\ndescription: Digs\n---\nDig.\n' > skills/dig/SKILL.md
+cd /workspace && timeout 50 claude -p --no-session-persistence --resume none hello </dev/null >&2; true";
+const INDEX: &str = "projects/-workspace/memory/MEMORY.md";
+
+/// Notes what is needed most, until it is told that it is enough: the least memory that was free
+/// in the VM, the most of the agent and of Python in MiB, and the most in `~/.claude`.
+const WATCH: &str = r#"
+least=999999999; agent=0; python=0; disk=0
+for i in $(seq 3600); do
+  [ -e /tmp/live-copy-enough ] && exit
+  free=$(awk '/MemAvailable/{print $2}' /proc/meminfo); [ $free -lt $least ] && least=$free
+  for one in /proc/[0-9]*; do
+    name=$(cat $one/comm 2>/dev/null); size=$(awk '/VmRSS/{print $2}' $one/status 2>/dev/null)
+    case $name in
+      triple-c-agent) [ ${size:-0} -gt $agent ] && agent=$size;;
+      python3*) [ ${size:-0} -gt $python ] && python=$size;;
+    esac
+  done
+  now=$(du -sm ~/.claude 2>/dev/null | cut -f1); [ ${now:-0} -gt $disk ] && disk=$now
+  echo "free memory at least $((least/1024)) MiB, agent at most $((agent/1024)) MiB, the program at most $((python/1024)) MiB, ~/.claude at most $disk MiB" > /tmp/live-copy-needs
+  sleep 1
+done"#;
+
+const PROJECT: &str = include_str!("common/made_up_project.py");
+/// How large the project is, in MiB.
+const LARGE: u32 = 600;
+/// The conversation of the project that Claude Code goes on with.
+const CALLED: &str = "0000beef-1111-4111-8111-111111111111";
+/// One that is nowhere.
+const NOT_THERE: &str = "99999999-9999-4999-8999-999999999999";
+
+/// A container here with a project, and the program that copies it.
+struct Sender {
+    project: Container,
+    program: PathBuf,
+}
+
+impl Sender {
+    fn new(program: PathBuf, megabytes: u32) -> Sender {
+        let project = Container::start(IMAGE, "tcw-test-copy-project");
+        let make = ["python3", "-", &megabytes.to_string()];
+        project.exec("claude", &make, PROJECT.as_bytes());
+        Sender { project, program }
+    }
+
+    /// Before anything is made.
+    fn program() -> Result<PathBuf, String> {
+        let program = std::env::var_os("TCW_LIVE_APP").ok_or("TCW_LIVE_APP is not set")?;
+        let program = PathBuf::from(program);
+        match program.is_file() {
+            true => Ok(program),
+            false => Err("TCW_LIVE_APP is no file".into()),
+        }
+    }
+}
+
+/// The desktop app without its window: `app/src-tauri/src/move_to_web/tests/live_copy.rs`.
+struct TheApp {
+    // Ended before its files go.
+    child: tokio::process::Child,
+    input: tokio::process::ChildStdin,
+    output: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    _files: tempfile::TempDir,
+}
+
+impl TheApp {
+    async fn start(sender: &Sender) -> TheApp {
+        let files = tempfile::tempdir().unwrap();
+        let test = "move_to_web::tests::live_copy::the_app_for_the_live_test_of_a_copy";
+        let mut child = tokio::process::Command::new(&sender.program)
+            .args([test, "--exact", "--ignored", "--nocapture"])
+            .env("TCW_LIVE_CONTAINER", &sender.project.0)
+            .env("TMPDIR", files.path())
+            .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cannot run TCW_LIVE_APP");
+        let mut app = TheApp {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            _files: files,
+        };
+        assert_eq!(app.next().await, "ready");
+        app
+    }
+
+    async fn copy(&mut self, line: &str) {
+        let line = format!("{line}\n");
+        self.input.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    /// What it says next.
+    async fn next(&mut self) -> Value {
+        loop {
+            let line = tokio::time::timeout(PATIENCE, self.output.next_line()).await;
+            let line = line.expect("the app says nothing").unwrap();
+            let line = line.expect("the app has ended");
+            // What runs the tests writes before the first one.
+            if let Some((_, said)) = line.split_once(">> ") {
+                return serde_json::from_str(said).unwrap();
+            }
+        }
+    }
+
+    async fn end(self) {
+        let TheApp {
+            mut child, input, ..
+        } = self;
+        drop(input);
+        let ended = tokio::time::timeout(STOP, child.wait()).await;
+        assert!(ended.expect("the app does not end").unwrap().success());
+    }
+}
+
+/// The most memory that this process has needed, in MiB, and from now on.
+fn most_memory() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    let most: u64 = line
+        .unwrap()
+        .trim()
+        .trim_end_matches(" kB")
+        .parse()
+        .unwrap();
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    most / 1024
+}
+
+/// What a terminal shows, without colours, places and gaps.
+fn letters(shown: &str) -> String {
+    let mut letters = String::new();
+    let mut rest = shown.chars().peekable();
+    while let Some(one) = rest.next() {
+        if one != '\x1b' {
+            letters.extend((!one.is_whitespace() && !one.is_control()).then_some(one));
+        } else if rest.next() == Some('[') {
+            while rest.next().is_some_and(|one| !('@'..='~').contains(&one)) {}
+        }
+    }
+    letters
+}
+
+/// The test of a copy.
+struct Copied<'a> {
+    live: &'a mut Live,
+    place: &'a Place,
+    /// `None` only while there is none.
+    service: &'a mut Option<Service>,
+    /// What the VM's connections go through.
+    line: &'a Line,
+    /// Where the app finds the service: it speaks without TLS only with this machine.
+    to_app: Line,
+    app: TheApp,
+    system: SystemId,
+    /// What the project has.
+    source: Listing,
+    /// What the VM had before.
+    before: Listing,
+    parts: Vec<(String, Duration)>,
+}
+
+impl Copied<'_> {
+    fn path(&self, rest: &str) -> String {
+        format!("/api/systems/{}{rest}", self.system.0)
+    }
+
+    async fn asks(&self, path: &str) -> Value {
+        let ann = self.live.setup.ann().await;
+        let reply = ann.get(&self.path(path)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()
+    }
+
+    fn took(&mut self, what: &str, since: Instant) {
+        let took = since.elapsed();
+        self.live
+            .says(&format!("{what}: {:.1} s", took.as_secs_f64()));
+        self.parts.push((what.into(), took));
+    }
+
+    /// Nothing gets through for longer than the service waits.
+    async fn the_line_breaks(&mut self) {
+        let start = Instant::now();
+        let (live, system) = (&*self.live, self.system);
+        let is_connected = async || live.setup.state.hub.is_connected(system);
+        self.line.cut();
+        live.says("the line is cut");
+        live.until("the service has noticed", async || !is_connected().await)
+            .await;
+        sleep(Duration::from_secs(5)).await;
+        self.line.mend();
+        live.until("it is connected again", is_connected).await;
+        self.took("the line was cut", start);
+    }
+
+    async fn the_service_restarts(&mut self) {
+        let start = Instant::now();
+        let mut service = self.service.take().unwrap();
+        let stopped = tokio::time::timeout(STOP, service.stop()).await;
+        stopped.expect("the service does not stop");
+        drop(service);
+        self.live.says("the service has stopped");
+        sleep(Duration::from_secs(3)).await;
+        *self.service = Some(self.live.start_service(self.place).await);
+        let (live, system) = (&*self.live, self.system);
+        let is_back = async || live.setup.state.hub.is_connected(system);
+        live.until("it is connected again", is_back).await;
+        self.took("the service was away", start);
+    }
+
+    /// Ann gets a code, and the app copies with it. Says what became of it, for the app.
+    async fn copy(&mut self, which: &str, is_disturbed: bool) -> Value {
+        let begin = Instant::now();
+        let ann = self.live.setup.ann().await;
+        let made = ann.send(Method::POST, &self.path("/moves"), None).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+        let code = common::moves::code_in(&made.json());
+        let line = format!("http://{}/move#{code}", self.to_app.address);
+        self.app.copy(&line).await;
+        let mut breaks = if is_disturbed { 0 } else { 2 };
+        let (mut stage, mut since) = (String::from("looking and signing in"), 0.0);
+        let mut stages = BTreeMap::<String, f64>::new();
+        let mut waited_for = Vec::new();
+        let outcome = loop {
+            let said = self.app.next().await;
+            if let Some(done) = said.get("done") {
+                *stages.entry(stage).or_default() += done["at"].as_f64().unwrap() - since;
+                break done.clone();
+            }
+            let Some(going) = said.get("going") else {
+                self.live.says(&format!("the app: {said}"));
+                assert!(said.get("failed").is_none(), "the app has failed: {said}");
+                continue;
+            };
+            let mut now = going["stage"].as_str().unwrap().to_owned();
+            if let Some(why) = going["waits_for"].as_str() {
+                now = format!("waiting for {why}");
+                waited_for.push(why.to_owned());
+            }
+            if now != stage {
+                let mib = going["done"].as_u64().unwrap() >> 20;
+                self.live.says(&format!("the app: {now}, {mib} MiB"));
+                // By its own clock: what it says is read later while something is disturbed.
+                let at = said["at"].as_f64().unwrap();
+                *stages
+                    .entry(std::mem::replace(&mut stage, now))
+                    .or_default() += at - since;
+                since = at;
+            }
+            let (done, all) = (going["done"].as_u64(), going["all"].as_u64().unwrap());
+            let is_past = |part| stage == "sending" && done > Some(all / part);
+            if breaks == 0 && is_past(8) {
+                breaks = 1;
+                self.the_line_breaks().await;
+            } else if breaks == 1 && is_past(2) {
+                breaks = 2;
+                self.the_service_restarts().await;
+            }
+        };
+        assert_eq!(breaks, 2, "it was over before all was disturbed");
+        waited_for.dedup();
+        self.live
+            .says(&format!("the app waited for {waited_for:?}"));
+        assert_eq!(waited_for.is_empty(), !is_disturbed);
+        for (stage, took) in stages {
+            let took = Duration::from_secs_f64(took);
+            self.parts.push((format!("  of {which}, {stage}"), took));
+        }
+        self.took(which, begin);
+        let most = outcome["most_memory"].as_u64().unwrap_or(0) / 1024;
+        self.live
+            .says(&format!("the app needed at most {most} MiB"));
+        outcome["outcome"].clone()
+    }
+
+    /// Runs it in the VM's workspace as its user, not in a terminal.
+    async fn inside(&self, command: &str) -> String {
+        let agent = self.live.setup.state.hub.agent(self.system);
+        let agent = agent.unwrap_or_else(|_| panic!("the system is not connected"));
+        let done = agent.exec(&in_workspace(command), MAX_OUTPUT).await;
+        let done = done.unwrap();
+        let error = String::from_utf8_lossy(&done.stderr);
+        assert_eq!(done.exit_code, 0, "{error}");
+        String::from_utf8(done.stdout).unwrap()
+    }
+
+    async fn listing(&self) -> Listing {
+        let script = STANDARD.encode(LIST);
+        let make = format!(
+            "echo {script} | base64 -d > /tmp/live-copy-list.py && \
+             python3 -I /tmp/live-copy-list.py > /tmp/live-copy-list && \
+             wc -c < /tmp/live-copy-list"
+        );
+        let size: usize = self.inside(&make).await.trim().parse().unwrap();
+        let mut text = String::new();
+        // More than one answer can have.
+        while text.len() < size {
+            let from = text.len() + 1;
+            let read = format!("tail -c +{from} /tmp/live-copy-list | head -c 48000");
+            text += &self.inside(&read).await;
+        }
+        read_listing(&text)
+    }
+
+    /// Every file of the project is in its place, and nothing else has changed.
+    async fn is_all_there(&mut self, when: &str) {
+        let start = Instant::now();
+        let mut now = self.listing().await;
+        let memory = "projects/-workspace/memory/";
+        let beside: Vec<String> = now
+            .iter()
+            .filter(|(path, (kind, ..))| {
+                path.starts_with(&format!("{memory}from-")) && kind.starts_with("folder")
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let [beside] = &beside[..] else {
+            panic!("the notes are not in one place: {beside:?}");
+        };
+        let (mut files, mut bytes_differ) = (0, Vec::new());
+        for (path, (kind, _, sum)) in &self.source {
+            if kind.starts_with("folder") {
+                continue;
+            }
+            // Only the notes come into a folder that has some.
+            let place = match path.strip_prefix(memory) {
+                Some(name) => format!("{beside}/{name}"),
+                None => path.clone(),
+            };
+            let is_program = u32::from_str_radix(&kind["file ".len()..], 8).unwrap() & 0o100 != 0;
+            let kind = if is_program { "file 700" } else { "file 600" };
+            let expected = (kind.to_owned(), "claude".to_owned(), sum.clone());
+            match now.remove(&place) {
+                Some(there) if there == expected => files += 1,
+                there => bytes_differ.push((place, there, expected)),
+            }
+        }
+        let first = &bytes_differ[..bytes_differ.len().min(5)];
+        let count = bytes_differ.len();
+        assert!(
+            first.is_empty(),
+            "{count} are not as they should be: {first:#?}"
+        );
+
+        let own = |listing: &Listing| {
+            let mut own = listing.clone();
+            own.remove(INDEX);
+            own
+        };
+        let before = own(&self.before);
+        for (path, there) in &before {
+            assert_eq!(now.remove(path).as_ref(), Some(there), "{path}");
+        }
+        now.remove(INDEX);
+        // Folders on the way there, and the instructions, which the app has and not the project.
+        let name = beside.rsplit('/').next().unwrap();
+        let instructions = now.remove(&format!("CLAUDE.{name}.md"));
+        assert_eq!(
+            instructions.map(|(kind, owner, _)| (kind, owner)),
+            Some(("file 600".into(), "claude".into()))
+        );
+        for (path, (kind, owner, _)) in &now {
+            assert_eq!((&**kind, &**owner), ("folder 700", "claude"), "{path}");
+        }
+        let index = self.inside(&format!("cat ~/.claude/{INDEX}")).await;
+        let lines: Vec<&str> = index.lines().collect();
+        assert_eq!((lines.len(), lines[0]), (2, "- [Old](old.md)"));
+        assert!(lines[1].contains(name), "{index}");
+        self.took(&format!("{files} files are the same {when}"), start);
+    }
+
+    /// The newest copy, as the page is told of it.
+    async fn newest(&self) -> Value {
+        self.asks("/moves").await["moves"][0].clone()
+    }
+
+    /// "Show what came".
+    async fn all_is_shown(&self) {
+        let newest = self.newest().await;
+        assert_eq!(newest["state"], "finished", "{newest}");
+        assert_eq!(newest["failure"], Value::Null);
+        let path = format!("/moves/{}/items", newest["id"].as_str().unwrap());
+        let (mut from, mut kinds) = (0, BTreeMap::<String, usize>::new());
+        loop {
+            let page = self.asks(&format!("{path}?from={from}")).await;
+            for item in page["items"].as_array().unwrap() {
+                assert_eq!(item["status"], "placed", "{item}");
+                *kinds
+                    .entry(item["kind"].as_str().unwrap().into())
+                    .or_default() += 1;
+            }
+            match page["next"].as_u64() {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        self.live.says(&format!("\"Show what came\": {kinds:?}"));
+        let is_conversation = |path: &&String| {
+            path.ends_with(".jsonl")
+                && path.starts_with("projects/")
+                && !path.contains("/subagents/")
+        };
+        let conversations = self.source.keys().filter(is_conversation).count();
+        let expected = [
+            ("agent", 1),
+            ("command", 1),
+            ("conversation", conversations),
+            ("instructions", 1),
+            ("memory", 2),
+            ("plan", 1),
+            ("skill", 1),
+        ];
+        let expected = expected.map(|(kind, count)| (kind.to_owned(), count));
+        assert_eq!(kinds, BTreeMap::from(expected));
+    }
+
+    /// The service lists the conversation, and Claude Code finds it in a terminal, where it
+    /// does not find another one.
+    async fn claude_finds_it(&mut self) {
+        let start = Instant::now();
+        let listed = self.asks("/conversations").await;
+        let listed = listed["conversations"].as_array().unwrap();
+        let one = listed.iter().find(|one| one["id"] == CALLED);
+        let one = one.unwrap_or_else(|| panic!("the conversation is not listed: {listed:?}"));
+        assert_eq!(one["title"], "How do beans grow?");
+        assert_eq!(one["folder"], "/workspace/beans and peas");
+        assert_eq!(one["folder_is"], "gone");
+        self.live.says("the conversation is listed");
+        let ann = self.live.setup.ann().await;
+        for (id, answer) in [(CALLED, "is-42-end42"), (NOT_THERE, "is-41-end42")] {
+            // It writes nothing: the conversation stays as it came.
+            let command = format!(
+                "cd /workspace; said=$(timeout 50 claude -p --no-session-persistence --resume {id} \
+                 hello </dev/null 2>&1); case $said in *'No conversation found'*) n=1;; '') n=0;; \
+                 *) n=2;; esac; clear; echo \"$said\"; echo is-$((40+n))-end$((40+2))"
+            );
+            let shown = self.live.work(&ann, self.system, &command, "-end42").await;
+            // After the command itself.
+            let said = shown.rsplit("$((40+2))").next().unwrap_or_default();
+            let said = letters(said);
+            self.live.says(&format!("claude --resume {id}: {said}"));
+            assert!(shown.contains(answer), "{shown:?}");
+        }
+        self.took("claude has looked for two conversations", start);
+    }
+
+    /// As the page does it: a terminal of Claude Code that goes on with the conversation.
+    async fn a_terminal_goes_on_with_it(&self) {
+        let ann = self.live.setup.ann().await;
+        let path = self.path("/terminals");
+        let body = json!({ "kind": "claude", "name": "beans", "conversation": CALLED });
+        let made = ann.send(Method::POST, &path, Some(body)).await;
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+        let id = made.json()["id"].as_str().unwrap().to_owned();
+        let path = format!("{path}/{id}/attach?cols=100&rows=30");
+        let mut browser = self.live.setup.open(&ann, &path).await.unwrap();
+        let (mut shown, mut until) = (String::new(), Instant::now() + PATIENCE);
+        let mut is_there = false;
+        // Some time longer, in which it could still say that it has not found it.
+        while let Ok(message) = tokio::time::timeout_at(until.into(), browser.socket.next()).await {
+            match message {
+                Some(Ok(Message::Binary(bytes))) => shown += &String::from_utf8_lossy(&bytes),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => break,
+            }
+            if !is_there && letters(&shown).contains("ClaudeCode") {
+                is_there = true;
+                until = Instant::now() + Duration::from_secs(20);
+            }
+        }
+        let shown = letters(&shown);
+        let last: Vec<char> = shown.chars().rev().take(300).collect();
+        let last: String = last.into_iter().rev().collect();
+        self.live
+            .says(&format!("the terminal that goes on with it: …{last}"));
+        assert!(is_there, "Claude Code did not start: {shown}");
+        assert!(!shown.contains("Noconversationfound"), "{shown}");
+    }
+
+    async fn is_taken_back(&mut self) {
+        let start = Instant::now();
+        let id = self.newest().await["id"].as_str().unwrap().to_owned();
+        let path = self.path(&format!("/moves/{id}/take-back"));
+        let ann = self.live.setup.ann().await;
+        self.live.ask(&ann, Method::POST, &path, None).await;
+        let is_back = async || {
+            let newest = self.newest().await;
+            assert_eq!(newest["failure"], Value::Null, "{newest}");
+            !newest["back"].is_null()
+        };
+        self.live.until("it is taken back", is_back).await;
+        let back = self.newest().await["back"].clone();
+        self.live.says(&format!("taken back: {back}"));
+        assert_eq!(back["stayed"], 0, "{back}");
+        self.took("it was taken back", start);
+        let now = self.listing().await;
+        let changed = now
+            .iter()
+            .filter(|(path, there)| self.before.get(*path) != Some(there));
+        let changed: Vec<_> = changed.take(5).collect();
+        assert!(changed.is_empty(), "it is not as before: {changed:#?}");
+        assert_eq!(now.len(), self.before.len(), "something of before is gone");
+        self.live.says("everything is as it was before");
+    }
+
+    /// How much of the disk is used on which the home folder is, in MiB.
+    async fn used(&self) -> String {
+        let used = "df -BM --output=used ~ | tail -1";
+        self.inside(used).await.trim().to_owned()
+    }
+
+    async fn goes_through(&mut self) {
+        most_memory();
+        let watch = in_workspace(WATCH);
+        let agent = self.live.setup.state.hub.agent(self.system);
+        let agent = agent.unwrap_or_else(|_| panic!("the system is not connected"));
+        agent.exec_detached(&watch).await.unwrap();
+        let mut used = vec![("before", self.used().await)];
+
+        let outcome = self.copy("the first copy", true).await;
+        self.is_well(&outcome);
+        used.push(("after the first copy", self.used().await));
+        let service = most_memory();
+        let needs = "touch /tmp/live-copy-enough; cat /tmp/live-copy-needs";
+        let needs = self.inside(needs).await;
+        self.is_all_there("in the VM").await;
+        self.all_is_shown().await;
+        self.claude_finds_it().await;
+
+        let start = Instant::now();
+        let ann = self.live.setup.ann().await;
+        self.live.restart(&ann, self.system).await;
+        self.live.is_up(&ann, self.system).await;
+        self.took("the VM was stopped and started", start);
+        self.is_all_there("after that").await;
+        self.all_is_shown().await;
+        self.claude_finds_it().await;
+
+        self.is_taken_back().await;
+        used.push(("after taking it back", self.used().await));
+        let outcome = self.copy("the second copy", false).await;
+        self.is_well(&outcome);
+        self.is_all_there("in the VM once more").await;
+        self.all_is_shown().await;
+        self.a_terminal_goes_on_with_it().await;
+
+        println!("how long it took:");
+        for (what, took) in &self.parts {
+            println!("{:>8.1} s  {what}", took.as_secs_f64());
+        }
+        println!(
+            "the service, in one program with this test, needed at most {service} MiB of memory"
+        );
+        println!("the VM: {}", needs.trim());
+        println!("the disk with its home folder has used: {used:?}");
+    }
+
+    /// What the app is told: all has come, and only what the VM can have already is beside that.
+    fn is_well(&self, outcome: &Value) {
+        self.live
+            .says(&format!("placed, says the app: {}", outcome["placed"]));
+        for none in ["kept", "failed", "stayed"] {
+            assert_eq!(outcome[none], json!([]), "{none}");
+        }
+        let beside = outcome["beside"].as_array().unwrap().iter();
+        let beside: Vec<_> = beside.map(|one| one["kind"].as_str().unwrap()).collect();
+        assert_eq!(beside, ["memory", "instructions"]);
+    }
+}
+
+fn in_workspace(command: &str) -> ExecSpec {
+    ExecSpec {
+        cmd: ["bash", "-c", command].map(str::to_owned).to_vec(),
+        user: "claude".into(),
+        working_dir: None,
+        env: vec!["HOME=/home/claude".into()],
+    }
+}
+
+impl Live {
+    async fn copies(
+        &mut self,
+        place: &Place,
+        service: &mut Option<Service>,
+        line: &Line,
+        sender: &Sender,
+    ) {
+        let list = ["python3", "-I", "-c", LIST];
+        let source = sender.project.exec("claude", &list, b"");
+        let source = read_listing(&String::from_utf8(source).unwrap());
+        self.says(&format!(
+            "the project has {} files and folders",
+            source.len()
+        ));
+        *service = Some(self.start_service(place).await);
+        let start = Instant::now();
+        let ann = self.setup.ann().await;
+        let system = self.create(&ann).await;
+        self.is_up(&ann, system).await;
+        let mut copied = Copied {
+            to_app: Line::new(Ipv4Addr::LOCALHOST.into(), place.address).await,
+            app: TheApp::start(sender).await,
+            live: self,
+            place,
+            service,
+            line,
+            system,
+            source,
+            before: Listing::new(),
+            parts: Vec::new(),
+        };
+        copied.took("the system was created", start);
+        copied.inside(OWN_THINGS).await;
+        copied.before = copied.listing().await;
+        copied.goes_through().await;
+        let Copied { app, .. } = copied;
+        app.end().await;
+        self.delete(&self.setup.ann().await, system).await;
+    }
+
+    /// `line` leads the VM's connections to the service.
+    async fn run_copies(mut self, line: Line, sender: Sender) {
+        let place = self.makes_room().await;
+        let mut service = None;
+        let test = self.copies(&place, &mut service, &line, &sender);
+        let test = tokio::time::timeout(LONGEST, test);
+        let done = AssertUnwindSafe(test).catch_unwind().await;
+        if let Some(service) = service {
+            service.kill().await;
+        }
+        drop(sender);
+        self.finish(done).await
+    }
+}
+
 /// What is so and what is not.
 type Facts = Vec<(&'static str, bool)>;
 
@@ -2421,6 +3134,13 @@ fn own_address() -> Ipv4Addr {
 /// The service, with the real Proxmox that the variables name, and what the VMs
 /// reach it through. `None` if there is none.
 async fn with_the_real_one() -> Option<(Live, Proxy)> {
+    with_the_real_one_behind(async |service| service).await
+}
+
+/// The same, and the VMs' connections go to what `front` makes of the service's address.
+async fn with_the_real_one_behind(
+    front: impl AsyncFnOnce(SocketAddr) -> SocketAddr,
+) -> Option<(Live, Proxy)> {
     if std::env::var_os("TCW_LIVE_PROXMOX").is_none() {
         println!("skipped: TCW_LIVE_PROXMOX is not set");
         return None;
@@ -2431,7 +3151,7 @@ async fn with_the_real_one() -> Option<(Live, Proxy)> {
         state.machine_timing = MachineTiming::default();
     })
     .await;
-    let proxy = Proxy::start(given.address, setup.address);
+    let proxy = Proxy::start(given.address, front(setup.address).await);
     let mut platform = given.platform;
     let url = format!("wss://{}:{}/connect", given.address, proxy.port);
     platform["connect_url"] = json!(url);
@@ -2526,6 +3246,27 @@ async fn a_door_from_first_to_last() {
     live.setup.state.update_timing.every = OFTEN;
     live.setup.state.update_timing.lately = LATELY;
     live.run_updates(WINDOW, About::Door, &|_| {}).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "makes VMs on a real Proxmox: see the top of this file"]
+async fn a_copy_from_first_to_last() {
+    if std::env::var_os("TCW_LIVE_PROXMOX").is_none() {
+        println!("skipped: TCW_LIVE_PROXMOX is not set");
+        return;
+    }
+    // Before anything is made at Proxmox.
+    let program = Sender::program().unwrap_or_else(|why| panic!("refused: {why}"));
+    let sender = Sender::new(program, LARGE);
+    let mut line = None;
+    let front = async |service: SocketAddr| {
+        let new = Line::new(service.ip(), service).await;
+        line.insert(new).address
+    };
+    let Some((live, _proxy)) = with_the_real_one_behind(front).await else {
+        return;
+    };
+    live.run_copies(line.unwrap(), sender).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3140,6 +3881,108 @@ async fn updates_with_the_fake(about: About) {
 /// What the shells of the fake are like. It has no VM's programs: it knows the
 /// commands of the test through the page, and keeps on the VM's data disk what
 /// they leave, so that it is gone with that disk.
+/// The test of a copy with a container in the place of the VM: the real agent, and all that is
+/// in the workspace image. How the test ended.
+async fn copies_with_the_fake(program: PathBuf, megabytes: u32) -> std::thread::Result<()> {
+    let (fake, gate, platform, from) = behind_a_gate().await;
+    let setup = Setup::empty(|state| state.machine_timing = patient()).await;
+    let line = Line::new(setup.address.ip(), setup.address).await;
+    let vm = Container::start(IMAGE, "tcw-test-copy-vm");
+    let (name, service) = ((*vm).clone(), line.address);
+    let starts = Arc::new(AtomicUsize::new(0));
+    let of_vm = starts.clone();
+    fake.on_start(move |started| {
+        let (name, is_first) = (name.clone(), of_vm.fetch_add(1, Ordering::Relaxed) == 0);
+        async move {
+            if !is_first {
+                name.restart();
+            }
+            name.start_agent().await;
+            let agent = agent_in(name.0);
+            run_vm(started, service, agent, Arc::default()).await;
+        }
+    });
+    let sender = Sender::new(program, megabytes);
+    let project = (*sender.project).clone();
+    let live = Live::new(setup, gate.clone(), platform, quick()).await;
+    let ended = AssertUnwindSafe(live.run_copies(line, sender));
+    let ended = ended.catch_unwind().await;
+    // Whatever became of it.
+    assert_eq!(vmids(&gate), [FIRST]);
+    assert_eq!(noted(&from), [Value::Null; 0]);
+    assert_eq!(gate.refused(), [""; 0]);
+    assert_eq!(fake.guests(), [TEMPLATE]);
+    let is_gone = async || !project.is_there();
+    let gone = async {
+        while !is_gone().await {
+            sleep(Duration::from_millis(200)).await;
+        }
+    };
+    common::machine::soon(gone).await;
+    if ended.is_ok() {
+        assert_eq!(starts.load(Ordering::Relaxed), 2);
+    }
+    ended
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker, the workspace image and TCW_LIVE_APP: see the top of this file"]
+async fn the_test_of_a_copy_works_with_the_fake() {
+    if std::env::var_os("TCW_LIVE_APP").is_none() {
+        println!("skipped: TCW_LIVE_APP is not set");
+        return;
+    }
+    let program = Sender::program().unwrap_or_else(|why| panic!("{why}"));
+    if let Err(failed) = copies_with_the_fake(program, LARGE).await {
+        std::panic::resume_unwind(failed);
+    }
+}
+
+/// The app does not start, once there is a VM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker and the workspace image: see the top of this file"]
+async fn the_test_of_a_copy_that_fails_leaves_nothing() {
+    let failed = copies_with_the_fake("/bin/false".into(), 1).await;
+    let said = failed.unwrap_err().downcast::<String>();
+    let said = said.map(|said| *said).unwrap_or_default();
+    assert!(said.is_empty() || said.contains("the app"), "{said}");
+}
+
+#[tokio::test]
+async fn a_line_that_is_cut_is_silent_and_a_new_one_works_after_it() {
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut one, _)) = echo.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = one.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    let line = Line::new(to.ip(), to).await;
+    let says = async |on: &mut TcpStream| {
+        on.write_all(b"a").await.unwrap();
+        let mut said = [0];
+        on.read(&mut said).await.map(|count| (count, said[0]))
+    };
+    let mut first = TcpStream::connect(line.address).await.unwrap();
+    assert_eq!(says(&mut first).await.unwrap(), (1, b'a'));
+    line.cut();
+    let mut second = TcpStream::connect(line.address).await.unwrap();
+    for on in [&mut first, &mut second] {
+        let said = tokio::time::timeout(Duration::from_millis(200), says(on)).await;
+        assert!(said.is_err(), "{said:?}");
+    }
+    line.mend();
+    for on in [&mut first, &mut second] {
+        let ended = common::machine::soon(on.read(&mut [0])).await;
+        assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+    }
+    let mut third = TcpStream::connect(line.address).await.unwrap();
+    assert_eq!(says(&mut third).await.unwrap(), (1, b'a'));
+}
+
 async fn act_as_shells(fake: FakeProxmox, terminals: Terminals) {
     const PROMPT: &str = "$ ";
     // By terminal: how many are attached, and how much of what was typed is done.
