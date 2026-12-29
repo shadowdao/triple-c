@@ -3,7 +3,15 @@ import { Behind, Foreign, More, Note } from "./WebCopyParts";
 import { inOne, kindText, several, thingName, thingsWith, whyText } from "./webCopyText";
 
 /** What came, what was left as it was, and what is different there. */
-export default function WebCopyOutcomeStep({ to, outcome }: { to: WebCopyTo; outcome: WebCopyOutcome }) {
+export default function WebCopyOutcomeStep({
+  to,
+  outcome,
+  isUnseen,
+}: {
+  to: WebCopyTo;
+  outcome: WebCopyOutcome;
+  isUnseen: boolean;
+}) {
   const { counts } = outcome.placed;
   const placed = thingsWith(counts, "placed");
   const same = thingsWith(counts, "same");
@@ -30,6 +38,14 @@ export default function WebCopyOutcomeStep({ to, outcome }: { to: WebCopyTo; out
           </>
         )}
       </p>
+      {isUnseen && (
+        <Note>
+          <p>
+            The copy has ended, but the last answer of the service did not get here. The page of the
+            system shows whether it is still there: it can have been taken back at that moment.
+          </p>
+        </Note>
+      )}
       {same && <p>There already, and the same: {same}.</p>}
       {kept && (
         <Group title={`Left as it was there: ${kept}.`} things={outcome.kept} />

@@ -165,7 +165,23 @@ impl App {
 
     pub async fn done(&self) -> Outcome {
         match self.ended().await {
-            View::Done { outcome, .. } => *outcome,
+            View::Done {
+                outcome,
+                is_unseen: false,
+                ..
+            } => *outcome,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What came of it, if the last answer of the service was lost.
+    pub async fn ended_unseen(&self) -> Outcome {
+        match self.ended().await {
+            View::Done {
+                outcome,
+                is_unseen: true,
+                ..
+            } => *outcome,
             other => panic!("{other:?}"),
         }
     }

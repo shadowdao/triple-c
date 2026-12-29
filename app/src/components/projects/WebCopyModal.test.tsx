@@ -651,9 +651,11 @@ describe("done", () => {
         stayed: [{ name: "plans/beans.md", why: "gone" }],
         more: 2,
       }),
+      is_unseen: false,
     });
     const { onClose } = show(copy);
     const text = screen.getByRole("dialog").textContent;
+    expect(text).not.toContain("last answer");
     expect(text).toContain("Copied into garden: 7 conversations.");
     expect(text).toContain("Left as it was there: 1 skill.");
     expect(text).toContain("skill peel");
@@ -707,8 +709,25 @@ describe("texts of others", () => {
   it("with a word that nobody knows do not break anything", () => {
     const strange = { kind: "spell", name: "x", title: null, why: "magic", to: null, pointer: null };
     const odd = outcome({ kept: [strange] });
-    show(copyWith({ state: "done", to: TO, outcome: odd }));
+    show(copyWith({ state: "done", to: TO, outcome: odd, is_unseen: false }));
     expect(screen.getByRole("dialog").textContent).toContain("The system could not take it.");
+  });
+});
+
+describe("done, but the last answer of the service was lost", () => {
+  it("shows what came of it all the same, and no error", () => {
+    const copy = copyWith({
+      state: "done",
+      to: TO,
+      outcome: outcome({ stayed: [{ name: "plans/beans.md", why: "gone" }] }),
+      is_unseen: true,
+    });
+    show(copy);
+    const text = screen.getByRole("dialog").textContent;
+    expect(text).toContain("Copied into garden: 7 conversations.");
+    expect(text).toContain("The page of the system shows whether it is still there");
+    expect(text).toContain("plans/beans.md");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 

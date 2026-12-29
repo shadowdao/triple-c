@@ -1827,4 +1827,10 @@ export type WebCopyView =
       /** Continuing then needs `files` of it. */
       missing?: WebCopyLack;
     }
-  | { state: "done"; to: WebCopyTo; outcome: WebCopyOutcome };
+  | {
+      state: "done";
+      to: WebCopyTo;
+      outcome: WebCopyOutcome;
+      /** The last answer was lost: it can have been taken back meanwhile. */
+      is_unseen: boolean;
+    };

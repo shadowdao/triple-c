@@ -162,6 +162,9 @@ pub enum Halt {
     Stuck(Problem),
     /// The service knows nothing of it any more.
     Over(Problem),
+    /// Everything was in its place, and then the pass had ended without an
+    /// answer that says why: it is there, or was taken back at that moment.
+    Unseen(Box<Outcome>),
 }
 
 fn stop(problem: impl Into<Problem>) -> Halt {
@@ -561,7 +564,7 @@ impl<S: Source> Run<S> {
             Ok(()) => {}
             // The answer to an earlier one was lost, or it was taken back or cancelled
             // meanwhile. The pass says the same in both cases.
-            Err(Refusal::NotLetIn) => return Err(Halt::Over(Problem::end_unseen())),
+            Err(Refusal::NotLetIn) => return Err(Halt::Unseen(Box::new(outcome))),
             Err(refusal) if refusal.code() == Some("not_placed") => {
                 (self.job.placed)(None);
                 return Ok(Next::Turn);
