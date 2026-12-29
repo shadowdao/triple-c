@@ -183,6 +183,7 @@ impl Copying {
     }
 
     /// Seconds since 1970.
+    #[cfg(test)]
     pub fn created(&self) -> u64 {
         self.created
     }
@@ -197,6 +198,25 @@ impl Copying {
             .end
             .as_ref()
             .map(|_| self.record.made.len() as u32)
+    }
+
+    /// How many bundles were made so far.
+    pub fn made(&self) -> u32 {
+        self.record.made.len() as u32
+    }
+
+    /// Bytes, before they are packed, of so many of the first bundles.
+    pub fn bytes_of(&self, bundles: u32) -> u64 {
+        let made = self.record.made.iter().take(bundles as usize);
+        made.map(|made| made.bytes).sum()
+    }
+
+    /// Bundle `number` if it lies on the disk: then no container is needed.
+    pub async fn ready(&self, number: u32) -> Result<Option<Bundle>, MoveError> {
+        match number {
+            0 => Err(MoveError::WrongBundle),
+            _ => self.on_disk(number).await,
+        }
     }
 
     /// What of the plan could not be copied, as far as bundles are made.

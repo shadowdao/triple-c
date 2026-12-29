@@ -1,0 +1,753 @@
+//! The copies of all projects: what the page is told and may ask for, the runs
+//! that go on without it, and the passes in the keychain.
+//!
+//! What is there after a restart of the app is what lies on the disk (the plan
+//! and a bundle) and in the keychain (address and pass). Nothing goes on by
+//! itself then: the person may have started the app for something else.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::client::{self, Address, Client, Refusal, Secret};
+use super::copying::Copying;
+use super::error::MoveError;
+use super::inventory::{self, Inventory};
+use super::plan::{self, Choice};
+use super::problem::Problem;
+use super::rules;
+use super::run::{Halt, Job, Notes, Outcome, Progress, Run, Source, Stage, Timing};
+use super::store;
+use crate::storage::secure;
+
+const SECRET: &str = "web-copy-pass";
+/// How long somebody waits for "Cancel".
+const PATIENCE: Duration = Duration::from_secs(20);
+/// How long the removal of a project may wait for the service.
+const LAST_WORD: Duration = Duration::from_secs(5);
+
+/// Where the passes are.
+pub enum Keep {
+    Keychain,
+    #[cfg(test)]
+    Memory(Mutex<HashMap<String, String>>),
+    #[cfg(test)]
+    Broken,
+}
+
+impl Keep {
+    fn save(&self, project_id: &str, text: &str) -> Result<(), String> {
+        match self {
+            Keep::Keychain => secure::store_project_secret(project_id, SECRET, text),
+            #[cfg(test)]
+            Keep::Memory(all) => {
+                let mut all = all.lock().unwrap();
+                all.insert(project_id.to_string(), text.to_string());
+                Ok(())
+            }
+            #[cfg(test)]
+            Keep::Broken => Err("no keychain".to_string()),
+        }
+    }
+
+    fn load(&self, project_id: &str) -> Result<Option<String>, String> {
+        match self {
+            Keep::Keychain => secure::get_project_secret(project_id, SECRET),
+            #[cfg(test)]
+            Keep::Memory(all) => Ok(all.lock().unwrap().get(project_id).cloned()),
+            #[cfg(test)]
+            Keep::Broken => Err("no keychain".to_string()),
+        }
+    }
+
+    fn remove(&self, project_id: &str) {
+        let removed = match self {
+            Keep::Keychain => secure::delete_project_secret(project_id, SECRET),
+            #[cfg(test)]
+            Keep::Memory(all) => {
+                all.lock().unwrap().remove(project_id);
+                Ok(())
+            }
+            #[cfg(test)]
+            Keep::Broken => Err("no keychain".to_string()),
+        };
+        if let Err(error) = removed {
+            log::warn!("Copy to Triple-C Web: the pass stays in the keychain: {error}");
+        }
+    }
+}
+
+/// In the keychain, together: a pass must only ever go to the address it is from.
+/// It has no `Debug`.
+#[derive(Clone, Serialize, Deserialize)]
+struct Kept {
+    address: String,
+    pass: String,
+    copy: String,
+    system: String,
+    account: String,
+    project: String,
+    /// None: somebody still has to press "Start".
+    notes: Option<Notes>,
+}
+
+impl Kept {
+    fn to(&self) -> Option<To> {
+        Some(To {
+            host: Address::parse(&self.address)?.host(),
+            system: self.system.clone(),
+            account: self.account.clone(),
+        })
+    }
+
+    fn client(&self) -> Option<Client> {
+        let address = Address::parse(&self.address)?;
+        Client::new(address, Secret::pass(&self.pass)?).ok()
+    }
+}
+
+/// Where it goes. `system` and `account` are what the service says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct To {
+    pub host: String,
+    pub system: String,
+    pub account: String,
+}
+
+/// What the page is shown. Neither code nor pass, and no address but the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum View {
+    #[default]
+    None,
+    /// It is known where to, and nothing was sent yet.
+    SignedIn {
+        to: To,
+        needed: u64,
+        /// None if the system could not be asked: see `trouble`.
+        free: Option<u64>,
+        conversations: Option<u64>,
+        has_memory: bool,
+        trouble: Option<Problem>,
+    },
+    Going {
+        to: To,
+        progress: Progress,
+        can_cancel: bool,
+    },
+    Stopped {
+        /// None: the pass is gone, so nobody knows any more.
+        to: Option<To>,
+        problem: Problem,
+        can_continue: bool,
+        can_cancel: bool,
+        /// The service has nothing of it any more, or cannot be told: it can only
+        /// be put away here.
+        can_forget: bool,
+    },
+    Done {
+        to: To,
+        outcome: Box<Outcome>,
+    },
+}
+
+#[derive(Default)]
+struct Entry {
+    view: View,
+    /// Only for "Open" at the end.
+    address: Option<Address>,
+    /// Ends looking through the project, and signing in.
+    stop: CancellationToken,
+    run: Option<JoinHandle<()>>,
+    /// Commands for one project come one after another.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+type Tell = Arc<dyn Fn(&str, &View) + Send + Sync>;
+
+pub struct Copies {
+    root: Option<PathBuf>,
+    keep: Keep,
+    timing: Timing,
+    tell: Tell,
+    entries: Mutex<HashMap<String, Entry>>,
+}
+
+fn no_copy() -> String {
+    MoveError::NoCopy.to_string()
+}
+
+impl Copies {
+    pub fn new(tell: Tell) -> Arc<Copies> {
+        Arc::new(Copies {
+            root: store::root().ok(),
+            keep: Keep::Keychain,
+            timing: Timing::default(),
+            tell,
+            entries: Mutex::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn for_tests(root: PathBuf, keep: Keep, timing: Timing, tell: Tell) -> Arc<Copies> {
+        Arc::new(Copies {
+            root: Some(root),
+            keep,
+            timing,
+            tell,
+            entries: Mutex::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn kept_text(&self, project_id: &str) -> Option<String> {
+        self.keep.load(project_id).unwrap()
+    }
+
+    #[cfg(test)]
+    pub fn kept_for_tests(&self) -> Keep {
+        match &self.keep {
+            Keep::Memory(all) => Keep::Memory(Mutex::new(all.lock().unwrap().clone())),
+            _ => Keep::Broken,
+        }
+    }
+
+    /// As when the app is closed.
+    #[cfg(test)]
+    pub async fn kill_for_tests(&self, project_id: &str) {
+        self.end_run(project_id).await;
+    }
+
+    fn root(&self) -> Result<&PathBuf, MoveError> {
+        self.root.as_ref().ok_or(MoveError::Disk {
+            kind: "no data folder".to_string(),
+        })
+    }
+
+    fn entries(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn with<T>(&self, project_id: &str, change: impl FnOnce(&mut Entry) -> T) -> T {
+        change(self.entries().entry(project_id.to_string()).or_default())
+    }
+
+    fn show(&self, project_id: &str, view: View) -> View {
+        self.with(project_id, |entry| entry.view = view.clone());
+        (self.tell)(project_id, &view);
+        view
+    }
+
+    /// Ends what is only looked through, and waits until it is our turn.
+    async fn turn(
+        &self,
+        project_id: &str,
+    ) -> (tokio::sync::OwnedMutexGuard<()>, CancellationToken) {
+        let turn = self.with(project_id, |entry| {
+            entry.stop.cancel();
+            entry.turn.clone()
+        });
+        let guard = turn.lock_owned().await;
+        let stop = CancellationToken::new();
+        self.with(project_id, |entry| entry.stop = stop.clone());
+        (guard, stop)
+    }
+
+    /// Nothing waits for a command that takes long.
+    pub fn view(&self, project_id: &str) -> View {
+        let there = self.with(project_id, |entry| entry.view.clone());
+        match there {
+            View::None => self.found(project_id),
+            there => there,
+        }
+    }
+
+    /// What an earlier run of the app has left. The keychain is only asked if
+    /// there is something, since some of them ask the person each time.
+    fn found(&self, project_id: &str) -> View {
+        let open = self
+            .root()
+            .and_then(|root| Copying::open(root, project_id))
+            .ok()
+            .flatten();
+        let Some(copying) = open else {
+            return View::None;
+        };
+        let stopped = |to, code: &str, text: &str, can_continue| View::Stopped {
+            to,
+            problem: Problem::new(code, text),
+            can_continue,
+            can_cancel: can_continue,
+            can_forget: !can_continue,
+        };
+        let view = match self.kept(project_id) {
+            Err(_) => {
+                // Asked again the next time: it may have been locked.
+                return stopped(
+                    None,
+                    "keychain",
+                    "A copy of this project is not finished, but the keychain of this computer, which has the sign-in for it, does \
+                     not open. Unlock it, then close and open this again.",
+                    false,
+                );
+            }
+            Ok(kept) if kept.as_ref().is_none_or(|kept| kept.copy != copying.move_id()) => stopped(
+                None,
+                "no-pass",
+                "A copy of this project is not finished, but the sign-in for it is gone from the keychain of this computer. Cancel \
+                 it on the page of the system, too, and begin again with a new code.",
+                false,
+            ),
+            Ok(None) => return View::None,
+            Ok(Some(kept)) => match (kept.to(), kept.notes) {
+                (Some(to), None) => View::SignedIn {
+                    to,
+                    needed: copying.plan().needed(),
+                    free: None,
+                    conversations: None,
+                    has_memory: true,
+                    trouble: None,
+                },
+                (to, _) => stopped(
+                    to,
+                    "app-ended",
+                    "A copy of this project is not finished. Triple-C was closed meanwhile.",
+                    true,
+                ),
+            },
+        };
+        self.with(project_id, |entry| {
+            // Unless a command was faster.
+            if entry.view == View::None {
+                entry.view = view;
+            }
+            entry.view.clone()
+        })
+    }
+
+    fn kept(&self, project_id: &str) -> Result<Option<Kept>, String> {
+        let text = self.keep.load(project_id)?;
+        // One that nobody can read is none.
+        Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
+    pub async fn look(&self, project_id: &str, source: impl Source) -> Result<Inventory, String> {
+        let (_turn, stop) = self.turn(project_id).await;
+        let _claim = super::claim(project_id)?;
+        let look = async {
+            let inside = source.inside().await?;
+            inventory::look(&inside, &source.known()).await
+        };
+        let found = stop.run_until_cancelled(look).await;
+        found
+            .unwrap_or(Err(MoveError::Interrupted))
+            .map_err(String::from)
+    }
+
+    /// The page is gone: whoever only looks need not go on.
+    pub fn stop_looking(&self, project_id: &str) {
+        self.with(project_id, |entry| entry.stop.cancel());
+    }
+
+    /// Decides what goes, and then uses the code: it must not be used up for
+    /// something that cannot be copied at all.
+    pub async fn sign_in(
+        &self,
+        project_id: &str,
+        source: impl Source,
+        line: &str,
+        choice: &Choice,
+    ) -> Result<View, String> {
+        let (address, code) = client::read_line(line).map_err(|bad| Problem::from(bad).text)?;
+        let (_turn, stop) = self.turn(project_id).await;
+        let work = self.signed_in(project_id, source, address, code, choice);
+        match stop.run_until_cancelled(work).await {
+            Some(done) => done,
+            None => Err("This was stopped.".to_string()),
+        }
+    }
+
+    async fn signed_in(
+        &self,
+        project_id: &str,
+        source: impl Source,
+        address: Address,
+        code: Secret,
+        choice: &Choice,
+    ) -> Result<View, String> {
+        let claim = super::claim(project_id)?;
+        if !matches!(self.view(project_id), View::None | View::Done { .. }) {
+            return Err("An earlier copy of this project is not finished.".to_string());
+        }
+        let inside = source.inside().await?;
+        let plan = plan::choose(&inside, &source.known(), choice).await?;
+        let root = self.root()?;
+        // Without a keychain the copy could not go on after a restart.
+        let no_keychain = |_| {
+            "The keychain of this computer does not take the sign-in for the copy, so nothing was begun. Unlock it, then try again."
+                .to_string()
+        };
+        self.keep.save(project_id, "-").map_err(no_keychain)?;
+
+        let host = address.host();
+        let signed = Client::sign_in(address.clone(), code).await;
+        let (client, about) = match signed {
+            Ok(signed) => signed,
+            Err(refusal) => {
+                self.keep.remove(project_id);
+                log::warn!("Copy to Triple-C Web: no sign-in: {refusal}");
+                return Err(Problem::signing_in(&refusal).text);
+            }
+        };
+        log::info!("Copy to Triple-C Web: signed in at {host}");
+        let kept = Kept {
+            address: address.as_str().to_string(),
+            pass: client.pass().expose().to_string(),
+            copy: about.id,
+            system: about.system.name,
+            account: about.account,
+            project: project_name(&source.name()),
+            notes: None,
+        };
+        let needed = plan.needed();
+        let begun = Copying::begin(root, project_id, &kept.copy, plan)
+            .map_err(String::from)
+            .and_then(|_| self.save(project_id, &kept));
+        if let Err(error) = begun {
+            let _ = tokio::time::timeout(LAST_WORD, client.cancel()).await;
+            self.put_away(project_id);
+            return Err(error);
+        }
+        drop(claim);
+        self.with(project_id, |entry| entry.address = Some(address));
+        let to = kept.to().ok_or_else(no_copy)?;
+        // Shown before the system is asked, which can take long.
+        let view = View::SignedIn {
+            to: to.clone(),
+            needed,
+            free: None,
+            conversations: None,
+            has_memory: true,
+            trouble: None,
+        };
+        self.with(project_id, |entry| entry.view = view);
+        Ok(self.asked(project_id, &client, to, needed).await)
+    }
+
+    /// How much room there is, once more: somebody may have started the system.
+    pub async fn ask_room(&self, project_id: &str) -> Result<View, String> {
+        let (_turn, stop) = self.turn(project_id).await;
+        let View::SignedIn { to, needed, .. } = self.view(project_id) else {
+            return Ok(self.view(project_id));
+        };
+        let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
+        let client = kept.client().ok_or_else(no_copy)?;
+        let asked = stop.run_until_cancelled(self.asked(project_id, &client, to, needed));
+        Ok(asked.await.unwrap_or_else(|| self.view(project_id)))
+    }
+
+    async fn asked(&self, project_id: &str, client: &Client, to: To, needed: u64) -> View {
+        let room = client.room().await;
+        let view = match room {
+            Err(Refusal::NotLetIn) => View::Stopped {
+                to: Some(to),
+                problem: Problem::lasting(&Refusal::NotLetIn),
+                can_continue: false,
+                can_cancel: false,
+                can_forget: true,
+            },
+            Ok(room) if !room.formats.contains(&rules::FORMAT) => View::Stopped {
+                to: Some(to),
+                problem: Problem::new(
+                    "other_format",
+                    "The app sends copies in a form that this service does not know. Update Triple-C, or ask an administrator to \
+                     update the service.",
+                ),
+                can_continue: false,
+                can_cancel: true,
+                can_forget: false,
+            },
+            Ok(room) => View::SignedIn {
+                to,
+                needed,
+                free: room.free,
+                conversations: room.conversations,
+                has_memory: room.memory,
+                trouble: None,
+            },
+            // It can be started all the same, and waits then.
+            Err(refusal) => View::SignedIn {
+                to,
+                needed,
+                free: None,
+                conversations: None,
+                has_memory: true,
+                trouble: Some(Problem::waiting(&refusal)),
+            },
+        };
+        self.show(project_id, view)
+    }
+
+    fn save(&self, project_id: &str, kept: &Kept) -> Result<(), String> {
+        let text = serde_json::to_string(kept).map_err(|_| no_copy())?;
+        let text = zeroize::Zeroizing::new(text);
+        self.keep.save(project_id, &text).map_err(|error| {
+            log::warn!("Copy to Triple-C Web: {error}");
+            "The keychain of this computer does not take the sign-in for the copy.".to_string()
+        })
+    }
+
+    pub async fn start(
+        self: &Arc<Self>,
+        project_id: &str,
+        source: impl Source,
+        notes: Notes,
+    ) -> Result<View, String> {
+        let _turn = self.turn(project_id).await;
+        if !matches!(self.view(project_id), View::SignedIn { .. }) {
+            return Err(no_copy());
+        }
+        let mut kept = self.kept(project_id)?.ok_or_else(no_copy)?;
+        kept.notes = Some(notes);
+        self.save(project_id, &kept)?;
+        self.run(project_id, source, kept).await
+    }
+
+    /// After it has stopped, or after a restart of the app.
+    pub async fn resume(
+        self: &Arc<Self>,
+        project_id: &str,
+        source: impl Source,
+    ) -> Result<View, String> {
+        let _turn = self.turn(project_id).await;
+        match self.view(project_id) {
+            View::Stopped {
+                can_continue: true, ..
+            } => {}
+            there @ View::Going { .. } => return Ok(there),
+            _ => return Err(no_copy()),
+        }
+        let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
+        self.run(project_id, source, kept).await
+    }
+
+    async fn run(
+        self: &Arc<Self>,
+        project_id: &str,
+        source: impl Source,
+        kept: Kept,
+    ) -> Result<View, String> {
+        self.end_run(project_id).await;
+        let claim = super::claim(project_id)?;
+        let root = self.root()?.clone();
+        let copying = Copying::open(&root, project_id)?
+            .filter(|copying| copying.move_id() == kept.copy)
+            .ok_or_else(no_copy)?;
+        let client = Arc::new(kept.client().ok_or_else(no_copy)?);
+        let to = kept.to().ok_or_else(no_copy)?;
+        self.with(project_id, |entry| {
+            entry.address = Address::parse(&kept.address)
+        });
+
+        let (all, id, there) = (self.clone(), project_id.to_string(), to.clone());
+        let tell = Arc::new(move |progress: Progress| {
+            let can_cancel = !matches!(progress.stage, Stage::Placing | Stage::Finishing);
+            let view = View::Going {
+                to: there.clone(),
+                progress,
+                can_cancel,
+            };
+            all.show(&id, view);
+        });
+        let mut run = Run::new(Job {
+            client,
+            source,
+            root,
+            project_id: project_id.to_string(),
+            move_id: kept.copy.clone(),
+            project: kept.project.clone(),
+            notes: kept.notes.unwrap_or(Notes::Beside),
+            timing: self.timing,
+            tell,
+        });
+        let view = self.show(
+            project_id,
+            View::Going {
+                to: to.clone(),
+                progress: run.progress(&copying),
+                can_cancel: true,
+            },
+        );
+        let (all, id) = (self.clone(), project_id.to_string());
+        let task = tokio::spawn(async move {
+            let _claim = claim;
+            let ended = run.go(copying).await;
+            all.ended(&id, to, ended);
+        });
+        self.with(project_id, |entry| entry.run = Some(task));
+        Ok(view)
+    }
+
+    fn ended(&self, project_id: &str, to: To, ended: Result<Outcome, Halt>) {
+        let stopped = |problem: Problem, can_continue, can_cancel, can_forget| {
+            log::warn!("Copy to Triple-C Web: stopped: {}", problem.code);
+            View::Stopped {
+                to: Some(to.clone()),
+                problem,
+                can_continue,
+                can_cancel,
+                can_forget,
+            }
+        };
+        let view = match ended {
+            Ok(outcome) => {
+                log::info!("Copy to Triple-C Web: done");
+                self.keep.remove(project_id);
+                View::Done {
+                    to: to.clone(),
+                    outcome: Box::new(outcome),
+                }
+            }
+            Err(Halt::Stop {
+                problem,
+                can_cancel,
+            }) => stopped(problem, true, can_cancel, false),
+            Err(Halt::Stuck(problem)) => stopped(problem, false, true, false),
+            Err(Halt::Over(problem)) => {
+                // Nothing of it is good for anything now, conversations least of all.
+                self.put_away(project_id);
+                stopped(problem, false, false, true)
+            }
+        };
+        self.show(project_id, view);
+    }
+
+    /// The run, and all it holds, is gone afterwards.
+    async fn end_run(&self, project_id: &str) {
+        let run = self.with(project_id, |entry| entry.run.take());
+        if let Some(run) = run {
+            run.abort();
+            let _ = run.await;
+        }
+    }
+
+    fn put_away(&self, project_id: &str) {
+        self.keep.remove(project_id);
+        let cleared = self
+            .root()
+            .and_then(|root| store::Folder::of(root, project_id)?.clear());
+        if let Err(error) = cleared {
+            log::warn!("Copy to Triple-C Web: its files stay for now: {error}");
+        }
+    }
+
+    /// Everywhere: the service has the system remove what came.
+    pub async fn cancel(
+        self: &Arc<Self>,
+        project_id: &str,
+        source: impl Source,
+    ) -> Result<View, String> {
+        let _turn = self.turn(project_id).await;
+        let before = self.view(project_id);
+        let to = match &before {
+            View::None => return Ok(before),
+            View::Done { .. } => return Ok(self.show(project_id, View::None)),
+            View::SignedIn { to, .. } | View::Going { to, .. } => Some(to.clone()),
+            View::Stopped { to, .. } => to.clone(),
+        };
+        let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
+        let client = kept.client().ok_or_else(no_copy)?;
+        self.end_run(project_id).await;
+        // It may have come to its end just before.
+        if let View::Done { .. } = self.view(project_id) {
+            return Ok(self.view(project_id));
+        }
+        let cancelled = tokio::time::timeout(PATIENCE, client.cancel()).await;
+        let refusal = match cancelled.unwrap_or(Err(Refusal::Slow)) {
+            Ok(()) | Err(Refusal::NotLetIn) => {
+                self.put_away(project_id);
+                return Ok(self.show(project_id, View::None));
+            }
+            Err(refusal) => refusal,
+        };
+        log::warn!("Copy to Triple-C Web: not cancelled: {refusal}");
+        if matches!(refusal.code(), Some("placing" | "placed")) {
+            // Too late: then it has to come to its end.
+            return self.run(project_id, source, kept).await;
+        }
+        let problem = Problem::new(
+            "not-cancelled",
+            "The service could not be told to cancel. Try again, or put the copy away here and cancel it on the page of the \
+             system.",
+        );
+        let view = View::Stopped {
+            to,
+            problem,
+            can_continue: kept.notes.is_some(),
+            can_cancel: true,
+            can_forget: true,
+        };
+        Ok(self.show(project_id, view))
+    }
+
+    /// Only here: at the end, or when the service cannot be told.
+    pub async fn forget(&self, project_id: &str) -> Result<View, String> {
+        let _turn = self.turn(project_id).await;
+        match self.view(project_id) {
+            View::Done { .. } => {}
+            View::Stopped {
+                can_forget: true, ..
+            } => {
+                self.end_run(project_id).await;
+                self.put_away(project_id);
+            }
+            _ => return Err(no_copy()),
+        }
+        Ok(self.show(project_id, View::None))
+    }
+
+    /// The project goes, so nothing of its copy may stay here. The service is
+    /// told if it can be reached; if not, the copy there ends by itself.
+    pub async fn remove(&self, project_id: &str) {
+        let _turn = self.turn(project_id).await;
+        self.end_run(project_id).await;
+        let is_open = matches!(
+            self.view(project_id),
+            View::SignedIn { .. } | View::Going { .. } | View::Stopped { .. }
+        );
+        if is_open {
+            let client = self.kept(project_id).ok().flatten();
+            if let Some(client) = client.and_then(|kept| kept.client()) {
+                let _ = tokio::time::timeout(LAST_WORD, client.cancel()).await;
+            }
+            self.put_away(project_id);
+        }
+        self.entries().remove(project_id);
+    }
+
+    /// The address that was pasted, without the code.
+    pub fn address(&self, project_id: &str) -> Option<String> {
+        self.with(project_id, |entry| {
+            entry
+                .address
+                .as_ref()
+                .map(|address| address.as_str().to_string())
+        })
+    }
+}
+
+/// As the service takes it.
+fn project_name(name: &str) -> String {
+    let name = rules::shown(name, 100);
+    match name.is_empty() {
+        true => "project".to_string(),
+        false => name,
+    }
+}

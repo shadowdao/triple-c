@@ -777,6 +777,7 @@ pub async fn remove_project(
 
     // A copy to Triple-C Web that is under way has whole conversations of the
     // project in its bundles, which must not outlive it.
+    state.web_copies.remove(&project_id).await;
     if let Err(e) = crate::move_to_web::clear(&project_id) {
         log::warn!("Could not remove an unfinished copy of project {}: {}", project_id, e);
     }

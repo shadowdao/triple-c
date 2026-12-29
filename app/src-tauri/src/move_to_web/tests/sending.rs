@@ -1,0 +1,852 @@
+//! The whole way with a small service: what is sent, what is waited for, what
+//! ends it, and that neither code nor pass gets out.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::service::{Instead, Service, CODE, PASS};
+use super::*;
+use crate::move_to_web::client::{read_line, BadLine};
+use crate::move_to_web::copies::{Copies, Keep, View};
+use crate::move_to_web::run::{Notes, Outcome, Source, Stage, Timing};
+
+/// The app: the project's container, and what the page was shown.
+struct App {
+    world: World,
+    is_running: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<View>>>,
+    copies: Arc<Copies>,
+    project: String,
+}
+
+struct Here {
+    inside: Inside,
+    is_running: Arc<AtomicBool>,
+}
+
+impl Source for Here {
+    async fn inside(&self) -> Result<Inside, MoveError> {
+        match self.is_running.load(Ordering::SeqCst) {
+            true => Ok(self.inside.clone()),
+            false => Err(MoveError::NotRunning),
+        }
+    }
+    fn known(&self) -> Known {
+        known()
+    }
+    fn name(&self) -> String {
+        "Beans\u{202e} and\npeas".to_string()
+    }
+}
+
+const FAST: Timing = Timing {
+    look: Duration::from_millis(20),
+    again: Duration::from_millis(20),
+    longest: Duration::from_millis(100),
+};
+
+fn memory() -> Keep {
+    Keep::Memory(Mutex::new(HashMap::new()))
+}
+
+impl App {
+    fn new() -> App {
+        App::with(memory())
+    }
+
+    fn with(keep: Keep) -> App {
+        let world = World::filled();
+        let seen: Arc<Mutex<Vec<View>>> = Arc::default();
+        let copies = open(&world, keep, &seen);
+        App {
+            world,
+            is_running: Arc::new(AtomicBool::new(true)),
+            seen,
+            copies,
+            // The claims are for the whole process.
+            project: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn source(&self) -> Here {
+        Here {
+            inside: self.world.inside(),
+            is_running: self.is_running.clone(),
+        }
+    }
+
+    async fn choice(&self) -> Choice {
+        let there = self.copies.look(&self.project, self.source()).await;
+        everything(&there.unwrap())
+    }
+
+    async fn sign_in(&self, line: &str) -> Result<View, String> {
+        let choice = self.choice().await;
+        self.copies
+            .sign_in(&self.project, self.source(), line, &choice)
+            .await
+    }
+
+    /// As far as "Start", with each file in a bundle of its own.
+    async fn begun(&self, service: &Service) {
+        self.sign_in(&service.line()).await.unwrap();
+        let path = self.world.store.join(&self.project).join("plan.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let files: Vec<Value> = saved["plan"]["batches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|batch| batch.as_array().unwrap().clone())
+            .map(|file| json!([file]))
+            .collect();
+        assert!(files.len() > 3);
+        saved["plan"]["batches"] = files[..3].to_vec().into();
+        std::fs::write(path, saved.to_string()).unwrap();
+        self.start().await;
+    }
+
+    async fn start(&self) {
+        let started = self
+            .copies
+            .start(&self.project, self.source(), Notes::Beside)
+            .await;
+        assert!(matches!(started.unwrap(), View::Going { .. }));
+    }
+
+    async fn resume(&self) {
+        let going = self.copies.resume(&self.project, self.source()).await;
+        assert!(matches!(going.unwrap(), View::Going { .. }));
+    }
+
+    async fn cancel(&self) -> View {
+        let cancelled = self.copies.cancel(&self.project, self.source()).await;
+        cancelled.unwrap()
+    }
+
+    fn view(&self) -> View {
+        self.copies.view(&self.project)
+    }
+
+    async fn ended(&self) -> View {
+        for _ in 0..1500 {
+            match self.view() {
+                View::Going { .. } => tokio::time::sleep(Duration::from_millis(20)).await,
+                there => return there,
+            }
+        }
+        panic!("it goes on and on: {:?}", self.view());
+    }
+
+    async fn done(&self) -> Outcome {
+        match self.ended().await {
+            View::Done { outcome, .. } => *outcome,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Code of the problem, and what can be done.
+    async fn stopped(&self) -> (String, [bool; 3]) {
+        match self.ended().await {
+            View::Stopped {
+                problem,
+                can_continue,
+                can_cancel,
+                can_forget,
+                ..
+            } => (problem.code, [can_continue, can_cancel, can_forget]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn folder_is_empty(&self) -> bool {
+        let folder = self.world.store.join(&self.project);
+        std::fs::read_dir(folder).map_or(true, |mut files| files.next().is_none())
+    }
+
+    fn waited_for(&self) -> Vec<String> {
+        let seen = self.seen.lock().unwrap();
+        let mut codes: Vec<String> = seen
+            .iter()
+            .filter_map(|view| match view {
+                View::Going { progress, .. } => Some(progress.waiting.as_ref()?.code.clone()),
+                _ => None,
+            })
+            .collect();
+        codes.dedup();
+        codes
+    }
+
+    /// The app is started again: the disk and the keychain are what they were.
+    fn again(self) -> App {
+        let copies = open(&self.world, self.copies.kept_for_tests(), &self.seen);
+        App { copies, ..self }
+    }
+}
+
+fn open(world: &World, keep: Keep, seen: &Arc<Mutex<Vec<View>>>) -> Arc<Copies> {
+    let seen = seen.clone();
+    let tell = Arc::new(move |_: &str, view: &View| seen.lock().unwrap().push(view.clone()));
+    Copies::for_tests(world.store.clone(), keep, FAST, tell)
+}
+
+// ── the line ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn only_an_https_address_with_a_code_is_a_line() {
+    let good = format!("  https://web.example.com/move#{CODE}\n");
+    let (address, code) = read_line(&good).unwrap();
+    assert_eq!(address.as_str(), "https://web.example.com/");
+    assert_eq!(address.host(), "web.example.com");
+    assert_eq!(code.expose(), CODE);
+    let below = format!("https://web.example.com:8443/tools/move#{CODE}");
+    let (address, _) = read_line(&below).unwrap();
+    assert_eq!(address.as_str(), "https://web.example.com:8443/tools/");
+    assert_eq!(address.host(), "web.example.com:8443");
+
+    for (line, why) in [
+        (String::new(), BadLine::Other),
+        (CODE.to_string(), BadLine::Other),
+        ("https://web.example.com/move".into(), BadLine::NoCode),
+        (
+            format!("https://web.example.com/move#{}", &CODE[..40]),
+            BadLine::NoCode,
+        ),
+        (
+            format!("https://web.example.com/move#{PASS}"),
+            BadLine::NoCode,
+        ),
+        (
+            format!("https://web.example.com/move#{CODE}x"),
+            BadLine::NoCode,
+        ),
+        (
+            format!("http://web.example.com/move#{CODE}"),
+            BadLine::NotSafe,
+        ),
+        (
+            format!("https://web.example.com/other#{CODE}"),
+            BadLine::Other,
+        ),
+        (
+            format!("https://web.example.com/remove#{CODE}"),
+            BadLine::Other,
+        ),
+        // The first would look like that host, and be another one.
+        (
+            format!("https://web.example.com@192.0.2.7/move#{CODE}"),
+            BadLine::Other,
+        ),
+        (
+            format!("https://web.example.com/move?to=x#{CODE}"),
+            BadLine::Other,
+        ),
+        (
+            format!("file://web.example.com/move#{CODE}"),
+            BadLine::Other,
+        ),
+        (
+            format!("https://web.example.com/mo ve#{CODE}"),
+            BadLine::Other,
+        ),
+        (
+            format!("https://{}.example.com/move#{CODE}", "a".repeat(400)),
+            BadLine::Other,
+        ),
+    ] {
+        assert_eq!(read_line(&line).err(), Some(why), "{line}");
+    }
+    // A letter of another alphabet does not pass for one of ours.
+    let (address, _) = read_line(&format!("https://web.ex\u{0430}mple.com/move#{CODE}")).unwrap();
+    assert!(address.host().contains("xn--"), "{}", address.host());
+}
+
+// ── the whole way ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn everything_that_was_chosen_arrives_and_nothing_stays_here() {
+    let service = Service::start().await;
+    let app = App::new();
+    let View::SignedIn {
+        to,
+        needed,
+        free,
+        conversations,
+        has_memory,
+        trouble,
+    } = app.sign_in(&service.line()).await.unwrap()
+    else {
+        panic!("not signed in");
+    };
+    assert_eq!((to.system.as_str(), to.account.as_str()), ("garden", "ann"));
+    assert!(service.address.contains(&to.host));
+    assert!(needed > 512 << 20);
+    assert_eq!((free, conversations), (Some(40_000_000_000), Some(3)));
+    assert!(has_memory && trouble.is_none());
+    // Nothing is sent before somebody has seen where it goes.
+    assert_eq!(service.count("PUT"), 0);
+
+    app.start().await;
+    let outcome = app.done().await;
+    assert_eq!(outcome.placed.counts["conversation"]["placed"], 2);
+    assert!(outcome.stayed.is_empty() && !outcome.is_without_names);
+    assert!(app.folder_is_empty());
+    assert!(app.copies.kept_text(&app.project).is_none());
+    assert_eq!(
+        app.copies.address(&app.project),
+        Some(service.address.clone())
+    );
+
+    let inner = service.inner();
+    assert!(inner.is_finished);
+    let plan = inner.plan.as_ref().unwrap();
+    assert_eq!(plan["project"], "Beans and peas");
+    assert_eq!(plan["memory"], "beside");
+    let paths: Vec<&str> = inner.files[0].iter().map(|one| one.path.as_str()).collect();
+    assert!(paths.contains(&format!("{FOLDER}/{FIRST}.jsonl").as_str()));
+    assert!(paths.contains(&"skills/peel/SKILL.md"));
+    // The code goes once, and only the pass after that.
+    assert_eq!(inner.credentials[0], format!("Bearer {CODE}"));
+    assert!(inner.credentials[1..]
+        .iter()
+        .all(|one| *one == format!("Bearer {PASS}")));
+    let shown = serde_json::to_string(&*app.seen.lock().unwrap()).unwrap();
+    assert!(!shown.contains("made-up"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_code_is_not_used_up_for_nothing() {
+    let service = Service::start().await;
+    let app = App::new();
+    let choice = Choice {
+        knows: false,
+        ..app.choice().await
+    };
+    let line = service.line();
+    let refused = app
+        .copies
+        .sign_in(&app.project, app.source(), &line, &choice)
+        .await;
+    assert!(refused.unwrap_err().contains("Confirm that first"));
+    let closed = App::with(Keep::Broken);
+    let refused = closed.sign_in(&line).await.unwrap_err();
+    assert!(refused.contains("keychain"), "{refused}");
+    assert_eq!(service.count(""), 0);
+}
+
+#[tokio::test]
+async fn who_refuses_a_code_is_told_apart() {
+    let service = Service::start().await;
+    let app = App::new();
+    let html = "<html>404</html>";
+    for (status, body, words) in [
+        (404, json!(html), "too old for copies"),
+        (403, json!(html), "/api/move"),
+        (401, json!({}), "Get a new one"),
+        (429, json!({}), "Wait ten minutes"),
+        (502, json!(html), "Try again in a minute"),
+        (200, json!(html), "does not understand"),
+        // Not somewhere else, and not with the code.
+        (302, json!(html), "leads to another one"),
+    ] {
+        service.instead("POST /", 1, status, body);
+        let error = app.sign_in(&service.line()).await.unwrap_err();
+        assert!(error.contains(words), "{status}: {error}");
+        assert_eq!(app.view(), View::None);
+        assert!(app.copies.kept_text(&app.project).is_none());
+    }
+    // Nobody is there any more.
+    let gone = format!("http://127.0.0.1:1/move#{CODE}");
+    let error = app.sign_in(&gone).await.unwrap_err();
+    assert!(error.contains("was not used"), "{error}");
+}
+
+#[tokio::test]
+async fn no_redirect_is_followed() {
+    let (service, other) = (Service::start().await, Service::start().await);
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    service.inner().instead.push(Instead {
+        at: "GET /",
+        times: 2,
+        status: 307,
+        body: String::new(),
+        headers: vec![("location", format!("{}api/move", other.address))],
+        is_done: false,
+    });
+    app.start().await;
+    app.done().await;
+    assert_eq!(other.count(""), 0);
+    assert_eq!(app.waited_for(), ["elsewhere"]);
+}
+
+#[tokio::test]
+async fn an_answer_without_an_end_is_not_read() {
+    let service = Service::start().await;
+    let app = App::new();
+    let huge = json!({"pass": PASS, "more": "x".repeat(3 << 20)});
+    service.instead("POST /", 1, 201, huge);
+    let error = app.sign_in(&service.line()).await.unwrap_err();
+    assert!(error.contains("does not understand"), "{error}");
+}
+
+#[tokio::test]
+async fn what_passes_is_waited_for() {
+    let service = Service::start().await;
+    let app = App::new();
+    let code = |code: &str| json!({"code": code, "error": "A text of the service."});
+    service.instead("PUT /plan", 2, 503, code("not_connected"));
+    service.instead("POST /bundles/1", 1, 503, code("shut"));
+    service.instead("PUT /bundles/2", 2, 502, json!("<html>restarting</html>"));
+    service.instead("POST /bundles/3/unpack", 1, 429, json!({}));
+    service.instead("POST /place", 1, 504, code("no_answer"));
+    app.begun(&service).await;
+    app.done().await;
+    assert_eq!(
+        app.waited_for(),
+        ["not_connected", "shut", "refused", "no_answer"]
+    );
+    let shown = serde_json::to_string(&*app.seen.lock().unwrap()).unwrap();
+    assert!(!shown.contains("A text of the service"));
+    assert_eq!(service.inner().files.len(), 3);
+}
+
+#[tokio::test]
+async fn an_answer_that_is_lost_does_no_harm() {
+    let service = Service::start().await;
+    let app = App::new();
+    for at in [
+        "PUT /plan",
+        "PUT /bundles/1",
+        "POST /bundles/1/unpack",
+        "PUT /bundles/2",
+        "POST /place",
+        "POST /finish",
+    ] {
+        service.inner().instead.push(Instead {
+            at,
+            times: 1,
+            status: 502,
+            body: String::new(),
+            headers: Vec::new(),
+            is_done: true,
+        });
+    }
+    app.begun(&service).await;
+    app.done().await;
+    let inner = service.inner();
+    assert!(inner.is_finished);
+    assert_eq!(inner.files.len(), 3);
+}
+
+#[tokio::test]
+async fn a_service_that_names_a_time_is_left_alone_for_so_long() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.inner().instead.push(Instead {
+        at: "PUT /plan",
+        times: 1,
+        status: 503,
+        body: json!({"code": "starting"}).to_string(),
+        headers: vec![("retry-after", "2".to_string())],
+        is_done: false,
+    });
+    let started = std::time::Instant::now();
+    app.begun(&service).await;
+    app.done().await;
+    assert!(started.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn a_proxy_that_takes_less_gets_smaller_pieces() {
+    let service = Service::start().await;
+    let app = App::new();
+    // It does not get smaller by packing.
+    let noise: String = (0..12_000)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect();
+    app.world.write(
+        &format!("{FOLDER}/{FIRST}/tool-results/toolu_02.txt"),
+        noise,
+    );
+    service.inner().most_piece = Some(200_000);
+    app.sign_in(&service.line()).await.unwrap();
+    app.start().await;
+    app.done().await;
+    assert!(service.inner().bytes > 200_000);
+}
+
+#[tokio::test]
+async fn it_goes_on_after_the_app_was_closed() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("PUT /bundles/2", u32::MAX, 503, json!({"code": "absent"}));
+    app.begun(&service).await;
+    service.until("PUT /bundles/2").await;
+    app.copies.kill_for_tests(&app.project).await;
+    let app = app.again();
+    assert_eq!(
+        app.stopped().await,
+        ("app-ended".to_string(), [true, true, false])
+    );
+    // Nothing goes on by itself.
+    let before = service.count("");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(service.count(""), before);
+
+    service.inner().instead.clear();
+    // The bundle that lies there needs no container, but the third does.
+    app.is_running.store(false, Ordering::SeqCst);
+    app.resume().await;
+    assert_eq!(app.stopped().await.0, "not-running");
+    assert_eq!(service.inner().files.len(), 2);
+    app.is_running.store(true, Ordering::SeqCst);
+    app.resume().await;
+    app.done().await;
+    assert_eq!(service.count("PUT /plan"), 1);
+}
+
+#[tokio::test]
+async fn somebody_who_has_not_pressed_start_is_asked_again_after_a_restart() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    let app = app.again();
+    assert!(matches!(app.view(), View::SignedIn { free: None, .. }));
+    let asked = app.copies.ask_room(&app.project).await.unwrap();
+    assert!(matches!(asked, View::SignedIn { free: Some(_), .. }));
+    app.start().await;
+    app.done().await;
+}
+
+#[tokio::test]
+async fn without_its_pass_a_copy_can_only_be_put_away() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    let App {
+        world,
+        seen,
+        project,
+        ..
+    } = app;
+    let copies = open(&world, memory(), &seen);
+    let app = App {
+        world,
+        copies,
+        seen,
+        project,
+        is_running: Arc::new(AtomicBool::new(true)),
+    };
+    assert_eq!(
+        app.stopped().await,
+        ("no-pass".to_string(), [false, false, true])
+    );
+    assert_eq!(app.copies.forget(&app.project).await.unwrap(), View::None);
+    assert!(app.folder_is_empty());
+}
+
+// ── what somebody has to do something about ──────────────────────────────────
+
+#[tokio::test]
+async fn a_full_system_stops_it_and_it_can_be_continued() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead(
+        "PUT /plan",
+        1,
+        507,
+        json!({"code": "no_room", "needed": 3u64 << 30, "free": 1_000_000}),
+    );
+    app.begun(&service).await;
+    let View::Stopped {
+        problem,
+        can_continue: true,
+        can_cancel: true,
+        ..
+    } = app.ended().await
+    else {
+        panic!("{:?}", app.view());
+    };
+    assert!(problem
+        .text
+        .contains("3.0 GB are needed, and 976.6 KB are free"));
+    app.resume().await;
+    app.done().await;
+}
+
+#[tokio::test]
+async fn a_pass_that_has_ended_takes_everything_here_with_it() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("POST /bundles/2", 1, 401, json!({}));
+    app.begun(&service).await;
+    assert_eq!(
+        app.stopped().await,
+        ("ended".to_string(), [false, false, true])
+    );
+    assert!(app.folder_is_empty());
+    assert!(app.copies.kept_text(&app.project).is_none());
+    // The next one can begin.
+    assert_eq!(app.copies.forget(&app.project).await.unwrap(), View::None);
+    let service = Service::start().await;
+    app.sign_in(&service.line()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_bundle_that_arrives_damaged_is_sent_again_but_not_for_ever() {
+    let service = Service::start().await;
+    let app = App::new();
+    let damaged = json!({"work": "unpack", "error": "damaged"});
+    let refused = json!({"work": "unpack", "error": "refused", "why": "bad \u{202e}<b>path</b>\n"});
+    // Unpacking fails, and what was sent is gone.
+    let failing = |failure: &Value| {
+        json!({
+            "id": MOVE, "system": {"id": MOVE, "name": "garden"}, "files": 9, "bytes": 9, "unpacked": 0,
+            "failure": failure
+        })
+    };
+    app.sign_in(&service.line()).await.unwrap();
+    // One from before is tried again without a word.
+    service.instead("GET /", 3, 200, failing(&damaged));
+    service.inner().plan = Some(json!({"files": 9, "bytes": 9}));
+    // The answers leave out that the small service has unpacked it.
+    service.instead("POST /bundles/1/unpack", 2, 202, failing(&damaged));
+    app.start().await;
+    app.done().await;
+
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    service.inner().plan = Some(json!({"files": 9, "bytes": 9}));
+    service.instead("GET /", u32::MAX, 200, failing(&refused));
+    service.instead("POST /bundles/1/unpack", u32::MAX, 202, failing(&refused));
+    app.start().await;
+    let View::Stopped { problem, .. } = app.ended().await else {
+        panic!("{:?}", app.view());
+    };
+    assert_eq!(problem.code, "refused");
+    assert_eq!(problem.said.as_deref(), Some("bad <b>path</b>"));
+}
+
+#[tokio::test]
+async fn a_system_that_has_forgotten_all_gets_all_again() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("PUT /bundles/3", u32::MAX, 503, json!({"code": "absent"}));
+    app.begun(&service).await;
+    service.until("PUT /bundles/3").await;
+    {
+        let mut inner = service.inner();
+        inner.instead.clear();
+        inner.plan = None;
+        inner.files.clear();
+    }
+    app.done().await;
+    let inner = service.inner();
+    assert_eq!(inner.files.len(), 3);
+    assert_eq!(
+        inner
+            .requests
+            .iter()
+            .filter(|one| *one == "PUT /plan")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_system_that_has_less_than_before_is_not_filled_with_a_hole() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("PUT /bundles/3", u32::MAX, 503, json!({"code": "absent"}));
+    app.begun(&service).await;
+    service.until("PUT /bundles/3").await;
+    service.inner().files.truncate(1);
+    service.inner().instead.clear();
+    assert_eq!(
+        app.stopped().await,
+        ("lost-track".to_string(), [false, true, false])
+    );
+}
+
+// ── ending it ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn cancel_ends_it_on_both_sides() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("PUT /bundles/2", u32::MAX, 503, json!({"code": "absent"}));
+    app.begun(&service).await;
+    service.until("PUT /bundles/2").await;
+    assert_eq!(app.cancel().await, View::None);
+    assert!(service.inner().is_cancelled);
+    assert!(app.folder_is_empty());
+    assert!(app.copies.kept_text(&app.project).is_none());
+    // Nobody holds the project any more.
+    app.choice().await;
+}
+
+#[tokio::test]
+async fn a_service_that_cannot_be_told_leaves_a_choice() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    service.instead("DELETE /", 1, 502, json!("<html></html>"));
+    let View::Stopped {
+        can_continue: false,
+        can_cancel: true,
+        can_forget: true,
+        ..
+    } = app.cancel().await
+    else {
+        panic!("{:?}", app.view());
+    };
+    assert!(!app.folder_is_empty());
+    assert_eq!(app.cancel().await, View::None);
+    assert!(service.inner().is_cancelled && app.folder_is_empty());
+}
+
+#[tokio::test]
+async fn it_is_too_late_to_cancel_once_it_is_put_in_place() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("GET /items", 2, 503, json!({"code": "absent"}));
+    app.begun(&service).await;
+    service.until("GET /items").await;
+    let after = app.cancel().await;
+    assert!(
+        matches!(after, View::Going { .. } | View::Done { .. }),
+        "{after:?}"
+    );
+    app.done().await;
+    assert!(service.inner().is_finished);
+}
+
+#[tokio::test]
+async fn a_project_that_is_removed_takes_its_copy_along() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("PUT /bundles/2", u32::MAX, 503, json!({"code": "absent"}));
+    app.begun(&service).await;
+    service.until("PUT /bundles/2").await;
+    app.copies.remove(&app.project).await;
+    assert!(service.inner().is_cancelled);
+    assert!(app.folder_is_empty());
+    assert!(app.copies.kept_text(&app.project).is_none());
+    assert_eq!(app.view(), View::None);
+}
+
+#[tokio::test]
+async fn two_copies_of_one_project_do_not_mix() {
+    let (service, other) = (Service::start().await, Service::start().await);
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    let error = app.sign_in(&other.line()).await.unwrap_err();
+    assert!(error.contains("not finished"), "{error}");
+    assert_eq!(other.count(""), 0);
+}
+
+// ── what is shown at the end ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn names_from_the_system_are_cleaned_and_only_differences_are_listed() {
+    let service = Service::start().await;
+    let app = App::new();
+    let long = "n".repeat(5000);
+    let item = |kind: &str, name: &str, status: &str, more: Value| {
+        let mut one = json!({"kind": kind, "name": name, "status": status, "files": 1, "bytes": 1});
+        one.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        one
+    };
+    service.inner().items = vec![
+        item("conversation", "fine", "placed", json!({})),
+        item("skill", "same", "same", json!({})),
+        item("skill", "pe\u{202e}el\n", "kept", json!({"why": "other"})),
+        item("agent", &long, "failed", json!({"why": "in-the-way"})),
+        item(
+            "memory",
+            "notes",
+            "placed",
+            json!({"to": "memory/from-beans", "pointer": true}),
+        ),
+    ];
+    // Something is gone before it was read.
+    app.sign_in(&service.line()).await.unwrap();
+    let gone = app.world.claude.join("agents/gardener.md");
+    std::fs::rename(gone, app.world.home.join("away")).unwrap();
+    app.start().await;
+    let outcome = app.done().await;
+    assert_eq!(outcome.kept.len(), 1);
+    assert_eq!(outcome.kept[0].name, "peel");
+    assert_eq!(outcome.failed[0].name.len(), 300);
+    assert_eq!(outcome.beside[0].to.as_deref(), Some("memory/from-beans"));
+    assert_eq!(outcome.stayed.len(), 1);
+    assert_eq!(outcome.stayed[0].name, "agents/gardener.md");
+    assert_eq!(outcome.more, 0);
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_had_does_not_hold_up_the_end() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("GET /items", u32::MAX, 502, json!("<html></html>"));
+    app.sign_in(&service.line()).await.unwrap();
+    app.start().await;
+    assert!(app.done().await.is_without_names);
+    assert!(service.inner().is_finished);
+}
+
+#[tokio::test]
+async fn a_service_that_contradicts_itself_is_not_asked_for_ever() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    // It has a plan, and says that it has none.
+    let none = json!({"files": null, "unpacked": 0});
+    service.instead("GET /", u32::MAX, 200, none);
+    app.start().await;
+    assert_eq!(app.stopped().await.0, "strange");
+    assert!(service.count("PUT /plan") < 10);
+}
+
+#[tokio::test]
+async fn progress_only_grows_and_ends_with_everything() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.begun(&service).await;
+    app.done().await;
+    let seen = app.seen.lock().unwrap();
+    let steps: Vec<(Stage, u64, u64, bool)> = seen
+        .iter()
+        .filter_map(|view| match view {
+            View::Going {
+                progress,
+                can_cancel,
+                ..
+            } => Some((progress.stage, progress.done, progress.all, *can_cancel)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        steps.windows(2).all(|two| two[0].1 <= two[1].1),
+        "{steps:?}"
+    );
+    let last = steps.last().unwrap();
+    assert_eq!((last.0, last.1), (Stage::Finishing, last.2));
+    assert!(steps
+        .iter()
+        .all(|(stage, .., can)| *can != matches!(stage, Stage::Placing | Stage::Finishing)));
+}
+
+#[test]
+fn neither_code_nor_pass_can_be_printed() {
+    let line = format!("https://web.example.com/move#{CODE}");
+    let read = read_line(&line).unwrap();
+    assert!(!format!("{read:?}").contains("made-up"));
+}

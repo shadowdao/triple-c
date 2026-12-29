@@ -1,15 +1,13 @@
-//! "Copy to Triple-C Web", the half on this computer: looks through a project
-//! and packs what is to be copied. Sending it, the commands and the page come
-//! with the next part; nothing here contacts anybody but the container.
+//! "Copy to Triple-C Web", the half on this computer: looks through a project,
+//! packs what is to be copied, and sends it to the service.
 //!
 //! ```text
-//! look(project)            what is there, and what is not copied -> Inventory
-//! choose(project, choice)  what goes, and into which bundle      -> Plan
-//! begin(project, id, plan) writes the plan down                  -> Copying
-//! copying.bundle(n)        makes bundle n, or finds it again     -> Bundle
-//! copying.piece(n, offset) what is sent
-//! copying.has_arrived(n)   the system has it: it goes from here
-//! copying.end()            and everything else too
+//! inventory::look      what is there, and what is not copied
+//! plan::choose         what goes, and into which bundle
+//! client::sign_in      the pasted code becomes a pass
+//! copying              makes bundle after bundle, one at a time on the disk
+//! run                  sends them, waits, goes on, to the end
+//! copies               all of that for the page, and after a restart
 //! ```
 //!
 //! What has to hold:
@@ -21,11 +19,15 @@
 //! - The container is only read, through [`ContainerTarget`], so it is the same
 //!   for Docker and AWS. It needs no Python and no new image.
 //! - What a hostile container prints is bounded, and never names a file here.
+//! - Only `client.rs` talks to the service, and only with the address that was
+//!   pasted. What it answers is a stranger's text.
 //! - No `project_lock` is held: Stop, Reset and Remove stay possible, end the
 //!   reading with the container, and the copy goes on later or is ended.
 
 mod about;
 pub mod brings;
+pub mod client;
+pub mod copies;
 pub mod copying;
 pub mod error;
 pub mod git;
@@ -34,7 +36,9 @@ pub mod inventory;
 mod listing;
 mod pack;
 pub mod plan;
+pub mod problem;
 pub mod rules;
+pub mod run;
 pub mod store;
 #[cfg(test)]
 mod tests;
@@ -45,11 +49,9 @@ use std::sync::{Mutex, OnceLock};
 use crate::host::ContainerTarget;
 use crate::models::{AppSettings, Project};
 
-pub use copying::Copying;
+pub use copies::Copies;
 pub use error::MoveError;
 pub use inside::Inside;
-pub use inventory::Inventory;
-pub use plan::{Choice, Plan};
 
 /// The project's container, if it can be read now. **Ask before each bundle**:
 /// the container may be another one by then, or be moved to a new base.
@@ -69,7 +71,7 @@ pub async fn inside(project: &Project) -> Result<Inside, MoveError> {
     Ok(inside)
 }
 
-fn known(project: &Project, settings: &AppSettings) -> inventory::Known {
+pub fn known(project: &Project, settings: &AppSettings) -> inventory::Known {
     let mut environment: Vec<String> = settings
         .global_custom_env_vars
         .iter()
@@ -89,29 +91,6 @@ fn known(project: &Project, settings: &AppSettings) -> inventory::Known {
         instructions,
         environment,
     }
-}
-
-pub async fn look(project: &Project, settings: &AppSettings) -> Result<Inventory, MoveError> {
-    inventory::look(&inside(project).await?, &known(project, settings)).await
-}
-
-/// Looks again, so that nothing goes that is not there as it was shown.
-pub async fn choose(
-    project: &Project,
-    settings: &AppSettings,
-    choice: &Choice,
-) -> Result<Plan, MoveError> {
-    plan::choose(&inside(project).await?, &known(project, settings), choice).await
-}
-
-/// `move_id` is what the service calls this copy.
-pub fn begin(project_id: &str, move_id: &str, plan: Plan) -> Result<Copying, MoveError> {
-    Copying::begin(&store::root()?, project_id, move_id, plan)
-}
-
-/// The copy of a project that is under way, if there is one.
-pub fn open(project_id: &str) -> Result<Option<Copying>, MoveError> {
-    Copying::open(&store::root()?, project_id)
 }
 
 /// Removes what is left of a copy of this project on this computer.

@@ -18,7 +18,7 @@ use super::inside::Inside;
 use super::inventory::{self, Inventory, Known};
 use super::plan::{self, Choice, Plan, Yes};
 use super::rules::Why;
-use super::Copying;
+use super::copying::Copying;
 use crate::host::{AttachedExec, ExecChunk};
 
 mod against_the_program;
@@ -29,7 +29,11 @@ mod live;
 mod packing;
 mod parts;
 #[cfg(target_os = "linux")]
+mod sending;
+#[cfg(target_os = "linux")]
 mod secrets;
+#[cfg(target_os = "linux")]
+mod service;
 
 // ── the scripts, on this computer ────────────────────────────────────────────
 

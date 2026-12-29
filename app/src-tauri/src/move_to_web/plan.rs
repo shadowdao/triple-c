@@ -68,6 +68,21 @@ pub struct Plan {
     pub(super) instructions: Option<String>,
 }
 
+impl Plan {
+    /// Bytes as they were when it was chosen, without what is announced for growth.
+    pub fn seen(&self) -> u64 {
+        let files = self.batches.iter().flatten().map(|file| file.size);
+        let instructions = self.instructions.iter().map(|text| text.len() as u64);
+        files.chain(instructions).sum()
+    }
+
+    /// Room that the system wants to have: the files and a tenth more, a block for
+    /// each, one bundle, and what has to stay free. See `begin` in the program.
+    pub fn needed(&self) -> u64 {
+        self.bytes + self.bytes / 10 + self.files * 4096 + (512 << 20)
+    }
+}
+
 pub async fn choose(inside: &Inside, known: &Known, choice: &Choice) -> Result<Plan, MoveError> {
     // Each of these can hold what Claude was shown.
     if !choice.knows && (!choice.conversations.is_empty() || choice.memory) {

@@ -15,8 +15,6 @@ mod install_helper;
 mod logging;
 mod marketplace;
 mod models;
-// Its commands and its page come with the next part.
-#[allow(dead_code, unused_imports)]
 mod move_to_web;
 mod project_lock;
 mod sidecar_placeholder;
@@ -63,6 +61,8 @@ pub struct AppState {
     pub pending_settings_import:
         Arc<tokio::sync::Mutex<Option<commands::settings_export_commands::PendingSettingsImport>>>,
     pub marketplace: Arc<marketplace::MarketplaceManager>,
+    /// The copies of projects to Triple-C Web that are under way.
+    pub web_copies: Arc<move_to_web::Copies>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -252,6 +252,8 @@ pub fn run() {
             .unwrap_or_else(|| std::env::temp_dir().join("triple-c")),
     ));
     let marketplace_setup = marketplace.clone();
+    let app_for_copies = Arc::new(std::sync::OnceLock::new());
+    let web_copies = commands::move_commands::copies(app_for_copies.clone());
 
     // Clone Arcs for the setup closure (web terminal auto-start)
     let projects_store_setup = projects_store.clone();
@@ -271,9 +273,11 @@ pub fn run() {
             lifecycle,
             pending_settings_import: Arc::new(tokio::sync::Mutex::new(None)),
             marketplace,
+            web_copies,
         })
         .manage(file_viewer::registry::ViewerRegistry::default())
         .setup(move |app| {
+            let _ = app_for_copies.set(app.handle().clone());
             #[cfg(target_os = "linux")]
             linux_media::enable_microphone(app.handle());
 
@@ -600,6 +604,17 @@ pub fn run() {
             commands::migration_commands::confirm_migration,
             commands::migration_commands::rollback_migration,
             commands::migration_commands::get_migration_state,
+            // Copy to Triple-C Web
+            commands::move_commands::web_copy_state,
+            commands::move_commands::web_copy_look,
+            commands::move_commands::web_copy_stop_looking,
+            commands::move_commands::web_copy_sign_in,
+            commands::move_commands::web_copy_ask_room,
+            commands::move_commands::web_copy_start,
+            commands::move_commands::web_copy_continue,
+            commands::move_commands::web_copy_cancel,
+            commands::move_commands::web_copy_forget,
+            commands::move_commands::web_copy_open,
             // Auth bridge
             commands::auth_bridge_commands::set_auth_bridge_enabled,
             commands::auth_bridge_commands::get_auth_bridge_status,
