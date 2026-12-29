@@ -67,6 +67,9 @@ async fn the_page_gets_no_more_than_it_can_show_and_hears_of_the_rest() {
     }
     for n in 0..1_030 {
         world.write(&format!("agents/{n:04}.md"), "An agent.");
+        world.write(&format!("commands/{n:04}.md"), "A command.");
+        world.write(&format!("skills/small-{n:04}/SKILL.md"), "A skill.");
+        world.write(&format!("odd-{n:04}"), "Of no known kind.");
         world.write(&format!("plans/{n:04}.md"), "A plan.");
         world.write(&format!("projects/-{n:04}/memory/one.md"), "A note.");
     }
@@ -96,8 +99,11 @@ async fn the_page_gets_no_more_than_it_can_show_and_hears_of_the_rest() {
         ),
         (500, 530)
     );
-    assert_eq!((there.skills.len(), there.unlisted.skills), (20, 0));
-    assert!(there.skills.iter().all(|one| one.amount.files == 901));
+    assert_eq!((there.commands.len(), there.unlisted.commands), (1_000, 30));
+    assert_eq!((there.skills.len(), there.unlisted.skills), (1_000, 50));
+    let odd = &there.not_copied.left[&Why::Unknown];
+    assert_eq!((odd.names.len(), odd.unnamed), (500, 530));
+    assert!(there.skills[..20].iter().all(|one| one.amount.files == 901));
     assert!(there.skills[19].files.is_empty());
     let size = serde_json::to_string(&there).unwrap().len();
     assert!(size < 8 << 20, "{size}");

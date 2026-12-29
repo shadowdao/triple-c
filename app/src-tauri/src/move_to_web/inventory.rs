@@ -398,9 +398,10 @@ pub fn plans_of<'a>(
     listing: &'a Listing,
     slugs: &'a BTreeSet<String>,
 ) -> impl Iterator<Item = &'a str> {
-    listing
-        .files
-        .iter()
+    // This is asked for each conversation, so not all files each time.
+    let plans = listing.files.range("plans/".to_string()..);
+    plans
+        .take_while(|(path, _)| path.starts_with("plans/"))
         .filter(|(_, file)| file.place.kind == Kind::Plan)
         .filter_map(|(path, _)| {
             let name = path.strip_prefix("plans/")?.strip_suffix(".md")?;
