@@ -597,7 +597,7 @@ async fn one_that_comes_while_the_job_ends_is_not_forgotten() {
                     };
                     let start = std::time::Instant::now();
                     tokio::task::block_in_place(|| {
-                        while !is_complete() && start.elapsed() < Duration::from_secs(30) {
+                        while !is_complete() && start.elapsed() < common::machine::HANGS {
                             std::thread::sleep(Duration::from_millis(1));
                         }
                     });
@@ -633,8 +633,7 @@ async fn one_that_is_complete_when_the_job_gives_up_is_ready() {
                         proxmox.meanwhile(n, |proxmox| {
                             let start = std::time::Instant::now();
                             tokio::task::block_in_place(|| {
-                                while !proxmox.is_idle()
-                                    && start.elapsed() < Duration::from_secs(30)
+                                while !proxmox.is_idle() && start.elapsed() < common::machine::HANGS
                                 {
                                     std::thread::sleep(Duration::from_millis(1));
                                 }

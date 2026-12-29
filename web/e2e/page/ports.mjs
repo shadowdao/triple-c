@@ -6,7 +6,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { button, elsewhere, focused, pause, sees, setHidden, until } from "./browser.mjs";
 import { bob, check, db, editorSays, html, program, SERVICE, start } from "./sibling.mjs";
 
-const MOST = 100_000;
+const MOST = 240_000;
 // A click on what was drawn less than half a second ago does not count.
 const TO_READ = 600;
 const PORT_COOKIE = "__Host-tcw-port";
@@ -224,7 +224,7 @@ const TESTS = {
     setAbsent(true);
     const page = await open(context, `${SERVICE}/terminal`);
     await press(page, "Start");
-    await until("it runs", async () => (await page.locator(".state").textContent()) === "Running", 20_000);
+    await until("it runs", async () => (await page.locator(".state").textContent()) === "Running");
     await sees(page, "The workspace of this system is still starting. Its terminals are shown here as soon as it answers.");
     await ports(page).locator("summary").first().click();
     await sees(page, "What listens on this system is not known yet: its workspace is still starting. These have an address:");
@@ -236,9 +236,9 @@ const TESTS = {
     const refused = await api("POST", `/api/systems/${box}/terminals`, { kind: "bash", name: "x" }).catch(String);
     check(/503: .*still starting/.test(refused), refused);
     setAbsent(false);
-    await button(page, "New terminal").waitFor({ timeout: 40_000 });
+    await button(page, "New terminal").waitFor();
     await sees(page, "No terminals.");
-    await until("the ports are looked up", async () => (await page.getByText("is not known").count()) === 0, 40_000);
+    await until("the ports are looked up", async () => (await page.getByText("is not known").count()) === 0);
     check((await page.getByText("Nothing listens there now.").count()) === 0, "it does not know that something listens");
     check((await wrong()) === "", `it says that something is wrong: ${await wrong()}`);
     const looks = (end) => way.asked.filter(({ method, path }) => method === "GET" && path.endsWith(end)).length;
@@ -271,11 +271,11 @@ const TESTS = {
     await remove.focus();
     await remove.evaluate((one) => (one.isTheSame = true));
     const before = asked;
-    await until("it is looked up again", () => asked > before + 1, 20_000);
+    await until("it is looked up again", () => asked > before + 1);
     check(await remove.evaluate((one) => one.isTheSame && one === document.activeElement), "the button is another one");
     // It never comes up.
     instead = { ports: null, problem: "its workspace does not answer", code: "absent" };
-    await until("it says what is wrong", () => page.getByRole("alert").getByText("What listens on this system cannot be found out: its workspace does not answer.").isVisible(), 40_000);
+    await until("it says what is wrong", () => page.getByRole("alert").getByText("What listens on this system cannot be found out: its workspace does not answer.").isVisible());
     check((await page.getByText(waits).count()) === 0, "it still says that it is starting");
     await shootAll(page, "absent", 960);
     await until("the focus is where it was", () => remove.evaluate((one) => one === document.activeElement));
@@ -297,7 +297,7 @@ const TESTS = {
     await until("it is on its way", () => release);
     instead = {};
     const then = asked;
-    await until("it is looked up meanwhile", () => asked > then + 1, 40_000);
+    await until("it is looked up meanwhile", () => asked > then + 1);
     check(await page.getByText("Removing address").isVisible(), "the button is gone");
     release();
     await sees(page, "Port 3000 has no address any more.");
@@ -363,7 +363,7 @@ const TESTS = {
         await step(5000);
         seconds += 5;
         return (await wrong()) !== "";
-      }, 20_000);
+      });
       check((await wrong()) === text, await wrong());
       check(seconds >= 100 && seconds <= 160, `it gave up after ${seconds} s`);
       check((await page.getByText(waits).count()) === 0, "it still says that it is starting");
@@ -1489,7 +1489,7 @@ const TESTS = {
     await leaves(page, "?vscode-resource-base-authority=example.com");
     check(!heard.some(({ headers }) => headers["service-worker"]), "the program was asked for the worker");
     const itself = () => stays.evaluate(() => fetch("shown?id=1").then((answer) => answer.text()));
-    await until("the page answers itself", async () => (await itself()) === "Kept by a worker", 15_000);
+    await until("the page answers itself", async () => (await itself()) === "Kept by a worker");
     // Whoever comes there gets nothing of it.
     const shown = async () => {
       await page.goto(`${at}${WEBVIEWS}shown?id=1`);

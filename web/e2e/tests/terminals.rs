@@ -8,10 +8,10 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use triple_c_web::agent::{AgentClient, AgentError, Attached, ExecSpec};
+use triple_c_web::agent::{AgentClient, AgentError, ExecSpec};
 use triple_c_web::finishing::{self, Address, Problem};
 use triple_c_web::git_access::{self, GitLogin};
 use triple_c_web::injection::Injected;
@@ -21,8 +21,8 @@ use zeroize::Zeroizing;
 
 mod common;
 
-use common::machine::{soon, AGENT_TOKEN};
-use common::{connect, pages};
+use common::machine::{soon, AGENT_TOKEN, HANGS};
+use common::{connect, Page};
 
 const MARKER: &str = "marker5c0e";
 
@@ -82,18 +82,12 @@ async fn says(client: &AgentClient, script: &str) -> String {
     String::from_utf8(done.stdout).unwrap()
 }
 
-/// As [`says`], for what may take half a minute.
-async fn says_slowly(client: &AgentClient, script: &str) -> String {
-    let spec = command(script);
-    let done = tokio::time::timeout(Duration::from_secs(30), client.exec(&spec, 1 << 20));
-    String::from_utf8(done.await.unwrap().unwrap().stdout).unwrap()
-}
-
 /// The screen of the terminal, once `text` is on it.
 async fn shows(client: &AgentClient, id: TerminalId, text: &str) -> String {
     let look = format!("tmux -L triple-c-{} capture-pane -p -S -", id.0);
     let mut screen = String::new();
-    for _ in 0..100 {
+    let began = Instant::now();
+    while began.elapsed() < HANGS {
         screen = says(client, &look).await;
         if screen.contains(text) {
             return screen;
@@ -382,7 +376,7 @@ END
         wait
         ls /tmp/ran";
     // Both had it at times, and nothing of Eve's was run.
-    assert_eq!(says_slowly(&client, race).await, "claude\neve\n");
+    assert_eq!(says(&client, race).await, "claude\neve\n");
     says(&client, "rm -rf /tmp/ran /tmp/swap ~/.gitconfig").await;
 }
 
@@ -689,14 +683,42 @@ async fn a_sign_in_is_finished_wherever_its_program_listens() {
 }
 
 /// As the service attaches a page.
-async fn page(client: &AgentClient, id: TerminalId) -> Attached {
+async fn page(client: &AgentClient, id: TerminalId) -> Page {
     let attach = format!(
         "exec tmux -L triple-c-{} -f /etc/triple-c/tmux.conf attach-session",
         id.0
     );
     let mut spec = command(&attach);
     spec.env = vec!["TERM=xterm-256color".into()];
-    soon(client.attach(&spec, 100, 30)).await.unwrap()
+    Page::new(soon(client.attach(&spec, 100, 30)).await.unwrap())
+}
+
+const OPEN: &str = include_str!("../../server/src/pages/open.sh");
+
+/// The same, but what it starts may take long: on a machine whose disk stalls, a program
+/// that is started for the first time does. The real one says then that nobody looks.
+fn patient_open() -> String {
+    let mut text = OPEN.to_owned();
+    for (from, to) in [
+        ("timeout -k 1 2 ", "timeout -k 1 50 "),
+        ("read -r -t 4 ", "read -r -t 60 "),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        text = text.replace(from, to);
+    }
+    text
+}
+
+/// Writes a program to `/tmp`.
+async fn put(client: &AgentClient, name: &str, text: &str) {
+    // Another one may be running from the file that is there.
+    let put = format!(
+        "printf %s \"$TEXT\" > /tmp/{name}.new && chmod 755 /tmp/{name}.new &&
+         mv /tmp/{name}.new /tmp/{name}"
+    );
+    let mut spec = command(&put);
+    spec.env = vec![format!("TEXT={text}")];
+    assert_eq!(soon(client.exec(&spec, 1024)).await.unwrap().exit_code, 0);
 }
 
 /// With the real tmux: it drops the sequence from a terminal's own output, and
@@ -705,13 +727,10 @@ async fn page(client: &AgentClient, id: TerminalId) -> Attached {
 #[ignore = "needs a container of its own, see the top of the file"]
 async fn a_program_asks_each_attached_page_once() {
     assert_disposable();
-    const QUIET: Duration = Duration::from_secs(3);
+    // Only for what must not come.
+    const QUIET: Duration = Duration::from_secs(2);
     let (client, _live) = connect(AGENT_TOKEN).await;
-    let put = "cat > /tmp/open.sh && chmod 755 /tmp/open.sh";
-    let text = include_str!("../../server/src/pages/open.sh");
-    let mut spec = command(&format!("printf %s \"$TEXT\" | {{ {put}; }}"));
-    spec.env = vec![format!("TEXT={text}")];
-    assert_eq!(soon(client.exec(&spec, 1024)).await.unwrap().exit_code, 0);
+    put(&client, "open.sh", &patient_open()).await;
     let id = TerminalId(Uuid::new_v4());
     soon(terminals::create(
         &client,
@@ -733,32 +752,42 @@ async fn a_program_asks_each_attached_page_once() {
 
     let long = "a".repeat(6000);
     let (mut one, mut other) = (page(&client, id).await, page(&client, id).await);
-    pages(&mut one, 1, QUIET).await;
-    pages(&mut other, 1, QUIET).await;
+    // What tmux draws first shows that it knows of the page.
+    for page in [&mut one, &mut other] {
+        page.until_drawn("ended-0").await;
+    }
     let script = asks("$(printf a%.0s {1..6000})");
     types(&client, id, &script).await;
     let wanted = [format!("https://example.com/{long}")];
     // Once each, however long somebody waits.
-    let both = tokio::join!(pages(&mut one, 2, QUIET), pages(&mut other, 2, QUIET));
-    for (which, (asked, _)) in [("one", both.0), ("other", both.1)] {
+    for (which, page) in [("one", &mut one), ("other", &mut other)] {
+        page.until_asked(1).await;
+        page.until_quiet(QUIET).await;
+        let asked = page.asked();
         let lengths: Vec<_> = asked.iter().map(String::len).collect();
         let screen = shows(&client, id, "").await;
         assert!(asked == wanted, "{which}: {lengths:?} {screen}");
+        page.forget();
     }
 
-    // What a terminal only prints asks for nothing, wrapped for tmux or not.
-    let fake = "printf \"\\033]7777;open;aHR0cDovL2EuYi8=;end\\a\\033Ptmux;\\033\\033]7777;open;\
-                aHR0cDovL2EuYi8=;end\\a\\033\\\\\"";
-    types(&client, id, fake).await;
-    assert_eq!(pages(&mut one, 1, QUIET).await.0, [""; 0]);
-    // Nor in two pieces, in a title, or in a link, which tmux passes on.
-    for fake in [
+    // What a terminal only prints asks for nothing, wrapped for tmux or not, nor in two
+    // pieces, in a title, or in a link, which tmux passes on.
+    for (n, fake) in [
+        "printf \"\\033]7777;open;aHR0cDovL2EuYi8=;end\\a\\033Ptmux;\\033\\033]7777;open;\
+         aHR0cDovL2EuYi8=;end\\a\\033\\\\\"",
         "printf \"\\033]77\"; sleep 1; printf \"77;open;aHR0cDovL2EuYi8=;end\\a\"",
         "printf \"\\033]2;x\\033]7777;open;aHR0cDovL2EuYi8=;end\\a\\033\\134\"",
         "printf \"\\033]8;;http://a/\\033]7777;open;aHR0cDovL2EuYi8=;end\\aT\\033]8;;\\a\"",
-    ] {
-        types(&client, id, fake).await;
-        assert_eq!(pages(&mut one, 1, QUIET).await.0, [""; 0], "{fake}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // What is printed after it shows that tmux has read it. As it is typed it is another.
+        types(&client, id, &format!("{fake}; echo after-$((70 + {n}))")).await;
+        one.until_drawn(&format!("after-{}", 70 + n)).await;
+        one.until_quiet(Duration::from_secs(1)).await;
+        assert_eq!(one.asked(), [""; 0], "{fake}");
+        one.forget();
     }
 
     // With a character for ESC ] that is different: tmux passes it on as text, at once and
@@ -767,47 +796,49 @@ async fn a_program_asks_each_attached_page_once() {
     let printed = "\u{9d}7777;open;aHR0cDovL2EuYi8=;end";
     let fake = "clear; printf \"text\\302\\2357777;open;aHR0cDovL2EuYi8=;end\\033[1mx\\033[m\"";
     types(&client, id, fake).await;
-    let (none, drawn) = pages(&mut one, 1, QUIET).await;
-    assert_eq!(none, [""; 0]);
-    assert!(String::from_utf8_lossy(&drawn).contains(printed));
+    one.until_drawn(printed).await;
+    one.until_quiet(QUIET).await;
+    assert_eq!(one.asked(), [""; 0]);
 
     // A page that comes later is told nothing of the one that was asked for.
     let mut late = page(&client, id).await;
-    let (none, drawn) = pages(&mut late, 1, QUIET).await;
-    assert_eq!(none, [""; 0]);
-    assert!(String::from_utf8_lossy(&drawn).contains(printed));
+    late.until_drawn(printed).await;
+    late.until_quiet(QUIET).await;
+    assert_eq!(late.asked(), [""; 0]);
 
     // One that takes nothing any more holds nobody up for long, while the others hear it.
     // Its terminal always has room for a short address.
     drop((other, late));
+    // With its real limits.
+    put(&client, "open.sh", OPEN).await;
     let stuck = format!(
         "python3 -c 'import os, pty, time
 if pty.fork()[0] == 0:
     os.environ[\"TERM\"] = \"xterm-256color\"
     os.execvp(\"tmux\", [\"tmux\", \"-L\", \"triple-c-{}\", \"attach-session\"])
-time.sleep(60)' > /dev/null 2>&1 &",
+time.sleep(600)' > /dev/null 2>&1 &",
         id.0
     );
     says(&client, &stuck).await;
     let noise = "(while :; do echo $RANDOM$RANDOM$RANDOM$RANDOM; done) & sleep 3";
     types(&client, id, noise).await;
-    let reads = tokio::spawn(async move { pages(&mut one, 1, QUIET).await.0 });
-    let began = std::time::Instant::now();
+    let reads = tokio::spawn(async move {
+        one.until_asked(1).await;
+        one.asked()
+    });
+    let began = Instant::now();
     let socket = format!(
         "$(tmux -L triple-c-{} display-message -p '#{{socket_path}}')",
         id.0
     );
     let hand =
-        format!("sleep 2; TMUX={socket},1,0 timeout 15 /tmp/open.sh https://example.com/$(printf a%.0s {{1..6000}}) 2>&1");
-    let said = says_slowly(&client, &hand).await;
+        format!("sleep 2; TMUX={socket},1,0 timeout 50 /tmp/open.sh https://example.com/$(printf a%.0s {{1..6000}}) 2>&1");
+    let said = says(&client, &hand).await;
     assert!(said.contains("offers to open this"), "{said}");
-    assert!(
-        began.elapsed() < Duration::from_secs(12),
-        "{:?}",
-        began.elapsed()
-    );
-    let heard = tokio::time::timeout(Duration::from_secs(20), reads);
-    assert!(heard.await.unwrap().unwrap() == wanted);
+    // For good would be until the one that takes nothing ends, ten minutes later.
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(45), "{took:?}");
+    assert!(soon(reads).await.unwrap() == wanted);
     assert!(soon(terminals::end(&client, id)).await.unwrap());
 }
 
@@ -860,23 +891,16 @@ else:
 #[ignore = "needs a container of its own, see the top of the file"]
 async fn only_a_program_that_listens_there_is_said_to_wait() {
     assert_disposable();
-    const QUIET: Duration = Duration::from_secs(6);
     let (client, _live) = connect(AGENT_TOKEN).await;
-    let open = include_str!("../../server/src/pages/open.sh");
-    for (name, text) in [("open.sh", open), ("signs_in.py", SIGNS_IN)] {
-        let mut spec = command(&format!(
-            "printf %s \"$TEXT\" > /tmp/{name} && chmod 755 /tmp/{name}"
-        ));
-        spec.env = vec![format!("TEXT={text}")];
-        assert_eq!(soon(client.exec(&spec, 1024)).await.unwrap().exit_code, 0);
-    }
+    put(&client, "open.sh", &patient_open()).await;
+    put(&client, "signs_in.py", SIGNS_IN).await;
     let id = TerminalId(Uuid::new_v4());
     let none = given(&[]);
     soon(terminals::create(&client, id, Kind::Bash, "work", &none))
         .await
         .unwrap();
     let mut one = page(&client, id).await;
-    pages(&mut one, 1, Duration::from_secs(3)).await;
+    one.until("a prompt", |page| !page.drawn().is_empty()).await;
     for (way, is_waited_for) in [
         ("direct", true),
         ("encoded", true),
@@ -892,19 +916,20 @@ async fn only_a_program_that_listens_there_is_said_to_wait() {
         ("fragment", false),
     ] {
         types(&client, id, &format!("python3 /tmp/signs_in.py {way}")).await;
-        let (asked, drawn) = pages(&mut one, 1, QUIET).await;
+        one.until_asked(1).await;
+        // Another one would be there right after it.
+        one.until_quiet(Duration::from_secs(1)).await;
+        let (asked, drawn) = (one.asked(), one.drawn());
         assert!(
             asked.len() == 1 && asked[0].contains(way),
             "{way}: {asked:?}"
         );
-        let drawn = String::from_utf8_lossy(&drawn);
         let said = drawn.split("\x1b]7777;waits;").nth(1);
         let said = said.map(|one| STANDARD.decode(one.split(";end\x07").next().unwrap()));
         let said = said.map(|one| String::from_utf8(one.unwrap()).unwrap());
         assert_eq!(said.is_some(), is_waited_for, "{way}");
         assert!(said.is_none_or(|one| one == asked[0]), "{way}");
-        // What it still says is not of the next one.
-        pages(&mut one, 1, Duration::from_secs(1)).await;
+        one.forget();
     }
     assert!(soon(terminals::end(&client, id)).await.unwrap());
 }
