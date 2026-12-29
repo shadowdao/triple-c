@@ -58,6 +58,27 @@ async fn the_page_hears_of_the_sign_in_before_the_system_has_answered() {
 }
 
 #[tokio::test]
+async fn a_second_line_does_not_end_the_first_sign_in() {
+    let (service, other) = (Service::start().await, Service::start().await);
+    let app = App::new();
+    let choice = app.choice().await;
+    service.inner().hold = Some(("POST /api/move", ms(700)));
+    let (line, second) = (service.line(), other.line());
+    let sign_in = |line| {
+        let source = app.source();
+        app.copies.sign_in(&app.project, source, line, &choice)
+    };
+    let later = async {
+        service.until("POST /").await;
+        sign_in(&second).await
+    };
+    let (first, second) = tokio::join!(sign_in(&line), later);
+    assert!(matches!(first, Ok(View::SignedIn { .. })), "{first:?}");
+    assert!(second.unwrap_err().contains("not finished"));
+    assert_eq!(other.count(""), 0);
+}
+
+#[tokio::test]
 async fn a_project_that_is_removed_while_it_signs_in_leaves_nothing_at_the_service() {
     let service = Service::start().await;
     let app = App::new();
@@ -139,6 +160,8 @@ async fn a_401_of_somebody_else_ends_nothing() {
     let service = Service::start().await;
     let app = App::new();
     service.instead("PUT /bundles/2", 1, 401, json!("<html>sign in here</html>"));
+    // Nor one that speaks JSON, too.
+    service.instead("POST /bundles/3", 1, 401, json!({"message": "sign in"}));
     app.begun(&service).await;
     app.done().await;
     assert!(app.waited_for().contains(&"refused".to_string()));
@@ -190,6 +213,24 @@ async fn a_service_that_says_something_else_each_time_is_not_asked_for_ever() {
     service.inner().circle = 1;
     let no = json!({"code": "wrong_bundle"});
     service.instead("POST /bundles/1/unpack", u32::MAX, 409, no);
+    app.start().await;
+    assert_eq!(app.stopped().await.0, "strange");
+    assert!(service.count("GET /") < 40);
+}
+
+#[tokio::test]
+async fn a_service_that_goes_back_and_forth_is_not_asked_for_ever() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    let at = |unpacked: u32| json!({"files": 9, "unpacked": unpacked});
+    service.inner().plan = Some(json!({"files": 9, "bytes": 9}));
+    for _ in 0..200 {
+        service.instead("GET /", 1, 200, at(0));
+        service.instead("GET /", 1, 200, at(1));
+    }
+    service.instead("POST /bundles/1/unpack", u32::MAX, 202, at(0));
+    service.instead("POST /place", u32::MAX, 409, json!({"code": "not_placed"}));
     app.start().await;
     assert_eq!(app.stopped().await.0, "strange");
     assert!(service.count("GET /") < 40);
@@ -415,7 +456,8 @@ async fn what_a_service_says_at_the_sign_in_is_looked_at() {
     let app = App::new();
     let bad = json!({"pass": super::service::PASS, "id": "../x", "system": {"name": "a"}});
     service.instead("POST /", 1, 201, bad);
-    assert!(app.sign_in(&service.line()).await.is_err());
+    let error = app.sign_in(&service.line()).await.unwrap_err();
+    assert!(error.contains("does not understand"), "{error}");
     assert!(app.copies.kept_text(&app.project).is_none());
 }
 

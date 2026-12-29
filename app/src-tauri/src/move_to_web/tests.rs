@@ -30,9 +30,9 @@ mod live;
 mod packing;
 mod parts;
 #[cfg(target_os = "linux")]
-mod secrets;
-#[cfg(target_os = "linux")]
 mod review;
+#[cfg(target_os = "linux")]
+mod secrets;
 #[cfg(target_os = "linux")]
 mod sending;
 #[cfg(target_os = "linux")]
