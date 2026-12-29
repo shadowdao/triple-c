@@ -31,6 +31,10 @@ vi.mock("../../../hooks/useSaveState", () => ({
 vi.mock("../../../hooks/useContainerMigration", () => ({
   useContainerMigration: () => ({ running: false, interrupted: false, probeSettled: true, staleness: null }),
 }));
+const webCopy = vi.hoisted(() => ({ view: { state: "none" } as unknown }));
+vi.mock("../../../hooks/useWebCopy", () => ({
+  useWebCopy: () => ({ ...webCopy, busy: false, error: null, clearError: vi.fn(), forget: vi.fn() }),
+}));
 vi.mock("./OverviewTab", () => ({ default: () => <div>overview</div> }));
 
 const clean = { container: null, image: null, volumes: [], retry_scheduled: false };
@@ -77,5 +81,22 @@ describe("ProjectHome removal of an AWS project", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     const toasts = () => (useAppState.getState() as unknown as { toasts: { detail?: string }[] }).toasts;
     await waitFor(() => expect(toasts().at(-1)?.detail).toMatch(/ExpiredToken/));
+  });
+});
+
+describe("Copy to Triple-C Web", () => {
+  it("is in the menu, and its bar gives way to the dialog", () => {
+    const to = { host: "web.example.com", system: "garden", account: "ann" };
+    const progress = { stage: "sending", done: 1, all: 2, seconds_left: null, waiting: null };
+    webCopy.view = { state: "going", to, progress, can_cancel: true };
+    render(<ProjectHome projectId={project.id} active />);
+    expect(screen.getByRole("status", { name: "Copy to Triple-C Web" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy to Triple-C Web…" }));
+    const dialog = screen.getByRole("dialog", { name: "Copy to Triple-C Web — api" });
+    expect(screen.queryByRole("status", { name: "Copy to Triple-C Web" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Hide" }));
+    expect(screen.getByRole("status", { name: "Copy to Triple-C Web" })).toBeTruthy();
+    webCopy.view = { state: "none" };
   });
 });

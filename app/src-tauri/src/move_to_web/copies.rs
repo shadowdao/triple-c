@@ -163,6 +163,8 @@ struct Entry {
     address: Option<Address>,
     /// Ends looking through the project, and signing in.
     stop: CancellationToken,
+    /// Then nothing is lost if somebody ends it.
+    is_looking: bool,
     run: Option<JoinHandle<()>>,
     /// Commands for one project come one after another.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -256,7 +258,9 @@ impl Copies {
         });
         let guard = turn.lock_owned().await;
         let stop = CancellationToken::new();
-        self.with(project_id, |entry| entry.stop = stop.clone());
+        self.with(project_id, |entry| {
+            (entry.stop, entry.is_looking) = (stop.clone(), false);
+        });
         (guard, stop)
     }
 
@@ -340,6 +344,11 @@ impl Copies {
 
     pub async fn look(&self, project_id: &str, source: impl Source) -> Result<Inventory, String> {
         let (_turn, stop) = self.turn(project_id).await;
+        // Somebody signed in meanwhile, behind a dialog that was closed.
+        if !matches!(self.view(project_id), View::None) {
+            return Err("A copy of this project is under way already.".to_string());
+        }
+        self.with(project_id, |entry| entry.is_looking = true);
         let _claim = super::claim(project_id)?;
         let look = async {
             let inside = source.inside().await?;
@@ -353,7 +362,11 @@ impl Copies {
 
     /// The page is gone: whoever only looks need not go on.
     pub fn stop_looking(&self, project_id: &str) {
-        self.with(project_id, |entry| entry.stop.cancel());
+        self.with(project_id, |entry| {
+            if entry.is_looking {
+                entry.stop.cancel();
+            }
+        });
     }
 
     /// Decides what goes, and then uses the code: it must not be used up for
@@ -716,6 +729,7 @@ impl Copies {
     /// The project goes, so nothing of its copy may stay here. The service is
     /// told if it can be reached; if not, the copy there ends by itself.
     pub async fn remove(&self, project_id: &str) {
+        self.with(project_id, |entry| entry.stop.cancel());
         let _turn = self.turn(project_id).await;
         self.end_run(project_id).await;
         let is_open = matches!(

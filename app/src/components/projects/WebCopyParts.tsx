@@ -1,0 +1,89 @@
+import { useEffect, useRef, type ReactNode } from "react";
+
+/** A checkbox with its text; everything of the text can be clicked. */
+export function Tick({
+  checked,
+  isPartly = false,
+  onChange,
+  children,
+  hint,
+  disabled = false,
+}: {
+  checked: boolean;
+  /** Some of what it stands for is chosen, and some not. */
+  isPartly?: boolean;
+  onChange: (checked: boolean) => void;
+  children: ReactNode;
+  hint?: ReactNode;
+  disabled?: boolean;
+}) {
+  const box = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (box.current) box.current.indeterminate = isPartly;
+  }, [isPartly]);
+  return (
+    <label className="flex items-start gap-2 min-w-0 text-[13px] text-[var(--text-primary)]">
+      <input
+        ref={box}
+        type="checkbox"
+        className="mt-0.5 flex-shrink-0"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span className="min-w-0">
+        {children}
+        {hint && (
+          <span className="block text-xs text-[var(--text-secondary)] leading-snug">{hint}</span>
+        )}
+      </span>
+    </label>
+  );
+}
+
+/**
+ * A text of somebody else: a file name, a title, the name of a system. It may be
+ * long, without a space, or written from right to left, and must not push or
+ * turn anything around it.
+ */
+export function Foreign({ children, mono = false }: { children: string; mono?: boolean }) {
+  return (
+    <bdi className={`[overflow-wrap:anywhere] ${mono ? "font-mono text-xs" : ""}`}>{children}</bdi>
+  );
+}
+
+/** Closed at first; opens with the mouse and the keyboard, as the browser does it. */
+export function More({ label, children }: { label: ReactNode; children: ReactNode }) {
+  return (
+    <details className="min-w-0">
+      <summary className="cursor-pointer text-xs text-[var(--accent)]">{label}</summary>
+      <div className="mt-1.5 pl-3.5 space-y-1.5">{children}</div>
+    </details>
+  );
+}
+
+export function Names({ names, mono = true }: { names: string[]; mono?: boolean }) {
+  return (
+    <ul className="space-y-0.5 text-xs text-[var(--text-secondary)]">
+      {names.map((name, at) => (
+        <li key={`${at}-${name}`}>
+          <Foreign mono={mono}>{name}</Foreign>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function Note({ children, tone = "warning" }: { children: ReactNode; tone?: "warning" | "error" }) {
+  const colors =
+    tone === "error"
+      ? "border-[var(--error)]/40 bg-[var(--error-muted)]"
+      : "border-[var(--warning)]/40 bg-[var(--warning-muted)]";
+  return (
+    <div
+      className={`px-3 py-2 border rounded-[var(--radius-control)] text-[13px] text-[var(--text-primary)] space-y-1.5 ${colors}`}
+    >
+      {children}
+    </div>
+  );
+}

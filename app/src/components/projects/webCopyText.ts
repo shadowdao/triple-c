@@ -1,0 +1,134 @@
+import { formatBytes } from "../../lib/formatBytes";
+import type { WebCopyBrings, WebCopyProgress, WebCopyThing } from "../../lib/types";
+
+/** The words of "Copy to Triple-C Web". Those for problems come from `move_to_web/problem.rs`. */
+
+/** What a skill, an agent or a command can run or allow. */
+const BRINGS: Record<WebCopyBrings, string> = {
+  hooks: "hooks, which run commands by themselves",
+  mcpServers: "MCP servers, which are programs that Claude starts",
+  permissionMode: "a permission mode of its own",
+  initialPrompt: "a prompt that it begins with by itself",
+  "allowed-tools": "tools that Claude may use without asking",
+  commands: "commands that run as soon as it is used",
+  programs: "programs",
+  unclear: "something that could not be read for sure",
+};
+
+export const bringsText = (brings: WebCopyBrings[]) =>
+  inOne(brings.map((one) => BRINGS[one] ?? BRINGS.unclear));
+
+/** Why files of `~/.claude` stay here: `move_to_web::rules::Why`. */
+const LEFT: Record<string, string> = {
+  "sign-in": "Sign-ins and keys of Claude Code",
+  settings: "Settings, permissions and hooks",
+  history: "What was typed and pasted, and earlier versions of files",
+  scheduler: "Scheduled tasks",
+  plugins: "Files of plugins",
+  state: "Files that are only true in this container",
+  hidden: "Hidden files",
+  key: "Files that look like keys or passwords",
+  link: "Links",
+  special: "Neither files nor folders",
+  name: "Names that the system would not take",
+  "too-large": "Files that are too large",
+  "no-conversation": "Leftovers of conversations that are gone",
+  unknown: "Files of unknown kinds",
+};
+
+export const leftText = (why: string) => LEFT[why] ?? LEFT.unknown;
+
+/** Why the system's own stayed, or something could not be put in its place. */
+const WHY: Record<string, string> = {
+  other: "Another one of this name is there, and stays as it is.",
+  "left-out": "There are notes there already, and you chose to leave these out.",
+  "in-the-way": "Something else is in its place, and stays there.",
+  "no-conversation": "The conversation that it belongs to was not copied.",
+  damaged: "It did not arrive whole.",
+};
+
+export const whyText = (why: string | null) =>
+  (why && WHY[why]) || "The system could not take it.";
+
+const STAYED: Record<string, string> = {
+  gone: "was gone, or could not be read",
+  grown: "has grown too much meanwhile",
+  empty: "has nothing in it",
+  changed: "has changed and can run more than you said yes to",
+};
+
+export const stayedText = (why: string) => STAYED[why] ?? STAYED.gone;
+
+/** One, and several. */
+const THINGS: [string, string, string][] = [
+  ["conversation", "conversation", "conversations"],
+  ["memory", "folder with Claude's notes", "folders with Claude's notes"],
+  ["plan", "plan", "plans"],
+  ["skill", "skill", "skills"],
+  ["agent", "agent", "agents"],
+  ["command", "command", "commands"],
+  ["instructions", "file with instructions", "files with instructions"],
+];
+
+export const several = (count: number, one: string, more: string) =>
+  `${count.toLocaleString("en")} ${count === 1 ? one : more}`;
+
+/** "a, b and c". */
+export function inOne(texts: string[]): string {
+  return texts.length < 2
+    ? (texts[0] ?? "")
+    : `${texts.slice(0, -1).join(", ")} and ${texts[texts.length - 1]}`;
+}
+
+/** How many of each kind have this status, such as "7 conversations and 1 plan". */
+export const thingsWith = (counts: Record<string, Record<string, number>>, status: string) =>
+  inOne(
+    THINGS.map(([kind, one, more]) => {
+      const count = counts?.[kind]?.[status] ?? 0;
+      return count > 0 ? several(count, one, more) : "";
+    }).filter(Boolean),
+  );
+
+export const kindText = (kind: string) =>
+  THINGS.find(([known]) => known === kind)?.[1] ?? "file";
+
+/** `skills/peel` is "peel": its kind stands beside it. */
+export function thingName({ kind, name, title }: WebCopyThing): string {
+  if (title) return title;
+  if (kind === "memory") return "Claude's notes";
+  return ownName(name);
+}
+
+/** Without the folder that says its kind. */
+export const ownName = (name: string) =>
+  name.replace(/^(skills|agents|commands|plans)\//, "").replace(/\.md$/, "");
+
+export const size = (bytes: number) => formatBytes(bytes, { binary: true });
+
+export function stageText(progress: WebCopyProgress): string {
+  switch (progress.stage) {
+    case "beginning":
+      return "The system makes room…";
+    case "packing":
+      return "Reading in the project's container…";
+    case "sending":
+      return "Sending…";
+    case "unpacking":
+      return "The system unpacks and checks what came…";
+    case "placing":
+      return "The system puts everything into its place…";
+    default:
+      return "Almost done…";
+  }
+}
+
+export function timeLeft(seconds: number): string {
+  if (seconds < 60) return "less than a minute";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `about ${several(minutes, "minute", "minutes")}`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `about ${several(hours, "hour", "hours")}` : "more than two days";
+}
+
+export const STOPPED_PROJECT =
+  "Start the project first. Its conversations can only be read while it runs.";

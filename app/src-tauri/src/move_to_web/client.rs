@@ -312,6 +312,13 @@ pub struct Item {
     pub why: Option<String>,
     pub to: Option<String>,
     pub pointer: Option<bool>,
+    pub about: Option<Told>,
+}
+
+/// Of a conversation.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Told {
+    pub title: Option<String>,
 }
 
 #[derive(Deserialize)]

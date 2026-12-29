@@ -122,6 +122,8 @@ pub struct Outcome {
 pub struct Thing {
     pub kind: String,
     pub name: String,
+    /// Of a conversation.
+    pub title: Option<String>,
     pub why: Option<String>,
     pub to: Option<String>,
     /// Of notes beside others: whether Claude is told of them.
@@ -666,6 +668,10 @@ fn sort_in(outcome: &mut Outcome, item: Item) {
     let thing = Thing {
         kind: rules::shown(&item.kind, 40),
         name: rules::shown(&item.name, 300),
+        title: item
+            .about
+            .and_then(|about| about.title)
+            .map(|title| rules::shown(&title, 200)),
         why: item.why.map(|why| rules::shown(&why, 80)),
         to: item.to.map(|to| rules::shown(&to, 300)),
         pointer: item.pointer,

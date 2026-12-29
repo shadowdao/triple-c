@@ -636,18 +636,23 @@ async fn a_bundle_that_arrives_damaged_is_sent_again_but_not_for_ever() {
     app.start().await;
     app.done().await;
 
-    let service = Service::start().await;
-    let app = App::new();
-    app.sign_in(&service.line()).await.unwrap();
-    service.inner().plan = Some(json!({"files": 9, "bytes": 9}));
-    service.instead("GET /", u32::MAX, 200, failing(&refused));
-    service.instead("POST /bundles/1/unpack", u32::MAX, 202, failing(&refused));
-    app.start().await;
-    let View::Stopped { problem, .. } = app.ended().await else {
-        panic!("{:?}", app.view());
-    };
-    assert_eq!(problem.code, "refused");
-    assert_eq!(problem.said.as_deref(), Some("bad <b>path</b>"));
+    for (failure, tries) in [(&refused, 1), (&damaged, 6)] {
+        let service = Service::start().await;
+        let app = App::new();
+        app.sign_in(&service.line()).await.unwrap();
+        service.inner().plan = Some(json!({"files": 9, "bytes": 9}));
+        service.instead("GET /", u32::MAX, 200, failing(failure));
+        let at = "POST /bundles/1/unpack";
+        service.instead(at, u32::MAX, 202, failing(failure));
+        app.start().await;
+        let View::Stopped { problem, .. } = app.ended().await else {
+            panic!("{:?}", app.view());
+        };
+        assert_eq!(problem.code, failure["error"]);
+        let said = failure.get("why").map(|_| "bad <b>path</b>");
+        assert_eq!(problem.said.as_deref(), said);
+        assert_eq!(service.count(at), tries);
+    }
 }
 
 #[tokio::test]
@@ -762,10 +767,51 @@ async fn a_project_that_is_removed_takes_its_copy_along() {
 async fn two_copies_of_one_project_do_not_mix() {
     let (service, other) = (Service::start().await, Service::start().await);
     let app = App::new();
+    let (choice, line) = (app.choice().await, other.line());
     app.sign_in(&service.line()).await.unwrap();
-    let error = app.sign_in(&other.line()).await.unwrap_err();
+    let again = app
+        .copies
+        .sign_in(&app.project, app.source(), &line, &choice);
+    let error = again.await.unwrap_err();
     assert!(error.contains("not finished"), "{error}");
     assert_eq!(other.count(""), 0);
+}
+
+#[tokio::test]
+async fn a_dialog_that_is_closed_ends_looking_but_not_signing_in() {
+    let service = Service::start().await;
+    let app = App::new();
+    let line = service.line();
+    let choice = app.choice().await;
+    // The code would be used up, and nobody would have the pass.
+    let signing = app
+        .copies
+        .sign_in(&app.project, app.source(), &line, &choice);
+    let closing = async {
+        while app.view() == View::None {
+            app.copies.stop_looking(&app.project);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let (signed, ()) = tokio::join!(signing, closing);
+    assert!(matches!(signed.unwrap(), View::SignedIn { .. }));
+    // Opened again before it was done, it does not look through the project for nothing.
+    assert!(app
+        .copies
+        .look(&app.project, app.source())
+        .await
+        .unwrap_err()
+        .contains("under way"));
+
+    let app = App::new();
+    let looking = app.copies.look(&app.project, app.source());
+    let closing = async {
+        tokio::task::yield_now().await;
+        app.copies.stop_looking(&app.project);
+    };
+    let (looked, ()) = tokio::join!(looking, closing);
+    assert!(looked.is_err());
+    app.choice().await;
 }
 
 // ── what is shown at the end ─────────────────────────────────────────────────

@@ -1,0 +1,62 @@
+import type { WebCopyChoice, WebCopyInventory } from "../../lib/types";
+
+/** What is ticked in the dialog. */
+export interface Picked {
+  conversations: Set<string>;
+  work: boolean;
+  plans: boolean;
+  memory: boolean;
+  instructions: boolean;
+  own: Set<string>;
+  knows: boolean;
+}
+
+const allOwn = (there: WebCopyInventory) => [...there.skills, ...there.agents, ...there.commands];
+
+/**
+ * Everything, but for what can run or allow something: for that somebody has to
+ * say yes, thing by thing. And nobody has said yet that they know what
+ * conversations can contain.
+ */
+export const pickedAtFirst = (there: WebCopyInventory): Picked => ({
+  conversations: new Set(there.conversations.map((one) => one.name)),
+  work: true,
+  plans: true,
+  memory: true,
+  instructions: true,
+  own: new Set(
+    allOwn(there)
+      .filter((one) => one.brings.length === 0)
+      .map((one) => one.name),
+  ),
+  knows: false,
+});
+
+/** The yes to a skill is one to what was shown of it: Rust compares. */
+export const choiceOf = (there: WebCopyInventory, picked: Picked): WebCopyChoice => ({
+  conversations: there.conversations
+    .map((one) => one.name)
+    .filter((name) => picked.conversations.has(name)),
+  work: picked.work,
+  memory: picked.memory && there.memory.length > 0,
+  plans: picked.plans,
+  own: allOwn(there)
+    .filter((one) => picked.own.has(one.name))
+    .map(({ name, brings }) => ({ name, brings })),
+  instructions: picked.instructions && there.instructions !== null,
+  knows: picked.knows,
+});
+
+/** Claude writes its notes from conversations. Rust asks for the same. */
+export const needsYes = (hasConversations: boolean, hasMemory: boolean) =>
+  hasConversations || hasMemory;
+
+/** Why it cannot go on, or null. */
+export function whatIsMissing(choice: WebCopyChoice): string | null {
+  const has =
+    choice.conversations.length > 0 || choice.memory || choice.own.length > 0 || choice.instructions;
+  if (!has) return "Choose something to copy first.";
+  if (needsYes(choice.conversations.length > 0, choice.memory) && !choice.knows)
+    return "Confirm first that you know that passwords and keys can be in it.";
+  return null;
+}

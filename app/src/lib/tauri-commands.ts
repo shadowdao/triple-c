@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  BackupOutcome, Project, ProjectPath, NewProjectHost, RemoveProjectOptions, WipChoice, UnsavedWork, WorkspaceStatus, ProjectRemovalReport, ProjectResetOutcome, ContainerInfo, AppSettings, SettingsImportPreview, SettingsImportOutcome, UpdateInfo, ImageUpdateInfo, FileEntry, FileContents, WebTerminalInfo, SttStatus, GatewayStatus, InstallOptions, DockerStatus, ResourceLimitDefaults, ClaudeSession, ContainerCapabilities, ScheduledTask, ScheduledTaskInput, SchedulerNotification, AuthBridgeStatus, BrowserViewStatus, BrowserViewPopoutState, BrowserPageState, PlaywrightDetection, BrowserSetupOutcome, BrowserInstallTarget, ContainerStaleness, MigrationOptions, MigrationReport, MigrationState, ClearTokenOutcome, CaCertInfo, UploadOutcome, Note, ViewerFile, ViewerPoll, ViewerSaved, ViewerState, FileDiff, InstallScope, ItemUpdate, Marketplace, MarketplaceAccount, MarketplaceItemRef, MarketplaceSnapshot, PluginComponent, ProjectSyncResult, SyncReport, HostConnection, CallerIdentity, PermissionReport, PolicyFile, HourlyEstimate, AwsWorkspaceConfig, Tier, EnvironmentScan, NetworkChoice, ModuleKind, Ec2Choice, Ec2Compute, Ec2InstanceTable, Ec2Capacity, SavedBundle, OpenedTerminal, WorkspaceTerminal, ReattachOutcome, OrphanVolumeReport, VolumeSizes, ProjectDiskUsage, CacheClearReport } from "./types";
+  BackupOutcome, Project, ProjectPath, NewProjectHost, RemoveProjectOptions, WipChoice, UnsavedWork, WorkspaceStatus, ProjectRemovalReport, ProjectResetOutcome, ContainerInfo, AppSettings, SettingsImportPreview, SettingsImportOutcome, UpdateInfo, ImageUpdateInfo, FileEntry, FileContents, WebTerminalInfo, SttStatus, GatewayStatus, InstallOptions, DockerStatus, ResourceLimitDefaults, ClaudeSession, ContainerCapabilities, ScheduledTask, ScheduledTaskInput, SchedulerNotification, AuthBridgeStatus, BrowserViewStatus, BrowserViewPopoutState, BrowserPageState, PlaywrightDetection, BrowserSetupOutcome, BrowserInstallTarget, ContainerStaleness, MigrationOptions, MigrationReport, MigrationState, ClearTokenOutcome, CaCertInfo, UploadOutcome, Note, ViewerFile, ViewerPoll, ViewerSaved, ViewerState, FileDiff, InstallScope, ItemUpdate, Marketplace, MarketplaceAccount, MarketplaceItemRef, MarketplaceSnapshot, PluginComponent, ProjectSyncResult, SyncReport, HostConnection, CallerIdentity, PermissionReport, PolicyFile, HourlyEstimate, AwsWorkspaceConfig, Tier, EnvironmentScan, NetworkChoice, ModuleKind, Ec2Choice, Ec2Compute, Ec2InstanceTable, Ec2Capacity, SavedBundle, OpenedTerminal, WorkspaceTerminal, ReattachOutcome, OrphanVolumeReport, VolumeSizes, ProjectDiskUsage, CacheClearReport, WebCopyChoice, WebCopyInventory, WebCopyNotes, WebCopyView } from "./types";
 
 // Docker
 export const checkDocker = () => invoke<boolean>("check_docker");
@@ -582,6 +582,31 @@ export const rollbackMigration = (projectId: string) =>
  *  app crash shows up here as phase "interrupted". */
 export const getMigrationState = (projectId: string) =>
   invoke<MigrationState | null>("get_migration_state", { projectId });
+
+// Copy to Triple-C Web. The code goes to Rust once, in `line`, and never comes back;
+// changes come as the event `web-copy-changed`.
+export const webCopyState = (projectId: string) =>
+  invoke<WebCopyView>("web_copy_state", { projectId });
+export const webCopyLook = (projectId: string) =>
+  invoke<WebCopyInventory>("web_copy_look", { projectId });
+export const webCopyStopLooking = (projectId: string) =>
+  invoke<void>("web_copy_stop_looking", { projectId });
+export const webCopySignIn = (projectId: string, line: string, choice: WebCopyChoice) =>
+  invoke<WebCopyView>("web_copy_sign_in", { projectId, line, choice });
+export const webCopyAskRoom = (projectId: string) =>
+  invoke<WebCopyView>("web_copy_ask_room", { projectId });
+export const webCopyStart = (projectId: string, notes: WebCopyNotes) =>
+  invoke<WebCopyView>("web_copy_start", { projectId, notes });
+export const webCopyContinue = (projectId: string) =>
+  invoke<WebCopyView>("web_copy_continue", { projectId });
+export const webCopyCancel = (projectId: string) =>
+  invoke<WebCopyView>("web_copy_cancel", { projectId });
+/** Puts away what is left on this computer; the service is not told. */
+export const webCopyForget = (projectId: string) =>
+  invoke<WebCopyView>("web_copy_forget", { projectId });
+/** Opens the address that was pasted. It is not known here. */
+export const webCopyOpen = (projectId: string) =>
+  invoke<void>("web_copy_open", { projectId });
 
 /** Open a URL in the user's own browser.
  *

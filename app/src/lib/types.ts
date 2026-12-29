@@ -1618,3 +1618,157 @@ export interface BackupOutcome {
   /** Configuration files left out because their keys could not be removed. */
   unsanitized: string[];
 }
+
+// Copy to Triple-C Web: `move_to_web/` in Rust. Names, titles and `said` are texts
+// from the container or from the service: shown as text, never as anything else.
+
+/** `move_to_web::inventory::Amount`. */
+export interface WebCopyAmount {
+  files: number;
+  bytes: number;
+}
+
+/** What a skill, agent or command can run or allow: `move_to_web::brings::Word`. */
+export type WebCopyBrings =
+  | "allowed-tools"
+  | "commands"
+  | "hooks"
+  | "initialPrompt"
+  | "mcpServers"
+  | "permissionMode"
+  | "programs"
+  | "unclear";
+
+export interface WebCopyConversation {
+  name: string;
+  title: string | null;
+  last: string | null;
+  /** Seconds since 1970. */
+  time: number;
+  cwd: string | null;
+  scripted: boolean;
+  bytes: number;
+  /** Subagents and long outputs. */
+  work: WebCopyAmount;
+  plans: string[];
+}
+
+export interface WebCopyOwn {
+  name: string;
+  amount: WebCopyAmount;
+  brings: WebCopyBrings[];
+}
+
+export interface WebCopyRepository {
+  folder: string;
+  remotes: { name: string; address: string | null }[];
+  /** `null` where it could not be found out. */
+  not_pushed: number | null;
+  changed: number | null;
+  stashes: number | null;
+}
+
+/** `move_to_web::inventory::NotCopied`. `null` where it could not be read. */
+export interface WebCopyNotCopied {
+  environment: string[];
+  mcp_servers: string[] | null;
+  plugins: string[] | null;
+  from_triple_c: string[];
+  from_marketplace: string[];
+  repositories: WebCopyRepository[] | null;
+  other_plans: string[];
+  /** By `move_to_web::rules::Why`. */
+  left: Record<string, WebCopyAmount & { names: string[] }>;
+  is_incomplete: boolean;
+}
+
+/** `move_to_web::inventory::Inventory`: what a copy could have. */
+export interface WebCopyInventory {
+  conversations: WebCopyConversation[];
+  memory: { folder: string; amount: WebCopyAmount }[];
+  skills: WebCopyOwn[];
+  agents: WebCopyOwn[];
+  commands: WebCopyOwn[];
+  instructions: number | null;
+  not_copied: WebCopyNotCopied;
+}
+
+/** `move_to_web::plan::Choice`. */
+export interface WebCopyChoice {
+  conversations: string[];
+  work: boolean;
+  memory: boolean;
+  plans: boolean;
+  own: { name: string; brings: WebCopyBrings[] }[];
+  instructions: boolean;
+  /** "I know that conversations can contain passwords and keys". */
+  knows: boolean;
+}
+
+/** What becomes of Claude's notes if the system has some: `move_to_web::run::Notes`. */
+export type WebCopyNotes = "beside" | "leave";
+
+export interface WebCopyTo {
+  host: string;
+  system: string;
+  account: string;
+}
+
+/** `move_to_web::problem::Problem`. */
+export interface WebCopyProblem {
+  code: string;
+  text: string;
+  /** What the system itself says. */
+  said?: string;
+}
+
+export interface WebCopyProgress {
+  stage: "beginning" | "packing" | "sending" | "unpacking" | "placing" | "finishing";
+  done: number;
+  all: number;
+  seconds_left: number | null;
+  waiting: WebCopyProblem | null;
+}
+
+export interface WebCopyThing {
+  kind: string;
+  name: string;
+  title: string | null;
+  why: string | null;
+  to: string | null;
+  pointer: boolean | null;
+}
+
+/** `move_to_web::run::Outcome`. */
+export interface WebCopyOutcome {
+  placed: { files: number; bytes: number; counts: Record<string, Record<string, number>> };
+  is_without_names: boolean;
+  kept: WebCopyThing[];
+  failed: WebCopyThing[];
+  beside: WebCopyThing[];
+  stayed: { name: string; why: "gone" | "grown" | "empty" | "changed" }[];
+  more: number;
+}
+
+/** `move_to_web::copies::View`: where the copy of a project is. */
+export type WebCopyView =
+  | { state: "none" }
+  | {
+      state: "signed-in";
+      to: WebCopyTo;
+      needed: number;
+      free: number | null;
+      conversations: number | null;
+      has_memory: boolean;
+      trouble: WebCopyProblem | null;
+    }
+  | { state: "going"; to: WebCopyTo; progress: WebCopyProgress; can_cancel: boolean }
+  | {
+      state: "stopped";
+      to: WebCopyTo | null;
+      problem: WebCopyProblem;
+      can_continue: boolean;
+      can_cancel: boolean;
+      can_forget: boolean;
+    }
+  | { state: "done"; to: WebCopyTo; outcome: WebCopyOutcome };
