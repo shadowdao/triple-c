@@ -14,7 +14,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -29,6 +29,8 @@ use crate::{users, AppState};
 const MOST_TRIES: i32 = 4;
 /// How many systems are asked at once. One that does not answer keeps nobody else waiting.
 const MOST_AT_ONCE: usize = 8;
+/// More than there ever is between two looks at something that works.
+const LATELY: Duration = Duration::from_secs(60);
 /// The longest between two looks at what a move left in a system that does not do its part.
 const LONGEST: Duration = Duration::from_secs(3600);
 
@@ -53,12 +55,21 @@ struct Row {
 pub async fn run(state: AppState, stopping: CancellationToken) {
     let mut at_work = JoinSet::new();
     let mut busy = HashSet::new();
+    let mut last = Instant::now();
     loop {
-        let mut wait = state.move_timing.look;
+        // Whoever has something new to do says so. Only systems come back without a word, and
+        // while there was nothing for a while, that is seen a little later.
+        let look = state.move_timing.look;
+        let wait = if last.elapsed() < LATELY {
+            look
+        } else {
+            3 * look
+        };
         match due(&state, &busy).await {
-            // Whoever has something new to do says so. Only systems come back without a word.
-            Ok(rows) if rows.is_empty() && at_work.is_empty() => wait *= 3,
             Ok(rows) => {
+                if !rows.is_empty() {
+                    last = Instant::now();
+                }
                 for row in rows.into_iter().take(MOST_AT_ONCE - at_work.len()) {
                     busy.insert(row.owner_id);
                     let state = state.clone();

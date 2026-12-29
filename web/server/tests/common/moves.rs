@@ -178,7 +178,8 @@ impl App {
                 if shown["work"].is_null() {
                     return shown;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                // A pass can ask 600 times a minute, and a slow machine may need all of it.
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
         })
         .await

@@ -803,6 +803,40 @@ async fn a_pass_that_ends_while_a_piece_is_on_its_way_is_good_for_nothing_after_
     }
 }
 
+#[tokio::test]
+async fn a_piece_that_a_broken_connection_cut_off_is_sent_again() {
+    let mut world = World::new().await;
+    // One that comes back with the credential that it had.
+    world.system = add_system(&world.setup.pool, world.setup.ann, "other").await;
+    let (credential, ..) = enrol(&world.setup.pool, world.system).await;
+    let authorization = with_credential(&credential);
+    let machine = connect_with(&world.setup, world.system, &world.mover, &authorization).await;
+    world.machine = Some(machine);
+    let app = world.begun().await;
+    ok(app.announce(1, FIRST).await);
+    let half = FIRST.len() / 2;
+    ok(app.piece(1, FIRST, 0, &FIRST[..half]).await);
+
+    let (is_there, go_on) = world.mover.hold_piece();
+    let sender = app.clone();
+    let piece = tokio::spawn(async move { sender.piece(1, FIRST, half, &FIRST[half..]).await });
+    soon(is_there).await.unwrap();
+    world.machine = None;
+    let reply = soon(piece).await.unwrap();
+    assert!(reply.status.is_server_error(), "{}", reply.text());
+    assert!(reply.json()["code"].is_string(), "{}", reply.text());
+    drop(go_on);
+    // The app hears what has come for sure, and its place is free again.
+    assert_eq!(app.show().await.json()["bundle"]["received"], half);
+
+    let machine = connect_with(&world.setup, world.system, &world.mover, &authorization).await;
+    world.machine = Some(machine);
+    ok(app.piece(1, FIRST, half, &FIRST[half..]).await);
+    accepted(app.unpack(1).await);
+    assert_eq!(app.rest().await["unpacked"], 1);
+    world.finish().await;
+}
+
 /// Else a move that was cancelled at that moment would stay in the system.
 #[tokio::test]
 async fn one_that_ends_while_it_is_begun_is_removed_all_the_same() {
