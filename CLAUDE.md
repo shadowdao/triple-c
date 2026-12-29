@@ -1160,9 +1160,11 @@ Anthropic and Bedrock deliberately keep Claude Code's own defaults.
 
 ### Copy to Triple-C Web: the desktop half (`move_to_web/`)
 
-Looks through a project and packs what goes to the web service. **So far nothing calls it**: sending, the commands
-and the page are the next part (hence the `allow(dead_code)` in `lib.rs`; take it away with them). The flow is at the
-top of `move_to_web/mod.rs`, the format in `docs/superpowers/specs/2026-12-28-web-move-format.md`.
+Looks through a project, packs what goes to the web service, and sends it. The parts are at the top of
+`move_to_web/mod.rs`, the format in `docs/superpowers/specs/2026-12-28-web-move-format.md`, the service's side in
+`web/README.md` (*Copies from the desktop app*). Commands: `commands/move_commands.rs` (`web_copy_*`); page:
+`hooks/useWebCopy.ts`, `components/projects/WebCopy*.tsx`, words in `webCopyText.ts`. In visible words it is a "copy",
+never a "move".
 
 - **Only what fits a pattern in `rules.rs` is copied, never "all but".** A new kind of file needs a pattern there *and*
   in `where` of `web/server/src/moves/triple-c-move`. Links, files with a second name elsewhere, pipes and hidden files
@@ -1179,6 +1181,24 @@ top of `move_to_web/mod.rs`, the format in `docs/superpowers/specs/2026-12-28-we
   because the system refuses a file that comes twice.
 - It has its own `claim`, not `project_lock`: Stop, Reset and Remove stay possible and only interrupt it. A project
   that is claimed there (a migration) is refused.
+- **The run is in Rust, not in the page** (`copies.rs`): closing the dialog only hides it. The page is told by the event
+  `web-copy-changed` and asks `web_copy_state` once; after an event an older answer is dropped (`useWebCopy.ts`). After
+  a restart nothing goes on by itself: plan and bundle on the disk plus the keychain say what is there.
+- **Neither code, pass nor address goes back to the page**, into an error or the log. Only `client.rs` talks to the
+  service, with `Secret` (its `Debug` says nothing). The pass is in the keychain together with its address
+  (`web-copy-pass`), so it can only go where it came from; it goes at the end, on Cancel and with the project.
+  `web_copy_open` opens the pasted address and takes none.
+- **https only, certificates as this computer trusts them, no redirects, bounded answers.** http to loopback is
+  compiled in for tests only. `ca_cert_path` in the settings is for containers and is not used here, as for all other
+  requests of the app: a company's CA has to be in the store of the computer.
+- **All sentences about problems are in `problem.rs`.** The service's own texts are never shown; what the *system* says
+  (`why`) is shown as its words, cleaned by `rules::shown`. A new code of the service needs a decision in `run.rs`
+  (`wait_for`: does it pass by itself?) and a sentence there; one that is not known stops the copy.
+- `run.rs` asks the service at each turn where the copy is and goes on from there, so a break, a lost answer and a
+  restart are the same case. Whatever repeats must have an end if nothing moves on, or wait visibly.
+- Tests: `tests/sending.rs` against a small service in the process (`tests/service.rs`); `tests/whole.rs` (ignored) from
+  a container through the app's code and the **real** service into another container. Run it after changes to
+  `client.rs`, `run.rs` or the service's `moves`; how is written at its top.
 
 ### Marketplace
 
