@@ -30,7 +30,7 @@ function factsAtAws({ in_use, max_systems, max_running_cores, max_data_gib, admi
 }
 
 const COSTS =
-  "AWS charges for each system by the hour for as long as it runs: about $0.10 with 2 cores and 8 GB of memory, which are about $75 a month if it is never stopped. A stopped system still costs its disks, about $3 to $6 a month. What is sent to the internet can cost more. These are prices of us-west-2 in 2026, and the bill goes to the account.";
+  "AWS charges for each system by the hour for as long as it runs: about $0.10 with 2 cores and 8 GB of memory, which are about $75 a month if it is never stopped. A stopped system still costs its disks, about 8 cents a month for each GB: about $4 with a disk of 30 GB, and $18 with one of 200 GB. What is sent to the internet can cost more. These are prices of us-west-2 in 2026, and the bill goes to the account.";
 
 const HOW_TO_PREPARE = [
   "Prepare the account first, with the scripts in web/aws: they make a network, an image and a user for this service. Their README says how.",
