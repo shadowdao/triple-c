@@ -15,6 +15,9 @@ mod install_helper;
 mod logging;
 mod marketplace;
 mod models;
+// Its commands and its page come with the next part.
+#[allow(dead_code, unused_imports)]
+mod move_to_web;
 mod project_lock;
 mod sidecar_placeholder;
 mod storage;
@@ -304,6 +307,8 @@ pub fn run() {
             // the sweep lists them; the sweep runs last and collects both.
             let projects_store_for_cleanup = projects_store_setup.clone();
             let settings_store_for_cleanup = settings_store_setup.clone();
+            // Bundles hold whole conversations; no daemon is needed to remove them.
+            tauri::async_runtime::spawn_blocking(crate::move_to_web::sweep_logged);
             tauri::async_runtime::spawn(async move {
                 crate::docker::reap_probe_containers().await;
                 // Probe *images* too, and for a sharper reason: a probe

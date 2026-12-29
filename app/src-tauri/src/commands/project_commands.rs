@@ -775,6 +775,12 @@ pub async fn remove_project(
         log::warn!("Could not remove notes for project {}: {}", project_id, e);
     }
 
+    // A copy to Triple-C Web that is under way has whole conversations of the
+    // project in its bundles, which must not outlive it.
+    if let Err(e) = crate::move_to_web::clear(&project_id) {
+        log::warn!("Could not remove an unfinished copy of project {}: {}", project_id, e);
+    }
+
     // Stop and remove container if it exists. Everything named in `report`
     // below is what will be unreachable the moment this function drops the
     // project record — see [`ProjectRemovalReport`] and
