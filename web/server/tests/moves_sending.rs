@@ -19,7 +19,7 @@ mod common;
 use common::enrol::{add_system, enrol, with_credential};
 use common::machine::{soon, Machine, HANGS};
 use common::mover::Mover;
-use common::moves::App;
+use common::moves::{sum, App};
 use common::terminals::Setup;
 use common::{add_user, Client, Reply};
 
@@ -461,9 +461,13 @@ async fn no_more_comes_than_was_announced_and_than_there_may_be() {
     refused(&announce(most + 1).await, 413, "too_much");
     refused(&announce(0).await, 413, "too_much");
     ok(announce(most).await);
-    // What is unpacked counts too.
-    world.run(&format!("UPDATE moves SET sent = {most}")).await;
-    refused(&announce(1).await, 413, "too_much");
+    // What is unpacked counts too: all together can be as large as this.
+    let all = 1000 + 1 + 6 * 1024 + (4 << 20);
+    world
+        .run(&format!("UPDATE moves SET sent = {}", all - 1))
+        .await;
+    ok(announce(1).await);
+    refused(&announce(2).await, 413, "too_much");
     world.finish().await;
 }
 
@@ -528,7 +532,13 @@ async fn what_is_cut_off_is_begun_again_three_times() {
         json!({ "work": "unpack", "error": "cut-off" })
     );
     assert_eq!(world.mover.knobs().begun.len(), 4);
-    // Nothing is lost, and whoever asks again gets as many tries.
+    assert_eq!(shown["bundle"]["received"], FIRST.len());
+    world.finish().await;
+
+    // Whoever asks again gets as many tries. Here the program has the time that it needs.
+    let world = World::new().await;
+    let app = world.begun().await;
+    app.send_bundle(1, FIRST, PIECE).await;
     world.mover.knobs().cut_off = 1;
     accepted(app.unpack(1).await);
     let shown = app.rest().await;
@@ -1123,6 +1133,483 @@ async fn an_earlier_move_in_the_system_is_cleared_away() {
     world.finish().await;
 }
 
+/// One that is late says what it says, and the next bundle is on its way already.
+#[tokio::test]
+async fn a_late_second_start_takes_nothing_of_the_next_bundle() {
+    let world = World::new().await;
+    let app = world.begun().await;
+    app.send_bundle(1, FIRST, PIECE).await;
+    accepted(app.unpack(1).await);
+    assert_eq!(app.rest().await["unpacked"], 1);
+    app.send_bundle(2, SECOND, PIECE).await;
+    let (size, sha256) = (FIRST.len().to_string(), sum(FIRST));
+    let late = world
+        .mover
+        .run(&["unpack", MOVE, "1", &size, &sha256])
+        .await;
+    assert_eq!(late["ok"], true, "{late}");
+    accepted(app.unpack(2).await);
+    let shown = app.rest().await;
+    assert_eq!(
+        (&shown["unpacked"], &shown["failure"]),
+        (&json!(2), &Value::Null)
+    );
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn whoever_misses_pieces_in_the_system_sends_them_again() {
+    let world = World::new().await;
+    let app = world.begun().await;
+    app.send_bundle(1, FIRST, PIECE).await;
+    let pieces = world.mover.own(MOVE).join("pieces");
+    std::fs::rename(&pieces, world.mover.own(MOVE).join("away")).unwrap();
+    std::fs::create_dir(&pieces).unwrap();
+    accepted(app.unpack(1).await);
+    let shown = app.rest().await;
+    assert_eq!(shown["failure"]["error"], "incomplete", "{shown}");
+    // So there is only one thing to do, and it helps.
+    assert_eq!(shown["bundle"], Value::Null);
+    refused(&app.piece(1, FIRST, 0, FIRST).await, 409, "wrong_bundle");
+    refused(&app.unpack(1).await, 409, "wrong_bundle");
+    app.send_bundle(1, FIRST, PIECE).await;
+    accepted(app.unpack(1).await);
+    assert_eq!(app.rest().await["unpacked"], 1);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn what_the_system_has_no_more_does_not_count_against_the_rest() {
+    for way in ["announce", "plan", "place"] {
+        let world = World::new().await;
+        let app = world.begun().await;
+        app.send_bundle(1, FIRST, PIECE).await;
+        accepted(app.unpack(1).await);
+        app.rest().await;
+        // All that was announced has come, and then the system goes back.
+        world.run("UPDATE moves SET sent = 1000000000").await;
+        let bundles = world.mover.own(MOVE).join("bundles");
+        std::fs::rename(bundles.join("1"), world.mover.own(MOVE).join("away")).unwrap();
+        match way {
+            "announce" => {
+                refused(&app.announce(2, SECOND).await, 413, "too_much");
+                world.run("UPDATE moves SET sent = 1").await;
+                refused(&app.announce(2, SECOND).await, 409, "wrong_bundle");
+                assert_eq!(world.one("sent").await, 0);
+            }
+            "plan" => {
+                ok(app.plan().await);
+            }
+            _ => {
+                accepted(app.place(1).await);
+                assert_eq!(app.rest().await["failure"]["error"], "went-back");
+            }
+        }
+        ok(app.announce(1, FIRST).await);
+        world.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_is_no_larger_than_the_room_that_was_asked_for() {
+    let world = World::new().await;
+    let app = world.app().await;
+    let plan = json!({
+        "format": 1, "project": "a", "files": 20_000, "bytes": 1000, "memory": "beside",
+    });
+    ok(app.send_json(Method::PUT, "/api/move/plan", plan).await);
+    let room: u64 = 20_000 * 4096 + 1100;
+    for (size, status) in [(room + 1, 413), (room, 200)] {
+        let about = json!({ "size": size, "sha256": sum(FIRST) });
+        let reply = app
+            .send_json(Method::POST, "/api/move/bundles/1", about)
+            .await;
+        assert_eq!(reply.status, status, "{}", reply.text());
+    }
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn a_system_that_only_says_why_not_is_told_of() {
+    let mut world = World::new().await;
+    for (work, error) in [("unpack", "wrong-user"), ("place", "old-python")] {
+        let app = world.unpacked().await;
+        let said = json!({ "ok": false, "error": error }).to_string();
+        world.mover.knobs().says = Some(Box::new(move |_| Some(said.clone())));
+        let reply = app.send(Method::GET, "/api/move/system").await;
+        refused(&reply, 502, "failed");
+        assert_eq!(reply.json()["reason"], error);
+        if work == "unpack" {
+            let size = SECOND.len();
+            let digest = sum(SECOND);
+            world
+                .run(&format!(
+                    "UPDATE moves SET bundle_sha256 = '{digest}', bundle_size = {size},
+                         received = {size}"
+                ))
+                .await;
+            accepted(app.unpack(3).await);
+        } else {
+            accepted(app.place(2).await);
+        }
+        let shown = app.rest().await;
+        assert_eq!(shown["failure"], json!({ "work": work, "error": error }));
+        world.finish().await;
+        world = World::new().await;
+    }
+    world.finish().await;
+}
+
+/// Whoever only looks holds the lock for a moment.
+#[tokio::test]
+async fn a_system_that_is_busy_at_the_first_look_is_asked_again_soon() {
+    let timing = MoveTiming {
+        look_later: Duration::from_secs(3600),
+        ..quick()
+    };
+    let world = World::with(timing).await;
+    let app = world.begun().await;
+    app.send_bundle(1, FIRST, PIECE).await;
+    let mut is_first = true;
+    world.mover.knobs().says = Some(Box::new(move |_| {
+        let busy = r#"{"ok":true,"state":"sending","working":true,"unpacked":{"bundles":0,"files":0,"bytes":0}}"#;
+        std::mem::take(&mut is_first).then(|| busy.into())
+    }));
+    accepted(app.unpack(1).await);
+    assert_eq!(app.rest().await["unpacked"], 1);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn what_is_left_in_a_system_is_not_forgotten_however_long_it_is_away() {
+    let mut world = World::new().await;
+    let app = world.begun().await;
+    app.send_bundle(1, FIRST, PIECE).await;
+    world.stop_working().await;
+    assert_eq!(app.give_up().await, StatusCode::NO_CONTENT);
+    let long_ago = "UPDATE moves SET ended_at = now() - interval '400 days'";
+    for (column, value, back) in [("left_over", "true", "true"), ("work", "'place'", "NULL")] {
+        world
+            .run(&format!(
+                "{long_ago}; UPDATE moves SET left_over = false, work = NULL;
+                 UPDATE moves SET {column} = {value}"
+            ))
+            .await;
+        let now = chrono::Utc::now();
+        assert_eq!(moves::prune(&world.setup.pool, now).await.unwrap(), 0);
+        world
+            .run(&format!("UPDATE moves SET {column} = {back}"))
+            .await;
+    }
+    world.run("UPDATE moves SET left_over = true").await;
+    world.work();
+    world.until("NOT left_over").await;
+    assert_eq!(world.mover.left(), 0);
+    let now = chrono::Utc::now();
+    assert_eq!(moves::prune(&world.setup.pool, now).await.unwrap(), 1);
+    world.finish().await;
+}
+
+/// It says of a cancelled move that it is being placed, and then that it is not.
+#[tokio::test]
+async fn a_system_that_contradicts_itself_is_not_asked_without_a_pause() {
+    let timing = MoveTiming {
+        again: Duration::from_secs(3600),
+        ..quick()
+    };
+    let world = World::with(timing).await;
+    let app = world.begun().await;
+    world.mover.knobs().says = Some(Box::new(|asked| {
+        Some(match asked[0].as_str() {
+            "cancel" => r#"{"ok":false,"error":"wrong-state","state":"placing"}"#.into(),
+            _ => r#"{"ok":true,"state":"sending","unpacked":{"bundles":0,"files":0,"bytes":0}}"#
+                .into(),
+        })
+    }));
+    assert_eq!(app.give_up().await, StatusCode::NO_CONTENT);
+    world
+        .until("coalesce(look_at > now() + interval '30 minutes', false)")
+        .await;
+    assert_eq!(world.one("left_over").await, true);
+    world.finish().await;
+}
+
+/// Eight whose systems are always at work, and one who comes after them by their ID.
+#[tokio::test]
+async fn everybody_has_their_turn() {
+    let setup = Setup::empty(|state| {
+        state.move_timing = MoveTiming {
+            look: Duration::ZERO,
+            look_later: Duration::ZERO,
+            ..quick()
+        }
+    })
+    .await;
+    let mut users = Vec::new();
+    for n in 0..9 {
+        users.push(add_user(&setup.pool, &format!("user-{n}"), false, &[]).await);
+    }
+    users.sort();
+    let mut all = Vec::new();
+    for user in users {
+        let mover = Mover::new();
+        let (system, machine) = connected(&setup, user, &mover).await;
+        let app = App::started(&setup.router, &setup.client(user).await, system).await;
+        ok(app.plan().await);
+        app.send_bundle(1, FIRST, PIECE).await;
+        accepted(app.unpack(1).await);
+        all.push((app, mover, machine));
+    }
+    for (_, mover, _) in &all {
+        mover.knobs().says = Some(Box::new(|_| {
+            Some(r#"{"ok":true,"state":"sending","working":true,"unpacked":{"bundles":0,"files":0,"bytes":0}}"#.into())
+        }));
+    }
+    let state = setup.state.clone();
+    let worker = tokio::spawn(moves::run(state.clone(), state.stopping.clone()));
+    let asked = |n: usize| all[n].1.knobs().asked.len();
+    let before = asked(8);
+    soon(async {
+        while asked(8) < before + 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    worker.abort();
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn who_waited_while_the_pass_ended_hears_nothing_of_the_system() {
+    for path in ["/api/move/items", "/api/move/system"] {
+        let world = World::new().await;
+        let app = world.begun().await;
+        let (is_there, go_on) = world.mover.hold_question();
+        let send = |path: &'static str| {
+            let app = app.clone();
+            tokio::spawn(async move { app.send(Method::GET, path).await })
+        };
+        let first = send("/api/move/system");
+        soon(is_there).await.unwrap();
+        let asked = world.mover.knobs().asked.len();
+        let second = send(path);
+        // Should it come later than this on a slow machine, it is refused all the same.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!second.is_finished());
+        let end = world
+            .client
+            .send(Method::DELETE, &world.path(&format!("/{MOVE}")), None)
+            .await;
+        assert_eq!(end.status, StatusCode::NO_CONTENT);
+        world.mover.knobs().says = Some(Box::new(|_| None));
+        go_on.send(()).unwrap();
+        soon(first).await.unwrap();
+        let late = soon(second).await.unwrap();
+        assert_eq!(late.status, StatusCode::UNAUTHORIZED, "{}", late.text());
+        let asked_since = world.mover.knobs().asked[asked..].to_vec();
+        assert!(
+            asked_since.iter().filter(|one| one[0] == "state").count() <= 1,
+            "{asked_since:?}"
+        );
+        world.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn slow_pieces_leave_room_for_what_the_owner_does() {
+    let world = World::new().await;
+    let app = world.begun().await;
+    let mut slow = Vec::new();
+    for _ in 0..2 {
+        let zeros = "0".repeat(64);
+        let path = format!("/api/move/bundles/1/0?bundle={zeros}&sha256={zeros}");
+        let mut request = app.request(Method::PUT, &path);
+        let (reading, is_read) = tokio::sync::oneshot::channel();
+        let mut reading = Some(reading);
+        // It is read once it has its room, and never ends.
+        let body = futures_util::stream::poll_fn(move |_| {
+            reading.take().map(|reading| reading.send(()));
+            std::task::Poll::<Option<Result<bytes::Bytes, std::io::Error>>>::Pending
+        });
+        *request.body_mut() = axum::body::Body::from_stream(body);
+        let router = world.setup.router.clone();
+        slow.push(tokio::spawn(
+            async move { common::send(&router, request).await },
+        ));
+        soon(is_read).await.unwrap();
+    }
+    // It is read, and only then found to be wrong.
+    let wrong = json!({ "name": "another" });
+    let reply = world
+        .client
+        .send(Method::POST, "/api/systems", Some(wrong))
+        .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    slow.iter().for_each(|one| one.abort());
+    world.finish().await;
+}
+
+/// The disk was full, and nobody has the app open any more.
+#[tokio::test]
+async fn the_owner_has_placing_tried_again() {
+    for has_ended in [false, true] {
+        let world = World::new().await;
+        let app = world.unpacked().await;
+        let again = world.path(&format!("/{MOVE}/place"));
+        let again = async || world.client.send(Method::POST, &again, None).await;
+        refused(&again().await, 409, "not_placed");
+        world.mover.begin_placing(MOVE, 2);
+        let full = |at: u32| {
+            json!({
+                "ok": true, "state": "placing", "unpacked": { "bundles": 2, "files": 0, "bytes": 0 },
+                "failed": { "verb": "place", "error": "no-room", "at": at },
+            })
+            .to_string()
+        };
+        let mut at = 0;
+        world.mover.knobs().cut_off = usize::MAX;
+        world.mover.knobs().says = Some(Box::new(move |_| {
+            at += 1;
+            Some(full(at))
+        }));
+        accepted(app.place(2).await);
+        world.until("failure IS NOT NULL").await;
+        if has_ended {
+            let mut tx = world.setup.pool.begin().await.unwrap();
+            sqlx::query("UPDATE moves SET used_at = now() - interval '2 days'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let now = chrono::Utc::now();
+            moves::prune(&world.setup.pool, now).await.unwrap();
+            assert_eq!(world.one("state").await, "ended");
+            // It is tried by itself too, but only now and then.
+            world
+                .until("coalesce(look_at > now() + interval '30 minutes', false)")
+                .await;
+        }
+        let list = world.client.get(&world.path("")).await.json();
+        let shown = &list["moves"][0];
+        assert_eq!(shown["failure"]["error"], "no-room", "{shown}");
+        assert_eq!(
+            (&shown["is_placing"], &shown["placed"]),
+            (&json!(true), &Value::Null)
+        );
+        // There is room now.
+        world.mover.knobs().cut_off = 0;
+        world.mover.knobs().says = None;
+        accepted_empty(&again().await);
+        world.until("placed IS NOT NULL").await;
+        assert!(world.mover.files().contains(&"plans/quiet-river.md".into()));
+        refused(&again().await, 409, "placed");
+        let log = world.log().await;
+        let tried = log.iter().filter(|(action, ..)| action == "retry_move");
+        assert_eq!(tried.count(), 1);
+        world.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_can_never_be_placed_can_be_taken_back() {
+    for has_ended in [false, true] {
+        let world = World::new().await;
+        let app = world.unpacked().await;
+        world.mover.begin_placing(MOVE, 2);
+        let list = world.mover.own(MOVE).join("bundles/2/list");
+        std::fs::rename(&list, world.mover.own(MOVE).join("away")).unwrap();
+        let back = world.path(&format!("/{MOVE}/take-back"));
+        let back = async || world.client.send(Method::POST, &back, None).await;
+        // Not while it is under way.
+        world.mover.knobs().cut_off = usize::MAX;
+        let busy = r#"{"ok":true,"state":"placing","working":true,"unpacked":{"bundles":2,"files":0,"bytes":0}}"#;
+        world.mover.knobs().says = Some(Box::new(|_| Some(busy.into())));
+        accepted(app.place(2).await);
+        world.run("UPDATE moves SET is_placing = true").await;
+        refused(&back().await, 409, "placing");
+        world.mover.knobs().cut_off = 0;
+        world.mover.knobs().says = None;
+        world.until("failure IS NOT NULL").await;
+        if has_ended {
+            world
+                .run("UPDATE moves SET used_at = now() - interval '2 days'")
+                .await;
+            let now = chrono::Utc::now();
+            moves::prune(&world.setup.pool, now).await.unwrap();
+        }
+        // Neither the app nor the owner can cancel it, but this goes.
+        accepted_empty(&back().await);
+        assert!(!app.is_let_in().await);
+        world.until("back IS NOT NULL").await;
+        let state = if has_ended { "ended" } else { "cancelled" };
+        assert_eq!(world.one("state").await, state);
+        assert_eq!(world.one("work IS NULL AND NOT left_over").await, true);
+        assert!(world.mover.files().is_empty());
+        assert_eq!(world.mover.left(), 0);
+        // And the next one is not held up.
+        world.run("UPDATE moves SET id = gen_random_uuid()").await;
+        let next = App::started(&world.setup.router, &world.client, world.system).await;
+        ok(next.plan().await);
+        world.finish().await;
+    }
+}
+
+/// It was asked for, but had not begun there.
+#[tokio::test]
+async fn taking_back_what_never_began_to_be_placed_removes_it() {
+    let world = World::new().await;
+    let app = world.unpacked().await;
+    world
+        .run("UPDATE moves SET is_placing = true, failure = '{\"work\":\"place\",\"error\":\"cut-off\"}'")
+        .await;
+    let back = world.path(&format!("/{MOVE}/take-back"));
+    accepted_empty(&world.client.send(Method::POST, &back, None).await);
+    world.until("work IS NULL AND NOT left_over").await;
+    assert!(!app.is_let_in().await);
+    assert_eq!(world.one("state").await, "cancelled");
+    assert_eq!(world.mover.left(), 0);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn an_earlier_copy_that_failed_holds_up_nobody_for_ever() {
+    // The owner has it on the page, and decides.
+    let world = World::new().await;
+    let app = world.unpacked().await;
+    world.mover.begin_placing(MOVE, 2);
+    let list = world.mover.own(MOVE).join("bundles/2/list");
+    std::fs::rename(&list, world.mover.own(MOVE).join("away")).unwrap();
+    accepted(app.place(2).await);
+    world.until("failure IS NOT NULL").await;
+    world
+        .run("UPDATE moves SET used_at = now() - interval '2 days'")
+        .await;
+    let next = App::started(&world.setup.router, &world.client, world.system).await;
+    world
+        .until("coalesce(look_at > now() + interval '30 minutes', false)")
+        .await;
+    let reply = next.plan().await;
+    refused(&reply, 409, "other_copy_failed");
+    assert_eq!(
+        (&reply.json()["move"], &reply.json()["reason"]),
+        (&json!(MOVE), &json!("failed"))
+    );
+
+    // Nobody knows of it here any more. Then what is unchanged of it goes.
+    world
+        .run(&format!("DELETE FROM moves WHERE id = '{MOVE}'"))
+        .await;
+    assert_eq!(refused(&next.plan().await, 503, "other_copy"), 5);
+    soon(async {
+        while next.plan().await.status != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    assert!(world.mover.files().is_empty());
+    world.finish().await;
+}
+
 /// Others than the owner see nothing of it and change nothing.
 #[tokio::test]
 async fn only_the_owner_sees_the_things_and_takes_them_back() {
@@ -1140,6 +1627,10 @@ async fn only_the_owner_sees_the_things_and_takes_them_back() {
             .send(Method::POST, &format!("{path}/take-back"), None)
             .await;
         assert_eq!(back.status, StatusCode::NOT_FOUND);
+        let again = client
+            .send(Method::POST, &format!("{path}/place"), None)
+            .await;
+        assert_eq!(again.status, StatusCode::NOT_FOUND);
     }
     let back = format!("{here}/take-back");
     let early = world.client.send(Method::POST, &back, None).await;

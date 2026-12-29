@@ -106,6 +106,26 @@ pub async fn take_back(
     Ok(StatusCode::ACCEPTED)
 }
 
+/// Has the system try again to put a move into its place, after it could not. It is under
+/// way with the answer.
+pub async fn place_again(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((id, one)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let id = id.parse().map_err(|_| ApiError::NotFound)?;
+    let one = one.parse().map_err(|_| ApiError::NotFound)?;
+    let context = "cannot have a move placed again";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let user = authorize_change(&mut tx, &user, Access::SignedIn, None).await?;
+    let system = systems::find(&mut *tx, &user, SystemId(id)).await?;
+    state.activity_limit.change(user.id, Instant::now())?;
+    moves::place_again(&mut tx, user, &system, MoveId(one)).await?;
+    tx.commit().await.context(context)?;
+    state.wake_moves.notify_one();
+    Ok(StatusCode::ACCEPTED)
+}
+
 /// What became of each thing of a move, for the owner of the system.
 pub async fn items_of(
     State(state): State<AppState>,
@@ -273,8 +293,7 @@ pub async fn items(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Items>, ApiError> {
     let from = first_of(query)?;
-    let system = &current.system;
-    let items = sending::items(&state, system.owner_id, system.id, current.id, from).await?;
+    let items = sending::own_items(&state, &current, from).await?;
     Ok(Json(items))
 }
 

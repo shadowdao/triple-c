@@ -1501,6 +1501,15 @@ pub fn table() -> Vec<Route> {
             object: true,
             ..route(
                 Method::POST,
+                "/api/systems/{id}/moves/{move}/place",
+                Access::SignedIn,
+                post(moves::place_again),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
                 "/api/systems/{id}/moves/{move}/take-back",
                 Access::SignedIn,
                 post(moves::take_back),

@@ -21,6 +21,9 @@ use super::machine::{serving, Agent};
 
 const THERE: &str = "/home/claude/.claude";
 
+const STARTER: &str =
+    r#"import os; exec(compile(os.environ.pop("MOVE"), "triple-c-move", "exec"))"#;
+
 /// What it says instead of the program, if this gives anything for the arguments.
 pub type Says = Box<dyn FnMut(&[String]) -> Option<String> + Send>;
 
@@ -109,6 +112,32 @@ impl Mover {
         moves
             .map(|of| count(&of.join("pieces")) + count(&of.join("bundles")))
             .sum()
+    }
+
+    /// The folder of a move.
+    pub fn own(&self, id: &str) -> PathBuf {
+        self.claude().join(".triple-c-moves").join(id)
+    }
+
+    /// As if placing had begun, and ended before anything had its place.
+    pub fn begin_placing(&self, id: &str, bundles: u32) {
+        let path = self.own(id).join("state.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["state"] = "placing".into();
+        state["bundles"] = bundles.into();
+        state["at"] = 1.into();
+        std::fs::write(path, state.to_string()).unwrap();
+    }
+
+    /// Runs the program beside what the service asks for.
+    pub async fn run(&self, arguments: &[&str]) -> Value {
+        let program = include_str!("../../src/moves/triple-c-move");
+        let command = ["/usr/bin/python3", "-I", "-c", STARTER];
+        let command: Vec<&str> = command.iter().chain(arguments).copied().collect();
+        let env = [format!("MOVE={program}")];
+        let spec = json!({ "user": "claude", "cmd": command, "env": env });
+        let done = self.command(&spec).0.output().await.unwrap();
+        serde_json::from_slice(&done.stdout).unwrap()
     }
 
     pub fn agent(&self) -> Agent {

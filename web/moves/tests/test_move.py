@@ -456,6 +456,28 @@ class Pieces(Test):
         (self.pieces / f"1.{self.digest}.200.100").write_bytes(self.data[200:250])
         self.assertEqual(self.received(), 200)
 
+    def test_what_has_come_of_the_next_bundle_stays(self):
+        first, second = (archives.bundle(those, bundle=number) for number, those in ((1, archives.SHORT), (2, archives.first_bundle())))
+        self.begin()
+        sent = self.send(first)
+        real = self.kit.sync_directory
+
+        def quick(path):
+            """Whoever asks sees the first unpacked already, and sends the next."""
+            real(path)
+            if path.endswith("/bundles"):
+                self.send(second, 2)
+
+        self.kit.sync_directory = quick
+        self.works("unpack", MOVE, *sent)
+        self.assertGreater(len(os.listdir(self.pieces)), 1)
+        self.assertEqual({name[0] for name in os.listdir(self.pieces)}, {"2"})
+        # And a second start of the first, which comes late.
+        self.works("unpack", MOVE, *sent)
+        self.fails("refused", "unpack", MOVE, *self.send(b"none" * 9, 2))
+        self.unpack(second, 2)
+        self.assertEqual(self.works("state", MOVE)["unpacked"]["bundles"], 2)
+
     def test_pieces_of_another_size_may_overlap(self):
         self.send(self.data[:500], length=500)
         # As if the first had been too large for the line, though it had arrived.
@@ -1495,6 +1517,160 @@ class CutOff(Test):
             else:
                 break
         self.assertGreater(step, 30)
+
+    def half_placed(self, step, after=False):
+        """Placed up to this change. False if that was all."""
+        self.fresh()
+        self.cut_at(step, after)
+        try:
+            self.call("place", MOVE, 2)
+        except Cut:
+            self.fresh()
+            return True
+        return False
+
+    def test_what_is_half_placed_can_be_taken_back(self):
+        self.all_there()
+        before, template, seen = content(self.claude), self.claude, 0
+        for is_power in (False, True):
+            for step in range(1, 1000):
+                self.claude = self.root / f"claude-{is_power}-{step}"
+                shutil.copytree(template, self.claude)
+                if not self.half_placed(step, after=step % 2):
+                    break
+                with self.subTest(step=step, is_power=is_power):
+                    log = self.claude / ".triple-c-moves" / MOVE / "log"
+                    if is_power and log.exists():
+                        os.truncate(log, min(self.synced, log.stat().st_size))
+                    if self.works("state", MOVE)["state"] in ("placing", "done"):
+                        seen += content(self.claude) != before
+                        answer = self.works("take-back", MOVE)
+                        # What was in the way is not ours, so it is not said to have stayed.
+                        self.assertEqual((answer["state"], answer["back"]["stayed"]), ("taken-back", 0))
+                        self.assertNotIn("unknown", answer["back"])
+                        self.assertEqual(sorted(os.listdir(self.pieces.parent)), ["log", "state.json"])
+                        self.begin(OTHER_MOVE)
+                    self.assertEqual(files(self.claude), {name: data for name, data in before.items() if data is not None})
+                shutil.rmtree(self.claude)
+        self.assertGreater(seen, 30)
+
+    def cut_at_link(self, name):
+        """Cuts it off right after this file has its place."""
+        real = os.link
+
+        def link(source, at, **more):
+            real(source, at, **more)
+            if at == name:
+                raise Cut
+
+        self.kit.os.link = link
+        with self.assertRaises(Cut):
+            self.call("place", MOVE, 2)
+        self.fresh()
+
+    def test_taking_back_a_half_placed_one_leaves_what_somebody_changed(self):
+        part = f"{FOLDER}/{FIRST}/tool-results/toolu_01.txt"
+
+        def replaced(path):
+            # As an editor does it: another file with the same name.
+            new = path.with_name("new")
+            new.write_bytes(b"theirs")
+            new.replace(path)
+
+        def continued(path):
+            with path.open("ab") as file:
+                file.write(b"theirs")
+
+        for name, at, change, stays in (
+            (f"{FIRST}.jsonl", f"{FOLDER}/{FIRST}.jsonl", continued, f"{FOLDER}/{FIRST}"),
+            (f"{FIRST}.jsonl", part, replaced, f"{FOLDER}/{FIRST}"),
+            ("toolu_01.txt", part, continued, part),
+            ("toolu_01.txt", part, replaced, part),
+            ("SKILL.md", "skills/peel/SKILL.md", continued, "skills/peel/"),
+            ("SKILL.md", "skills/peel/mine.md", lambda path: path.write_bytes(b"theirs"), "skills/peel/"),
+        ):
+            with self.subTest(at=at, change=change.__name__):
+                self.all_there()
+                before = files(self.claude)
+                self.cut_at_link(name)
+                there = files(self.claude)
+                self.assertIn(at if not at.endswith("mine.md") else "skills/peel/SKILL.md", there)
+                change(self.claude / at)
+                mine = {path: data for path, data in files(self.claude).items() if path.startswith(stays)}
+                self.assertTrue(any(data.endswith(b"theirs") for data in mine.values()))
+                self.assertGreaterEqual(self.works("take-back", MOVE)["back"]["stayed"], 1)
+                now = files(self.claude)
+                self.assertLessEqual(mine.items(), now.items())
+                self.assertLessEqual(before.items(), now.items())
+                # All that is there beside belongs to the same thing.
+                for path in now.keys() - before.keys():
+                    self.assertTrue(path.startswith((f"{FOLDER}/{FIRST}", "skills/peel/")), path)
+                shutil.rmtree(self.claude)
+                self.fresh()
+
+    def test_what_was_the_same_before_is_not_taken_back_from_a_half_placed_one(self):
+        """The system had a part of it already, which is not ours to remove."""
+        those = {file.path: file.data for file in archives.first_bundle()}
+        part = f"{FOLDER}/{FIRST}/tool-results/toolu_01.txt"
+        self.write(part, those[part])
+        self.all_there()
+        before = files(self.claude)
+        self.cut_at_link(f"{FIRST}.jsonl")
+        self.assertGreater(len(files(self.claude)), len(before))
+        self.works("take-back", MOVE)
+        self.assertEqual(files(self.claude), before)
+
+    def test_a_half_placed_one_whose_list_is_gone_can_be_taken_back(self):
+        self.all_there()
+        before = files(self.claude)
+        self.cut_at_link("SKILL.md")
+        (self.pieces.parent / "bundles/2/list").unlink()
+        self.fails("failed", "place", MOVE, 2)
+        there = files(self.claude)
+        skill = {path for path in there if path.startswith("skills/peel/")}
+        self.assertGreater(len(there), len(before) + len(skill))
+        answer = self.works("take-back", MOVE)
+        # Where the rest of the second one went, nobody knows any more. That is said.
+        self.assertEqual(set(files(self.claude)), set(before) | skill)
+        self.assertGreaterEqual(answer["back"].get("unknown", 0), 1)
+        self.begin(OTHER_MOVE)
+
+    def test_a_half_placed_thing_stays_whole_if_an_unpacked_file_is_gone(self):
+        self.all_there()
+        self.cut_at_link(f"{FIRST}.jsonl")
+        there = {path for path in files(self.claude) if path.startswith(f"{FOLDER}/{FIRST}")}
+        self.assertGreater(len(there), 3)
+        part = self.claude / FOLDER / FIRST / "tool-results/toolu_01.txt"
+        unpacked = [path for path in (self.pieces.parent / "bundles").glob("*/*") if path.samefile(part)]
+        self.assertEqual(len(unpacked), 1)
+        unpacked[0].unlink()
+        self.assertGreaterEqual(self.works("take-back", MOVE)["back"]["unknown"], 1)
+        self.assertLessEqual(there, set(files(self.claude)))
+
+    def test_a_kill_while_a_half_placed_one_is_taken_back(self):
+        self.all_there()
+        before = files(self.claude)
+        self.cut_at_link("SKILL.md")
+        template = self.root / "half"
+        # The files and their places are the same ones: a copy has to keep that.
+        subprocess.run(["cp", "-a", self.claude, template], check=True)
+        for step in range(1, 1000):
+            self.claude = self.root / f"back-{step}"
+            subprocess.run(["cp", "-a", template, self.claude], check=True)
+            self.fresh()
+            self.cut_at(step, step % 2)
+            try:
+                self.call("take-back", MOVE)
+            except Cut:
+                self.fresh()
+                self.works("take-back", MOVE)
+                with self.subTest(step=step):
+                    self.assertEqual(files(self.claude), before)
+                    self.assertEqual(self.works("state", MOVE)["state"], "taken-back")
+                shutil.rmtree(self.claude)
+            else:
+                break
+        self.assertGreater(step, 10)
 
     def test_while_it_takes_back(self):
         def prepare():

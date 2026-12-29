@@ -187,6 +187,7 @@ async fn fixture_for(
         "/api/systems/{id}/moves"
         | "/api/systems/{id}/moves/{move}"
         | "/api/systems/{id}/moves/{move}/items"
+        | "/api/systems/{id}/moves/{move}/place"
         | "/api/systems/{id}/moves/{move}/take-back" => {
             let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
             let id = Uuid::new_v4();
@@ -783,6 +784,8 @@ async fn every_object_route_hides_other_peoples_objects() {
             "/api/voice/readings/{reading}/{piece}" => reply.text().contains("gone"),
             // The system has to be asked, and is not there.
             "/api/systems/{id}/moves/{move}/items" => reply.text().contains("not_connected"),
+            // It is in its place already.
+            "/api/systems/{id}/moves/{move}/place" => reply.text().contains("\"placed\""),
             // It takes no JSON.
             "/api/systems/{id}/terminals/{terminal}/pictures" => {
                 reply.status == StatusCode::UNSUPPORTED_MEDIA_TYPE

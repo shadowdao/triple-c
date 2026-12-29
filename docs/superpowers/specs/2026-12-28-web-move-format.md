@@ -197,7 +197,7 @@ it was ended from outside: call the same again.
 | `unpack MOVE BUNDLE SIZE SHA256` | Checks a bundle that has come whole, and unpacks it beside its place | **minutes** |
 | `place MOVE BUNDLES` | Puts everything into its place, if there are this many bundles | **minutes** |
 | `cancel MOVE` | Ends it and removes what came, before anything was placed | up to 10 s, and removing |
-| `take-back MOVE` | Removes again what has not been changed since | **minutes** |
+| `take-back MOVE` | Removes again what has not been changed since, also of a move that is only half placed | **minutes** |
 
 A command of the service has a minute. So `unpack`, `place` and `take-back` are started detached (`POST
 /v1/exec/detached`), where nobody reads their answer, and `state MOVE` is asked every second or two: `working` says
@@ -324,6 +324,14 @@ the time of the file.
 subagents, a skill, a memory. If one file of it differs, or one was added, all of it stays. Claude Code changes a
 conversation already when it is opened. One also stays if a conversation that was written to since names its ID: with
 another account Claude Code goes on in a copy, which still reads the long outputs of the first.
+
+It also works from `placing`, if that cannot come to its end. What has its place without being noted is then found by the
+unpacked files: only what is still the same file on the disk (the hard link) is ours. If somebody has put another file in the place of one of
+them, or changed one, all of that thing stays. If a list or an unpacked file is gone, nobody can tell where its things went:
+they stay, and are counted in `unknown`.
+
+**Pieces** go with the bundle that they belong to and those before it, never those of the next, which may be coming
+already.
 
 **After a power failure** it goes on as after a kill. What it is about to make is noted on the disk before, and what a
 file system may have lost of the rest is found out again. A `state.json` of ours that is damaged counts as no move.

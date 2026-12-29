@@ -49,6 +49,7 @@ struct Row {
     failed_at: Option<f64>,
     plan_files: Option<i64>,
     plan_bytes: Option<i64>,
+    is_placed: bool,
 }
 
 /// Looks after all moves until the service stops.
@@ -104,7 +105,8 @@ pub async fn run(state: AppState, stopping: CancellationToken) {
 }
 
 /// Of each user one, whose system is connected and lets people in: also what is left to
-/// remove waits for that, and does not get in the way of updates.
+/// remove waits for that, and does not get in the way of updates. Whoever has waited longest
+/// comes first, so that nobody's system can keep the others from their turn.
 async fn due(state: &AppState, busy: &HashSet<Uuid>) -> Result<Vec<Row>> {
     let doors = state.hub.connected().into_iter().map(|one| one.system);
     let open = doors.filter(|system| state.hub.shut(*system).is_none());
@@ -114,15 +116,16 @@ async fn due(state: &AppState, busy: &HashSet<Uuid>) -> Result<Vec<Row>> {
     }
     let busy: Vec<Uuid> = busy.iter().copied().collect();
     sqlx::query_as(
-        "SELECT DISTINCT ON (m.owner_id) m.id, m.system_id, m.owner_id, m.state, m.work,
+        "SELECT * FROM (SELECT DISTINCT ON (m.owner_id) m.id, m.system_id, m.owner_id, m.state, m.work,
              m.unpacked, m.bundle_sha256, m.bundle_size, m.tries, m.begun_at, m.failed_at,
-             m.plan_files, m.plan_bytes
+             m.plan_files, m.plan_bytes, m.placed IS NOT NULL AS is_placed, m.look_at
          FROM moves m JOIN systems s ON s.id = m.system_id AND s.owner_id = m.owner_id
              JOIN users u ON u.id = m.owner_id AND NOT u.blocked
          WHERE m.system_id = ANY($1) AND m.owner_id <> ALL($2)
              AND (m.work IS NOT NULL OR m.left_over AND m.state NOT IN ('waiting', 'open'))
              AND (m.look_at IS NULL OR m.look_at <= $3)
-         ORDER BY m.owner_id, m.look_at NULLS FIRST, m.id",
+         ORDER BY m.owner_id, m.look_at NULLS FIRST, m.id) due
+         ORDER BY look_at NULLS FIRST, id",
     )
     .bind(open)
     .bind(busy)
@@ -174,6 +177,19 @@ impl Look<'_> {
         match answer.error {
             None => {}
             Some(Fault::NoMove) => return self.gone(work).await,
+            // It says so each time: somebody has to hear why.
+            Some(fault) if row.tries >= MOST_TRIES => {
+                let why = answer.why;
+                return self
+                    .failed(
+                        work,
+                        Failure {
+                            why,
+                            ..Failure::of(fault)
+                        },
+                    )
+                    .await;
+            }
             Some(_) => return later(self.state, row, self.back_off(), true).await,
         }
         let unpacked = answer.unpacked.unwrap_or_default().bundles;
@@ -187,6 +203,9 @@ impl Look<'_> {
             }
             (Work::Place, Some(Stage::Done)) => return self.placed(&answer).await,
             (Work::TakeBack, Some(Stage::TakenBack)) => return self.taken_back(&answer).await,
+            (Work::TakeBack, Some(Stage::Sending | Stage::Cancelled)) => {
+                return self.never_placed().await;
+            }
             _ => {}
         }
         if answer.working {
@@ -240,6 +259,10 @@ impl Look<'_> {
     /// The longer it takes, the less often it is asked.
     fn pace(&self) -> Duration {
         let timing = &self.state.move_timing;
+        if self.row.begun_at.is_none() {
+            // Something else is at work there, mostly for a moment.
+            return timing.look;
+        }
         let since = self.since_begun().min(LONGEST) / 20;
         since.clamp(timing.look, timing.look_later.max(timing.look))
     }
@@ -263,7 +286,7 @@ impl Look<'_> {
         let arguments: &[&str] = match (work, &row.bundle_sha256) {
             (Work::Unpack, Some(sha256)) => &["unpack", &id, &next, &size, sha256],
             // It was given up.
-            (Work::Unpack, None) => return Ok(()),
+            (Work::Unpack, None) => return later(self.state, row, self.back_off(), true).await,
             (Work::Place, _) => &["place", &id, &bundles],
             (Work::TakeBack, _) => &["take-back", &id],
         };
@@ -314,6 +337,7 @@ impl Look<'_> {
         }
         sqlx::query(
             "UPDATE moves SET work = NULL, tries = 0, unpacked = $3, bundle_sha256 = NULL,
+                 sent = CASE WHEN $3 < unpacked THEN 0 ELSE sent END,
                  bundle_size = NULL, received = 0, is_placing = false, failure = $4
              WHERE id = $1 AND work = $2 AND state = 'open'",
         )
@@ -328,16 +352,36 @@ impl Look<'_> {
         Ok(())
     }
 
-    /// Of one that has ended, there is nothing to bring to its end any more.
+    /// Of one that has ended, there is nothing to bring to its end any more. What is left of
+    /// it is removed a little later: a system that contradicts itself would else be asked
+    /// again and again without a pause.
     async fn give_up_work(&self) -> Result<()> {
         sqlx::query(
-            "UPDATE moves SET work = NULL, is_placing = false, tries = 0, look_at = NULL
+            "UPDATE moves SET work = NULL, is_placing = false, tries = 0, look_at = $2
              WHERE id = $1 AND state <> 'open'",
         )
         .bind(self.row.id)
+        .bind(Utc::now() + of(self.state.move_timing.again))
         .execute(&self.state.pool)
         .await
         .context("cannot give up what a move had to do")?;
+        Ok(())
+    }
+
+    /// There is nothing to take back, as nothing got to its place, or the system went back to
+    /// before that. What came of it is removed.
+    async fn never_placed(&self) -> Result<()> {
+        sqlx::query(
+            "UPDATE moves SET work = NULL, is_placing = false, tries = 0, look_at = $2,
+                 left_over = true, failure = NULL, back = $3
+             WHERE id = $1 AND work = 'take-back' AND state <> 'open'",
+        )
+        .bind(self.row.id)
+        .bind(Utc::now() + of(self.state.move_timing.again))
+        .bind(json!({ "removed": 0, "stayed": 0 }))
+        .execute(&self.state.pool)
+        .await
+        .context("cannot save that there was nothing to take back")?;
         Ok(())
     }
 
@@ -360,7 +404,8 @@ impl Look<'_> {
 
     async fn failed(&self, work: Work, failure: Failure) -> Result<()> {
         let row = &self.row;
-        if work != Work::TakeBack && row.state != State::Open {
+        // What is all in its place can stay there. What is not has to come to an end.
+        if row.state != State::Open && !row.is_placed {
             // Nobody else would try again.
             sqlx::query(
                 "UPDATE moves SET tries = 0, begun_at = NULL, failure = $3, look_at = $4
@@ -380,12 +425,17 @@ impl Look<'_> {
             failure.error,
             Fault::Damaged | Fault::Refused | Fault::TooMuch
         );
+        // And of these nobody knows where they went. The app has to announce the bundle to hear
+        // what is there, and does not get further without that.
+        let is_missing = work == Work::Unpack && failure.error == Fault::Incomplete;
         let context = "cannot save that something of a move failed";
         let mut tx = self.state.pool.begin().await.context(context)?;
         hold(&mut tx, row.owner_id, row.system_id).await?;
         let noted: Option<bool> = sqlx::query_scalar(
             "UPDATE moves m SET work = NULL, tries = 0, failure = $4, failure_noted = true,
-                 received = CASE WHEN $5 THEN 0 ELSE m.received END,
+                 received = CASE WHEN $5 OR $7 THEN 0 ELSE m.received END,
+                 bundle_sha256 = CASE WHEN NOT $7 THEN m.bundle_sha256 END,
+                 bundle_size = CASE WHEN NOT $7 THEN m.bundle_size END,
                  is_placing = m.is_placing AND NOT $6
              FROM (SELECT failure_noted FROM moves WHERE id = $1) before
              WHERE m.id = $1 AND m.work = $2 AND m.tries = $3
@@ -397,6 +447,7 @@ impl Look<'_> {
         .bind(failure.shown(work))
         .bind(has_none)
         .bind(failure.is_before_placing)
+        .bind(is_missing)
         .fetch_optional(&mut *tx)
         .await
         .context(context)?;
@@ -441,7 +492,8 @@ impl Look<'_> {
         };
         let back = json!(answer.back.as_ref().unwrap_or(&none));
         sqlx::query(
-            "UPDATE moves SET work = NULL, tries = 0, failure = NULL, back = $2
+            "UPDATE moves SET work = NULL, tries = 0, failure = NULL, back = $2,
+                 is_placing = false, left_over = false
              WHERE id = $1 AND work = 'take-back'",
         )
         .bind(self.row.id)
@@ -466,7 +518,7 @@ impl Look<'_> {
             _ => return later(self.state, row, self.back_off(), true).await,
         };
         sqlx::query(
-            "UPDATE moves SET left_over = NOT $2, work = $3, tries = 0, look_at = NULL
+            "UPDATE moves SET left_over = NOT $2, work = $3, tries = 0, look_at = now()
              WHERE id = $1 AND work IS NULL AND state <> 'open' AND tries = $4",
         )
         .bind(row.id)

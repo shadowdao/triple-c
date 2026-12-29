@@ -137,7 +137,9 @@ pub async fn new_code(
     .context("cannot look up the moves of a system")?;
     if is_open {
         return Err(ApiError::Conflict(
-            "a copy into this system is not finished; finish or cancel it first".into(),
+            "a copy into this system is not finished; finish or cancel it first, or take it \
+             back if it cannot be finished"
+                .into(),
         ));
     }
     sqlx::query("DELETE FROM moves WHERE system_id = $1 AND state = 'waiting'")
@@ -341,26 +343,27 @@ pub async fn cancel(
     Ok(())
 }
 
-/// Has the system remove again what a move has placed and nobody has changed since, for
-/// `user`, whose system it is and who was authorized in `tx`. If the app did not say yet
-/// that it is done, the move ends.
-pub async fn take_back(
+/// How far one is that somebody wants to bring to an end from the page.
+#[derive(sqlx::FromRow)]
+struct Stuck {
+    is_placing: bool,
+    is_placed: bool,
+    is_back: bool,
+    work: Option<Work>,
+    has_failed: bool,
+}
+
+/// Looks at a move that has started, for `user`, whose system it is, and holds it.
+async fn hold_stuck(
     tx: &mut Transaction<'_, Postgres>,
-    user: CurrentUser,
+    user: &CurrentUser,
     system: &System,
     id: MoveId,
-    now: DateTime<Utc>,
-) -> Result<(), ApiError> {
+) -> Result<Stuck, ApiError> {
     systems::lock(tx, system.id).await?;
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        is_placed: bool,
-        is_back: bool,
-        is_under_way: bool,
-    }
-    let found: Option<Row> = sqlx::query_as(
-        "SELECT placed IS NOT NULL AS is_placed, back IS NOT NULL AS is_back,
-             work IS NOT NULL AS is_under_way
+    let found: Option<Stuck> = sqlx::query_as(
+        "SELECT is_placing, placed IS NOT NULL AS is_placed, back IS NOT NULL AS is_back, work,
+             failure IS NOT NULL AS has_failed
          FROM moves WHERE id = $1 AND system_id = $2 AND owner_id = $3 AND state <> 'waiting'
          FOR UPDATE",
     )
@@ -370,24 +373,76 @@ pub async fn take_back(
     .fetch_optional(&mut **tx)
     .await
     .context("cannot look up a move")?;
-    match found {
-        None => return Err(ApiError::NotFound),
-        Some(Row {
-            is_placed: false, ..
-        }) => return Err(sending::not_placed()),
-        Some(Row { is_back: true, .. }) => {
-            return Err(ApiError::Conflict("this was taken back already".into()))
+    found.ok_or(ApiError::NotFound)
+}
+
+/// Has the system try again to place a move that it could not, for `user`, who was authorized
+/// in `tx`: the app may be gone, and only the owner sees that there is room now.
+pub async fn place_again(
+    tx: &mut Transaction<'_, Postgres>,
+    user: CurrentUser,
+    system: &System,
+    id: MoveId,
+) -> Result<(), ApiError> {
+    let found = hold_stuck(tx, &user, system, id).await?;
+    if found.is_placed {
+        return Err(sending::is_placing(true));
+    }
+    match found.work {
+        Some(Work::TakeBack) => {
+            return Err(ApiError::Conflict("this is being taken back".into()));
         }
+        _ if !found.is_placing => return Err(sending::not_placed()),
         // Twice is once.
-        Some(Row {
-            is_under_way: true, ..
-        }) => return Ok(()),
-        Some(_) => {}
+        Some(_) if !found.has_failed => return Ok(()),
+        _ => {}
+    }
+    sqlx::query(
+        "UPDATE moves SET work = 'place', tries = 0, begun_at = NULL, look_at = NULL,
+             failure = NULL
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .context("cannot have a move placed again")?;
+    let entry = Entry {
+        actor: Actor::from(user),
+        action: "retry_move",
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail: json!({}),
+    };
+    activity::record(tx, entry).await?;
+    Ok(())
+}
+
+/// Has the system remove again what a move has placed and nobody has changed since, for
+/// `user`, who was authorized in `tx`. Also what is only half in its place, once placing it
+/// has failed. It ends the move if its app has not.
+pub async fn take_back(
+    tx: &mut Transaction<'_, Postgres>,
+    user: CurrentUser,
+    system: &System,
+    id: MoveId,
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    let found = hold_stuck(tx, &user, system, id).await?;
+    if found.is_back {
+        return Err(ApiError::Conflict("this was taken back already".into()));
+    }
+    match found.work {
+        // Twice is once, but what has failed is begun again at once.
+        Some(Work::TakeBack) if !found.has_failed => return Ok(()),
+        _ if !found.is_placed && !found.is_placing => return Err(sending::not_placed()),
+        _ if !found.is_placed && !found.has_failed => return Err(sending::is_placing(false)),
+        _ => {}
     }
     sqlx::query(
         "UPDATE moves SET work = 'take-back', tries = 0, begun_at = NULL, look_at = NULL,
              failure = NULL, failure_noted = false, pass_hash = NULL,
-             state = CASE state WHEN 'open' THEN 'finished' ELSE state END,
+             state = CASE WHEN state <> 'open' THEN state
+                          WHEN placed IS NULL THEN 'cancelled' ELSE 'finished' END,
              ended_at = coalesce(ended_at, $2)
          WHERE id = $1",
     )
@@ -569,7 +624,10 @@ async fn end_old(
 pub async fn prune(pool: &PgPool, now: DateTime<Utc>) -> Result<u64> {
     end_old(pool, None, now).await?;
     let done = sqlx::query(
-        "DELETE FROM moves WHERE ended_at <= $1 OR state = 'waiting' AND created_at <= $2",
+        // Whatever a system still has of one, or has to do for it, waits for that system.
+        "DELETE FROM moves
+         WHERE ended_at <= $1 AND work IS NULL AND NOT left_over
+             OR state = 'waiting' AND created_at <= $2",
     )
     .bind(now - KEPT)
     .bind(now - CODE_LASTS)

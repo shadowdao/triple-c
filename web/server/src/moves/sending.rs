@@ -100,6 +100,12 @@ fn most_packed(files: i64, bytes: i64) -> i64 {
     bytes + bytes / 1000 + files * 6 * 1024 + (4 << 20)
 }
 
+/// How much room the system made for the files of such a plan: see `begin` in the program. No
+/// bundle needs more, and a larger one would take what has to stay free.
+fn room_for(files: i64, bytes: i64) -> i64 {
+    bytes + bytes / 10 + files * 4096
+}
+
 fn refusal(
     status: StatusCode,
     code: &'static str,
@@ -132,7 +138,7 @@ pub(super) fn not_placed() -> ApiError {
 pub(super) fn is_placing(is_placed: bool) -> ApiError {
     let (code, message) = match is_placed {
         true => ("placed", "everything of this copy is in its place already; it can be taken back on the page"),
-        false => ("placing", "this copy is being put into its place, which has to come to its end; it can be taken back after that"),
+        false => ("placing", "this copy is being put into its place, which has to come to its end; it can be taken back on the page after that, also if it fails"),
     };
     conflict(code, message, json!({}))
 }
@@ -273,7 +279,7 @@ fn not_done(fault: Fault, answer: &Answer) -> ApiError {
         }
         _ => {
             let message = "the system could not do this";
-            let more = json!({ "reason": answer.why });
+            let more = json!({ "reason": fault, "why": answer.why });
             refusal(StatusCode::BAD_GATEWAY, "failed", message, Some(10), more)
         }
     }
@@ -374,6 +380,8 @@ async fn was_changed(pool: &PgPool, current: &CurrentMove) -> ApiError {
 /// What the system has already, and how much room.
 pub async fn system(state: &AppState, current: &CurrentMove) -> Result<Value, ApiError> {
     let talk = Talk::soon(state, current.system.owner_id, current.system.id).await?;
+    // It may have ended while others had their turn.
+    Row::read(&state.pool, current).await?;
     let answer = talk.ask(&["state"]).await?;
     let has_memory = matches!(answer.memory, Some(program::Memory::IsThere(true)));
     let formats: Vec<u32> = answer.formats.into_iter().flatten().take(8).collect();
@@ -399,7 +407,7 @@ pub async fn begin(state: &AppState, current: &CurrentMove, plan: Plan) -> Resul
     let answer = match (first.error, first.of) {
         (None, _) => first,
         (Some(Fault::OtherMove), Some(other)) => {
-            clear_away(&talk, other).await?;
+            clear_away(&state.pool, current, &talk, other).await?;
             talk.ask(&begin).await?
         }
         (Some(fault), _) => return Err(not_done(fault, &first)),
@@ -410,7 +418,7 @@ pub async fn begin(state: &AppState, current: &CurrentMove, plan: Plan) -> Resul
     let unpacked = bundles_in(&answer)?;
     let done = sqlx::query(
         "UPDATE moves SET plan_files = $2, plan_bytes = $3, failure = NULL,
-             sent = CASE WHEN $4 = 0 THEN 0 ELSE sent END,
+             sent = CASE WHEN $4 < unpacked THEN 0 ELSE sent END,
              received = CASE WHEN unpacked = $4 THEN received ELSE 0 END,
              bundle_sha256 = CASE WHEN unpacked = $4 THEN bundle_sha256 END,
              bundle_size = CASE WHEN unpacked = $4 THEN bundle_size END,
@@ -459,7 +467,23 @@ fn bundles_in(answer: &Answer) -> Result<i32, ApiError> {
 
 /// Brings to its end what an earlier move left in the system, which nobody goes on with: only
 /// one can be open here, and that is another.
-async fn clear_away(talk: &Talk, other: Uuid) -> Result<(), ApiError> {
+async fn clear_away(
+    pool: &PgPool,
+    current: &CurrentMove,
+    talk: &Talk,
+    other: Uuid,
+) -> Result<(), ApiError> {
+    let is_known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM moves WHERE id = $1 AND system_id = $2 AND owner_id = $3
+                            AND (work IS NOT NULL OR is_placing))",
+    )
+    .bind(other)
+    .bind(current.system.id)
+    .bind(current.system.owner_id)
+    .fetch_one(pool)
+    .await
+    .context("cannot look up an earlier move")?;
+    let id = other;
     let other = other.to_string();
     let cancelled = program::ask(&talk.client, By::People, &["cancel", &other]).await;
     let cancelled = cancelled.map_err(out_of_reach)?;
@@ -470,10 +494,22 @@ async fn clear_away(talk: &Talk, other: Uuid) -> Result<(), ApiError> {
     }
     let found = talk.ask(&["state", &other]).await?;
     let bundles = bundles_in(&found)?.to_string();
-    let goes_on = match found.state {
+    let goes_on = match (found.state, found.failed) {
         _ if found.working => Ok(()),
-        Some(Stage::Placing) => program::begin(&talk.client, &["place", &other, &bundles]).await,
-        Some(Stage::TakingBack) => program::begin(&talk.client, &["take-back", &other]).await,
+        (Some(Stage::Placing | Stage::TakingBack), Some(failed)) if is_known => {
+            let message = "an earlier copy into this system could not be brought to its end; its \
+                           owner can try that again on the page, or take it back";
+            let more = json!({ "move": id, "reason": failed.error });
+            return Err(conflict("other_copy_failed", message, more));
+        }
+        // Nobody could ever have it taken back. What nobody has changed of it goes.
+        (Some(Stage::Placing), Some(_)) => {
+            program::begin(&talk.client, &["take-back", &other]).await
+        }
+        (Some(Stage::Placing), None) => {
+            program::begin(&talk.client, &["place", &other, &bundles]).await
+        }
+        (Some(Stage::TakingBack), _) => program::begin(&talk.client, &["take-back", &other]).await,
         _ => return Ok(()),
     };
     goes_on.map_err(out_of_reach)?;
@@ -504,7 +540,7 @@ pub async fn announce(
     if !is_next || number > MOST_BUNDLES {
         return Err(row.wrong_bundle());
     }
-    let most = most_packed(files, bytes) - row.sent;
+    let most = (most_packed(files, bytes) - row.sent).min(room_for(files, bytes));
     let size = i64::try_from(size).unwrap_or(i64::MAX);
     if !(1..=most).contains(&size) {
         let message = "this is larger than all that was announced can be";
@@ -529,7 +565,8 @@ pub async fn announce(
     if unpacked != row.unpacked {
         // Such as after going back to a snapshot. The system is right.
         let done = sqlx::query(
-            "UPDATE moves SET unpacked = $2, bundle_sha256 = NULL, bundle_size = NULL, received = 0
+            "UPDATE moves SET sent = CASE WHEN $2 < unpacked THEN 0 ELSE sent END, unpacked = $2,
+                 bundle_sha256 = NULL, bundle_size = NULL, received = 0
              WHERE id = $1 AND state = 'open' AND work IS NULL AND NOT is_placing",
         )
         .bind(current.id)
@@ -788,6 +825,17 @@ pub async fn shown(state: &AppState, current: &CurrentMove) -> Result<Value, Api
     Ok(all)
 }
 
+/// The same as [`items`] for the app, whose pass still counts once it has its turn.
+pub async fn own_items(
+    state: &AppState,
+    current: &CurrentMove,
+    from: u32,
+) -> Result<Items, ApiError> {
+    let talk = Talk::soon(state, current.system.owner_id, current.system.id).await?;
+    Row::read(&state.pool, current).await?;
+    items_of(&talk, current.id, from).await
+}
+
 /// What became of the things of a move in a system of `owner`, who may see it.
 pub async fn items(
     state: &AppState,
@@ -797,6 +845,10 @@ pub async fn items(
     from: u32,
 ) -> Result<Items, ApiError> {
     let talk = Talk::soon(state, owner, system).await?;
+    items_of(&talk, id, from).await
+}
+
+async fn items_of(talk: &Talk, id: MoveId, from: u32) -> Result<Items, ApiError> {
     let items = program::items(&talk.client, id, from).await;
     items.map_err(out_of_reach)?.ok_or_else(begin_again)
 }

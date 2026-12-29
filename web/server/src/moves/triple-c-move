@@ -682,9 +682,16 @@ class Move:
                 end = start - size
         return end, chosen
 
-    def drop_pieces(self, but=None):
+    def drop_pieces(self, to):
+        """Those of this bundle and the ones before it. The next may be coming already."""
         for name in names_in(self.pieces):
-            if not but or not name.startswith(but + "."):
+            parts = PIECE.fullmatch(name)
+            if not parts or int(parts[1]) <= to:
+                drop(f"{self.pieces}/{name}")
+
+    def drop_other_pieces(self, start):
+        for name in names_in(self.pieces):
+            if not name.startswith(start):
                 drop(f"{self.pieces}/{name}")
 
     def answer(self):
@@ -790,7 +797,7 @@ def state(name=None, *more):
     bundle, sha256 = more
     with contextlib.suppress(Stop), locked(0):
         # A bundle that was made anew is another one. What came of the first is of no use.
-        move.drop_pieces(but=f"{bundle}.{sha256}")
+        move.drop_other_pieces(f"{bundle}.{sha256}.")
     return {"working": is_working(), **move.answer(), "received": move.pieces_of(int(bundle), sha256)[0]}
 
 
@@ -862,9 +869,9 @@ def unpack(name, bundle, size, sha256):
                 whole_bundle(move, bundle, size, sha256, heads)
             except Stop as error:
                 if error.word in ("damaged", "refused", "too-much"):
-                    move.drop_pieces()
+                    move.drop_pieces(bundle)
                 raise
-        move.drop_pieces()
+        move.drop_pieces(bundle)
         return move.answer()
 
 
@@ -1116,8 +1123,7 @@ class Placing(Log):
 
     def unit(self, kind, name, entries):
         """Places what belongs together, or nothing of it, and notes what became of it."""
-        # The one by which Claude Code finds the others comes last.
-        entries = sorted(entries, key=lambda entry: entry.path in (name + ".jsonl", name + "/MEMORY.md", name + "/SKILL.md"))
+        entries = in_order(name, entries)
         self.parts = []
         item = {"kind": kind, "files": len(entries), "bytes": sum(entry.size for entry in entries)}
         try:
@@ -1254,6 +1260,61 @@ class Placing(Log):
         finally:
             os.close(file)
         return True
+
+
+    def note_rest(self):
+        """Notes what has its place without being noted, as placing ended in the middle. Only
+        that is ours which is still the same file as the one that was unpacked. Says of how
+        much nobody can tell where it went."""
+        units, unread, lost = {}, [], 0
+        for bundle in range(1, self.move.state["bundles"] + 1):
+            try:
+                for entry in self.move.list_of(bundle):
+                    units.setdefault(where(entry.path), []).append(entry)
+            except (Stop, OSError):
+                unread.append(f"{self.move.bundles}/{bundle}")
+        for (kind, name), entries in units.items():
+            if name in self.items:
+                continue
+            entries = in_order(name, entries)
+            if not all(os.path.lexists(entry.staged) for entry in entries):
+                lost += 1
+                continue
+            try:
+                places, found, _ = self.choose(kind, name, entries)
+            except (Blocked, PermissionError):
+                lost += 1
+                continue
+            if OURS not in found:
+                continue
+            item = {"kind": kind, "status": "placed", "files": len(entries), "bytes": sum(entry.size for entry in entries)}
+            own = os.path.dirname(places[-1]) if kind == "memory" else name
+            if own in self.making:
+                item["own"] = own
+            if places[-1] != entries[-1].path:
+                item["to"] = own if kind == "memory" else places[-1]
+            # What is another file by now was changed by somebody. That is seen when it is compared.
+            item["parts"] = [
+                [place, SAME if there == SAME else "placed", entry.size, entry.sha256]
+                for entry, place, there in zip(entries, places, found) if there != ABSENT
+            ]  # fmt: skip
+            self.note("items", name, item)
+        if unread:
+            known = set()
+            for item in self.items.values():
+                for path, *_ in item["parts"]:
+                    with contextlib.suppress(OSError):
+                        known.add(os.lstat(f"{CLAUDE}/{path}").st_ino)
+            for staged in unread:
+                for name in names_in(staged):
+                    there = os.lstat(f"{staged}/{name}")
+                    lost += there.st_nlink > 1 and there.st_ino not in known
+        return lost
+
+
+def in_order(name, entries):
+    """The one by which Claude Code finds the others comes last."""
+    return sorted(entries, key=lambda entry: entry.path in (name + ".jsonl", name + "/MEMORY.md", name + "/SKILL.md"))
 
 
 def is_whole(entry):
@@ -1436,13 +1497,20 @@ def cancel(name):
 
 def take_back(name):
     with locked():
-        move = Move(name).found("done", "taking-back", "taken-back")
+        move = Move(name).found("placing", "done", "taking-back", "taken-back")
+        move.is_ours()
         remove(move.failed)
         # It makes room itself, but has to be able to begin.
         if free() < 4 * SPARE:
             remove(MOVES + "/spare")
         if move.state["state"] != "taken-back":
-            if move.state["state"] == "done":
+            if move.state["state"] == "placing":
+                # As long as the unpacked files are here: they tell what is ours.
+                with Placing(move, {}) as log:
+                    lost = log.note_rest()
+                    log.sync()
+                move.become("taking-back", things=len(log.items) + lost)
+            elif move.state["state"] == "done":
                 move.become("taking-back")
             with Log(move) as log:
                 removed, stayed = remove_unchanged(log, move.state["at"])

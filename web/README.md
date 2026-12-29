@@ -2650,6 +2650,12 @@ everything into its place. **The service keeps nothing of it**: neither on its d
 **Nothing in the system is overwritten.** The program comes with each call from the service. Nothing has to be installed in the system,
 which only needs the Python that every workspace image has.
 
+**What is copied can run something in the system.** Skills, agents and commands can bring programs, commands and hooks, set up MCP
+servers, or allow Claude to use tools without asking. Claude in the system uses them as if they had been written there, with
+all that the system can reach. So whoever has the line can put something there that runs later: **paste it into your own app
+only, and give it to nobody**. The list of what came says of each skill, agent and command what it was seen to bring. That is no
+guarantee: somebody who hides something can do so. Conversations, notes and plans run nothing, but Claude reads them.
+
 ### What one copy can have
 
 | | At most |
@@ -2676,18 +2682,19 @@ What has come stays in the system, and the app goes on from there after each bre
 | [Updates](#updates-of-systems) are installed, or nobody gets in because of an emergency | The same. If the system restarts while it unpacks or places, that is begun again, three times at most; after that the app says so, and can ask for it once more |
 | [Rebuild](#rebuild-a-system) | The same: the home folder is kept |
 | Going back to a [snapshot](#snapshots) | The system has what it had then. The app sends what is missing, or begins again |
-| The disk of the system is full | It is said, and the same can be tried again when there is room |
+| The disk of the system is full | It is said, and the same can be tried again when there is room: by the app, and once placing has begun also by the owner |
 | The system is disconnected, or its owner is blocked or their sessions are ended | The copy ends for good. What came is removed when the system is connected again |
 | The system is deleted | The copy ends with it |
 
 A copy can be cancelled by the app and by the owner until it is being placed. Then what came is removed from the system. **Placing cannot be
 stopped**: it comes to its end, also if the copy ends meanwhile. After that the owner can have it taken back for 30 days, which removes
-what nobody has changed since. What is left of a copy that was cancelled is removed as soon as the system is
+what nobody has changed since. If placing fails, the owner can have it tried again, or have what is already in its place
+taken back in the same way, also without the app. A copy that has ended is tried again once an hour by itself. What is left of a copy that was cancelled is removed as soon as the system is
 there and lets people in, also if the service was restarted in between.
 
 ### What administrators see
 
-In the activity log are, with who and which system: `create_move_code`, `start_move`, `finish_move`, `cancel_move`, `take_back_move`, and
+In the activity log are, with who and which system: `create_move_code`, `start_move`, `finish_move`, `cancel_move`, `retry_move` (the owner had placing tried again), `take_back_move`, and
 `ended_moves` when an admin ended them. `place_move` says how many files and bytes there were, and how many things of each kind were
 placed, were there already or failed. If unpacking, placing or taking back fails, there is an entry `unpack_move`, `place_move`
 or `take_back_move` with the result `failed` and one word for the reason, but only the first time. **Neither the name of the project
