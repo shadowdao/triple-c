@@ -55,7 +55,8 @@ case "$me $1" in
         [ ! -e fails ] || { echo "it cannot" >&2; exit 5; }
         echo "lock: backup" >> config
         head -c 100000 /dev/zero
-        until [ -e end ]; do sleep 0.05; done
+        # Not longer than a test could take.
+        n=0; until [ -e end ] || [ $n -ge 2400 ]; do sleep 0.05; n=$((n + 1)); done
         over good 0 ;;
     *) echo "not known: $me $*" >> calls; exit 9 ;;
 esac

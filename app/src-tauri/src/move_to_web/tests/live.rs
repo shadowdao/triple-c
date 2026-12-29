@@ -331,6 +331,48 @@ async fn over_the_agent_it_is_the_same_and_the_program_places_it() {
     assert!(marks.stdout.is_empty());
 }
 
+/// 8 GiB for nobody, if the app is closed or somebody cancels.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker and the images"]
+async fn packing_ends_when_nobody_listens_any_more() {
+    let world = World::filled();
+    let machine = Machine::start(&image(), &world);
+    let large = "truncate -s 200G ~/.claude/large.bin";
+    machine.exec("claude", &["sh", "-c", large], b"");
+    let packs = || {
+        let look = ["sh", "-c", "pgrep -x 'tar|gzip|timeout' | wc -l"];
+        let said = machine.exec("root", &look, b"").stdout;
+        String::from_utf8(said).unwrap().trim().to_string()
+    };
+    let agent = machine.agent().await;
+    for inside in [machine.inside(), agent] {
+        let (names, length) = super::super::inside::names(["large.bin"]);
+        let read = |from: &mut dyn Read| {
+            std::io::copy(from, &mut std::io::sink()).map_err(super::super::inside::broken)
+        };
+        let packing = inside.run(super::super::inside::PACK, &length, names, read);
+        let begun = async {
+            while tokio::task::block_in_place(packs) != "3" {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::select! {
+            ended = packing => panic!("it packs for longer: {ended:?}"),
+            _ = begun => {}
+        }
+        let gone = Instant::now();
+        while packs() != "0" {
+            assert!(
+                gone.elapsed() < Duration::from_secs(30),
+                "{} go on",
+                packs()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        println!("nothing left after {:?}", gone.elapsed());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker and the images"]
 async fn a_stop_ends_it_at_once_and_it_goes_on_later() {

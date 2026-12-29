@@ -84,7 +84,7 @@ echo "$all" >> "$HOME/curl-args"
 what=$(head -n 1 "$HOME/web"); sed -i 1d "$HOME/web"
 have=$(stat -c %s "$out" 2> /dev/null || echo 0)
 echo "$have" >> "$HOME/curl-from"
-[ ! -e "$HOME/slow" ] || while [ -e "$HOME/slow" ]; do sleep 0.05; done
+n=0; while [ -e "$HOME/slow" ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done
 [ ! -e "$HOME/no-ranges" ] || [ "$have" = 0 ] || exit 33
 case $what in
   whole) tail -c "+$((have + 1))" "$HOME/archive" >> "$out" ;;

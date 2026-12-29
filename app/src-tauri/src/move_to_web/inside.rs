@@ -44,10 +44,32 @@ const SHRANK: &[u8] = b": File shrank by ";
 const NO_TOOLS: i64 = 3;
 
 /// Every script begins with this. `$1` is the home folder.
+///
+/// Neither Docker nor the agent ends a script when the app or the line to it is
+/// gone. They throw away what it prints, so it does not notice, and would read
+/// through gigabytes for nobody. But both end its input then, which stays open
+/// as long as somebody listens. `gone` waits for that and ends the script with
+/// all that it has started: `timeout`, Docker and the agent each give it a
+/// process group of its own. A script with input reads it with `input`, which
+/// waits behind it; `gone` begins at once for the others. It turns its outputs away
+/// itself: `dash` keeps the old ones open if that stands behind the call.
 const BEGIN: &str = r#"
 command -v gzip >/dev/null && command -v head >/dev/null || exit 3
 H=$1
+exec 3<&0
+gone() {
+  exec <&3 >/dev/null 2>&1
+  trap '' TERM
+  while read -r _; do :; done
+  kill -0 $$ || exit
+  kill -s TERM 0
+  sleep 5
+  kill -s KILL 0
+}
+input() { head -c "$1"; gone & }
 "#;
+
+const NO_INPUT: &str = "gone &\n";
 
 /// The running container of a project.
 #[derive(Clone)]
@@ -76,6 +98,7 @@ impl Inside {
     /// change what the tools do (`TAR_OPTIONS`).
     fn command(
         script: &str,
+        has_input: bool,
         longest: Duration,
         home: &str,
         workspace: &str,
@@ -93,7 +116,7 @@ impl Inside {
             &longest.as_secs().max(1).to_string(),
             "sh",
             "-c",
-            &format!("{BEGIN}{script}"),
+            &format!("{BEGIN}{}{script}", if has_input { "" } else { NO_INPUT }),
             "sh",
             home,
             workspace,
@@ -107,13 +130,20 @@ impl Inside {
     async fn open(
         &self,
         script: &str,
+        has_input: bool,
         longest: Duration,
         arguments: &[String],
     ) -> Result<AttachedExec, MoveError> {
         match self {
             Inside::Container(target) => {
-                let command =
-                    Self::command(script, longest, "/home/claude", "/workspace", arguments);
+                let command = Self::command(
+                    script,
+                    has_input,
+                    longest,
+                    "/home/claude",
+                    "/workspace",
+                    arguments,
+                );
                 let spec = ExecSpec::new(command).working_dir(Some("/"));
                 match tokio::time::timeout(TO_ANSWER, target.attach(spec)).await {
                     Ok(Ok(exec)) => Ok(exec),
@@ -143,6 +173,7 @@ impl Inside {
                     .find(|(part, _)| script.contains(part.as_str()));
                 let command = Self::command(
                     other.map_or(script, |(_, other)| other),
+                    has_input,
                     longest,
                     home.to_str().unwrap(),
                     workspace.to_str().unwrap(),
@@ -203,7 +234,9 @@ impl Inside {
             exec_id,
             mut output,
             input: mut stdin,
-        } = self.open(script, longest, arguments).await?;
+        } = self
+            .open(script, !input.is_empty(), longest, arguments)
+            .await?;
         let over = tokio::time::sleep(longest);
         let (sender, receiver) = mpsc::channel::<Bytes>(16);
         let mut reader = tokio::task::spawn_blocking(move || {
@@ -258,6 +291,7 @@ impl Inside {
         tokio::pin!(write);
         tokio::pin!(listen);
         tokio::pin!(over);
+        // Kept until the end: the script ends with it.
         let mut _stdin = None;
         let mut shrank = None;
         let found = loop {
@@ -361,7 +395,7 @@ pub fn read_all(from: &mut dyn Read, most: usize) -> Result<Vec<u8>, MoveError> 
 pub const PACK: &str = r#"
 command -v tar >/dev/null && tar --version 2>/dev/null | grep -q GNU || exit 3
 cd "$H/.claude" 2>/dev/null || exit 4
-head -c "$3" | tar -c -f - --format=gnu --null --no-recursion --hard-dereference --ignore-failed-read -T - | gzip -1
+input "$3" | tar -c -f - --format=gnu --null --no-recursion --hard-dereference --ignore-failed-read -T - | gzip -1
 "#;
 
 /// One file that `tar` brings.

@@ -283,7 +283,7 @@ mod binary {
     /// The service's binary, set up to listen on `address`.
     fn command(address: SocketAddr, database_url: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_triple-c-web"));
-        command
+        common::ends_with_the_test(&mut command)
             .env_clear()
             .env("TCW_PUBLIC_URL", "http://localhost:8080")
             .env("TCW_LISTEN", address.to_string())

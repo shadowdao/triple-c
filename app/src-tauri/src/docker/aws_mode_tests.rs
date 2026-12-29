@@ -954,6 +954,7 @@ impl Watch {
     fn cmd(&self, agent_url: &str, signal_pid: u32) -> Command {
         let p = self.tmp.path();
         let mut c = Command::new("bash");
+        ends_with_the_test(&mut c);
         c.arg(p.join("triple-c-idle-watch"));
         c.env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
@@ -986,9 +987,23 @@ impl Watch {
     }
 }
 
+/// For what would go on for ever: it is killed with the test that starts it, also
+/// when the whole run is.
+fn ends_with_the_test(command: &mut Command) -> &mut Command {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    command
+}
+
 /// Stands in for the entrypoint: records the TERM it gets in `got`.
 fn fake_entrypoint(dir: &Path) -> std::process::Child {
-    Command::new("bash")
+    ends_with_the_test(&mut Command::new("bash"))
         .arg("-c")
         .arg("trap 'echo term > \"$1\"; exit 0' TERM; while :; do sleep 0.1; done")
         .arg("t")
@@ -1036,7 +1051,7 @@ s = socketserver.TCPServer(("127.0.0.1", 0), H)
 print(s.server_address[1], flush=True)
 s.serve_forever()
 "#;
-    let mut child = Command::new("python3")
+    let mut child = ends_with_the_test(&mut Command::new("python3"))
         .arg("-I")
         .arg("-c")
         .arg(server)
@@ -1234,7 +1249,7 @@ fn idle_watch_keeps_a_stop_guard_marker_already_recorded() {
         let w = Watch::new();
         fs::write(w.tmp.path().join("reason"), format!("{marker}\n")).unwrap();
         let (url, mut agent) = fake_agent(w.tmp.path(), OLD_ACTIVITY);
-        let mut target = Command::new("bash")
+        let mut target = ends_with_the_test(&mut Command::new("bash"))
             .arg("-c")
             .arg("trap 'exit 0' TERM; while :; do sleep 0.1; done")
             .spawn()
@@ -1527,7 +1542,7 @@ s = socketserver.TCPServer(("127.0.0.1", 0), H)
 print(s.server_address[1], flush=True)
 s.serve_forever()
 "#;
-    let mut child = Command::new("python3")
+    let mut child = ends_with_the_test(&mut Command::new("python3"))
         .arg("-I")
         .arg("-c")
         .arg(server)
@@ -1987,7 +2002,7 @@ fn a_setup_chain_that_dies_early_records_failed_so_the_idle_stop_is_not_blocked(
          aws_prepare_run\n\
          start_clone_repos '[]' \"$STATUS\"\n\
          chain=$!\n\
-         while [ ! -s '{p}' ]; do sleep 0.1; done\n\
+         for _ in $(seq 300); do [ ! -s '{p}' ] || break; sleep 0.1; done\n\
          kill -TERM \"$chain\" $(cat '{p}')\n\
          wait\n",
         p = pid.display()

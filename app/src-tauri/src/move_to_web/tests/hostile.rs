@@ -438,6 +438,86 @@ async fn it_ends_though_the_container_goes_on() {
     }
 }
 
+/// Neither Docker nor the agent ends a script. `gzip` keeps back what is so
+/// little, so it does not notice either that nobody listens any more.
+#[tokio::test]
+async fn nothing_goes_on_in_the_container_once_nobody_listens() {
+    let read = |from: &mut dyn Read| inside::read_all(from, 1 << 30);
+    let slowly = "echo $$ > \"$H/first\"; n=0; while [ $n -lt 1200 ]; do echo x; sleep 0.1; n=$((n + 1)); done";
+    let names = b"one\0two\0".to_vec();
+    let length = [names.len().to_string()];
+    for (script, input) in [
+        (format!("{slowly} | gzip -1"), vec![]),
+        // One that takes no notice of being asked.
+        (format!("trap '' TERM; {slowly} | gzip -1"), vec![]),
+        (
+            format!("input \"$3\" | {{ cat > \"$H/names\"; {slowly}; }} | gzip -1"),
+            names.clone(),
+        ),
+    ] {
+        let world = World::new();
+        let inside = world.inside();
+        let first = world.home.join("first");
+        let run = inside.run(&script, &length, input.clone(), read);
+        let begun = async {
+            while !std::fs::read_to_string(&first).is_ok_and(|id| id.ends_with('\n')) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = run => panic!("{script}"),
+            _ = begun => {}
+        }
+        // Everything that it started has the world's folder among its words.
+        let home = world.home.to_str().unwrap();
+        let mut waits = 0;
+        while still_there(home) > 0 {
+            assert!(waits < 600, "{script}");
+            waits += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !input.is_empty() {
+            // Nothing of it is taken away from the script.
+            assert_eq!(std::fs::read(world.home.join("names")).unwrap(), input);
+        }
+    }
+}
+
+/// Not before the script has ended by itself, and with its own code.
+#[tokio::test]
+async fn a_script_ends_as_it_likes_as_long_as_somebody_listens() {
+    let world = World::new();
+    let read = |from: &mut dyn Read| inside::read_all(from, 1 << 20);
+    let script = "sleep 1; printf late | gzip -1";
+    let (said, _) = world
+        .inside()
+        .run(script, &[], Vec::new(), read)
+        .await
+        .unwrap();
+    assert_eq!(said, b"late");
+    let refused = world.inside().run("exit 3", &[], Vec::new(), read).await;
+    assert_eq!(refused.err(), Some(MoveError::Tools));
+    let names = b"one\0two\0".to_vec();
+    let length = [names.len().to_string()];
+    let script = "input \"$3\" | { sleep 1; tr '\\0' ,; } | gzip -1";
+    let (said, _) = world
+        .inside()
+        .run(script, &length, names, read)
+        .await
+        .unwrap();
+    assert_eq!(said, b"one,two,");
+}
+
+/// How many processes have this among their words.
+fn still_there(word: &str) -> usize {
+    let words = |entry: std::fs::DirEntry| std::fs::read(entry.path().join("cmdline")).ok();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| words(entry.ok()?))
+        .filter(|words| String::from_utf8_lossy(words).contains(word))
+        .count()
+}
+
 #[tokio::test]
 async fn a_file_that_shrank_is_noticed_behind_many_warnings() {
     let world = World::new();
