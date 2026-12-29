@@ -13,8 +13,9 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::program::{self, Answer, By, Digest, Fault, Stage, Work};
+use super::program::{self, Answer, By, Digest, Failed, Fault, Stage, Work};
 use super::{Items, MoveId, Progress};
+use crate::activity::{self, Entry, Outcome};
 use crate::agent::{AgentClient, AgentError};
 use crate::auth::move_pass::CurrentMove;
 use crate::error::{ApiError, Refusal};
@@ -407,7 +408,7 @@ pub async fn begin(state: &AppState, current: &CurrentMove, plan: Plan) -> Resul
     let answer = match (first.error, first.of) {
         (None, _) => first,
         (Some(Fault::OtherMove), Some(other)) => {
-            clear_away(&state.pool, current, &talk, other).await?;
+            clear_away(state, current, &talk, other).await?;
             talk.ask(&begin).await?
         }
         (Some(fault), _) => return Err(not_done(fault, &first)),
@@ -468,7 +469,7 @@ fn bundles_in(answer: &Answer) -> Result<i32, ApiError> {
 /// Brings to its end what an earlier move left in the system, which nobody goes on with: only
 /// one can be open here, and that is another.
 async fn clear_away(
-    pool: &PgPool,
+    state: &AppState,
     current: &CurrentMove,
     talk: &Talk,
     other: Uuid,
@@ -480,7 +481,7 @@ async fn clear_away(
     .bind(other)
     .bind(current.system.id)
     .bind(current.system.owner_id)
-    .fetch_one(pool)
+    .fetch_one(&state.pool)
     .await
     .context("cannot look up an earlier move")?;
     let id = other;
@@ -494,22 +495,36 @@ async fn clear_away(
     }
     let found = talk.ask(&["state", &other]).await?;
     let bundles = bundles_in(&found)?.to_string();
+    // Of a copy that nobody here knows to be under way, and that failed there, what nobody has
+    // changed goes: nobody could ever ask for that.
+    let take_back = ["take-back", &other];
     let goes_on = match (found.state, found.failed) {
         _ if found.working => Ok(()),
         (Some(Stage::Placing | Stage::TakingBack), Some(failed)) if is_known => {
             let message = "an earlier copy into this system could not be brought to its end; its \
                            owner can try that again on the page, or take it back";
-            let more = json!({ "move": id, "reason": failed.error });
-            return Err(conflict("other_copy_failed", message, more));
+            return Err(other_failed(id, &failed, message));
         }
-        // Nobody could ever have it taken back. What nobody has changed of it goes.
-        (Some(Stage::Placing), Some(_)) => {
-            program::begin(&talk.client, &["take-back", &other]).await
+        (Some(Stage::Placing), Some(_)) => match give_to_owner(state, current, id, true).await? {
+            true => Ok(()),
+            false => program::begin(&talk.client, &take_back).await,
+        },
+        (Some(Stage::TakingBack), Some(failed)) if failed.verb == Work::TakeBack => {
+            if !give_to_owner(state, current, id, false).await? {
+                // What was in the way may be gone by now, and only this would find out.
+                let begun = program::begin(&talk.client, &take_back).await;
+                begun.map_err(out_of_reach)?;
+                let message = "an earlier copy into this system, which this service does not \
+                               know, could not be taken back; that is tried again each time that \
+                               a copy begins";
+                return Err(other_failed(id, &failed, message));
+            }
+            Ok(())
         }
         (Some(Stage::Placing), None) => {
             program::begin(&talk.client, &["place", &other, &bundles]).await
         }
-        (Some(Stage::TakingBack), _) => program::begin(&talk.client, &["take-back", &other]).await,
+        (Some(Stage::TakingBack), _) => program::begin(&talk.client, &take_back).await,
         _ => return Ok(()),
     };
     goes_on.map_err(out_of_reach)?;
@@ -522,6 +537,54 @@ async fn clear_away(
         Some(5),
         json!({}),
     ))
+}
+
+fn other_failed(other: Uuid, failed: &Failed, message: &'static str) -> ApiError {
+    let more = json!({ "move": other, "reason": failed.error, "why": failed.why });
+    conflict("other_copy_failed", message, more)
+}
+
+/// Has a copy taken back that is in the database, but not as one under way, as the database is
+/// older than the system. From then on its owner sees on the page what becomes of it. False if
+/// it is not there at all. That it is taken back by itself is written down once: `is_first` says
+/// whether that is still to be done for one that is not there.
+async fn give_to_owner(
+    state: &AppState,
+    current: &CurrentMove,
+    other: Uuid,
+    is_first: bool,
+) -> Result<bool, ApiError> {
+    let context = "cannot save that an earlier move is taken back";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let current = current.again(&mut tx, Utc::now()).await?;
+    let done = sqlx::query(
+        "UPDATE moves SET work = 'take-back', is_placing = true, tries = 0, begun_at = NULL,
+             look_at = NULL, failure = NULL, failure_noted = false
+         WHERE id = $1 AND system_id = $2 AND owner_id = $3 AND state NOT IN ('waiting', 'open')
+             AND work IS NULL AND NOT is_placing",
+    )
+    .bind(other)
+    .bind(current.system.id)
+    .bind(current.system.owner_id)
+    .execute(&mut *tx)
+    .await
+    .context(context)?;
+    let is_there = done.rows_affected() == 1;
+    if is_there || is_first {
+        let entry = Entry {
+            actor: current.actor(),
+            action: "take_back_move",
+            target: Some(current.system.target()),
+            result: Outcome::Ok,
+            detail: json!({ "by": "service" }),
+        };
+        activity::record(&mut tx, entry).await?;
+    }
+    tx.commit().await.context(context)?;
+    if is_there {
+        state.wake_moves.notify_one();
+    }
+    Ok(is_there)
 }
 
 /// A bundle that comes next, and how much of it is there: the app goes on from there. It
