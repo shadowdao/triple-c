@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::enrol::{add_system, enrol, with_credential};
 use super::kit::Kit;
 use super::machine::{serving, soon, Agent, Machine, Socket};
+use super::mover::Mover;
 use super::{add_user, Client, COOKIE, ORIGIN};
 
 /// What a terminal prints when `flood` is typed: far more than may wait, but
@@ -176,8 +177,19 @@ pub struct Tmux {
     /// Nothing listens in the agent's place as long as there is this file: the workspace is
     /// still starting.
     pub absent: Option<PathBuf>,
+    /// What curl says of a server when somebody asks whether it is up, and how it ends. As if
+    /// there were no curl if nobody has said so.
+    pub server: Option<(&'static str, i64)>,
+    /// The addresses at which that was asked.
+    pub asked_servers: Vec<String>,
     /// What the editor's script prints there, how it ends, and what it was asked to do.
     pub editor: (String, i64, Vec<String>),
+    /// The conversations there, as `src/conversations/look.py` prints them.
+    pub conversations: Vec<Value>,
+    /// How looking for them ends, and what it prints instead of the truth.
+    pub no_conversations: Option<(i64, String)>,
+    /// What runs the real `triple-c-move` there, if a copy is to come.
+    pub mover: Option<Mover>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// The same for the next one that asks for an answer of Claude's.
@@ -227,12 +239,16 @@ impl Fake {
             .route("/v1/tunnel", get(tunnel))
             .route("/v1/files", put(put_file))
             .with_state(self.clone());
-        let (fake, well) = (self.clone(), serving(router));
+        let (fake, well) = (self.clone(), serving(router.clone()));
         Arc::new(move |stream| {
             let absent = fake.tmux().absent.clone();
             // Dropped, the stream is reset, as by the connector.
             if !absent.is_some_and(|file| file.exists()) {
-                well(stream);
+                let mover = fake.tmux().mover.clone();
+                match mover {
+                    Some(mover) => mover.beside(router.clone())(stream),
+                    None => well(stream),
+                }
             }
         })
     }
@@ -400,6 +416,18 @@ impl Fake {
                 let truth = || (format!("{word}\n"), 0);
                 return tmux.message.clone().unwrap_or_else(truth);
             }
+            ["timeout", "-k", "1", "10", "/usr/bin/python3", "-I", "-c", script, ref what @ ..] => {
+                assert!(script.contains(".jsonl"), "{script}");
+                let is_wanted = |one: &&Value| match what {
+                    ["list"] => true,
+                    ["find", id] => one["id"] == *id,
+                    _ => panic!("{what:?}"),
+                };
+                let found: Vec<_> = tmux.conversations.iter().filter(is_wanted).collect();
+                let truth = json!({ "conversations": found, "are_all": true }).to_string();
+                let (code, text) = tmux.no_conversations.clone().unwrap_or((0, truth));
+                return (text, code);
+            }
             ["sh", "-c", script, "triple-c-picture", _, "/tmp/triple-c-pictures"] => {
                 assert!(script.contains("mkdir"), "{script}");
                 return match tmux.no_room {
@@ -410,6 +438,11 @@ impl Fake {
             ["rm", "-rf", "--", folder] => {
                 assert!(folder.starts_with("/tmp/triple-c-pictures/"), "{folder}");
                 return (String::new(), 0);
+            }
+            ["timeout", "-k", "1", "8", "curl", "-q", .., "--url", address] => {
+                tmux.asked_servers.push(address.into());
+                let (code, exit) = tmux.server.unwrap_or(("", 127));
+                return (code.into(), exit);
             }
             ["timeout", "3", "bash", "-c", _, _, _] => {
                 return (String::new(), tmux.probe.unwrap_or(1))

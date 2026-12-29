@@ -404,6 +404,34 @@ func TestAccBackend(t *testing.T) {
 	)
 }
 
+func TestAccTheComputerOfABackendCanBeWoken(t *testing.T) {
+	const it = "triplec_backend.house"
+	p := newPage(t)
+	of := func(kind, rest string) string {
+		return fmt.Sprintf("resource \"triplec_backend\" \"house\" {\n  scope = \"global\"\n  kind = %q\n"+
+			"  name = \"House\"\n  model = \"m\"\n  %s\n}\n", kind, rest)
+	}
+	const address = "address = \"http://192.0.2.7:11434\"\n  "
+	is := func(mac any) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if b := p.named("/api/backends", "House"); b["mac_address"] != mac {
+				return fmt.Errorf("the service has %v", b)
+			}
+			return nil
+		}
+	}
+	const upper = address + "mac_address = \"00-00-5E-00-53-01\""
+	check(t,
+		resource.TestStep{Config: of("bedrock", "region = \"us-west-2\"\n  mac_address = \"00:00:5e:00:53:01\""),
+			ExpectError: pattern("computer that can be woken")},
+		resource.TestStep{Config: of("ollama", address+"mac_address = \"192.0.2.7\""), ExpectError: pattern("hardware address of one")},
+		resource.TestStep{Config: of("ollama", upper), Check: is("00:00:5e:00:53:01")},
+		// The service writes it in another way, which is no difference.
+		resource.TestStep{Config: of("ollama", upper), ConfigPlanChecks: before(plancheck.ExpectEmptyPlan())},
+		resource.TestStep{Config: of("ollama", address), Check: is(nil)},
+	)
+}
+
 func TestAccABackendOnBedrock(t *testing.T) {
 	const it = "triplec_backend.bedrock"
 	p := newPage(t)

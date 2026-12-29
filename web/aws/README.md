@@ -104,7 +104,7 @@ give `--from`: AWS does not see a public address there.
 
 What the policy allows: looking at the instances, images and networks of this region, and at
 which types its zones have; starting instances from an
-image with our tag, of four small types on shared hosts, with encrypted disks of at most 50 GB and ordinary
+image with our tag, of four small types on shared hosts, with encrypted disks of at most 200 GB and ordinary
 speed (3,000 IOPS, 125 MiB/s), in this network, with new network cards; and starting, stopping and deleting those with this installation's tag. **It cannot limit how many
 there are**: the platform's limit does that, and only for this service.
 
@@ -134,11 +134,15 @@ What AWS does not attribute to something with a tag is not in it, which may be a
 
 ## In a system
 
-As [on Proxmox](../proxmox/README.md#in-a-vm), with two differences. The enrolment file comes through cloud-init,
+As [on Proxmox](../proxmox/README.md#in-a-vm), with three differences. The enrolment file comes through cloud-init,
 once in an instance's life. And the data disk is found otherwise: of the disks of the model *Amazon Elastic Block
-Store*, it is the one that does not carry the system. If there is not exactly one, Docker does not start. When
-it is formatted is decided as on Proxmox. **Do not attach another EBS disk to a system, least of all a copy of its
-data disk.**
+Store*, it is the one that does not carry the system. If there is not exactly one, Docker does not start. And it
+need not be zero to be formatted, since a new encrypted disk reads as noise: the service must have called it new, which it
+does in the first start of an instance only, and `blkid` must find nothing on it.
+
+**Do not attach another EBS disk to a system, least of all a copy of its data disk, and do not replace its root
+volume.** With a new one the machine takes this for its first start. A data disk that is in order is kept even then,
+but one whose filesystem is damaged would be formatted.
 
 Nobody can sign in, and there is no guest agent. What a system says when it starts is in the EC2 console under
 *Get system log*. To get at the files of a damaged data disk, take a snapshot of it, make a disk of that, and attach it

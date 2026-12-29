@@ -206,6 +206,9 @@ impl Look<'_> {
             (Work::TakeBack, Some(Stage::Sending | Stage::Cancelled)) => {
                 return self.never_placed().await;
             }
+            (Work::Unpack | Work::Place, Some(Stage::TakingBack | Stage::TakenBack)) => {
+                return self.is_taken_back_already().await;
+            }
             _ => {}
         }
         if answer.working {
@@ -383,6 +386,29 @@ impl Look<'_> {
         .await
         .context("cannot save that there was nothing to take back")?;
         Ok(())
+    }
+
+    /// The database is older than the system, and did not know that yet. The system does nothing
+    /// else with it any more, so that its app is done too.
+    async fn is_taken_back_already(&self) -> Result<()> {
+        let row = &self.row;
+        let context = "cannot save that a move was taken back already";
+        let mut tx = self.state.pool.begin().await.context(context)?;
+        hold(&mut tx, row.owner_id, row.system_id).await?;
+        sqlx::query(
+            "UPDATE moves SET work = 'take-back', is_placing = true, tries = 0, begun_at = NULL,
+                 look_at = NULL, failure = NULL, pass_hash = NULL, bundle_sha256 = NULL,
+                 bundle_size = NULL, received = 0, ended_at = coalesce(ended_at, $3),
+                 state = CASE state WHEN 'open' THEN 'cancelled' ELSE state END
+             WHERE id = $1 AND work = $2",
+        )
+        .bind(row.id)
+        .bind(row.work)
+        .bind(Utc::now())
+        .execute(&mut *tx)
+        .await
+        .context(context)?;
+        tx.commit().await.context(context)
     }
 
     /// The system does not know the move any more, such as after going back to a snapshot.

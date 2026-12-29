@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::TimeDelta;
@@ -58,6 +59,8 @@ pub struct Config {
     pub voice_ca: Option<String>,
     /// Where this service finds its role at AWS, on ECS. `None`: it is not there, or has none.
     pub ecs_path: Option<EcsPath>,
+    /// Where the helper that wakes the computers of backends listens. `None`: nobody can.
+    pub wake_socket: Option<PathBuf>,
 }
 
 pub struct OidcConfig {
@@ -111,6 +114,7 @@ impl fmt::Debug for Config {
             )
             .field("voice_ca", &self.voice_ca.is_some())
             .field("ecs_path", &self.ecs_path)
+            .field("wake_socket", &self.wake_socket)
             .finish()
     }
 }
@@ -277,6 +281,7 @@ impl Config {
             speech_token: vars.shared_secret("TCW_SPEECH_TOKEN")?,
             voice_ca: vars.certificates("TCW_VOICE_CA")?,
             ecs_path,
+            wake_socket: vars.wake_socket()?,
         })
     }
 }
@@ -378,6 +383,16 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
             SECRET.start(),
             SECRET.end()
         ))
+    }
+
+    fn wake_socket(&self) -> Result<Option<PathBuf>, String> {
+        let given = self.optional("TCW_WAKE_SOCKET")?.map(PathBuf::from);
+        match given {
+            Some(path) if !path.is_absolute() => {
+                Err("TCW_WAKE_SOCKET must be a whole path, which begins with /".into())
+            }
+            given => Ok(given),
+        }
     }
 
     /// Everybody on a system can read it there, so it has no secret in it.
@@ -514,6 +529,15 @@ mod tests {
             assert!(error.contains("TCW_EDITOR_URL"), "{error}");
             assert!(!error.contains("s3cret"), "{error}");
         }
+    }
+
+    #[test]
+    fn computers_are_woken_only_where_somebody_has_set_that_up() {
+        assert_eq!(load(&vars()).unwrap().wake_socket, None);
+        let given = load(&with("TCW_WAKE_SOCKET", "/run/wake.sock")).unwrap();
+        assert_eq!(given.wake_socket, Some("/run/wake.sock".into()));
+        let error = error(&with("TCW_WAKE_SOCKET", "wake.sock"));
+        assert!(error.contains("TCW_WAKE_SOCKET"), "{error}");
     }
 
     #[test]

@@ -474,7 +474,7 @@ impl MachineWork {
         let backend = given.backend_problem.map(String::from);
         note(job, BACKEND_PROBLEM, &backend);
         job.act_now().await.map_err(lost)?;
-        let created = terminals::create(&agent, terminal, Kind::Setup, NAME, &given).await;
+        let created = terminals::create(&agent, terminal, Kind::Setup, None, NAME, &given).await;
         created.map_err(NotYet::asked)?;
         job.answered();
         Ok(Started {

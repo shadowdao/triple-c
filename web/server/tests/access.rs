@@ -42,6 +42,12 @@ const ATTACH: &str = "/api/systems/{id}/terminals/{terminal}/attach";
 
 /// The real table, and a route of each class it may not have yet: without
 /// them a walk over the table could pass by testing nothing.
+/// The desktop app acts on this by itself, so nothing else may say it.
+fn not_of_a_copy(reply: &common::Reply) {
+    let body = String::from_utf8_lossy(&reply.body);
+    assert!(!body.contains("copy_pass_ended"), "{body}");
+}
+
 fn routes() -> Vec<Route> {
     async fn object(
         State(state): State<AppState>,
@@ -97,11 +103,13 @@ async fn fixture_for(
     let pool = &state.pool;
     let (url, body) = match path {
         "/api/systems/{id}/terminals"
+        | "/api/systems/{id}/conversations"
         | "/api/systems/{id}/terminals/{terminal}"
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"
         | "/api/systems/{id}/editor"
         | "/api/systems/{id}/sign-in"
+        | "/api/systems/{id}/backend/wake"
         | "/api/systems/{id}/terminals/{terminal}/message"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
         | "/api/systems/{id}/terminals/{terminal}/reading"
@@ -144,7 +152,7 @@ async fn fixture_for(
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 "/api/systems/{id}/ports" => json!({ "port": 3000 }),
-                "/api/systems/{id}/editor" => json!({}),
+                "/api/systems/{id}/editor" | "/api/systems/{id}/backend/wake" => json!({}),
                 "/api/systems/{id}/terminals/{terminal}/message" => {
                     json!({ "text": "hello", "send": true })
                 }
@@ -447,6 +455,7 @@ async fn every_route_enforces_its_access() {
             let reply = client
                 .send(route.method.clone(), &url, Some(body.clone()))
                 .await;
+            not_of_a_copy(&reply);
             reply.status
         };
         // Reached its handler, and that worked: a broken route proves nothing.
@@ -613,7 +622,9 @@ async fn what_the_desktop_app_has_opens_its_own_move_and_nothing_else() {
             for app in [&code, &pass] {
                 for url in [&*url, &any_url(&of_its_own)] {
                     let request = app.request(route.method.clone(), url);
-                    let status = send(&router, request).await.status;
+                    let reply = send(&router, request).await;
+                    not_of_a_copy(&reply);
+                    let status = reply.status;
                     assert!(refused.contains(&status), "{name}: {status}");
                     // As systems and their agents prove themselves.
                     for scheme in ["Triple-C", "Triple-C-Enrol"] {
@@ -899,7 +910,7 @@ fn window() -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 19] = [
+const NOT_LIMITED: [&str; 20] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
     // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
@@ -913,6 +924,8 @@ const NOT_LIMITED: [&str; 19] = [
     // A page asks for it by itself, for each tab: 60 a minute, see `tests/ports.rs`. It is
     // in the log only once in 10 minutes.
     "POST /api/ports/{name}/enter",
+    // The same: see `tests/waking.rs`.
+    "POST /api/systems/{id}/backend/wake",
     // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
     // `tests/mcp.rs` and `tests/notes.rs`.
     "POST /mcp",
@@ -1176,6 +1189,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}/updates",
         "GET /api/emergencies",
         "GET /api/systems/{id}/setup",
+        "POST /api/systems/{id}/backend/wake",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
         "GET /api/systems/{id}/ports",
@@ -1335,12 +1349,16 @@ async fn me_shows_the_signed_in_user() {
         "groups": ["admins", "ops"],
         "proposals": 0,
         "extension": { "chromium": null, "firefox": null },
+        "wakes_backends": false,
     });
     assert_eq!(reply.json(), expected);
 
     // Each where the setting says.
     let link = "https://store.example/chromium";
-    let settings = [("TCW_EXTENSION_CHROMIUM_URL", link)];
+    let settings = [
+        ("TCW_EXTENSION_CHROMIUM_URL", link),
+        ("TCW_WAKE_SOCKET", "/run/wake.sock"),
+    ];
     let router = triple_c_web::routes::router(common::state_with(pool.clone(), &settings));
     let client = Client::signed_in(&router, &pool, id).await;
     let me = client.get("/api/me").await.json();
@@ -1348,6 +1366,7 @@ async fn me_shows_the_signed_in_user() {
         me["extension"],
         json!({ "chromium": link, "firefox": null })
     );
+    assert_eq!(me["wakes_backends"], true);
 
     common::drop_test_db(pool).await;
 }

@@ -324,12 +324,18 @@ the time of the file.
 **Taking back** removes, of what this move has placed, only what is unchanged as a whole: a conversation with its
 subagents, a skill, a memory. If one file of it differs, or one was added, all of it stays. Claude Code changes a
 conversation already when it is opened. One also stays if a conversation that was written to since names its ID: with
-another account Claude Code goes on in a copy, which still reads the long outputs of the first.
+another account Claude Code goes on in a copy, which still reads the long outputs of the first. The same is so if a file
+with its ID lies in the folder of another project. If the copy has this ID in several projects, all of them stay. What counts as added is everything in the folder of a conversation, a skill or a
+memory that this move did not put there, also what was there before; only empty folders that it made do not count.
 
 It also works from `placing`, if that cannot come to its end. What has its place without being noted is then found by the
 unpacked files: only what is still the same file on the disk (the hard link) is ours. If somebody has put another file in the place of one of
 them, or changed one, all of that thing stays. If a list or an unpacked file is gone, nobody can tell where its things went:
-they stay, and are counted in `unknown`.
+they stay, and are counted in `unknown`. So does a conversation of which other files are known, but not the `.jsonl` itself: that
+lies beside its folder, and nobody would see that it goes on.
+
+The state is `taking-back` before anything of that is noted. From then on `place` is refused with `wrong-state`, also if
+`take-back` was killed: `take-back` can only be called again.
 
 **Pieces** go with the bundle that they belong to and those before it, never those of the next, which may be coming
 already.

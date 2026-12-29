@@ -843,7 +843,7 @@ impl World {
     }
 
     async fn is_read_by(&self, wanted: &str) {
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + common::machine::HANGS;
         loop {
             let reader = self.reader().await;
             if reader == wanted {

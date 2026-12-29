@@ -1649,6 +1649,94 @@ async fn a_bedrock_backend_is_saved_and_shown() {
     world.setup.finish().await;
 }
 
+const MAC: &str = "00:00:5e:00:53:01";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_has_the_hardware_address_of_its_computer() {
+    let world = World::new().await;
+    let ours = with(
+        server("global", "compatible", "ours", ELSEWHERE),
+        "mac_address",
+        json!("00-00-5E-00-53-01"),
+    );
+    let made = world.add(&world.root, ours).await;
+    assert_eq!(made.json()["mac_address"], MAC);
+    let ours = id(&made);
+    // Who only uses it is not told, and nobody can wake it here: that is not set up.
+    let shown = world.shown(&world.ann, ours).await.unwrap();
+    assert_eq!(shown["mac_address"], Value::Null);
+    assert_eq!(shown["can_wake"], false);
+    let own = with(
+        server("user", "ollama", "own", ELSEWHERE),
+        "mac_address",
+        json!(MAC),
+    );
+    let own = world.added(&world.ann, own).await;
+    let mac = async || world.shown(&world.ann, own).await.unwrap()["mac_address"].clone();
+    assert_eq!(mac().await, MAC);
+
+    // Whoever does not know of it changes nothing about it.
+    let renamed = change("compatible", "renamed", Some(ELSEWHERE));
+    let reply = world.change(&world.ann, own, renamed.clone()).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert_eq!(mac().await, MAC);
+    let other = with(renamed.clone(), "mac_address", json!("0000.5e00.5302"));
+    let reply = world.change(&world.ann, own, other).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert_eq!(mac().await, "00:00:5e:00:53:02");
+    let without = with(renamed, "mac_address", Value::Null);
+    let reply = world.change(&world.ann, own, without).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert_eq!(mac().await, Value::Null);
+    // One that becomes something without a computer has none.
+    let cloud_now = with(change("ollama_cloud", "ours", None), "key", json!(MARKER));
+    let reply = world.change(&world.root, ours, cloud_now).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    let shown = world.shown(&world.root, ours).await.unwrap();
+    assert_eq!(shown["mac_address"], Value::Null);
+
+    for wrong in [
+        "",
+        "x",
+        "ff:ff:ff:ff:ff:ff",
+        "192.0.2.7",
+        "00:00:5e:00:53:01 ",
+    ] {
+        let body = with(
+            server("user", "ollama", "x", ELSEWHERE),
+            "mac_address",
+            json!(wrong),
+        );
+        let reply = world.add(&world.ann, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{wrong}");
+        assert!(error(&reply).contains("mac_address"), "{}", reply.text());
+    }
+    for elsewhere in [cloud("user", "x", MARKER), bedrock("user", "x")] {
+        let body = with(elsewhere, "mac_address", json!(MAC));
+        let reply = world.add(&world.ann, body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(
+            error(&reply).contains("only for Ollama"),
+            "{}",
+            reply.text()
+        );
+    }
+
+    // The log has it of shared ones. Of one's own, admins need not learn it.
+    let logged = entries(&world.setup.pool).await;
+    let created: Vec<_> = logged
+        .iter()
+        .filter(|row| row.action == "create_backend")
+        .map(|row| row.detail["mac_address"].clone())
+        .collect();
+    assert_eq!(created, [json!(MAC), Value::Null]);
+    let updated = logged.iter().rfind(|row| row.action == "update_backend");
+    let updated = &updated.unwrap().detail;
+    assert_eq!(updated["old"]["mac_address"], MAC);
+    assert_eq!(updated["new"]["mac_address"], Value::Null);
+    world.setup.finish().await;
+}
+
 /// Nothing takes its place. What becomes of one that works is in `tests/bedrock_start.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_claude_opens_while_aws_cannot_be_reached() {

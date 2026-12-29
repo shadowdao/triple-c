@@ -23,6 +23,7 @@ use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::secrets::{self, Scope, SHARED_FOR};
 use crate::teams::TeamView;
+use crate::wake::Mac;
 
 pub mod rules;
 
@@ -69,6 +70,11 @@ impl Kind {
             Kind::Compatible | Kind::Bedrock => "none",
         }
     }
+
+    /// Whether it can be on somebody's own computer, which may sleep.
+    pub fn has_computer(self) -> bool {
+        matches!(self, Kind::Ollama | Kind::Compatible)
+    }
 }
 
 /// What a request says about a backend, checked, but for its key.
@@ -83,6 +89,8 @@ pub struct Fields {
     pub region: Option<String>,
     /// The role in AWS that is taken on, also only there.
     pub role_arn: Option<String>,
+    /// The hardware address of its computer, by which that is woken.
+    pub mac_address: Option<String>,
 }
 
 impl Fields {
@@ -157,6 +165,32 @@ impl Fields {
             small_model,
             region,
             role_arn,
+            mac_address: None,
+        })
+    }
+
+    /// The same with this hardware address, as [`Mac`] writes it.
+    pub fn with_mac(self, given: Option<&str>) -> Result<Fields, ApiError> {
+        let Some(given) = given else {
+            return Ok(Fields {
+                mac_address: None,
+                ..self
+            });
+        };
+        if !self.kind.has_computer() {
+            return invalid(
+                "mac_address is only for Ollama and for another server at an address of your own",
+            );
+        }
+        let Some(mac) = Mac::parse(given) else {
+            return invalid(
+                "mac_address must be the hardware address of one network card, such as \
+                 00:00:5e:00:53:01",
+            );
+        };
+        Ok(Fields {
+            mac_address: Some(mac.to_string()),
+            ..self
         })
     }
 
@@ -294,6 +328,7 @@ pub struct Backend {
     pub small_model: Option<String>,
     pub region: Option<String>,
     pub role_arn: Option<String>,
+    pub mac_address: Option<String>,
     pub has_key: bool,
     /// Another one after each change, also of the key.
     pub version: i32,
@@ -303,7 +338,7 @@ pub struct Backend {
 macro_rules! columns {
     () => {
         "b.id, b.team_id, b.user_id, b.kind, b.name, b.address, b.model, b.small_model, \
-         b.region, b.role_arn, b.sealed IS NOT NULL AS has_key, b.version"
+         b.region, b.role_arn, b.mac_address, b.sealed IS NOT NULL AS has_key, b.version"
     };
 }
 
@@ -340,7 +375,13 @@ impl Backend {
             small_model: self.small_model.clone(),
             region: self.region.clone(),
             role_arn: self.role_arn.clone(),
+            mac_address: self.mac_address.clone(),
         }
+    }
+
+    /// By what its computer is woken, if it can be.
+    pub fn mac(&self) -> Option<Mac> {
+        self.mac_address.as_deref().and_then(Mac::parse)
     }
 
     /// Whether key and prompts travel unencrypted.
@@ -904,8 +945,8 @@ pub async fn insert(
     sqlx::query_as(concat!(
         "INSERT INTO backends AS b
              (id, scope, team_id, user_id, kind, name, address, model, small_model, sealed,
-              region, role_arn, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp())
+              region, role_arn, mac_address, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, clock_timestamp())
          RETURNING ",
         columns!()
     ))
@@ -921,6 +962,7 @@ pub async fn insert(
     .bind(key.map(|key| sealer.seal(&context, key.as_bytes())))
     .bind(&fields.region)
     .bind(&fields.role_arn)
+    .bind(&fields.mac_address)
     .fetch_one(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot create a backend"))
@@ -964,7 +1006,7 @@ pub async fn update(
     sqlx::query(
         "UPDATE backends SET kind = $2, name = $3, address = $4, model = $5, small_model = $6,
              sealed = CASE WHEN $7 THEN sealed ELSE $8 END,
-             region = $9, role_arn = $10,
+             region = $9, role_arn = $10, mac_address = $11,
              version = version + 1, updated_at = clock_timestamp()
          WHERE id = $1",
     )
@@ -978,6 +1020,7 @@ pub async fn update(
     .bind(key.map(|key| sealer.seal(&context, key.as_bytes())))
     .bind(&fields.region)
     .bind(&fields.role_arn)
+    .bind(&fields.mac_address)
     .execute(&mut **tx)
     .await
     .map_err(|error| refused(error, "cannot change a backend"))?;

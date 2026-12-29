@@ -30,6 +30,14 @@ pub fn code_in(answer: &Value) -> String {
     code.expect("the line is not as it should be").into()
 }
 
+/// That the answer says of a pass or a code that it is good for nothing, and no more: not
+/// whether there ever was one, or why it ended.
+pub fn is_over(reply: &Reply) {
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{}", reply.text());
+    let expected = serde_json::json!({ "error": "not signed in", "code": "copy_pass_ended" });
+    assert_eq!(reply.json(), expected);
+}
+
 #[derive(Clone)]
 pub struct App {
     router: Router,
@@ -96,9 +104,13 @@ impl App {
 
     /// Whether the pass is good.
     pub async fn is_let_in(&self) -> bool {
-        match self.show().await.status {
+        let reply = self.show().await;
+        match reply.status {
             StatusCode::OK => true,
-            StatusCode::UNAUTHORIZED => false,
+            StatusCode::UNAUTHORIZED => {
+                is_over(&reply);
+                false
+            }
             other => panic!("{other}"),
         }
     }

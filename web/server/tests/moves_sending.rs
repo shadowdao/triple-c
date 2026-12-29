@@ -21,7 +21,7 @@ use common::machine::{soon, Machine, HANGS};
 use common::mover::Mover;
 use common::moves::{sum, App};
 use common::terminals::Setup;
-use common::{add_user, Client, Reply};
+use common::{add_user, process_id, wait_for_blocked, Client, Reply};
 
 const FIRST: &[u8] = include_bytes!("../../moves/samples/good-1.tar.gz");
 const SECOND: &[u8] = include_bytes!("../../moves/samples/good-2.tar.gz");
@@ -82,6 +82,12 @@ impl World {
         let worker = self.worker.take().unwrap();
         worker.abort();
         let _ = worker.await;
+    }
+
+    /// How many bytes have come, as the owner sees it.
+    async fn arrived(&self) -> usize {
+        let list = ok(self.client.get(&self.path("")).await);
+        list["moves"][0]["arrived"].as_u64().unwrap() as usize
     }
 
     /// The app of a new move, which gets the ID of the samples.
@@ -253,13 +259,17 @@ async fn a_project_comes_in_pieces_and_is_placed_and_taken_back() {
         assert_eq!(name, &format!("1.{sum}.{offset}.{size}"));
     }
     assert!(world.mover.files().is_empty());
+    // The owner sees how much has come, also of a bundle that is not unpacked yet.
+    assert_eq!(world.arrived().await, FIRST.len());
     accepted(app.unpack(1).await);
     assert_eq!(app.rest().await["unpacked"], 1);
+    assert_eq!(world.arrived().await, FIRST.len());
     // Whoever did not hear that asks again.
     accepted(app.unpack(1).await);
     app.send_bundle(2, SECOND, PIECE).await;
     accepted(app.unpack(2).await);
     assert_eq!(app.rest().await["unpacked"], 2);
+    assert_eq!(world.arrived().await, FIRST.len() + SECOND.len());
     assert!(
         world.mover.files().is_empty(),
         "something is there before it is placed"
@@ -860,7 +870,7 @@ async fn one_that_ends_while_it_is_begun_is_removed_all_the_same() {
     // Nothing is there yet, and that is what is seen.
     world.until("NOT left_over").await;
     go_on.send(()).unwrap();
-    assert_eq!(plan.await.unwrap().status, StatusCode::UNAUTHORIZED);
+    common::moves::is_over(&plan.await.unwrap());
     let state = world
         .mover
         .claude()
@@ -873,6 +883,29 @@ async fn one_that_ends_while_it_is_begun_is_removed_all_the_same() {
         }
     })
     .await;
+    world.finish().await;
+}
+
+/// Between being let in and the first note of it: the app hears the same as at the door.
+#[tokio::test]
+async fn one_that_ends_just_before_it_is_begun_is_over_for_the_app() {
+    let mut world = World::new().await;
+    let app = world.app().await;
+    world.stop_working().await;
+    let pool = &world.setup.state.pool;
+    let mut holder = pool.begin().await.unwrap();
+    let pid = process_id(&mut holder).await;
+    sqlx::query("UPDATE moves SET state = 'cancelled', ended_at = now(), pass_hash = NULL")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let sender = app.clone();
+    let plan = tokio::spawn(async move { sender.plan().await });
+    wait_for_blocked(pool, pid, 1).await;
+    holder.commit().await.unwrap();
+    common::moves::is_over(&plan.await.unwrap());
+    assert!(world.mover.knobs().asked.is_empty());
+    world.work();
     world.finish().await;
 }
 
@@ -1405,7 +1438,7 @@ async fn who_waited_while_the_pass_ended_hears_nothing_of_the_system() {
         go_on.send(()).unwrap();
         soon(first).await.unwrap();
         let late = soon(second).await.unwrap();
-        assert_eq!(late.status, StatusCode::UNAUTHORIZED, "{}", late.text());
+        common::moves::is_over(&late);
         let asked_since = world.mover.knobs().asked[asked..].to_vec();
         assert!(
             asked_since.iter().filter(|one| one[0] == "state").count() <= 1,
@@ -1608,6 +1641,210 @@ async fn an_earlier_copy_that_failed_holds_up_nobody_for_ever() {
     .await;
     assert!(world.mover.files().is_empty());
     world.finish().await;
+}
+
+/// Half placed, and neither placing nor taking back can go on until this is moved away.
+async fn stuck(world: &World) -> std::path::PathBuf {
+    world.unpacked().await;
+    world.mover.begin_placing(MOVE, 2);
+    let log = world.mover.own(MOVE).join("log");
+    std::fs::create_dir(&log).unwrap();
+    let failed = world.mover.run(&["place", MOVE, "2"]).await;
+    assert_eq!(failed["error"], "failed", "{failed}");
+    log
+}
+
+async fn taken_back_by_itself(world: &World) -> usize {
+    let log = world.log().await;
+    let of = log.iter().filter(|(action, ..)| action == "take_back_move");
+    let detail = json!({ "by": "service", "move": MOVE });
+    of.filter(|(_, result, said)| result == "ok" && *said == detail)
+        .count()
+}
+
+/// Asks again and again until this is the answer. Until then it is the one to wait.
+async fn plan_until(app: &App, status: StatusCode) -> Reply {
+    soon(async {
+        loop {
+            let reply = app.plan().await;
+            if reply.status == status {
+                return reply;
+            }
+            refused(&reply, 503, "other_copy");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_copy_that_nobody_knows_and_that_cannot_be_taken_back_says_why() {
+    // What it says itself is told at once, and not only after this.
+    let world = World::with(MoveTiming {
+        grace: Duration::from_secs(3600),
+        ..quick()
+    })
+    .await;
+    let log = stuck(&world).await;
+    world.run("DELETE FROM moves").await;
+    let next = App::started(&world.setup.router, &world.client, world.system).await;
+    refused(&next.plan().await, 503, "other_copy");
+    assert_eq!(taken_back_by_itself(&world).await, 1);
+    for _ in 0..2 {
+        let reply = plan_until(&next, StatusCode::CONFLICT).await;
+        refused(&reply, 409, "other_copy_failed");
+        let said = reply.json();
+        assert_eq!(
+            (&said["move"], &said["reason"], &said["why"]),
+            (&json!(MOVE), &json!("failed"), &json!("EISDIR"))
+        );
+    }
+    // It is tried again all the same, but is one thing in the log.
+    std::fs::rename(&log, world.mover.own(MOVE).join("away")).unwrap();
+    soon(async {
+        while next.plan().await.status != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert_eq!(taken_back_by_itself(&world).await, 1);
+    assert!(world.mover.files().is_empty());
+    world.finish().await;
+}
+
+/// Then nothing in the system changes, and the only failure there is an older one.
+#[tokio::test]
+async fn taking_back_that_cannot_even_begin_is_said_and_written_down_once() {
+    let world = World::new().await;
+    stuck(&world).await;
+    let own = world.mover.own(MOVE);
+    // As if nothing could be written there, also for root.
+    let in_the_way = ["state.json.new", "failed.json.new"];
+    for name in in_the_way {
+        std::fs::create_dir(own.join(name)).unwrap();
+    }
+    world.run("DELETE FROM moves").await;
+    let next = App::started(&world.setup.router, &world.client, world.system).await;
+    // It may only just have been started.
+    refused(&next.plan().await, 503, "other_copy");
+    for _ in 0..3 {
+        let reply = plan_until(&next, StatusCode::CONFLICT).await;
+        refused(&reply, 409, "other_copy_failed");
+        assert_eq!(reply.json()["reason"], "failed");
+    }
+    assert_eq!(taken_back_by_itself(&world).await, 1);
+    for name in in_the_way.into_iter().chain(["log"]) {
+        std::fs::rename(own.join(name), own.join(format!("{name}-away"))).unwrap();
+    }
+    soon(async {
+        while next.plan().await.status != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert_eq!(taken_back_by_itself(&world).await, 1);
+    world.finish().await;
+}
+
+/// After an older database was put back, which still wants something else of it.
+#[tokio::test]
+async fn a_copy_that_was_taken_back_is_not_asked_for_again() {
+    for work in ["unpack", "place"] {
+        for is_done in [false, true] {
+            for state in ["open", "ended"] {
+                let world = World::new().await;
+                let app = world.unpacked().await;
+                world.mover.begin_placing(MOVE, 2);
+                let log = world.mover.own(MOVE).join("log");
+                if !is_done {
+                    std::fs::create_dir(&log).unwrap();
+                }
+                let back = world.mover.run(&["take-back", MOVE]).await;
+                assert_eq!(back["ok"], is_done, "{back}");
+                if !is_done {
+                    std::fs::rename(&log, log.with_extension("away")).unwrap();
+                }
+                world
+                    .run(&format!(
+                        "UPDATE moves SET work = '{work}', is_placing = '{work}' = 'place',
+                             bundle_sha256 = repeat('a', 64), bundle_size = 5, state = '{state}',
+                             ended_at = CASE WHEN '{state}' = 'ended' THEN now() END,
+                             pass_hash = CASE WHEN '{state}' = 'open' THEN pass_hash END"
+                    ))
+                    .await;
+                world.until("back IS NOT NULL").await;
+                assert_eq!(
+                    world.one("work IS NULL AND NOT is_placing AND failure IS NULL AND ended_at IS NOT NULL").await,
+                    true
+                );
+                let now = if state == "open" { "cancelled" } else { state };
+                assert_eq!(world.one("state").await, now);
+                assert!(!app.is_let_in().await);
+                assert!(world.mover.files().is_empty());
+                world.finish().await;
+            }
+        }
+    }
+}
+
+/// Killed as it began to be taken back. What had failed before is no failure of that.
+#[tokio::test]
+async fn an_older_failure_is_not_taken_for_one_of_taking_back() {
+    let world = World::new().await;
+    let log = stuck(&world).await;
+    let path = world.mover.own(MOVE).join("state.json");
+    let state = std::fs::read_to_string(&path).unwrap();
+    let state = state.replace("\"placing\"", "\"taking-back\", \"is_half\": true");
+    std::fs::write(&path, state).unwrap();
+    std::fs::rename(&log, world.mover.own(MOVE).join("away")).unwrap();
+    world.run("DELETE FROM moves").await;
+    let next = App::started(&world.setup.router, &world.client, world.system).await;
+    refused(&next.plan().await, 503, "other_copy");
+    ok(plan_until(&next, StatusCode::OK).await);
+    world.finish().await;
+}
+
+/// Such as after a backup of the database was put back.
+#[tokio::test]
+async fn a_copy_that_an_older_database_knows_is_shown_to_its_owner_again() {
+    for is_taking_back in [false, true] {
+        let world = World::new().await;
+        let log = stuck(&world).await;
+        if is_taking_back {
+            let failed = world.mover.run(&["take-back", MOVE]).await;
+            assert_eq!(failed["error"], "failed", "{failed}");
+        }
+        world
+            .run(
+                "UPDATE moves SET state = 'ended', ended_at = now(), pass_hash = NULL, work = NULL,
+                     is_placing = false, left_over = false, failure = NULL",
+            )
+            .await;
+        let next = App::started(&world.setup.router, &world.client, world.system).await;
+        refused(&next.plan().await, 503, "other_copy");
+        assert_eq!(taken_back_by_itself(&world).await, 1);
+        world.until("failure IS NOT NULL").await;
+        let listed = world.client.get(&world.path("")).await.json();
+        let listed = listed["moves"]
+            .as_array()
+            .unwrap_or_else(|| listed.as_array().unwrap());
+        let shown = listed.iter().find(|one| one["id"] == MOVE).unwrap();
+        assert_eq!(
+            shown["failure"],
+            json!({ "work": "take-back", "error": "failed", "why": "EISDIR" })
+        );
+        let reply = plan_until(&next, StatusCode::CONFLICT).await;
+        refused(&reply, 409, "other_copy_failed");
+        assert_eq!(reply.json()["why"], "EISDIR");
+        // Now the owner can do something about it.
+        std::fs::rename(&log, world.mover.own(MOVE).join("away")).unwrap();
+        let back = world.path(&format!("/{MOVE}/take-back"));
+        accepted_empty(&world.client.send(Method::POST, &back, None).await);
+        world.until("back IS NOT NULL").await;
+        ok(next.plan().await);
+        assert_eq!(taken_back_by_itself(&world).await, 1);
+        world.finish().await;
+    }
 }
 
 /// Others than the owner see nothing of it and change nothing.

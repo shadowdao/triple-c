@@ -59,9 +59,10 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     .execute(&pool)
     .await
     .unwrap();
-    // Copies from the desktop app came later.
-    go_back(&pool, PROGRESS_BACK, &["move progress"]).await;
-    go_back(&pool, MOVES_BACK, &["moves", "move progress"]).await;
+    // Waking and copies from the desktop app came later.
+    go_back(&pool, WAKING_BACK, &["waking"]).await;
+    go_back(&pool, PROGRESS_BACK, &["waking", "move progress"]).await;
+    go_back(&pool, MOVES_BACK, &["waking", "moves", "move progress"]).await;
     let error = run(common::before_aws_systems()).await.unwrap_err();
     let error = error.to_string();
     assert!(error.contains("delete all systems at AWS first"), "{error}");
@@ -76,6 +77,63 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     // The version before starts, and the newer one again.
     before_aws_systems().run(&pool).await.unwrap();
     sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// The service that runs gets it on top of what it has, and can go back and forth again.
+#[tokio::test]
+async fn waking_comes_to_backends_in_use_and_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter().filter(|one| one.version < 37);
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let add = async |name: &str, kind: &str| {
+        let address = match kind {
+            "ollama_cloud" => "https://ollama.com",
+            _ => "http://192.0.2.7:11434",
+        };
+        let row = format!(
+            "INSERT INTO backends (id, scope, kind, name, address, model, sealed)
+             VALUES (gen_random_uuid(), 'global', '{kind}', '{name}', '{address}', 'm', '\\x01')"
+        );
+        run(&pool, &row).await.unwrap();
+    };
+    add("ollama", "ollama").await;
+    let before = shape(&pool).await;
+    let row = async || -> String {
+        let row = "SELECT b::text FROM backends b";
+        sqlx::query_scalar(row).fetch_one(&pool).await.unwrap()
+    };
+    let kept = row().await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_ne!(shape(&pool).await, before);
+        let wake = "UPDATE backends SET mac_address = '00:00:5e:00:53:01'";
+        run(&pool, wake).await.unwrap();
+        go_back(&pool, WAKING_BACK, &["waking"]).await;
+        assert_eq!(shape(&pool).await, before);
+        assert_eq!(row().await, kept);
+    }
+    sqlx::migrate!().run(&pool).await.unwrap();
+    add("compatible", "compatible").await;
+    add("cloud", "ollama_cloud").await;
+    let set = async |name: &str, mac: &str| {
+        let query = format!("UPDATE backends SET mac_address = '{mac}' WHERE name = '{name}'");
+        run(&pool, &query).await.map_err(|error| error.to_string())
+    };
+    set("compatible", "00:00:5e:00:53:01").await.unwrap();
+    for (name, wrong) in [
+        ("cloud", "00:00:5e:00:53:01"),
+        ("ollama", "00:00:5E:00:53:01"),
+        ("ollama", "00-00-5e-00-53-01"),
+        ("ollama", "00:00:5e:00:53"),
+        ("ollama", ""),
+    ] {
+        let error = set(name, wrong).await.unwrap_err();
+        assert!(error.contains("backends_mac_address"), "{error}");
+    }
     common::drop_test_db(pool).await;
 }
 
@@ -109,8 +167,9 @@ async fn moves_come_to_a_database_in_use_and_can_be_taken_back() {
         .execute(&pool)
         .await
         .unwrap();
-        go_back(&pool, PROGRESS_BACK, &["move progress"]).await;
-        go_back(&pool, MOVES_BACK, &["moves", "move progress"]).await;
+        go_back(&pool, WAKING_BACK, &["waking"]).await;
+        go_back(&pool, PROGRESS_BACK, &["waking", "move progress"]).await;
+        go_back(&pool, MOVES_BACK, &["waking", "moves", "move progress"]).await;
         assert_eq!(shape(&pool).await, before);
         assert_eq!(rows().await, kept);
     }
@@ -154,7 +213,8 @@ async fn how_far_moves_are_comes_to_those_there_are_and_can_be_taken_back() {
         )
         .await
         .unwrap();
-        go_back(&pool, PROGRESS_BACK, &["move progress"]).await;
+        go_back(&pool, WAKING_BACK, &["waking"]).await;
+        go_back(&pool, PROGRESS_BACK, &["waking", "move progress"]).await;
         assert_eq!(shape(&pool).await, before);
         assert_eq!(row().await, kept);
     }
@@ -955,6 +1015,7 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
+const WAKING_BACK: &str = "ALTER TABLE backends DROP COLUMN mac_address;";
 const PROGRESS_BACK: &str = "ALTER TABLE moves DROP COLUMN plan_files";
 const MOVES_BACK: &str = "DROP TABLE moves;";
 const EDITOR_BACK: &str = "DROP TABLE editor_rules;";
@@ -1446,7 +1507,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let (_, order) = readme.split_once("take the newest first: ").unwrap();
     let (order, _) = order.split_once(". ").unwrap();
     let order: Vec<_> = order.split(',').map(|name| name.trim()).collect();
-    assert_eq!(order.len(), 14, "{order:?}");
+    assert_eq!(order.len(), 17, "{order:?}");
 
     let pool = common::test_db().await;
     empty(&pool).await;
@@ -1467,6 +1528,9 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     // From those after 32 only a backup leads back.
     up_to(&|version, _| version != 30 && version <= 32).await;
     up_to(&|version, _| version <= 32).await;
+    // These do not mind that the two of AWS between are not there.
+    let has_way_back = |version: i64| version <= 32 || (35..=37).contains(&version);
+    up_to(&|version, _| has_way_back(version)).await;
     // Something of each, as far as that does not have to be gone before.
     run(
         &pool,
@@ -1493,6 +1557,9 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let mut gone = Vec::new();
     for name in order {
         let (migration, back) = match name {
+            "waking the computer of a backend" => ("waking", command(WAKING_BACK)),
+            "how far copies from the desktop app are" => ("move progress", command(PROGRESS_BACK)),
+            "copies from the desktop app" => ("moves", command(MOVES_BACK)),
             "emergencies" => ("emergencies", common::before_emergencies()),
             "the editor" => ("editor", command(EDITOR_BACK)),
             "this server's own voice" => ("own voice", command(OWN_BACK)),
@@ -1517,7 +1584,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
         let done = run(&pool, &back).await;
         done.unwrap_or_else(|error| panic!("{name}: {error}"));
         gone.push(migration);
-        up_to(&|version, description| version <= 32 && !gone.contains(&description)).await;
+        up_to(&|version, description| has_way_back(version) && !gone.contains(&description)).await;
         let kept = "SELECT (SELECT count(*) FROM backends), (SELECT count(*) FROM systems)";
         let kept = sqlx::query_as::<_, (i64, i64)>(kept);
         assert_eq!(kept.fetch_one(&pool).await.unwrap(), (3, 1), "{name}");

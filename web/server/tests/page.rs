@@ -47,6 +47,7 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/manage.js", "text/javascript; charset=utf-8"),
         ("/updates.js", "text/javascript; charset=utf-8"),
         ("/backends.js", "text/javascript; charset=utf-8"),
+        ("/waking.js", "text/javascript; charset=utf-8"),
         ("/backend-rules.js", "text/javascript; charset=utf-8"),
         ("/teams.js", "text/javascript; charset=utf-8"),
         ("/settings.js", "text/javascript; charset=utf-8"),
@@ -67,6 +68,9 @@ async fn the_page_and_its_script_are_served_with_their_types() {
         ("/ports.js", "text/javascript; charset=utf-8"),
         ("/open-page.js", "text/javascript; charset=utf-8"),
         ("/editor.js", "text/javascript; charset=utf-8"),
+        ("/copies.js", "text/javascript; charset=utf-8"),
+        ("/move", "text/html; charset=utf-8"),
+        ("/move.js", "text/javascript; charset=utf-8"),
         ("/editor-admin.js", "text/javascript; charset=utf-8"),
         ("/extension/privacy", "text/html; charset=utf-8"),
         ("/admin", "text/html; charset=utf-8"),
@@ -184,6 +188,7 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/manage.js",
         "/updates.js",
         "/backends.js",
+        "/waking.js",
         "/settings.js",
         "/variables.js",
         "/memory.js",
@@ -200,6 +205,9 @@ async fn the_pages_need_nothing_from_elsewhere() {
         "/editor",
         "/port.js",
         "/editor.js",
+        "/copies.js",
+        "/move.js",
+        "/move",
         "/open-editor.js",
         "/editor-admin.js",
         "/extension/privacy",
@@ -239,6 +247,7 @@ async fn the_scripts_make_no_html() {
         "/manage.js",
         "/updates.js",
         "/backends.js",
+        "/waking.js",
         "/settings.js",
         "/variables.js",
         "/memory.js",
@@ -252,6 +261,8 @@ async fn the_scripts_make_no_html() {
         "/open-page.js",
         "/port.js",
         "/editor.js",
+        "/copies.js",
+        "/move.js",
         "/open-editor.js",
         "/editor-admin.js",
         "/backend-rules.js",
@@ -465,6 +476,7 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/manage.js",
         "/updates.js",
         "/backends.js",
+        "/waking.js",
         "/settings.js",
         "/variables.js",
         "/memory.js",
@@ -481,6 +493,9 @@ async fn only_the_terminal_page_allows_inline_styles_and_none_inline_scripts() {
         "/editor",
         "/port.js",
         "/editor.js",
+        "/copies.js",
+        "/move.js",
+        "/move",
         "/open-editor.js",
         "/editor-admin.js",
         "/extension/privacy",
@@ -530,8 +545,10 @@ async fn the_terminal_page_has_its_scripts_and_nothing_inline() {
         "/sign-in.js",
         "/ports.js",
         "/editor.js",
+        "/copies.js",
         "/open-page.js",
         "/backends.js",
+        "/waking.js",
         "/settings.js",
         "/variables.js",
         "/memory.js",
@@ -573,6 +590,57 @@ async fn the_page_that_finishes_a_sign_in_takes_the_address_first() {
         for place in ["Storage", "cookie", "console", "indexedDB", "caches"] {
             assert!(!script.text().contains(place), "{place}");
         }
+    }
+}
+
+/// What people paste into the app has a code in it. Whoever opens it in a browser instead has
+/// it in no history.
+#[tokio::test]
+async fn the_page_that_a_code_leads_to_takes_it_away_first() {
+    let page = get("/move").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let page = page.text();
+    assert!(has_nothing_inline(page));
+    let script = r#"<script src="/move.js"></script>"#;
+    let (before, _) = page.split_once(script).unwrap();
+    assert!(!before.contains("src=") && !before.contains("href="));
+    let script = get("/move.js").await;
+    assert!(script.text().contains("history.replaceState(null"));
+    // It is read by nobody, and so kept nowhere.
+    for word in ["hash", "fetch", "Storage", "cookie", "console"] {
+        assert!(!script.text().contains(word), "{word}");
+    }
+}
+
+/// What can go wrong with a copy is said in words, and not in those of the program.
+#[tokio::test]
+async fn the_page_has_words_for_whatever_can_go_wrong_with_a_copy() {
+    let script = get("/copies.js").await;
+    let program = include_str!("../src/moves/program.rs");
+    let (_, faults) = program.split_once("enum Fault {").unwrap();
+    let (faults, _) = faults.split_once("\n}").unwrap();
+    let mut words = Vec::new();
+    for line in faults.lines().map(str::trim) {
+        let Some(name) = line.strip_suffix(',') else {
+            continue;
+        };
+        let mut word = String::new();
+        for c in name.chars() {
+            if c.is_uppercase() && !word.is_empty() {
+                word.push('-');
+            }
+            word.extend(c.to_lowercase());
+        }
+        words.push(word);
+    }
+    assert!(words.len() > 15 && words.contains(&"went-back".into()));
+    let (_, brings) = program.split_once("enum Brings {").unwrap();
+    let (brings, _) = brings.split_once("\n}").unwrap();
+    let brings = brings.split('"').skip(1).step_by(2);
+    words.extend(brings.map(String::from));
+    for word in words {
+        let has = script.text().contains(&format!("\n  [\"{word}\", "));
+        assert!(has, "{word}");
     }
 }
 

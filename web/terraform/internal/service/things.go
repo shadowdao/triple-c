@@ -399,8 +399,13 @@ type Backend struct {
 	// Both only for Bedrock.
 	Region  *string `json:"region"`
 	RoleARN *string `json:"role_arn"`
-	HasKey  bool    `json:"has_key"`
-	Version string  `json:"version"`
+	// Only for one that HasAddress.
+	MacAddress *string `json:"mac_address"`
+	// WithMac says that it is to be told to the service even if there is none now. One from before the
+	// waking of computers knows no such thing.
+	WithMac bool   `json:"-"`
+	HasKey  bool   `json:"has_key"`
+	Version string `json:"version"`
 }
 
 const (
@@ -440,8 +445,13 @@ func (b Backend) Is(sent Backend, key Key) bool {
 		clean := CleanAddress(*address)
 		address = &clean
 	}
+	mac := sent.MacAddress
+	if mac != nil {
+		clean := CleanMac(*mac)
+		mac = &clean
+	}
 	isThere := !HasAddress(b.Kind) || same(b.Address, address)
-	return isThere && same(b.Region, sent.Region) && same(b.RoleARN, sent.RoleARN) && b.isAt(sent) && b.Kind == sent.Kind && b.Model == sent.Model &&
+	return isThere && same(b.MacAddress, mac) && same(b.Region, sent.Region) && same(b.RoleARN, sent.RoleARN) && b.isAt(sent) && b.Kind == sent.Kind && b.Model == sent.Model &&
 		same(b.SmallModel, sent.SmallModel) && (!key.IsSent || b.HasKey == key.IsSet())
 }
 
@@ -459,6 +469,9 @@ func (b Backend) body(key Key) map[string]any {
 	if b.Kind == Bedrock {
 		// Not for the others: a service from before Bedrock knows neither.
 		body["region"], body["role_arn"] = b.Region, b.RoleARN
+	}
+	if HasAddress(b.Kind) && (b.MacAddress != nil || b.WithMac) {
+		body["mac_address"] = b.MacAddress
 	}
 	if key.IsSent {
 		body["key"] = nil

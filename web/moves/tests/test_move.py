@@ -356,6 +356,7 @@ class Calls(Test):
             there.chmod(0o700)
         self.assertEqual(files(self.claude), {f"{FOLDER}/memory/MEMORY.md": b"mine\n"})
 
+    @unittest.skipIf(os.geteuid() == 0, "root may enter everything; it runs in the containers too")
     def test_a_project_that_may_not_be_entered_is_passed_over(self):
         self.write("projects/-z/a.jsonl", b"{}\n")
         closed = self.write("projects/-closed/a.jsonl", b"{}\n").parent
@@ -1153,6 +1154,89 @@ class TakeBack(Test):
         self.works("take-back", MOVE)
         self.assertEqual(set(files(self.claude)), {file.path for file in archives.first_bundle()} | {str(copied.relative_to(self.claude))})
 
+    def test_what_is_added_to_a_conversation_counts_wherever_its_folder_came_from(self):
+        """Its name is in that folder, beside a conversation that is only one file."""
+        added = f"{FOLDER}/{SECOND}/custom-title.json"
+        for is_there_before in (False, True):
+            for is_half in (False, True):
+                with self.subTest(is_there_before=is_there_before, is_half=is_half):
+                    if is_there_before:
+                        (self.claude / FOLDER / SECOND).mkdir(parents=True)
+                    those = [File(f"{FOLDER}/{SECOND}.jsonl", b"{}\n"), File(f"{FOLDER}/{FIRST}.jsonl", b"{}\n")]
+                    self.begin()
+                    self.unpack(archives.bundle(those))
+                    if is_half:
+                        self.kit.Placing.note = self.no_room_for("items")
+                        self.fails("no-room", "place", MOVE, 1)
+                        self.fresh()
+                    else:
+                        self.works("place", MOVE, 1)
+                    self.write(added, b"mine")
+                    self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 1)
+                    self.assertEqual(files(self.claude), {those[0].path: those[0].data, added: b"mine"})
+                    shutil.rmtree(self.claude)
+                    self.fresh()
+
+    def no_room_for(self, what):
+        real = self.kit.Log.note
+
+        def note(log, key, *more):
+            if key == what:
+                raise OSError(errno.ENOSPC, "full")
+            real(log, key, *more)
+
+        return note
+
+    def test_a_folder_that_cannot_be_looked_into_may_have_more(self):
+        self.write("skills/peel/deep/SKILL.md", b"x")
+        real = os.fwalk
+
+        def denied(*arguments, onerror=None, **more):
+            (onerror or (lambda _: None))(PermissionError(errno.EACCES, "denied"))
+            return real(*arguments, **more)
+
+        self.kit.os.fwalk = denied
+        item = {"own": "skills/peel", "parts": [["skills/peel/deep/SKILL.md", "other", 1, "a" * 64]]}
+        self.assertTrue(self.kit.has_changed(item, {}))
+
+    def test_a_file_in_the_place_of_a_folder_of_ours_is_a_change(self):
+        self.write("skills/peel/deep", b"mine")
+        item = {"own": "skills/peel", "parts": [["skills/peel/SKILL.md", "other", 1, "a" * 64]]}
+        self.assertTrue(self.kit.has_changed(item, {"skills/peel/deep": True}))
+
+    def test_a_conversation_that_was_moved_to_another_project_keeps_its_parts(self):
+        """Its long outputs are read from where they were."""
+        self.copy(archives.first_bundle())
+        path = self.claude / FOLDER / f"{FIRST}.jsonl"
+        there = self.claude / "projects/-elsewhere" / path.name
+        there.parent.mkdir()
+        path.rename(there)
+        self.assertEqual(self.works("take-back", MOVE)["back"], {"removed": 0, "stayed": 1})
+        self.assertEqual(len(files(self.claude)), len(archives.first_bundle()))
+
+    def test_one_conversation_in_two_projects_keeps_the_parts_of_both(self):
+        """If it goes on elsewhere, nobody can tell which of them that was."""
+        here, there = f"projects/-a/{FIRST}", f"projects/-b/{FIRST}"
+        those = [
+            File(here + ".jsonl", b'{"a":1}\n'), File(here + "/tool-results/long.txt", b"long"),
+            File(there + ".jsonl", b'{"b":1}\n'), File(there + "/tool-results/long.txt", b"other"),
+        ]  # fmt: skip
+        named = f"projects/-a/{SECOND}.jsonl"
+        for is_moved in (False, True):
+            for order in (those, those[2:] + those[:2]):
+                with self.subTest(is_moved=is_moved, first=order[0].path):
+                    self.copy(order)
+                    if is_moved:
+                        (self.claude / "projects/-c").mkdir()
+                        (self.claude / those[0].path).rename(self.claude / f"projects/-c/{FIRST}.jsonl")
+                    else:
+                        self.write(named, f'{{"reads":"{here}/tool-results/long.txt"}}\n'.encode())
+                    before = files(self.claude)
+                    self.assertEqual(self.works("take-back", MOVE)["back"], {"removed": 0, "stayed": 2})
+                    self.assertEqual(files(self.claude), before)
+                    shutil.rmtree(self.claude)
+                    self.fresh()
+
     def test_what_somebody_has_removed_is_no_obstacle(self):
         self.copy(archives.first_bundle(), archives.second_bundle())
         (self.claude / FOLDER / f"{FIRST}.jsonl").unlink()
@@ -1191,8 +1275,8 @@ class TakeBack(Test):
         path = self.claude / FOLDER / f"{FIRST}.jsonl"
         real = self.kit.has_changed
 
-        def goes_on(item):
-            found = real(item)
+        def goes_on(*arguments):
+            found = real(*arguments)
             with path.open("ab") as file:
                 file.write(b"{}\n")
             return found
@@ -1641,6 +1725,105 @@ class CutOff(Test):
         self.assertEqual(set(files(self.claude)), set(before) | skill)
         self.assertGreaterEqual(answer["back"].get("unknown", 0), 1)
         self.begin(OTHER_MOVE)
+
+    def half_known(self, first, second, change):
+        """Placed but not noted, with these in two bundles of which the second is gone."""
+        self.begin()
+        self.unpack(archives.bundle(first))
+        self.unpack(archives.bundle(second, bundle=2), 2)
+        self.kit.Placing.note = TakeBack.no_room_for(self, "items")
+        self.fails("no-room", "place", MOVE, 2)
+        self.fresh()
+        self.assertEqual(len(files(self.claude)), len(first) + len(second))
+        change()
+
+    def test_a_conversation_whose_own_list_is_gone_stays_whole(self):
+        those = [file for file in archives.first_bundle() if file.path.startswith(f"{FOLDER}/{FIRST}")]
+        parts = [file for file in those if not file.path.endswith(f"{FIRST}.jsonl")]
+        last = [file for file in those if file not in parts]
+        self.assertEqual((len(parts) > 1, len(last)), (True, 1))
+        path = self.claude / last[0].path
+        bundles = self.pieces.parent / "bundles"
+        for gone in ("2", "2/list"):
+            for is_continued in (True, False):
+                with self.subTest(gone=gone, is_continued=is_continued):
+                    self.half_known(parts, last, lambda: (bundles / gone).rename(self.root / "room"))
+                    if is_continued:
+                        path.write_bytes(path.read_bytes() + b"new work\n")
+                    before = files(self.claude)
+                    back = self.works("take-back", MOVE)["back"]
+                    self.assertEqual(back["removed"], 0)
+                    self.assertGreaterEqual(back["unknown"], 1)
+                    self.assertEqual(files(self.claude), before)
+                    shutil.rmtree(self.root)
+                    self.root.mkdir()
+                    self.fresh()
+
+    def test_a_skill_of_which_a_list_is_gone_stays_whole(self):
+        """Also in a folder that was there before, with nothing in it."""
+        (self.claude / "skills/peel").mkdir(parents=True)
+        first, second = [File("skills/peel/notes.md", b"a")], [File("skills/peel/SKILL.md", b"b")]
+        self.half_known(first, second, lambda: (self.pieces.parent / "bundles/2").rename(self.root / "room"))
+        before = files(self.claude)
+        self.assertEqual(self.works("take-back", MOVE)["back"]["removed"], 0)
+        self.assertEqual(files(self.claude), before)
+
+    def test_a_folder_that_was_made_for_the_next_file_is_no_change(self):
+        self.all_there()
+        before = files(self.claude)
+        real = os.mkdir
+
+        def mkdir(name, *arguments, **more):
+            real(name, *arguments, **more)
+            if name == made:
+                raise Cut
+
+        folders = [file.path.split("/")[3] for file in archives.first_bundle() if file.path.count("/") == 4]
+        made = folders[-1]
+        self.assertNotEqual(folders[0], made)
+        self.kit.os.mkdir = mkdir
+        with self.assertRaises(Cut):
+            self.call("place", MOVE, 2)
+        self.fresh()
+        self.assertGreater(len(files(self.claude)), len(before))
+        self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 0)
+        self.assertEqual(files(self.claude), before)
+
+    def test_a_take_back_that_was_killed_is_never_gone_on_with_by_placing(self):
+        """What it had noted by then would count as placed."""
+        self.all_there()
+        before = files(self.claude)
+        self.cut_at_link("peel.sh")
+        half, seen = files(self.claude), set()
+        template = self.root / "half"
+        subprocess.run(["cp", "-a", self.claude, template], check=True)
+        for step in range(1, 1000):
+            self.claude = self.root / f"back-{step}"
+            subprocess.run(["cp", "-a", template, self.claude], check=True)
+            self.fresh()
+            self.cut_at(step, step % 2)
+            try:
+                self.call("take-back", MOVE)
+            except Cut:
+                pass
+            else:
+                break
+            with self.subTest(step=step):
+                self.fresh()
+                state = self.works("state", MOVE)["state"]
+                seen.add(state)
+                if state == "placing":
+                    # Not begun yet, so that nothing was noted.
+                    self.assertEqual(files(self.claude), half)
+                    self.assertEqual(self.works("place", MOVE, 2)["state"], "done")
+                    peel = {file.path for file in archives.first_bundle() + archives.second_bundle() if file.path.startswith("skills/peel/")}
+                    self.assertLessEqual(peel, set(files(self.claude)))
+                else:
+                    self.fails("wrong-state", "place", MOVE, 2)
+                    self.works("take-back", MOVE)
+                    self.assertEqual(files(self.claude), before)
+            shutil.rmtree(self.claude)
+        self.assertEqual(seen, {"placing", "taking-back", "taken-back"})
 
     def test_a_half_placed_thing_stays_whole_if_an_unpacked_file_is_gone(self):
         self.all_there()

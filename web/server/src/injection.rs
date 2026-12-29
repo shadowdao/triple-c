@@ -100,6 +100,28 @@ pub enum Choice {
     Is(Uuid),
 }
 
+impl Choice {
+    fn or(self, of_system: Option<Uuid>) -> Option<Uuid> {
+        match self {
+            Choice::OfSystem => of_system,
+            Choice::Claude => None,
+            Choice::Is(id) => Some(id),
+        }
+    }
+}
+
+/// The backend that a terminal on this system would have with this choice, whether it can be
+/// used or not. `None` for Claude. Not found if the system is not `owner`'s.
+pub async fn chosen_backend(
+    state: &AppState,
+    owner: Uuid,
+    system: SystemId,
+    choice: Choice,
+) -> Result<Option<Uuid>, ApiError> {
+    let (_, of_system) = owned(state, owner, system).await?;
+    Ok(choice.or(of_system))
+}
+
 /// `"claude"`, or an ID. No `null`, which elsewhere is Claude: here it could be
 /// meant for the system's.
 impl<'de> Deserialize<'de> for Choice {
@@ -655,11 +677,7 @@ pub async fn for_terminal(
     if is_blocked {
         return Err(ApiError::Forbidden);
     }
-    let chosen = match choice {
-        Choice::OfSystem => of_system,
-        Choice::Claude => None,
-        Choice::Is(id) => Some(id),
-    };
+    let chosen = choice.or(of_system);
     let backend = find_backend(state, owner, system, chosen, now).await?;
     if let (Backend::Gone(reason), Kind::Claude) = (&backend, kind) {
         return Err(ApiError::BackendUnavailable(reason));

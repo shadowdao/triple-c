@@ -82,8 +82,9 @@ async fn in_browser_of(
     let again = setup.ann().await;
     // The script ends by itself in time, if it gets any of the processor. Some
     // desktops let programs called "node" run only when nothing else does.
+    // The longest gives itself 400 s, and says what it waited for.
     let mut node = Command::new("timeout");
-    node.args(["-k", "5", "300", "node"]);
+    node.args(["-k", "5", "450", "node"]);
     node.arg(format!("{}/../{script}", env!("CARGO_MANIFEST_DIR")))
         .args(arguments)
         .env("SERVICE_PORT", setup.address.port().to_string())

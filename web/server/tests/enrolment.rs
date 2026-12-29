@@ -940,7 +940,7 @@ async fn call(service: SocketAddr, from: &str, authorization: &str) -> TcpStream
 async fn status_of(mut stream: TcpStream) -> String {
     let mut start = [0; 12];
     let read = stream.read_exact(&mut start);
-    tokio::time::timeout(Duration::from_secs(20), read)
+    tokio::time::timeout(common::machine::HANGS, read)
         .await
         .expect("there was no answer")
         .unwrap();
@@ -971,7 +971,7 @@ async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
+    let waited = tokio::time::timeout(common::machine::HANGS, waiting).await;
     waited.unwrap_or_else(|_| panic!("not in time: {what}"));
 }
 

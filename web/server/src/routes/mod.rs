@@ -64,6 +64,7 @@ mod updates;
 mod users;
 mod voice;
 mod voice_services;
+mod waking;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
 pub use limit::{
@@ -234,6 +235,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/waking.js",
+            Access::Public,
+            get(page::waking_script),
+        ),
+        route(
+            Method::GET,
             "/backend-rules.js",
             Access::Public,
             get(page::backend_rules_script),
@@ -335,6 +342,19 @@ pub fn table() -> Vec<Route> {
             "/ports.js",
             Access::Public,
             get(page::ports_script),
+        ),
+        route(
+            Method::GET,
+            "/copies.js",
+            Access::Public,
+            get(page::copies_script),
+        ),
+        route(Method::GET, "/move", Access::Public, get(page::move_page)),
+        route(
+            Method::GET,
+            "/move.js",
+            Access::Public,
+            get(page::move_script),
         ),
         route(
             Method::GET,
@@ -1360,6 +1380,18 @@ pub fn table() -> Vec<Route> {
                 put(systems::choose_backend),
             )
         },
+        // The page asks again and again until the backend answers.
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            is_use: false,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/backend/wake",
+                Access::SignedIn,
+                post(waking::wake),
+            )
+        },
         Route {
             object: true,
             body_limit: SET_UP_BODY,
@@ -1388,6 +1420,16 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/terminals",
                 Access::SignedIn,
                 post(terminals::create),
+            )
+        },
+        // Somebody asks for it: it is a use, and more work than the list of terminals.
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/conversations",
+                Access::SignedIn,
+                get(terminals::conversations),
             )
         },
         Route {

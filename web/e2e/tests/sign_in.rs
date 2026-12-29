@@ -27,7 +27,7 @@ use uuid::Uuid;
 mod common;
 
 use common::machine::AGENT_TOKEN;
-use common::{connect, pages};
+use common::{connect, Page};
 
 /// Everything in it is made up, and gone with the container.
 const PROVIDER: &str = r#"
@@ -217,7 +217,7 @@ async fn claude_asks_the_page_for_an_address_that_ends_on_the_system() {
     let browser = "BROWSER=/usr/local/bin/triple-c-open";
     given.env.push(browser.to_owned().into());
     given.env.push("HOME=/tmp".to_owned().into());
-    let created = terminals::create(&client, id, Kind::Bash, "work", &given).await;
+    let created = terminals::create(&client, id, Kind::Bash, None, "work", &given).await;
     created.unwrap();
     let tmux = format!("tmux -L triple-c-{}", id.0);
     let attach = ExecSpec {
@@ -228,14 +228,14 @@ async fn claude_asks_the_page_for_an_address_that_ends_on_the_system() {
         working_dir: None,
         env: vec!["TERM=xterm-256color".into()],
     };
-    let mut page = client.attach(&attach, 200, 50).await.unwrap();
+    let mut page = Page::new(client.attach(&attach, 200, 50).await.unwrap());
     says(
         &client,
         &format!("{tmux} send-keys 'claude auth login' Enter"),
     )
     .await;
-    let (asked, shown) = pages(&mut page, 1, Duration::from_secs(20)).await;
-    let shown = String::from_utf8_lossy(&shown).into_owned();
+    page.until_asked(1).await;
+    let (asked, shown) = (page.asked(), page.drawn());
     let [asked] = &asked[..] else {
         panic!("it asked for {asked:?}:\n{shown}");
     };

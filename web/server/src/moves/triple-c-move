@@ -82,6 +82,8 @@ SILENT = 7 * DAY
 KEPT = 30 * DAY
 LOCK_SECONDS = 10
 
+# What has a folder of its own, whoever made that. Whatever else is in it is somebody's change.
+WITH_FOLDER = ("conversation", "memory", "skill")
 VERBS = ("begin", "state", "unpack", "place", "cancel", "take-back")
 ERRORS = (
     "usage", "old-python", "wrong-user", "other-format", "no-move", "other-move", "wrong-state", "busy", "cancelled",
@@ -1152,9 +1154,8 @@ class Placing(Log):
             if there == ABSENT and not is_whole(entry):
                 return {"status": "failed", "why": "damaged"}
         result = {"status": "placed"}
-        # A folder that is all ours. What somebody adds to it later is a change.
         own = os.path.dirname(places[-1]) if kind == "memory" else name
-        if kind in ("conversation", "memory", "skill") and (own in self.making or not is_there(own)):
+        if kind in WITH_FOLDER:
             result["own"] = own
         if kind == "conversation" and found[-1] != SAME:
             result["about"] = about(entries[-1].staged)
@@ -1291,9 +1292,14 @@ class Placing(Log):
                 continue
             if OURS not in found:
                 continue
+            if kind == "conversation" and entries[-1].path != name + ".jsonl":
+                # That one was in a list that is gone. It lies beside the folder, so nobody would
+                # see whether the conversation goes on, and what is known here belongs to it.
+                lost += 1
+                continue
             item = {"kind": kind, "status": "placed", "files": len(entries), "bytes": sum(entry.size for entry in entries)}
             own = os.path.dirname(places[-1]) if kind == "memory" else name
-            if own in self.making:
+            if kind in WITH_FOLDER:
                 item["own"] = own
             if places[-1] != entries[-1].path:
                 item["to"] = own if kind == "memory" else places[-1]
@@ -1503,19 +1509,20 @@ def take_back(name):
     with locked():
         move = Move(name).found("placing", "done", "taking-back", "taken-back")
         move.is_ours()
-        remove(move.failed)
         # It makes room itself, but has to be able to begin.
         if free() < 4 * SPARE:
             remove(MOVES + "/spare")
+        if move.state["state"] in ("placing", "done"):
+            # Before anything is noted: `place` would take what is noted now for whole.
+            move.become("taking-back", is_half=move.state["state"] == "placing")
+        remove(move.failed)
         if move.state["state"] != "taken-back":
-            if move.state["state"] == "placing":
+            if move.state.get("is_half"):
                 # As long as the unpacked files are here: they tell what is ours.
                 with Placing(move, {}) as log:
                     lost = log.note_rest()
                     log.sync()
                 move.become("taking-back", things=len(log.items) + lost)
-            elif move.state["state"] == "done":
-                move.become("taking-back")
             with Log(move) as log:
                 removed, stayed = remove_unchanged(log, move.state["at"])
                 unknown = move.state.get("things", 0) - len(log.items)
@@ -1535,7 +1542,7 @@ def remove_unchanged(log, since):
         if not placed:
             continue
         if name not in log.back:
-            stays = name in went_on or has_changed(item)
+            stays = name in went_on or has_changed(item, log.making)
             if not stays:
                 # In the other direction, and no further than to the first one that is changed: a
                 # conversation is not listed without its parts, and one that goes on keeps them.
@@ -1555,17 +1562,21 @@ def remove_unchanged(log, since):
     return removed, stayed
 
 
-def has_changed(item):
-    """Whether somebody has worked with it. What they removed is no such change."""
+def has_changed(item, made):
+    """Whether somebody has worked with it. What they removed is no such change, nor is an
+    empty folder that we made."""
     try:
         if any(how != OTHER and compare(path, size, sha256) is False for path, how, size, sha256 in item["parts"]):
             return True
-        return bool(item.get("own")) and has_more(item["own"], [part[0] for part in item["parts"]])
+        return bool(item.get("own")) and has_more(item["own"], [part[0] for part in item["parts"]], made)
     except Blocked:
         return True
 
 
-def has_more(own, paths):
+def has_more(own, paths, made):
+    def cannot_look(_):
+        raise Blocked
+
     known = set(paths)
     for path in paths:
         while len(path) > len(own):
@@ -1573,8 +1584,9 @@ def has_more(own, paths):
             known.add(path)
     try:
         with folder(own) as descriptor:
-            for above, folders, files, _ in os.fwalk(".", dir_fd=descriptor, follow_symlinks=False):
-                if any(os.path.normpath(f"{own}/{above}/{name}") not in known for name in (*folders, *files)):
+            for above, folders, files, _ in os.fwalk(".", onerror=cannot_look, dir_fd=descriptor, follow_symlinks=False):
+                more = {os.path.normpath(f"{own}/{above}/{name}") for name in (*folders, *files)} - known
+                if any(path not in made or os.path.basename(path) in files for path in more):
                     return True
     except FileNotFoundError:
         pass
@@ -1602,11 +1614,13 @@ def remove_same(part):
 
 def gone_on_elsewhere(log, since):
     """The conversations that another one names. With another account Claude Code goes on in a
-    copy with a new ID, which still reads the long outputs of the first."""
+    copy with a new ID, which still reads the long outputs of the first. So does one that
+    somebody has put into the folder of another project."""
     ours, ids = {}, {}
     for name, item in log.items.items():
         if item["kind"] == "conversation":
-            ids[os.path.basename(name).encode()] = name
+            # One can be in several projects. Then nobody can tell which of them is meant.
+            ids.setdefault(os.path.basename(name).encode(), set()).add(name)
             ours[name + ".jsonl"] = item["parts"][-1:] or [None]
     found = set()
     if not ids:
@@ -1622,9 +1636,11 @@ def gone_on_elsewhere(log, since):
                     if part and compare(part[0], part[2], part[3]):
                         continue
                     own = file[:-6].encode()
+                    if own in ids:
+                        found |= ids[own]
                     for one in ids_in(file, descriptor, since, pattern):
                         if one in ids and one != own:
-                            found.add(ids[one])
+                            found |= ids[one]
     return found
 
 

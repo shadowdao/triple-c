@@ -474,6 +474,8 @@ pub struct Listed {
     /// When its code or its pass ends, if neither is used until then.
     #[sqlx(skip)]
     pub until: Option<DateTime<Utc>>,
+    /// How many bytes of its bundles have come, as they are sent: packed.
+    pub arrived: i64,
     #[sqlx(flatten)]
     #[serde(flatten)]
     pub progress: Progress,
@@ -512,7 +514,7 @@ pub async fn list(
 ) -> Result<Vec<Listed>> {
     let mut found: Vec<Listed> = sqlx::query_as(
         "SELECT id, state, created_at, started_at, used_at, ended_at, plan_files, plan_bytes,
-             unpacked, work, failure, is_placing, placed, back
+             unpacked, work, failure, is_placing, placed, back, sent + received AS arrived
          FROM moves
          WHERE system_id = $1 AND owner_id = $2 AND (state <> 'waiting' OR created_at > $3)
          ORDER BY created_at DESC, id LIMIT $4",

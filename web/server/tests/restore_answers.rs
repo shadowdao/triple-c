@@ -57,7 +57,7 @@ async fn proxmox_away_for_an_hour_loses_nothing() {
             proxmox.fail_from(n, How::Away(Duration::from_millis(1)))
         });
         let worker = site.worker();
-        let limit = tokio::time::Instant::now() + Duration::from_secs(40);
+        let limit = tokio::time::Instant::now() + common::machine::HANGS;
         while is_waiting(&site, system).await {
             assert!(
                 tokio::time::Instant::now() < limit,
