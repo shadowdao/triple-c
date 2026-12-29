@@ -7,6 +7,7 @@ use axum::http::{header, Method, StatusCode};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 use triple_c_web::activity;
+use triple_c_web::agent::ExecSpec;
 use triple_c_web::moves::{self, MoveTiming};
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
@@ -17,7 +18,7 @@ use uuid::Uuid;
 mod common;
 
 use common::enrol::{add_system, enrol, with_credential};
-use common::machine::{soon, Machine, HANGS};
+use common::machine::{soon, stand_in_router, Machine, HANGS};
 use common::mover::Mover;
 use common::moves::{sum, App};
 use common::terminals::Setup;
@@ -177,7 +178,12 @@ async fn connect_with(
     mover: &Mover,
     authorization: &str,
 ) -> Machine {
-    let machine = Machine::connect(setup.address, authorization, mover.agent()).await;
+    let machine = Machine::connect(
+        setup.address,
+        authorization,
+        mover.beside(stand_in_router("stand-in")),
+    )
+    .await;
     soon(async {
         while setup.state.hub.agent(system).is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -356,7 +362,8 @@ async fn what_does_not_come_in_order_or_whole_is_refused_and_harms_nothing() {
     let first = &FIRST[..500];
     refused(&app.piece(1, FIRST, 0, first).await, 409, "wrong_bundle");
     refused(&app.announce(2, SECOND).await, 409, "wrong_bundle");
-    assert_eq!(ok(app.announce(1, FIRST).await), json!({ "received": 0 }));
+    let expected = json!({ "received": 0, "pace": 26, "typing": false });
+    assert_eq!(ok(app.announce(1, FIRST).await), expected);
 
     // Not what was sent, or cut off on its way.
     let (whole, own) = (common::moves::sum(FIRST), common::moves::sum(first));
@@ -426,6 +433,41 @@ async fn what_does_not_come_in_order_or_whole_is_refused_and_harms_nothing() {
     app.send_bundle(1, FIRST, 700).await;
     accepted(app.unpack(1).await);
     assert_eq!(app.rest().await["unpacked"], 1);
+    world.finish().await;
+}
+
+/// It makes the pieces smaller if they are in the way of that.
+#[tokio::test]
+async fn the_app_hears_whether_somebody_types_in_the_system() {
+    let world = World::new().await;
+    let app = world.app().await;
+    ok(app.plan().await);
+    ok(app.announce(1, FIRST).await);
+    let is_typing = async |at: usize| {
+        let reply = ok(app.piece(1, FIRST, at, &FIRST[at..at + 1]).await);
+        assert_eq!(reply["received"], at + 1);
+        reply["typing"].clone()
+    };
+    let client = world.setup.state.hub.agent(world.system).unwrap();
+    let spec = ExecSpec {
+        cmd: vec!["cat".into()],
+        user: "claude".into(),
+        working_dir: None,
+        env: Vec::new(),
+    };
+    // Only looking at one is not typing.
+    let mut terminal = client.attach(&spec, 80, 24).await.unwrap();
+    assert_eq!(is_typing(0).await, false);
+    terminal.input.send("x".into()).await.unwrap();
+    assert_eq!(is_typing(1).await, true);
+    let mut at = 2;
+    soon(async {
+        while is_typing(at).await == true {
+            at += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
     world.finish().await;
 }
 

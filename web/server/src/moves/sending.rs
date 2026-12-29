@@ -20,6 +20,7 @@ use crate::agent::{AgentClient, AgentError};
 use crate::auth::move_pass::CurrentMove;
 use crate::error::{ApiError, Refusal};
 use crate::memory::{NoPlace, Taken, MOVE_PIECE};
+use crate::routes::REQUESTS_OF_MOVE;
 use crate::systems::SystemId;
 use crate::AppState;
 
@@ -33,6 +34,10 @@ const MOST_BYTES: u64 = 64 << 30;
 const WAITS: Duration = Duration::from_secs(10);
 /// A disk with less than this has no room for a piece.
 const LITTLE: u64 = 4 << 20;
+/// So many milliseconds are to be between two requests of the app. One that does not know
+/// this leaves 105 between them, for the limit that there was before.
+const PACE: u32 = 26;
+const _: () = assert!(60_000 / PACE < REQUESTS_OF_MOVE);
 
 /// What the app is about to send, as it says before it does.
 #[derive(Debug, Deserialize)]
@@ -690,7 +695,12 @@ pub async fn announce(
     if done.rows_affected() == 0 {
         return Err(was_changed(&state.pool, current).await);
     }
-    Ok(json!({ "received": received }))
+    Ok(there_is(received, &talk.client))
+}
+
+/// How much of a bundle is there, and how the app is to go on.
+fn there_is(received: i64, client: &AgentClient) -> Value {
+    json!({ "received": received, "pace": PACE, "typing": client.is_typed_in() })
 }
 
 fn is_begin_again(error: &ApiError) -> bool {
@@ -759,7 +769,7 @@ pub async fn piece(
         return Err(refusal(status, "too_much", message, None, there));
     }
     if end <= row.received {
-        return Ok(there);
+        return Ok(there_is(row.received, &talk.client));
     }
     if start != row.received {
         let message = "the pieces of a bundle come one after another; go on where it ends";
@@ -808,7 +818,7 @@ pub async fn piece(
     if done.rows_affected() == 0 {
         return Err(was_changed(&state.pool, current).await);
     }
-    Ok(json!({ "received": end }))
+    Ok(there_is(end, &talk.client))
 }
 
 /// Has the bundle unpacked that has come whole. Asked for again, it is the same.

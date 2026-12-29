@@ -256,9 +256,16 @@ pub struct AgentClient {
     connected: Instant,
     /// Whether anything has answered since.
     has_answered: Arc<AtomicBool>,
+    /// When somebody last typed in any terminal of the system.
+    typed: Typed,
     /// `None` for what the service itself does, which a closed door does not end.
     opening: Option<Opening>,
 }
+
+type Typed = Arc<Mutex<Option<Instant>>>;
+
+/// Whoever stops for longer than this is not typing any more.
+const TYPES_ON: Duration = Duration::from_secs(5);
 
 /// One time that the door of a system is open: see [`crate::updates::door`]. When that is
 /// over, all that was given out in it ends.
@@ -358,6 +365,7 @@ impl AgentClient {
             commands: Arc::new(Semaphore::new(MOST_COMMANDS)),
             connected: Instant::now(),
             has_answered: Arc::default(),
+            typed: Typed::default(),
             opening: None,
         }
     }
@@ -465,7 +473,7 @@ impl AgentClient {
             let (input, output) = socket.split();
             Ok(Attached {
                 id,
-                input: TerminalInput(input),
+                input: TerminalInput(input, self.typed.clone()),
                 output: TerminalOutput(output),
             })
         })
@@ -626,6 +634,13 @@ impl AgentClient {
     pub(crate) fn is_let_in(&self) -> Result<(), AgentError> {
         let over = self.opening.as_ref().and_then(Opening::is_over);
         over.map_or(Ok(()), |why| Err(AgentError::Shut(why)))
+    }
+
+    /// Whether somebody types in a terminal of the system, and would feel what else goes
+    /// over its connection.
+    pub fn is_typed_in(&self) -> bool {
+        let typed = *self.typed.lock().unwrap_or_else(PoisonError::into_inner);
+        typed.is_some_and(|at| at.elapsed() < TYPES_ON)
     }
 
     /// Something listens in the agent's place, whatever it says.
@@ -886,11 +901,12 @@ pub struct Attached {
     pub output: TerminalOutput,
 }
 
-pub struct TerminalInput(SplitSink<WebSocketStream<Stream>, Message>);
+pub struct TerminalInput(SplitSink<WebSocketStream<Stream>, Message>, Typed);
 
 impl TerminalInput {
     /// Types something. Waits as long as the system takes nothing.
     pub async fn send(&mut self, mut typed: Bytes) -> Result<(), AgentError> {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         while !typed.is_empty() {
             let piece = typed.split_to(typed.len().min(MAX_PIECE));
             let sent = self.0.send(Message::Binary(piece)).await;

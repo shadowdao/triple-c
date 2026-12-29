@@ -72,8 +72,12 @@ where
 /// A well-behaved agent, which gives `name` as its version. `exec` prints the
 /// command. A terminal repeats what is typed; at `exit` it ends with code 3.
 pub fn stand_in(name: &str) -> Agent {
+    serving(stand_in_router(name))
+}
+
+pub fn stand_in_router(name: &str) -> Router {
     let name = name.to_owned();
-    let router = Router::new()
+    Router::new()
         .route(
             "/v1/health",
             get(async move || Json(json!({ "agent": "stand-in", "version": name, "protocol": 1 }))),
@@ -87,8 +91,7 @@ pub fn stand_in(name: &str) -> Agent {
         )
         .route("/v1/attach", get(terminal))
         .route("/v1/tunnel", get(tunnel))
-        .layer(middleware::from_fn_with_state(AGENT_TOKEN, bearer));
-    serving(router)
+        .layer(middleware::from_fn_with_state(AGENT_TOKEN, bearer))
 }
 
 /// An agent that is this router.
@@ -175,6 +178,8 @@ pub async fn try_dial(service: SocketAddr, authorization: &str) -> Result<Socket
 /// The same of a service that may be away: then there is no status.
 pub async fn reach(service: SocketAddr, authorization: &str) -> Result<Socket, Option<u16>> {
     let stream = TcpStream::connect(service).await.map_err(|_| None)?;
+    // As the real one does. Else a copy waits 40 ms for each piece.
+    stream.set_nodelay(true).map_err(|_| None)?;
     let mut request = format!("ws://{service}/connect")
         .into_client_request()
         .unwrap();

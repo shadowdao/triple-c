@@ -2812,7 +2812,7 @@ for 10 minutes.
 | All files together, before they are packed | 64 GiB |
 | A file | 8 GiB |
 | Pieces under way | one for each user, and four for everybody |
-| Requests of one copy | 600 a minute: that is 5 MiB a second |
+| Requests of one copy | 2400 a minute: that is 20 MiB a second. An older app goes on at 5 MiB a second |
 | Copies into one system | one at a time |
 
 The system needs room for all files and 10 % more, for one packed bundle (256 MiB), for 4 KiB for each file, and 256 MiB that stay free.
