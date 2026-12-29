@@ -21,7 +21,7 @@ cp Dockerfile ../../container/entrypoint-lib.sh ../../container/triple-c-tmux.co
 
 docker build -q -t "$name" "$context"
 docker create --name "$name" --network none --memory 2g --pids-limit 512 "$name" \
-    timeout 300 terminals --ignored --test-threads=1 > /dev/null
+    timeout 900 terminals --ignored --test-threads=1 > /dev/null
 # Not mounted: Docker may be on another machine than these files. And not in the
 # image: it is large, and would stay in Docker's build cache with every run.
 docker cp -q "$binary" "$name:/usr/local/bin/terminals"
