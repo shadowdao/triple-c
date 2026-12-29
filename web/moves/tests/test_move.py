@@ -1151,13 +1151,14 @@ class CutOff(Test):
                     said, _ = process.communicate(timeout=patience)
                 except subprocess.TimeoutExpired:
                     process.kill()
-                    process.communicate()
-                    self.assertEqual(process.returncode, -signal.SIGKILL)
-                    killed += 1
-                    # So that it comes to an end on a slow machine too.
-                    patience *= 1.4
-                    self.assertLess(patience, 120)
-                    continue
+                    said, _ = process.communicate()
+                    # It may have come to its end right before.
+                    if process.returncode == -signal.SIGKILL:
+                        killed += 1
+                        # So that it comes to an end on a slow machine too.
+                        patience *= 1.4
+                        self.assertLess(patience, 120)
+                        continue
                 self.assertTrue(json.loads(said)["ok"], said)
                 break
             if verb[0] == "place":
