@@ -58,6 +58,9 @@ const OPEN_PAGE: &str = include_str!("../../static/open-page.js");
 const PORTS: &str = include_str!("../../static/ports.js");
 const PORT_PAGE: &str = include_str!("../../static/port.html");
 const PORT: &str = include_str!("../../static/port.js");
+const COPIES: &str = include_str!("../../static/copies.js");
+const MOVE_PAGE: &str = include_str!("../../static/move.html");
+const MOVE: &str = include_str!("../../static/move.js");
 const EDITOR: &str = include_str!("../../static/editor.js");
 const OPEN_EDITOR_PAGE: &str = include_str!("../../static/open-editor.html");
 const OPEN_EDITOR: &str = include_str!("../../static/open-editor.js");
@@ -129,6 +132,9 @@ pub fn version() -> &'static str {
             UPDATES,
             PORT_PAGE,
             PORT,
+            COPIES,
+            MOVE_PAGE,
+            MOVE,
             EDITOR,
             OPEN_EDITOR_PAGE,
             OPEN_EDITOR,
@@ -325,6 +331,21 @@ pub async fn open_page_script(headers: HeaderMap) -> Response {
 /// The addresses of a system's ports.
 pub async fn ports_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, PORTS)
+}
+
+/// Copies of projects from the desktop app, at their system.
+pub async fn copies_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, COPIES)
+}
+
+/// Where the line with a code leads that belongs into the desktop app. The code is in the
+/// fragment, which a browser does not send.
+pub async fn move_page(headers: HeaderMap) -> Response {
+    file(&headers, HTML, MOVE_PAGE)
+}
+
+pub async fn move_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, MOVE)
 }
 
 /// The editor of a system, in the list.

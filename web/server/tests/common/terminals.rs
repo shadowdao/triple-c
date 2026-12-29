@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::enrol::{add_system, enrol, with_credential};
 use super::kit::Kit;
 use super::machine::{serving, soon, Agent, Machine, Socket};
+use super::mover::Mover;
 use super::{add_user, Client, COOKIE, ORIGIN};
 
 /// What a terminal prints when `flood` is typed: far more than may wait, but
@@ -182,6 +183,8 @@ pub struct Tmux {
     pub conversations: Vec<Value>,
     /// How looking for them ends, and what it prints instead of the truth.
     pub no_conversations: Option<(i64, String)>,
+    /// What runs the real `triple-c-move` there, if a copy is to come.
+    pub mover: Option<Mover>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// The same for the next one that asks for an answer of Claude's.
@@ -231,12 +234,16 @@ impl Fake {
             .route("/v1/tunnel", get(tunnel))
             .route("/v1/files", put(put_file))
             .with_state(self.clone());
-        let (fake, well) = (self.clone(), serving(router));
+        let (fake, well) = (self.clone(), serving(router.clone()));
         Arc::new(move |stream| {
             let absent = fake.tmux().absent.clone();
             // Dropped, the stream is reset, as by the connector.
             if !absent.is_some_and(|file| file.exists()) {
-                well(stream);
+                let mover = fake.tmux().mover.clone();
+                match mover {
+                    Some(mover) => mover.beside(router.clone())(stream),
+                    None => well(stream),
+                }
             }
         })
     }

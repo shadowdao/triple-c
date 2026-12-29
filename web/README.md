@@ -2676,6 +2676,45 @@ all that the system can reach. So whoever has the line can put something there t
 only, and give it to nobody**. The list of what came says of each skill, agent and command what it was seen to bring. That is no
 guarantee: somebody who hides something can do so. Conversations, notes and plans run nothing, but Claude reads them.
 
+### On the page
+
+1. **"Copy a project here…"** at a system that is running opens a dialog with one line: address and code. *Copy the line*, and paste it into the
+   app, under "Copy to Triple-C Web" in the menu of the project. **The line is shown once.** It is taken out of the page when the dialog
+   is closed, the page is left, or somebody signs out. The code itself stays good for its 10 minutes: *Withdraw the code*, at the
+   system, ends it before.
+2. As soon as the app has signed in, the dialog and the system say how it goes on. The dialog can be closed. How much has
+   come is said in bytes as they were sent, packed. How much there is in all is known only before packing, so there is no percentage.
+3. **"Show what came"** lists all of it. At the top is what **can run something**, with what each brings. Then come the
+   conversations, with title, folder and time of the last message, notes and instructions, what was left as it was here and why, and what is not in its
+   place. If there were notes for the folder already, those that came are beside them, and the list says where.
+4. **"Continue"** at a conversation goes on with it in a new terminal, as under "Continue a conversation". One that belongs to a
+   scheduled task or a program has no such button. What it says about files refers to the folders on the computer: **the files of
+   the project are not copied**.
+
+| At the system | What can be done |
+|---|---|
+| A code waits for the desktop app | *Withdraw the code* |
+| A project is being copied here | *Cancel the copy* removes what has come |
+| A copy has stopped half way (the app was not here for 3 minutes) | Go on in the app until the time that is said, or cancel it |
+| The copy cannot go on | It says why. The app can try it again, or cancel it |
+| The project is being put into its place | Wait: it is too late to cancel |
+| The copy could not be put into its place | *Try again*, or *Take back* what is in its place already |
+| A project was copied here | *Show what came*, *Take back* |
+
+**"Take back"** removes what came and nobody has changed since, for 30 days. A conversation that was continued here stays, and so does
+what was here before. **One that is open in Claude, but in which nothing was written since the copy, is removed too**: close it first, or write
+something in it if it is to stay.
+
+**If the app says that it got no answer to a code**, the code may have been used all the same, and there is a copy that has not begun. It
+is in the way of another one for 24 hours. "Copy a project here…" says so then, and has *Cancel it and get a new code*.
+
+The page asks the service about copies when it is opened and when somebody comes back to it, and goes on only while one is under
+way: every few seconds, less often if nothing happens, and never while nobody sees the page. Such a look does not count as use of the session.
+
+If somebody opens the line in a browser instead, they get a page that says where it belongs. The code is behind a `#`, so the browser
+does not send it, and that page removes it from the address at once. It may still be in the history of that browser, but it is good only once and
+for 10 minutes.
+
 ### What one copy can have
 
 | | At most |
@@ -2724,7 +2763,8 @@ nor any name or text of what is copied is in there**, or in the log of the servi
 
 The app uses `/api/move` and everything below it, with `GET`, `POST`, `PUT` and `DELETE`. It is no browser: it sends no cookie and no
 `Origin`, but an `Authorization` header, which must reach the service and be in no log. If something in front of the service asks people to
-sign in, leave `/api/move` out of it.
+sign in, leave `/api/move` out of it. The page itself asks under `/api/systems/…/moves`, as for everything else, and `/move` is a small
+page without a sign-in.
 
 - **Bodies of up to 512 KiB** have to pass, as `PUT /api/move/bundles/…`. nginx takes 1 MiB by itself; a `client_max_body_size` that
   is smaller has to be raised for this path. A piece may take 30 seconds.
@@ -3786,9 +3826,9 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, and
+has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, `copies.js` the copies from the desktop app, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
-the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/admin` has `admin.js` and `voice-admin.js`, and uses the helpers of `terminal.js`,
+the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/move` is where the line of a copy leads to; its `move.js` only takes the code out of the address. `/admin` has `admin.js` and `voice-admin.js`, and uses the helpers of `terminal.js`,
 `manage.js` and `memory.js`, so it has every element that `terminal.js` looks for when it starts.
 
 Another page can lie in front of one of these and be gone at the first click of a double click, so that

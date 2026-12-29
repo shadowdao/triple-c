@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use serde_json::json;
 use triple_c_web::machines::MachineTiming;
+use triple_c_web::moves;
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
 use triple_c_web::voice::own::Own;
@@ -25,6 +26,7 @@ use common::ec2::{self, FakeEc2, ACCOUNT, LONG, REGION};
 use common::elevenlabs::{self, ElevenLabs};
 use common::kit::Stage;
 use common::machine::until;
+use common::mover::Mover;
 use common::notes::{add_team, add_team_note, id_of, Agent};
 use common::provider::Provider;
 use common::proxmox::{FIRST, STORAGE};
@@ -236,6 +238,15 @@ in_a_browser! {
     reading_aloud_works_by_keys_and_says_how_it_is
     the_part_about_reading_aloud_fits
     switching_it_off_for_everybody_makes_it_silent
+    a_project_is_copied_in_with_a_line_that_is_shown_once
+    the_line_of_a_copy_is_gone_when_its_page_is_left
+    a_code_that_is_not_used_ends_and_is_not_shown_any_longer
+    a_copy_that_is_in_the_way_is_said_and_can_be_ended
+    getting_a_code_that_does_not_work_is_said
+    each_state_of_a_copy_is_said_in_words
+    cancelling_and_taking_back_ask_first_and_say_what_goes
+    what_a_copy_has_brought_is_listed_as_text
+    copies_are_looked_at_gently
 }
 
 /// The same with systems that have these conversations.
@@ -276,6 +287,31 @@ with_conversations! {
     conversations_that_cannot_be_listed_or_are_not_there_are_said
     a_conversation_gets_a_tab_of_its_own
     a_long_list_of_conversations_can_always_be_closed
+    a_copied_conversation_goes_on_from_the_list_of_what_came
+}
+
+/// The same with systems that have the real `triple-c-move`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_real_copy_comes_in_is_listed_and_taken_back() {
+    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    site.setup.fake.tmux().mover = Some(Mover::new());
+    // The samples belong to the move that has this ID.
+    sqlx::raw_sql(
+        "CREATE FUNCTION of_the_samples() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN NEW.id = '00000000-0000-4000-8000-000000000001'; RETURN NEW; END $$;
+         CREATE TRIGGER of_the_samples BEFORE INSERT ON moves
+         FOR EACH ROW EXECUTE FUNCTION of_the_samples()",
+    )
+    .execute(site.pool())
+    .await
+    .unwrap();
+    let state = site.state().clone();
+    let stopping = state.stopping.clone();
+    let worker = tokio::spawn(moves::run(state, stopping));
+    browse_on(&site, "a_real_copy_comes_in_is_listed_and_taken_back").await;
+    worker.abort();
+    site.finish().await;
 }
 
 /// The same with an AWS that is not real, where everything is that `web/aws` makes. This

@@ -352,6 +352,7 @@ function addSystem(place, first, heading = null, asked = null) {
     settings.href = `#system=${encodeURIComponent(first.id)}`;
     settings.ariaLabel = `Settings of ${first.name}`;
   }
+  const copies = addCopies(terminals, actions, first);
 
   let listAgain = null;
   let lastStep = null;
@@ -382,6 +383,7 @@ function addSystem(place, first, heading = null, asked = null) {
     progress.ariaLabel = `${does} ${system.name}`;
     setText(hint, isCreating ? describeTime(system.created_at) : advice(system, !heading));
 
+    copies(system, system.state);
     editor?.(isRunning && system.connected && !system.step);
 
     // Also of one that is away, or to remove an address one would have to wait for it.
@@ -669,6 +671,7 @@ function begin(title, isList = false) {
   listing = mine;
   showAgents();
   following = null;
+  continuations.clear();
   clearTimeout(nextLook);
   // A question about something that is left.
   document.querySelector("dialog[open]")?.close();
@@ -810,6 +813,7 @@ const canRun =
   typeof listenForPages === "function" &&
   typeof addPorts === "function" &&
   typeof addEditor === "function" &&
+  typeof addCopies === "function" &&
   typeof addOverview === "function" &&
   typeof addDevice === "function" &&
   typeof startWriting === "function" &&

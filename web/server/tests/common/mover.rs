@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use axum::body::Bytes;
-use axum::extract::{RawQuery, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{RawQuery, Request, State};
 use axum::http::StatusCode;
 use axum::routing::{post, put};
 use axum::{Json, Router};
@@ -16,6 +16,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
+use tower::ServiceExt;
 
 use super::machine::{serving, Agent};
 
@@ -141,12 +142,37 @@ impl Mover {
     }
 
     pub fn agent(&self) -> Agent {
-        let router = Router::new()
+        serving(self.router())
+    }
+
+    fn router(&self) -> Router {
+        Router::new()
             .route("/v1/exec", post(exec))
             .route("/v1/exec/detached", post(detached))
             .route("/v1/files", put(put_file))
-            .with_state(self.clone());
-        serving(router)
+            .with_state(self.clone())
+    }
+
+    /// The same for a system that `others` does everything else on.
+    pub fn beside(&self, others: Router) -> Agent {
+        let moves = self.router();
+        serving(Router::new().fallback(move |request: Request| async move {
+            let (head, body) = request.into_parts();
+            // A terminal has none, and goes on as a WebSocket.
+            let is_attached = head.uri.path() == "/v1/attach" || head.uri.path() == "/v1/tunnel";
+            if is_attached {
+                return others.oneshot(Request::from_parts(head, body)).await;
+            }
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            let is_move = match head.uri.path() {
+                "/v1/files" => head.uri.query().unwrap().contains("triple-c-moves"),
+                _ => body.windows(6).any(|part| part == b"\"MOVE="),
+            };
+            let router = if is_move { moves } else { others };
+            router
+                .oneshot(Request::from_parts(head, Body::from(body)))
+                .await
+        }))
     }
 
     /// The command as it was sent, for this directory. It waits for no disk: others test on
