@@ -391,6 +391,40 @@ async fn what_triple_c_brings_itself_stays() {
         .is_err());
 }
 
+#[tokio::test]
+async fn of_what_triple_c_and_its_marketplace_bring_the_page_gets_no_more_than_it_can_show() {
+    if !has("jq") {
+        return;
+    }
+    let world = World::filled();
+    let home = world.home.display();
+    let mut items = Vec::new();
+    for n in 0..510 {
+        world.write(&format!("agents/market-{n:04}.md"), "x");
+        items.push(format!(
+            r#""agent:{n}":{{"path":"{home}/.claude/agents/market-{n:04}.md"}}"#
+        ));
+    }
+    let state = format!(r#"{{"items":{{{}}}}}"#, items.join(","));
+    world.write("triple-c/marketplace/state.json", state);
+    for n in 0..520 {
+        let name = format!("tcw-{n:04}/SKILL.md");
+        world.write(&format!("skills/{name}"), "x");
+        let own = format!("mission-control/.claude/skills/{name}");
+        put(&world.home, &own, "x");
+    }
+    let there = world.look().await;
+    let (from, more) = (&there.not_copied, &there.unlisted);
+    assert_eq!((from.from_triple_c.len(), more.from_triple_c), (500, 20));
+    assert_eq!(
+        (from.from_marketplace.len(), more.from_marketplace),
+        (500, 10)
+    );
+    // None of the others is taken for one's own.
+    assert!(!there.skills.iter().any(|one| one.name.contains("tcw-")));
+    assert!(!there.agents.iter().any(|one| one.name.contains("market-")));
+}
+
 fn has(tool: &str) -> bool {
     std::process::Command::new("sh")
         .args(["-c", &format!("command -v {tool}")])
