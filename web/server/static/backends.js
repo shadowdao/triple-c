@@ -22,6 +22,8 @@ const SHARED_KEY =
   "Everybody who can use this can read its key on their systems. A LiteLLM key with a budget is safer to share.";
 const UNENCRYPTED = "The key and all prompts travel unencrypted to this address.";
 const LOOKS_PRIVATE = "This address looks private. Systems reach it only if an admin allows it for the platform.";
+const NO_WAKING =
+  "Triple-C cannot wake its computer: an administrator has not set that up here.";
 const IS_GONE =
   "It was removed, an administrator does not allow it, or you cannot use it at the moment. Claude Code does not open with it: choose another. If you last signed in more than 7 days ago, signing in again may help.";
 const NOT_ALLOWED = "An administrator does not allow it at the moment, so no terminal opens Claude Code with it.";
@@ -62,8 +64,8 @@ const warningsOf = ({ is_plain, is_private }) =>
   [is_plain && UNENCRYPTED, is_private && LOOKS_PRIVATE].filter(Boolean).join(" ");
 
 // What can be seen of a backend.
-const seenOf = ({ kind, name, address, model, small_model, role_arn, has_key }) =>
-  JSON.stringify([kind, name, address, model, small_model, role_arn, has_key]);
+const seenOf = ({ kind, name, address, model, small_model, role_arn, mac_address, has_key }) =>
+  JSON.stringify([kind, name, address, model, small_model, role_arn, mac_address, has_key]);
 
 function putText(place, text) {
   // Or it would be read out again.
@@ -302,6 +304,7 @@ function addBackendPage(place, found, { id = null, key = null, isForAdmins }, mi
 const NAMES_OF_FIELDS = [
   ["small_model must", '"Smaller model" must'],
   ["role_arn must", '"Role" must'],
+  ["mac_address must", '"Hardware address" must'],
   [": region must", ': "Region" must'],
   [": model must be as Bedrock", ': "Model" must be as Bedrock'],
   [": key is a", ": the access key is a"],
@@ -361,6 +364,20 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
   );
   const warnings = added(where, "p", "", "why");
   warnings.role = "status";
+  const mac = addBackendInput(
+    where,
+    "Hardware address (optional)",
+    backend?.mac_address,
+    "Only if its computer sleeps when nobody needs it: Triple-C then wakes it before Claude starts. It is also called MAC address, and looks like 00:00:5e:00:53:01.",
+    { required: false },
+  );
+  const noWaking = added(where, "p", "", "why");
+  noWaking.role = "status";
+  let isWakingSetUp = true;
+  canWakeBackends.then((can) => {
+    isWakingSetUp = can;
+    show();
+  });
   const placeOfRegion = added(part, "div", "", "fields");
   const model = addBackendInput(part, "Model", backend?.model, HINT_OF_MODEL, { maxLength: MOST_IN_A_MODEL });
   const small = addBackendInput(
@@ -413,6 +430,8 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     const isMoved = isOtherKind || isOtherAddress;
     where.hidden = isCloud || isBedrock;
     address.disabled = where.hidden;
+    mac.disabled = where.hidden;
+    putText(noWaking, mac.value.trim() && !isWakingSetUp ? NO_WAKING : "");
     const isPlain = !isCloud && /^http:/i.test(address.value.trim());
     const isPrivate = !isCloud && backend && !isOtherAddress && backend.is_private;
     putText(warnings, warningsOf({ is_plain: isPlain, is_private: isPrivate }));
@@ -441,7 +460,10 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
   const value = () => {
     const wanted = { kind, name: name.value, model: model.value.trim(), small_model: small.value.trim() || null };
     if (kind === "bedrock") return { ...wanted, ...bedrock.value(Boolean(backend?.has_key)) };
-    if (kind !== "ollama_cloud") wanted.address = address.value.trim();
+    if (kind !== "ollama_cloud") {
+      wanted.address = address.value.trim();
+      wanted.mac_address = mac.value.trim() || null;
+    }
     // Without a word about it, the one that is saved stays.
     if (key.value !== "") wanted.key = key.value.trim();
     else if (without.checked) wanted.key = null;
@@ -449,7 +471,7 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
   };
   // Of a key no more than that there is one.
   const entered = () => [
-    ...[kind, name.value, address.value, model.value, small.value, key.value !== "", without.checked],
+    ...[kind, name.value, address.value, mac.value, model.value, small.value, key.value !== "", without.checked],
     bedrock?.entered(),
   ];
   return { value, entered };
@@ -833,9 +855,11 @@ function addBackendSettings(place, path, mine, first, onSaved) {
       was = wanted;
       compareWith(wanted);
       choice.show();
+      showWaking();
       done.textContent = "Saved. Terminals that are open keep the one they have.";
       onSaved();
     });
+    const showWaking = addWakeButton(part, path, () => usableBackends.find(({ id }) => id === was), mine);
     return save;
   };
   load();

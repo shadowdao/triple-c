@@ -26,12 +26,14 @@ services:
       TCW_WAKE_SOCKET: /run/triple-c-wake/wake.sock
       # Empty: to all networks of this machine but those of Docker.
       TCW_WAKE_BROADCAST: ${TCW_WAKE_BROADCAST:-}
+      # Else it has one thread for each processor of the machine.
+      TOKIO_WORKER_THREADS: "1"
     volumes: ["wake:/run/triple-c-wake"]
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 32m
-    pids_limit: 200
+    pids_limit: 20
     # That of the image asks the service.
     healthcheck: {disable: true}
     # Without a limit, logs grow until the disk is full.

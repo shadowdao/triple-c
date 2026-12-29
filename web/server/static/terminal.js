@@ -122,6 +122,7 @@ function sendTyped({ socket }, bytes) {
 // answers of its own as if they were typed.
 function noteUse(event) {
   const now = performance.now();
+  if (event.isTrusted && shown) globalThis.wakeForTyping?.(shown, event.type);
   if (!event.isTrusted || !isOpen(shown?.socket) || now - shown.lastUsed < USED_EVERY) return;
   shown.lastUsed = now;
   shown.socket.send(JSON.stringify({ type: "used" }));
@@ -317,6 +318,7 @@ async function sayLater(mine, most = NAME_TRIES) {
     if (found?.kind) {
       mine.system = found.system;
       mine.kind = found.kind;
+      mine.backend = found.backend;
       sayTerminal(found);
       globalThis.warnOfUpdate?.(mine);
       return startWriting(mine, found.kind);
@@ -650,6 +652,7 @@ function openTerminal(terminal, find = null) {
   shown = newTerminal(`/api/systems/${encodeURIComponent(system.id)}/terminals/${encodeURIComponent(id)}`);
   shown.system = system;
   shown.kind = terminal.kind;
+  shown.backend = terminal.backend;
   shown.find = find;
   startWriting(shown, terminal.kind);
   showAgents();
@@ -937,7 +940,16 @@ function openEmptyTab(name) {
   const close = () => tab.close();
   window.addEventListener("pagehide", close);
   const isOver = () => window.removeEventListener("pagehide", close);
+  // Each text takes the place of the one before, and of its buttons.
+  const say = (text) => {
+    if (tab.closed || page.body.firstChild.textContent === text) return;
+    page.body.replaceChildren();
+    added(page.body, "p", text).role = "status";
+  };
   return {
+    say,
+    offer: (text, onClick) => tab.closed || addedButton(page.body, text, "", onClick),
+    isClosed: () => tab.closed,
     // Whether it is still there to show it.
     show: (part) => {
       isOver();
@@ -1027,7 +1039,12 @@ function addCreation(place, path, system, load, latest) {
   problem.role = "alert";
   const actions = added(form, "div", "", "actions");
   const submit = added(actions, "button", "Create terminal", "primary");
-  addedButton(actions, "Cancel", "", () => show(false));
+  // Ends the waiting for a backend that sleeps.
+  let waiting = null;
+  addedButton(actions, "Cancel", "", () => {
+    waiting?.abort();
+    show(false);
+  });
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1042,6 +1059,7 @@ function addCreation(place, path, system, load, latest) {
     submit.disabled = true;
     submit.textContent = "Creating";
     let tab = openEmptyTab(name);
+    waiting = new AbortController();
     try {
       // It gets what is set when it is made.
       const why = await whyNotAllIsSaved();
@@ -1050,6 +1068,8 @@ function addCreation(place, path, system, load, latest) {
         problem.textContent = `The terminal was not created: ${why}`;
         return;
       }
+      const chosen = wanted.backend ?? latest().backend?.id;
+      if (kind === "claude" && !(await wakeFirst(ofSystem, chosen, problem, tab, waiting.signal))) return;
       const created = await change("POST", path, wanted);
       const { git_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
       const isFine = created && !git_problem && !backend_problem && !settings_problem;

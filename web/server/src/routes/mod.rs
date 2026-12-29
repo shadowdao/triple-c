@@ -232,6 +232,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/waking.js",
+            Access::Public,
+            get(page::waking_script),
+        ),
+        route(
+            Method::GET,
             "/backend-rules.js",
             Access::Public,
             get(page::backend_rules_script),
