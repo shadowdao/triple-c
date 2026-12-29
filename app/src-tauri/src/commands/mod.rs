@@ -13,6 +13,7 @@ pub mod inspect_commands;
 pub mod install_helper_commands;
 pub mod marketplace_commands;
 pub mod migration_commands;
+pub mod move_commands;
 pub mod notes_commands;
 pub mod project_commands;
 pub mod settings_commands;

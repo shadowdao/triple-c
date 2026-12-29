@@ -1618,3 +1618,213 @@ export interface BackupOutcome {
   /** Configuration files left out because their keys could not be removed. */
   unsanitized: string[];
 }
+
+// Copy to Triple-C Web: `move_to_web/` in Rust. Names, titles and `said` are texts
+// from the container or from the service: shown as text, never as anything else.
+
+/** `move_to_web::inventory::Amount`. */
+export interface WebCopyAmount {
+  files: number;
+  bytes: number;
+}
+
+/** What a skill, agent or command can run or allow: `move_to_web::brings::Word`. */
+export type WebCopyBrings =
+  | "allowed-tools"
+  | "commands"
+  | "hooks"
+  | "initialPrompt"
+  | "mcpServers"
+  | "permissionMode"
+  | "programs"
+  | "unclear";
+
+export interface WebCopyConversation {
+  name: string;
+  title: string | null;
+  last: string | null;
+  /** Seconds since 1970. */
+  time: number;
+  cwd: string | null;
+  scripted: boolean;
+  bytes: number;
+  /** Subagents and long outputs. */
+  work: WebCopyAmount;
+  plans: string[];
+  /** It names more plans than are looked for: some may stay. */
+  has_more_plans: boolean;
+}
+
+export interface WebCopyOwn {
+  name: string;
+  amount: WebCopyAmount;
+  brings: WebCopyBrings[];
+  /** Of a skill, the first thousand that go; `amount.files` is how many there are. */
+  files: string[];
+  /** In its folder, but not copied. `why` as in `WebCopyNotCopied.left`; a folder ends in `/`. */
+  stays: { name: string; why: string }[];
+  more_stay: number;
+  /** So many of its files go though nobody looked for keys in them. */
+  not_looked: number;
+  /** `U+0435`: letters of its name that can look like others. */
+  unusual: string[];
+}
+
+/** `move_to_web::listing::Left`. */
+export interface WebCopyLeft extends WebCopyAmount {
+  /** Whole folders; how much is in them nobody knows. */
+  folders: number;
+  names: string[];
+  unnamed: number;
+}
+
+export interface WebCopyRepository {
+  folder: string;
+  remotes: { name: string; address: string | null }[];
+  /** `null` where it could not be found out. */
+  not_pushed: number | null;
+  changed: number | null;
+  stashes: number | null;
+}
+
+/** `move_to_web::inventory::NotCopied`. `null` where it could not be read. */
+export interface WebCopyNotCopied {
+  environment: string[];
+  mcp_servers: string[] | null;
+  plugins: string[] | null;
+  /** How many more there are than are named here. */
+  more_mcp_servers: number;
+  more_plugins: number;
+  more_repositories: number;
+  from_triple_c: string[];
+  from_marketplace: string[];
+  repositories: WebCopyRepository[] | null;
+  other_plans: string[];
+  /** By `move_to_web::rules::Why`. */
+  left: Record<string, WebCopyLeft>;
+  is_incomplete: boolean;
+}
+
+/** `move_to_web::inventory::Inventory`: what a copy could have. */
+export interface WebCopyInventory {
+  conversations: WebCopyConversation[];
+  /** Of so many, the oldest, no title was read. */
+  without_titles: number;
+  memory: { folder: string; amount: WebCopyAmount }[];
+  skills: WebCopyOwn[];
+  agents: WebCopyOwn[];
+  commands: WebCopyOwn[];
+  instructions: number | null;
+  /** There seems to be a key or a token in them: they need `knows` too. */
+  instructions_have_key: boolean;
+  /** How many more there are than are listed. They cannot be chosen, and stay; the memory goes. */
+  unlisted: {
+    conversations: number;
+    skills: number;
+    agents: number;
+    commands: number;
+    memory: WebCopyAmount;
+    from_triple_c: number;
+    from_marketplace: number;
+    other_plans: number;
+  };
+  not_copied: WebCopyNotCopied;
+}
+
+/** `move_to_web::plan::Choice`. */
+export interface WebCopyChoice {
+  conversations: string[];
+  work: boolean;
+  memory: boolean;
+  plans: boolean;
+  own: { name: string; brings: WebCopyBrings[] }[];
+  instructions: boolean;
+  /** "I know that conversations can contain passwords and keys". */
+  knows: boolean;
+}
+
+/** What becomes of Claude's notes if the system has some: `move_to_web::run::Notes`. */
+export type WebCopyNotes = "beside" | "leave";
+
+export interface WebCopyTo {
+  host: string;
+  system: string;
+  account: string;
+}
+
+/** `move_to_web::problem::Problem`. */
+export interface WebCopyProblem {
+  code: string;
+  text: string;
+  /** What the system itself says. */
+  said?: string;
+}
+
+export interface WebCopyProgress {
+  stage: "beginning" | "packing" | "sending" | "unpacking" | "placing" | "finishing";
+  done: number;
+  all: number;
+  seconds_left: number | null;
+  waiting: WebCopyProblem | null;
+}
+
+export interface WebCopyThing {
+  kind: string;
+  name: string;
+  title: string | null;
+  why: string | null;
+  to: string | null;
+  pointer: boolean | null;
+}
+
+/** Something that was chosen and was not sent. */
+export interface WebCopyBehind {
+  name: string;
+  why: "gone" | "grown" | "empty" | "changed" | "has-key";
+}
+
+/** `move_to_web::run::Lack`: what was chosen and is not there any more. */
+export interface WebCopyLack {
+  files: number;
+  of_files: number;
+  conversations: number;
+  of_conversations: number;
+  /** The first of them. */
+  names: WebCopyBehind[];
+}
+
+/** `move_to_web::run::Outcome`. */
+export interface WebCopyOutcome {
+  placed: { files: number; bytes: number; counts: Record<string, Record<string, number>> };
+  is_without_names: boolean;
+  kept: WebCopyThing[];
+  failed: WebCopyThing[];
+  beside: WebCopyThing[];
+  stayed: WebCopyBehind[];
+  more: number;
+}
+
+/** `move_to_web::copies::View`: where the copy of a project is. */
+export type WebCopyView =
+  | { state: "none" }
+  | {
+      state: "signed-in";
+      to: WebCopyTo;
+      needed: number;
+      free: number | null;
+      conversations: number | null;
+      has_memory: boolean;
+      trouble: WebCopyProblem | null;
+    }
+  | { state: "going"; to: WebCopyTo; progress: WebCopyProgress }
+  | {
+      state: "stopped";
+      to: WebCopyTo | null;
+      problem: WebCopyProblem;
+      can_continue: boolean;
+      can_cancel: boolean;
+      can_forget: boolean;
+      /** Continuing then needs `files` of it. */
+      missing?: WebCopyLack;
+    }
+  | { state: "done"; to: WebCopyTo; outcome: WebCopyOutcome };

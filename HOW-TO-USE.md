@@ -12,6 +12,7 @@ Triple-C (Claude-Code-Container) is a desktop application that runs Claude Code 
 - [The Interface](#the-interface)
 - [Project Home](#project-home)
 - [Project Management](#project-management)
+- [Copy to Triple-C Web](#copy-to-triple-c-web)
 - [Permission Modes](#permission-modes)
 - [Project Configuration](#project-configuration)
 - [Shared Claude Authentication](#shared-claude-authentication)
@@ -452,6 +453,7 @@ it. The sidebar row carries only the two hover controls.
 | **Files** | Project Home header, and the **Files** tab | Running | Switches to the Files tab to browse, view and rename files inside the container, upload files into it and save one back out |
 | **Config** | The **Config** tab | Always | Per-project configuration (most fields need the container stopped) |
 | **Back up container** | **⋯** overflow menu | A container exists | Saves a `.tar.gz` archive of the container to a location you choose |
+| **Copy to Triple-C Web…** | **⋯** overflow menu | Always; the project has to be running | Copies the project's conversations with Claude into a system of Triple-C Web. See [Copy to Triple-C Web](#copy-to-triple-c-web) |
 | **Reset container…** | **⋯** overflow menu | Stopped or Error | Destroys the container, snapshot image and both volumes, then recreates from the base image (wipes `~/.claude`) — asks first |
 | **Remove project…** | **⋯** overflow menu | Always | Deletes the project, its container, its volumes and its stored credentials — asks first |
 
@@ -516,6 +518,54 @@ credentials.
 When starting, stopping, or resetting a container, progress is shown inline on the project row and in the Project Home header (e.g., "Creating container...", "Starting container..."), so the rest of the app stays usable. If an error occurs it is raised as a toast with the full detail behind a **Details** disclosure. There is no blocking progress modal.
 
 ---
+
+## Copy to Triple-C Web
+
+If you use Triple-C Web, the version that runs on a server, you can go on there with the conversations of a project from
+this app. It is a **copy**: the project here stays as it is, and from then on the two go their own ways.
+
+1. **Start the project.** Its conversations can only be read while it runs. End what Claude still does in it.
+2. In Project Home, open the **⋯** menu and choose **Copy to Triple-C Web…**. Triple-C looks through the project and shows
+   what can be copied:
+   - your conversations, all or some of them; the work of subagents and long outputs can be left out, which makes the copy
+     much smaller
+   - Claude's memory and the plans of these conversations
+   - your own skills, agents and commands. One that can run or allow something, has files that were not searched for
+     keys, or has an unusual name says so, and is only copied if you tick it.
+     All files in the folder of a skill go along, except those that are named below it: what looks like a key stays here
+   - the project's instructions for Claude, only if you tick them where there seems to be a key in them
+3. In Triple-C Web, open the page of a system, press **Copy a project here…** and then **Copy the line**. Paste that line
+   into the app. The code in it is good for 10 minutes, once. **Give it to nobody.**
+4. **Check** the address, the account and the system that are shown. Nothing has been sent up to here. Press **Start**.
+
+**Not copied** are sign-ins, keys, tokens and environment variables, settings and hooks, MCP servers and plugins, scheduled
+tasks, and your files. The dialog lists what there is, and which repositories have something that is not pushed. Push it,
+and clone it there.
+
+> **Conversations can contain passwords and keys** that Claude has seen, such as from an `.env` file. They are copied as
+> they are, and are then in the system there, in its snapshots, and in reach of whoever runs that server. Leave out
+> conversations that you do not want there.
+
+**While it copies** you can hide the dialog and go on working; a bar in the project says how far it is. Keep Triple-C open
+and the project running. If the connection breaks, or the service restarts or installs updates, it goes on by itself. If you
+stop the project or close Triple-C, open the project again and press **Continue**. It can wait for a day. Only one window
+of Triple-C copies a project at a time.
+
+**If something that you chose is gone meanwhile**, for example because the project was reset, the copy stops before anything
+gets into its place, and names what is missing. You can copy the rest, begin anew with a new code, or cancel.
+
+**What is in the system already stays.** The same conversation is not copied twice. A skill of the same name stays as it is
+there. Claude's notes are put beside those that are there, or left out, as you choose. At the end you see what came and what
+was left as it was; that stays until you close it. On the page of the system you can also take a copy back.
+
+| It says | What to do |
+|---|---|
+| This code has been used or has ended | Get a new line in Triple-C Web |
+| The service cannot be reached | Check the address, and whether you need a VPN for it |
+| This computer does not trust the certificate | A company's own certificate authority has to be in the certificate store of this computer |
+| Something between this computer and the service does not let the copy through | Ask an administrator to allow `/api/move` in the proxy or firewall |
+| There is not enough room in the system | Make room there, then press **Continue**. What has arrived is not sent again |
+| The system is off, or not connected | Start it on its page. The copy goes on by itself |
 
 ## Permission Modes
 

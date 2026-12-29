@@ -1158,6 +1158,73 @@ Anthropic and Bedrock deliberately keep Claude Code's own defaults.
 - A new local window needs its own capability file (`capabilities/file-viewer.json` is the
   model), and `lib.rs`'s `on_window_event` stays guarded on `label() == "main"`.
 
+### Copy to Triple-C Web: the desktop half (`move_to_web/`)
+
+Looks through a project, packs what goes to the web service, and sends it. The parts are at the top of
+`move_to_web/mod.rs`, the format in `docs/superpowers/specs/2026-12-28-web-move-format.md`, the service's side in
+`web/README.md` (*Copies from the desktop app*). Commands: `commands/move_commands.rs` (`web_copy_*`); page:
+`hooks/useWebCopy.ts`, `components/projects/WebCopy*.tsx`, words in `webCopyText.ts`. In visible words it is a "copy",
+never a "move".
+
+- **Only what fits a pattern in `rules.rs` is copied, never "all but".** A new kind of file needs a pattern there *and*
+  in `where` of `web/server/src/moves/triple-c-move`. Links, files with a second name elsewhere, pipes and hidden files
+  stay. The list is read again for each bundle, and each name that `tar` brings is checked against what was asked for.
+- **What a skill, an agent or a command brings (`brings.rs`) is written down three times**: there, in the program in
+  the system, and in the format. Change all three; `move_to_web/tests/against_the_program.rs` asks both the same.
+  The yes is checked at the choice and again by the exact bytes that are packed.
+- **The container is only read**, by `sh`, GNU `find`, `tar` and `gzip` through `ContainerTarget`: no Python, no file
+  of ours in it, no new image. `jq` and `git` only add names to what is shown. Scripts run under `env -i`.
+- No text from the container gets into an error or the log, nor an error of the agent (`error.rs` has our own words only); the test home in
+  `tests/secrets.rs` has a mark in every kind of secret. Add new kinds there.
+- **`keys.rs` says what looks like a key in a skill, an agent or a command**, by name (also of folders, and of copies such
+  as `credentials.json.bak`) and by content (private keys, tokens with known beginnings, values made by chance behind the name of a secret). When in
+  doubt it stays, and the inventory names it with its skill. Plain examples (`your_…`, `EXAMPLE`) are no keys, but only if the
+  whole token is one: chance writes `your` too. Names of keys that may go are a **short list** (`is_doubtful`: `.env.example` and its likes, a
+  `Dockerfile`, a compose file, the colours of a design), never "all but", and only as a small UTF-8 text in which `doubt.rs`, the stricter search, finds
+  no value either. Change a
+  rule only with tests in both directions, and try it with many real skills. A skill whose set of files is another one than at the choice stays as a whole.
+- **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:
+  the container can lie about both. What is over a limit is an error or a number that is shown, never cut in silence.
+  The same for what goes to the page: `Inventory.unlisted` says how much is not in its lists.
+- What is packed lies in `<data_local_dir>/triple-c/moves/<project-id>/` (0700; not the roaming profile of Windows) until the system has it. Remove clears it,
+  and the start of the app sweeps what is older than 8 days. The division into bundles is saved before the first one,
+  because the system refuses a file that comes twice.
+- It has its own `claim`, not `project_lock`: Stop, Reset and Remove stay possible and only interrupt it. A project
+  that is claimed there (a migration) is refused.
+- **The run is in Rust, not in the page** (`copies.rs`): closing the dialog only hides it. The page is told by the event
+  `web-copy-changed` and asks `web_copy_state` once; after an event an older answer is dropped (`useWebCopy.ts`). After
+  a restart nothing goes on by itself: plan and bundle on the disk plus the keychain say what is there. What came of a
+  copy (`done.json`) stays until somebody has closed it.
+- **Only one window of the app works on a copy**: it holds the lock on `lock` in the copy's folder (`store::Hold`), which
+  the system releases with the program. Every command that changes something goes through `Copies::hold`, which also
+  notices that another window has begun another copy. Never delete the lock file but with the project.
+- **Nothing is cancelled because the dialog is opened or closed**, but looking. Once the code is sent, whoever gives up
+  has to cancel at the service with the pass that comes: the sign-in runs in a task of its own for that.
+- **Never "done" while something that was agreed is missing**: `place_all` stops before anything gets into its place
+  (`Halt::Missing`), and going on needs the number of files that somebody was shown.
+- **What came of it is written down before `finish`** (`done.json`, `Copies::placed`), since the pass is good for nothing
+  after that. Cancel then asks the service, and says "done" if everything is in its place there. A `copy_pass_ended` instead of the
+  answer to `finish` is not "done" (`Problem::end_unseen`): the copy may have been taken back in that moment.
+- **Whoever is on the way is not the service.** Only a 401 with `"code": "copy_pass_ended"` ends the pass and
+  what lies here; every other 401 is waited for like a break, and never means that Cancel has worked. A word of the
+  service becomes a code only through `client::word`. Only what is more than ever before counts as progress.
+- **Neither code, pass nor address goes back to the page**, into an error or the log. Only `client.rs` talks to the
+  service, with `Secret` (its `Debug` says nothing). The pass is in the keychain together with its address
+  (`web-copy-pass`), so it can only go where it came from; it goes at the end, on Cancel and with the project. The host
+  is not logged either.
+  `web_copy_open` opens the pasted address and takes none.
+- **https only, certificates as this computer trusts them, no redirects, bounded answers.** http to loopback is
+  compiled in for tests only. `ca_cert_path` in the settings is for containers and is not used here, as for all other
+  requests of the app: a company's CA has to be in the store of the computer.
+- **All sentences about problems are in `problem.rs`.** The service's own texts are never shown; what the *system* says
+  (`why`) is shown as its words, cleaned by `rules::shown`. A new code of the service needs a decision in `run.rs`
+  (`wait_for`: does it pass by itself?) and a sentence there; one that is not known stops the copy.
+- `run.rs` asks the service at each turn where the copy is and goes on from there, so a break, a lost answer and a
+  restart are the same case. Whatever repeats must have an end if nothing moves on, or wait visibly.
+- Tests: `tests/sending.rs` against a small service in the process (`tests/service.rs`); `tests/whole.rs` (ignored) from
+  a container through the app's code and the **real** service into another container. Run it after changes to
+  `client.rs`, `run.rs` or the service's `moves`; how is written at its top.
+
 ### Marketplace
 
 - Code: models in `models/marketplace.rs`; host-side logic in `src/marketplace/` (`git.rs` gix

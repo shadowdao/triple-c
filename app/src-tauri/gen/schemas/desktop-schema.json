@@ -1401,6 +1401,66 @@
           "markdownDescription": "Enables the viewer_write_file command without any pre-configured scope."
         },
         {
+          "description": "Enables the web_copy_ask_room command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-ask-room",
+          "markdownDescription": "Enables the web_copy_ask_room command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-cancel",
+          "markdownDescription": "Enables the web_copy_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_continue command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-continue",
+          "markdownDescription": "Enables the web_copy_continue command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_forget command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-forget",
+          "markdownDescription": "Enables the web_copy_forget command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_look command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-look",
+          "markdownDescription": "Enables the web_copy_look command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-open",
+          "markdownDescription": "Enables the web_copy_open command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_sign_in command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-sign-in",
+          "markdownDescription": "Enables the web_copy_sign_in command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_start command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-start",
+          "markdownDescription": "Enables the web_copy_start command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-state",
+          "markdownDescription": "Enables the web_copy_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_stop_looking command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-stop-looking",
+          "markdownDescription": "Enables the web_copy_stop_looking command without any pre-configured scope."
+        },
+        {
           "description": "Denies the acquire_claude_token command without any pre-configured scope.",
           "type": "string",
           "const": "deny-acquire-claude-token",
@@ -2455,6 +2515,66 @@
           "type": "string",
           "const": "deny-viewer-write-file",
           "markdownDescription": "Denies the viewer_write_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_ask_room command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-ask-room",
+          "markdownDescription": "Denies the web_copy_ask_room command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-cancel",
+          "markdownDescription": "Denies the web_copy_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_continue command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-continue",
+          "markdownDescription": "Denies the web_copy_continue command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_forget command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-forget",
+          "markdownDescription": "Denies the web_copy_forget command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_look command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-look",
+          "markdownDescription": "Denies the web_copy_look command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-open",
+          "markdownDescription": "Denies the web_copy_open command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_sign_in command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-sign-in",
+          "markdownDescription": "Denies the web_copy_sign_in command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_start command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-start",
+          "markdownDescription": "Denies the web_copy_start command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-state",
+          "markdownDescription": "Denies the web_copy_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_stop_looking command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-stop-looking",
+          "markdownDescription": "Denies the web_copy_stop_looking command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
