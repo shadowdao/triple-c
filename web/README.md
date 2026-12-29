@@ -1057,7 +1057,7 @@ page looks again by itself only while something is under way, and for some minut
 that counts as use of the session. **Refresh** shows what there is now.
 
 Everything on it can also be done through the API, with `tcw` from [above](#block-a-user). Users are
-blocked, and teams managed, only there so far.
+blocked only there so far.
 
 ### API tokens for programs
 
@@ -2970,6 +2970,8 @@ The service expects a proxy that:
   no notes. A system that connects to another address than the public one asks there for `/mcp` too;
 - lets the desktop app reach **`/api/move`** in the same way, with bodies of up to 512 KiB, if people are to copy projects into their
   systems: see [what a proxy has to let through](#what-a-proxy-has-to-let-through);
+- **takes bodies of 4 MB**, for [dictation](#dictation). nginx refuses more than 1 MB with status 413 unless
+  `client_max_body_size` says otherwise, which is a recording of about half a minute;
 - **limits `/auth/` for each client address.** Anybody can call it. The service has a limit of its
   own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
   progress; more are answered with status 429. Without a limit for each address, one client can
@@ -3016,6 +3018,7 @@ server {
     ssl_certificate     /etc/nginx/tls/triple-c.crt;
     ssl_certificate_key /etc/nginx/tls/triple-c.key;
     client_header_timeout 10s;
+    client_max_body_size 5m;       # dictation sends up to 4 MB, and nginx allows 1 by itself
 
     location / {
         proxy_pass http://127.0.0.1:8080;
