@@ -59,6 +59,8 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     .execute(&pool)
     .await
     .unwrap();
+    // Copies from the desktop app came later.
+    go_back(&pool, MOVES_BACK, &["moves"]).await;
     let error = run(common::before_aws_systems()).await.unwrap_err();
     let error = error.to_string();
     assert!(error.contains("delete all systems at AWS first"), "{error}");
@@ -73,6 +75,89 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     // The version before starts, and the newer one again.
     before_aws_systems().run(&pool).await.unwrap();
     sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// The service that runs gets it on top of what it has, and can go back and forth again.
+#[tokio::test]
+async fn moves_come_to_a_database_in_use_and_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter().filter(|one| one.version < 35);
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    let system = common::enrol::add_system(&pool, user, "box").await;
+    let before = shape(&pool).await;
+    let rows = async || -> String {
+        let rows = "SELECT concat((SELECT string_agg(u::text, ';') FROM users u),
+            (SELECT string_agg(s::text, ';') FROM systems s))";
+        sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap()
+    };
+    let kept = rows().await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_ne!(shape(&pool).await, before);
+        sqlx::query(
+            "INSERT INTO moves (id, system_id, owner_id, state, code_hash, created_at)
+             VALUES (gen_random_uuid(), $1, $2, 'waiting', 'x', now())",
+        )
+        .bind(system)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        go_back(&pool, MOVES_BACK, &["moves"]).await;
+        assert_eq!(shape(&pool).await, before);
+        assert_eq!(rows().await, kept);
+    }
+    sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// Else a secret could be left that opens something, or two copies go into one system.
+#[tokio::test]
+async fn the_database_refuses_a_move_that_makes_no_sense() {
+    let pool = common::test_db().await;
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    let system = common::enrol::add_system(&pool, user, "box").await;
+    let add = async |state: &str, code: bool, pass: bool, started: bool, ended: bool| {
+        let or_null = |is_there, value| if is_there { value } else { "NULL" };
+        let row = format!(
+            "INSERT INTO moves (id, system_id, owner_id, state, code_hash, pass_hash, created_at,
+                 started_at, used_at, ended_at)
+             VALUES (gen_random_uuid(), '{}', '{user}', '{state}', {}, {}, now(), {started},
+                 {started}, {})",
+            system.0,
+            or_null(code, "gen_random_uuid()::text::bytea"),
+            or_null(pass, "gen_random_uuid()::text::bytea"),
+            or_null(ended, "now()"),
+            started = or_null(started, "now()"),
+        );
+        let done = run(&pool, &row).await;
+        done.map_err(|error| error.to_string())
+    };
+    for (state, code, pass, started, ended, broken) in [
+        ("finished", false, false, true, true, ""),
+        ("cancelled", false, false, true, true, ""),
+        ("ended", false, false, true, true, ""),
+        ("paused", false, false, true, true, "moves_state_check"),
+        ("waiting", false, false, false, false, "moves_code"),
+        ("finished", true, false, true, true, "moves_code"),
+        ("open", false, false, true, false, "moves_pass"),
+        ("cancelled", false, true, true, true, "moves_pass"),
+        ("open", false, true, false, false, "moves_started"),
+        ("open", false, true, true, true, "moves_ended"),
+        ("finished", false, false, true, false, "moves_ended"),
+        ("waiting", true, false, false, false, ""),
+        ("open", false, true, true, false, "moves_one_open"),
+    ] {
+        match add(state, code, pass, started, ended).await {
+            Ok(()) => assert_eq!(broken, "", "{state}"),
+            Err(error) => assert!(!broken.is_empty() && error.contains(broken), "{error}"),
+        }
+    }
     common::drop_test_db(pool).await;
 }
 
@@ -813,6 +898,7 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
+const MOVES_BACK: &str = "DROP TABLE moves;";
 const EDITOR_BACK: &str = "DROP TABLE editor_rules;";
 const OWN_BACK: &str = "ALTER TABLE voice_rules DROP COLUMN own_voice;";
 const POLLY_BACK: &str = "DELETE FROM voice_services WHERE kind = 'polly';";

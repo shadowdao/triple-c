@@ -1588,6 +1588,10 @@ async fn the_way_back_keeps_the_rest() {
     };
     // The later migrations first. That of platforms at AWS has no way back in the README, only a
     // backup.
+    command("DROP TABLE moves;")
+        .execute(&world.pool)
+        .await
+        .unwrap();
     let systems = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_aws_systems()));
     systems.execute(&world.pool).await.unwrap();
     let emergencies = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()));

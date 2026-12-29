@@ -856,7 +856,7 @@ tcw "$TCW_URL/api/users"
 ```
 
 End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
-and shuts down the VMs that this service made for them. Their agents get no more [notes](#shared-memory), at
+and shuts down the VMs that this service made for them. What the desktop app is copying into them ends for good. Their agents get no more [notes](#shared-memory), at
 once, also on a system that runs on. Their own notes are kept, and nobody can read them in the meantime; what they published
 stays with the team. The VMs' disks are kept. **If updates are being installed in one, they are cut off**, and
 [it may not start again](#if-an-update-does-not-end) without a rebuild. Once the user is
@@ -3354,8 +3354,14 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**To go back to the version from before copies from the desktop app** ("Copy to Triple-C Web"), no backup is needed, as long as
+no later version has changed the database. Stop the service (`docker compose stop web`), and in the database run
+`DROP TABLE moves; DELETE FROM _sqlx_migrations WHERE description = 'moves';`.
+Then get the older source and run `docker compose up -d --build`. Copies that were not finished cannot go on, and which there were is
+only in the activity log.
+
 **To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
-database. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+database, or what it changed is taken back: first copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
 `triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
 service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
 
