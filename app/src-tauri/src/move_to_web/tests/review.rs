@@ -185,6 +185,19 @@ async fn a_conversation_that_was_emptied_since_is_missing() {
     assert_eq!(app.done().await.stayed, lack.names);
 }
 
+/// It was shown and chosen, so nobody may be left to think that it came.
+#[tokio::test]
+async fn a_conversation_that_never_had_a_whole_line_is_missing() {
+    let service = Service::start().await;
+    let app = App::new();
+    let main = format!("{}.jsonl", unit(FIRST));
+    std::fs::write(app.world.claude.join(&main), "{\"no line\"").unwrap();
+    app.sign_in(&service.line()).await.unwrap();
+    app.start().await;
+    assert_eq!(app.stopped().await.0, "missing");
+    assert_eq!(service.count("POST /place"), 0);
+}
+
 /// It was nothing when it was chosen, too.
 #[tokio::test]
 async fn work_without_one_whole_line_is_not_missing() {

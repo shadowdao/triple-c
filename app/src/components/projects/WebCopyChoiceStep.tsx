@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { WebCopyInventory, WebCopyLeft, WebCopyOwn } from "../../lib/types";
 import Button from "../ui/Button";
 import { First, Foreign, More, Names, Note, Tick, unnamed } from "./WebCopyParts";
-import { needsYes, type Picked } from "./webCopyChoice";
+import { choiceOf, hasKeyInInstructions, hasWhatClaudeSaw, type Picked } from "./webCopyChoice";
 import {
   besideText,
   bringsText,
@@ -36,6 +36,9 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
   const plans = new Set(chosen.flatMap((one) => one.plans)).size;
   const withMorePlans = chosen.filter((one) => one.has_more_plans).length;
   const notes = sum(there.memory.map((one) => one.amount.files));
+  const choice = choiceOf(there, picked);
+  const mayHaveKeys = hasWhatClaudeSaw(choice);
+  const hasKey = hasKeyInInstructions(there, choice);
   const own = [
     { title: "Skills", all: there.skills },
     { title: "Agents", all: there.agents },
@@ -163,6 +166,13 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
           <Tick
             checked={picked.instructions}
             onChange={(instructions) => onChange({ ...picked, instructions })}
+            hint={
+              there.instructions_have_key && (
+                <span className="text-[var(--warning)]">
+                  There seems to be a key or a token in them. Look yourself before you copy them.
+                </span>
+              )
+            }
           >
             The project&rsquo;s instructions for Claude
           </Tick>
@@ -191,11 +201,18 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
 
       <NotCopied there={there} />
 
-      {needsYes(chosen.length > 0, picked.memory && notes > 0) && (
+      {(mayHaveKeys || hasKey) && (
         <Note>
           <Tick checked={picked.knows} onChange={(knows) => onChange({ ...picked, knows })}>
-            <strong>I know that conversations and notes can contain passwords and keys</strong> that
-            Claude has seen. They are copied as they are.
+            {mayHaveKeys ? (
+              <>
+                <strong>I know that conversations and notes can contain passwords and keys</strong>{" "}
+                that Claude has seen{hasKey && ", and that the instructions seem to have one"}.
+              </>
+            ) : (
+              <strong>I know that there seems to be a key in the project&rsquo;s instructions.</strong>
+            )}{" "}
+            They are copied as they are.
           </Tick>
         </Note>
       )}

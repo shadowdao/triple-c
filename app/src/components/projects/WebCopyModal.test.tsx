@@ -52,6 +52,7 @@ const inventory = (more: Partial<WebCopyInventory> = {}): WebCopyInventory => ({
   agents: [],
   commands: [],
   instructions: 12,
+  instructions_have_key: false,
   not_copied: {
     environment: ["GARDEN_KEY"],
     mcp_servers: ["water"],
@@ -296,6 +297,21 @@ describe("what to copy", () => {
     // Each can be ticked all the same.
     fireEvent.click(tick(/^unread/));
     expect(isTicked(/^unread/)).toBe(true);
+  });
+
+  it("asks before instructions with a key in them go", async () => {
+    webCopyLook.mockResolvedValue(
+      inventory({ conversations: [], memory: [], instructions_have_key: true }),
+    );
+    show(copyWith({ state: "none" }));
+    const instructions = await screen.findByLabelText(/instructions for Claude/);
+    expect((instructions as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByLabelText(/I know that/)).toBeNull();
+    fireEvent.click(instructions);
+    const isShut = () => button("Next").getAttribute("aria-disabled") === "true";
+    expect(isShut()).toBe(true);
+    fireEvent.click(tick(/there seems to be a key in the project/));
+    expect(isShut()).toBe(false);
   });
 
   it("does not hide below a fold what somebody would think was copied", async () => {

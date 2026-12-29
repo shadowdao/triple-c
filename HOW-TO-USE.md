@@ -533,7 +533,7 @@ this app. It is a **copy**: the project here stays as it is, and from then on th
    - your own skills, agents and commands. One that can run or allow something, has files that were not searched for
      keys, or has an unusual name says so, and is only copied if you tick it.
      All files in the folder of a skill go along, except those that are named below it: what looks like a key stays here
-   - the project's instructions for Claude
+   - the project's instructions for Claude, only if you tick them where there seems to be a key in them
 3. In Triple-C Web, open the page of a system, press **Copy a project here…** and then **Copy the line**. Paste that line
    into the app. The code in it is good for 10 minutes, once. **Give it to nobody.**
 4. **Check** the address, the account and the system that are shown. Nothing has been sent up to here. Press **Start**.

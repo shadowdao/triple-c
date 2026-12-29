@@ -197,7 +197,7 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
           </>
         );
       } else if (!isAtLine) {
-        const missing = whatIsMissing(choiceOf(there, picked));
+        const missing = whatIsMissing(there, choiceOf(there, picked));
         body = <WebCopyChoiceStep there={there} picked={picked} onChange={setPicked} />;
         footer = (
           <>

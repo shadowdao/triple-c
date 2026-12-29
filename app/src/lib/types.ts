@@ -1715,6 +1715,8 @@ export interface WebCopyInventory {
   agents: WebCopyOwn[];
   commands: WebCopyOwn[];
   instructions: number | null;
+  /** There seems to be a key or a token in them: they need `knows` too. */
+  instructions_have_key: boolean;
   not_copied: WebCopyNotCopied;
 }
 

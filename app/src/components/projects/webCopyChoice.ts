@@ -27,7 +27,7 @@ export const pickedAtFirst = (there: WebCopyInventory): Picked => ({
   work: true,
   plans: true,
   memory: true,
-  instructions: true,
+  instructions: !there.instructions_have_key,
   own: new Set(
     allOwn(there)
       .filter(isPlain)
@@ -51,16 +51,20 @@ export const choiceOf = (there: WebCopyInventory, picked: Picked): WebCopyChoice
   knows: picked.knows,
 });
 
-/** Claude writes its notes from conversations. Rust asks for the same. */
-export const needsYes = (hasConversations: boolean, hasMemory: boolean) =>
-  hasConversations || hasMemory;
+/** Claude writes its notes from conversations. */
+export const hasWhatClaudeSaw = (choice: WebCopyChoice) =>
+  choice.conversations.length > 0 || choice.memory;
+
+export const hasKeyInInstructions = (there: WebCopyInventory, choice: WebCopyChoice) =>
+  choice.instructions && there.instructions_have_key;
 
 /** Why it cannot go on, or null. */
-export function whatIsMissing(choice: WebCopyChoice): string | null {
+export function whatIsMissing(there: WebCopyInventory, choice: WebCopyChoice): string | null {
   const has =
     choice.conversations.length > 0 || choice.memory || choice.own.length > 0 || choice.instructions;
   if (!has) return "Choose something to copy first.";
-  if (needsYes(choice.conversations.length > 0, choice.memory) && !choice.knows)
+  // Rust asks for the same.
+  if ((hasWhatClaudeSaw(choice) || hasKeyInInstructions(there, choice)) && !choice.knows)
     return "Confirm first that you know that passwords and keys can be in it.";
   return null;
 }
