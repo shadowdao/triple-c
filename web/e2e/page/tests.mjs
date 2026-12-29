@@ -12755,6 +12755,15 @@ const TESTS = {
     between(await minute(), 14, 27, "while it comes");
     await setHidden(page, true);
     between(await minute(), 0, 0, "while nobody sees it");
+    // The answer only comes once nobody sees it any more.
+    let go = null;
+    const late = JSON.stringify(copiesAre([copyOf("open", { arrived: 2e6 })]).body);
+    answer = () => () => new Promise((resolve) => (go ??= () => resolve(late)));
+    await setHidden(page, false);
+    await until("it is asked for", () => go !== null);
+    await setHidden(page, true);
+    go();
+    between(await minute(), 0, 0, "after an answer that came late");
     await now([copyOf("open", { arrived: 1e6, used_at: ago(60) })]);
     between(await minute(), 1, 3, "one that has stopped");
     await now([copyOf("open", { arrived: 1e6 })], { code: "shut", error: "updates are being installed" });
