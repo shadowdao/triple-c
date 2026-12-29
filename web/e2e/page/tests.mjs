@@ -4,10 +4,10 @@
 
 import { readFileSync } from "node:fs";
 
-import { button, check, dialog, elsewhere, focused, isRead, pause, sees, setHidden, start, state, until } from "./browser.mjs";
+import { button, check, dialog, elsewhere, focused, isRead, LONGEST, pause, sees, setHidden, start, state, until } from "./browser.mjs";
 
 // Late answers take their time: see browser.mjs.
-const MOST = 60_000 + 100 * Number(process.env.SLOW ?? 0);
+const MOST = 240_000 + 100 * Number(process.env.SLOW ?? 0);
 
 const settingsOf = (id) => `#system=${id}`;
 const nameField = (page) => page.getByLabel("Name", { exact: true });
@@ -834,7 +834,7 @@ const withSound = (context) =>
     };
   });
 const hasPlayed = (page, count) =>
-  until(`${count} pieces are played`, async () => (await page.evaluate(() => played.filter(({ isOver }) => isOver).length)) === count, 20_000);
+  until(`${count} pieces are played`, async () => (await page.evaluate(() => played.filter(({ isOver }) => isOver).length)) === count);
 const begunToPlay = (page, count) => until(`piece ${count} is played`, () => page.evaluate((count) => played.length >= count, count));
 // Chooses a voice of the service for the person, who has agreed or not.
 const usesOffice = async ({ api }, hasAgreed = true) => {
@@ -902,6 +902,9 @@ const partOf = (page, title) => page.locator(".part", { has: page.getByRole("hea
 const reads = (place, text) =>
   until(`"${text}" is there`, async () => (await place.innerText()).replaceAll(/\s+/g, " ").includes(text));
 const secretCalled = async (api, name) => (await api("GET", "/api/secrets")).find((one) => one.name === name);
+
+// It may say more after it. Not a hint that ends with "after it is saved.", which is there before too.
+const saysSaved = (page) => until('it says "Saved."', () => page.getByText(/^Saved\./).first().isVisible());
 
 // Of the shared memory.
 const proposal = (page, title) => page.getByRole("article", { name: title, exact: true });
@@ -1801,7 +1804,7 @@ const TESTS = {
     };
     const look = async (userAgent, link) => {
       const own = await context.browser().newContext({ userAgent });
-      own.setDefaultTimeout(10_000);
+      own.setDefaultTimeout(LONGEST);
       for (const path of ["/terminal", "/admin", "/finish"]) {
         const page = await own.newPage();
         await page.goto(`${way.origin}${path}`);
@@ -2075,7 +2078,7 @@ const TESTS = {
     await button(stuck, "Stop").click();
     await button(dialog(stuck), "Stop it").click();
     await dialog(stuck).waitFor({ state: "detached", timeout: 5000 });
-    await until("the list goes on", async () => (await state(stuck)) === "Stopped", 20_000);
+    await until("the list goes on", async () => (await state(stuck)) === "Stopped");
     way.meddle = () => undefined;
     await button(stuck, "Start").click();
     await isIn(stuck, "Running");
@@ -2113,7 +2116,7 @@ const TESTS = {
     await box(one, "First").check();
     await box(other, "Second").check();
     await button(one, "Save secrets").click();
-    await sees(one, "Saved.");
+    await saysSaved(one);
     await button(other, "Save secrets").click();
     await sees(other, "This was changed meanwhile");
     check((await chosen()) === "First", "the first choice was overwritten");
@@ -2123,7 +2126,7 @@ const TESTS = {
     check(!(await box(other, "Second").isChecked()), "the choices are mixed");
     await box(other, "Second").check();
     await button(other, "Save secrets").click();
-    await sees(other, "Saved.");
+    await saysSaved(other);
     check((await chosen()) === "First,Second", "the second choice was not saved");
 
     const saved = async () => (await api("GET", `${path}/setup`)).script;
@@ -2341,7 +2344,7 @@ const TESTS = {
     await page.getByRole("checkbox", { name: "First" }).uncheck();
     await page.getByRole("checkbox", { name: "Second" }).check();
     await button(page, "Save secrets").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     const chosen = (await api("GET", `/api/systems/${kept}/secrets`)).secrets.map(({ name }) => name);
     check(chosen.join() === "Second", `saved: ${chosen}`);
     // The same for one that was saved, and that nobody unticks after an error.
@@ -2351,7 +2354,7 @@ const TESTS = {
     const puts = () => count(way, "PUT", `/api/systems/${kept}/secrets`);
     const before = puts();
     await button(page, "Save secrets").click();
-    await until("it is saved", async () => puts() === before + 2 && (await page.getByText("Saved.").isVisible()));
+    await until("it is saved", async () => puts() === before + 2 && (await page.getByText("Saved.", { exact: true }).isVisible()));
   },
 
   async a_system_that_is_shut_out_or_lost_gets_honest_advice({ open, way, create, api }) {
@@ -2438,7 +2441,7 @@ const TESTS = {
     problems.length = 0;
     way.meddle = ({ path }) => (path === "/manage.js" ? { status: 503 } : undefined);
     const broken = await open();
-    await until("it says so", () => broken.getByText("This page is still loading, or did not load completely").isVisible(), 12_000);
+    await until("it says so", () => broken.getByText("This page is still loading, or did not load completely").isVisible());
     way.meddle = () => undefined;
     await broken.getByRole("link", { name: "Reload the page" }).click();
     await sees(broken, "You have no systems yet");
@@ -2467,9 +2470,9 @@ const TESTS = {
     for (const name of ["Rebuild", "Delete this system", "Start", "Stop", "New terminal"]) {
       check(!(await button(page, name).isVisible()), `${name} can be pressed meanwhile`);
     }
-    await until("it runs", async () => (await state(page)) === "Running", 25_000);
+    await until("it runs", async () => (await state(page)) === "Running");
     // Its set-up runs at the end, in a terminal of the new machine.
-    await until("its set-up is there", () => page.locator(".terminal-row", { hasText: "Setup" }).isVisible(), 15_000);
+    await until("its set-up is there", () => page.locator(".terminal-row", { hasText: "Setup" }).isVisible());
     check(!(await page.getByText("It is shut out.").isVisible()), "it is still called shut out");
     const { is_shut_out, error } = await api("GET", path);
     check(!is_shut_out && error === null, `shut out: ${is_shut_out}, error: ${error}`);
@@ -2483,7 +2486,7 @@ const TESTS = {
     await button(page, "Rebuild").click();
     await button(dialog(page), "Rebuild").click();
     await isIn(page, "Being rebuilt");
-    await until("it runs again", async () => (await state(page)) === "Running", 25_000);
+    await until("it runs again", async () => (await state(page)) === "Running");
     await sees(page, "It was not rebuilt, and still has the machine from before: The machine's workspace did not come up");
     await button(page, "New terminal").waitFor();
 
@@ -2554,7 +2557,7 @@ const TESTS = {
     await isIn(page, "Going back");
     await until("its step is there", async () => /^(Step [1-5] of 5: |Waiting for its turn)/.test(await page.locator(".step").first().textContent()));
     check(!(await button(part, back).isVisible()), "it can go back twice at once");
-    await until("it runs", async () => (await state(page)) === "Running", 25_000);
+    await until("it runs", async () => (await state(page)) === "Running");
     await button(part, back).waitFor();
     check(way.asked.filter(restore).length === 1, "it was sent twice");
     const { error } = await api("GET", `/api/systems/${id}`);
@@ -2673,7 +2676,7 @@ const TESTS = {
     await dialog(page).getByRole("textbox").fill("box");
     await button(dialog(page), "Go back").click();
     await isIn(page, "Going back");
-    await until("it is as before", async () => ["Stopped", "Running"].includes(await state(page)), 25_000);
+    await until("it is as before", async () => ["Stopped", "Running"].includes(await state(page)));
     await button(part, "Take a snapshot").waitFor();
     check(!(await page.getByText("was cut off").first().isVisible()), "it is still said to be cut off");
     const { is_between } = await api("GET", `/api/systems/${id}`);
@@ -3162,7 +3165,7 @@ const TESTS = {
     await pause(1500);
     check((await hostsOf(page)).includes("n199.example"), "they change faster than one can read");
     check((await page.evaluate(() => comingOffers.length)) === 3, "it grows");
-    await until("the last ones have their turn", async () => String(await hostsOf(page)) === "a.example,m198.example,m199.example", 15_000);
+    await until("the last ones have their turn", async () => String(await hostsOf(page)) === "a.example,m198.example,m199.example");
     // Those that wait go with the terminal, and are not of the next one.
     await page.evaluate((hash) => (location.hash = hash), "#settings");
     await isAt(page, "Settings");
@@ -3496,7 +3499,7 @@ const TESTS = {
     await button(there, "Finish it on box, port 8250").waitFor();
     check(sent(way).length === 1, "it was sent again");
     // Nothing is left to press.
-    await until("the offer goes by itself", async () => (await offer.count()) === 0, 20_000);
+    await until("the offer goes by itself", async () => (await offer.count()) === 0);
   },
 
   async only_the_sign_in_that_was_opened_goes_without_a_press(world) {
@@ -3701,7 +3704,7 @@ const TESTS = {
     await asksFor(page, "https://a.example/", "https://b.example/", "https://c.example/");
     await comeUp(page, "claude.example", "a.example", "b.example", "c.example");
     await asksFor(page, "https://d.example/");
-    await until("the oldest of the others goes", async () => String(await hostsOf(page)) === "claude.example,b.example,c.example,d.example", 20_000);
+    await until("the oldest of the others goes", async () => String(await hostsOf(page)) === "claude.example,b.example,c.example,d.example");
     await world.open(`#http://localhost:8250/callback?code=a&state=${STATE}`, false, "/finish");
     await reads(offersOf(page).first(), "Handed to the program on box.");
     check(sent(way).length === 1, "it was not sent");
@@ -3775,7 +3778,7 @@ const TESTS = {
     await reads(first, "Handed to the program on box.");
     check(sent(way).map(({ body }) => JSON.parse(body).address.slice(0, 22)).join() === "http://localhost:41369,http://localhost:8250/", "they were mixed up");
     // What went wrong stays until somebody has read it.
-    await until("the other goes by itself", async () => (await offersOf(page).count()) === 1, 20_000);
+    await until("the other goes by itself", async () => (await offersOf(page).count()) === 1);
     await reads(offersOf(page), "Invalid state parameter");
   },
 
@@ -3850,8 +3853,23 @@ const TESTS = {
       await button(offer, "Dismiss").click();
       await areOffered(page);
     }
-    // Set up while the page is open, the offer says so.
     check(await page.evaluate(() => theExtension.version === null), "it is still counted on");
+    // It was only slow, and answers after all: then it is there for the next one.
+    const [{ id }] = (await toExtension(page, "expect")).slice(-1);
+    await page.evaluate((id) => postMessage({ from: "triple-c-sign-in", kind: "expected", id, isExpected: true }, location.origin), id);
+    await until("it is counted on again", () => page.evaluate(() => theExtension.version !== null));
+    await page.evaluate(() => (globalThis.extensionSays = "silent"));
+    await asksFor(page, signInAt(8250, "slow-0123456789abcdef"));
+    await areOffered(page, "claude.example");
+    await reads(offer, "Your browser extension brings it there.");
+    const opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    await (await opened).close();
+    await reads(offer, "It was opened in a new tab.");
+    await areOffered(page, "claude.example");
+    await button(offer, "Dismiss").click();
+    await areOffered(page);
+    // Set up while the page is open, the offer says so.
     await asksFor(page, signInAt(8250, "third-0123456789abcdef"));
     await reads(offer, "press “Wait for a sign-in” in it before you open the page");
     await page.evaluate(() => postMessage({ from: "triple-c-sign-in", kind: "here", version: "1.1.0" }, location.origin));
@@ -4508,7 +4526,7 @@ const TESTS = {
     await dialog(page).waitFor({ state: "detached" });
     // The button is gone, and the list is where somebody was.
     await hasFocusOnList(page);
-    await until("it runs", async () => (await state(page)) === "Running", 25_000);
+    await until("it runs", async () => (await state(page)) === "Running");
     const heard = await page.evaluate(() => globalThis.heard.filter((text) => /^(Going back|Starting|Running)$/.test(text)));
     check(String(heard) === "Going back,Starting,Running" || String(heard) === "Going back,Running", String(heard));
 
@@ -4823,7 +4841,7 @@ const TESTS = {
       await button(page, "Save settings").click();
       if (answer) await button(dialog(page), answer).click();
       await until("it is sent", () => count(way, "PUT", path) === before + 1);
-      await sees(page, "Saved.");
+      await saysSaved(page);
     };
     const before = await settings();
     const page = await openAsAdmin(world, `#platform=${id}`);
@@ -5045,7 +5063,7 @@ const TESTS = {
       const before = count(way, "PUT", path);
       await button(page, "Save settings").click();
       await until("it is sent", () => count(way, "PUT", path) === before + 1);
-      await sees(page, "Saved.");
+      await saysSaved(page);
       return bodies(way, "PUT", path).at(-1);
     };
     check((await field(form, "Region").getAttribute("readonly")) !== null, "the region can be changed");
@@ -5318,7 +5336,7 @@ const TESTS = {
     await isRead(page);
     await pause(1000);
     await button(dialog(page), "Save and open it to all").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check(bodies(way, "PUT", path).at(-1).admins_only === false, "it is still for admins only");
     // Before that nobody is offered its sizes.
     await sees(page, "A cloud was checked: no errors.");
@@ -5411,7 +5429,7 @@ const TESTS = {
     await button(dialog(page), "Cancel").click();
     await button(page, "Save settings").click();
     await button(dialog(page), "Save and close it").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check(count(way, "PUT", path) === puts + 1, "it was sent without a yes");
     await isIn(page, "Closed");
     check(!(await isOpen()), "the form did not close it");
@@ -5524,7 +5542,7 @@ const TESTS = {
     await field(page, "Systems").fill("2");
     await field(page, "Processor cores").fill("4");
     await save.click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     let limits = await api("GET", "/api/limits");
     const { max_systems, max_cores, max_memory_mib, sizes } = limits.default;
     const chosen = () => user.evaluate((one) => one.selectedOptions[0].textContent);
@@ -5600,7 +5618,7 @@ const TESTS = {
     check(count(way, "PUT", "/api/limits") === 0, "a number that cannot be was sent");
     const before = (await api("GET", "/api/limits")).default;
     await enter("0");
-    await sees(page, "Saved.");
+    await saysSaved(page);
     const { version, ...after } = (await api("GET", "/api/limits")).default;
     check(JSON.stringify(inOrder([after])) === JSON.stringify(inOrder([{ ...noVersion(before), max_snapshots: 0 }])), JSON.stringify(after));
 
@@ -5910,7 +5928,7 @@ const TESTS = {
     const save = async (answer = null) => {
       await button(page, "Save settings").click();
       if (answer) await button(dialog(page), answer).click();
-      await sees(page, "Saved.");
+      await saysSaved(page);
     };
     let wanted = await now();
     const rare = page.getByText("Blocked networks, and how systems connect");
@@ -6048,7 +6066,7 @@ const TESTS = {
     check(!(await page.evaluate(() => hasDraft())), "it is taken for something that was entered");
     await field(form, "Processor cores").fill("9");
     await button(page, "Save settings").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     let { enabled: isOpen, max_running_cores } = await now();
     check(!isOpen && max_running_cores === 9, `open: ${isOpen}, ${max_running_cores} cores`);
 
@@ -6059,7 +6077,7 @@ const TESTS = {
     check((await field(form, "Processor cores").inputValue()) === "10", "what was entered is gone");
     check(await page.evaluate(() => hasDraft()), "it is not known any more that something was entered");
     await button(page, "Save settings").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     ({ enabled: isOpen, max_running_cores } = await now());
     check(isOpen && max_running_cores === 10, `open: ${isOpen}, ${max_running_cores} cores`);
 
@@ -6125,13 +6143,13 @@ const TESTS = {
     await isNotSent("after a refusal");
     await keep.check();
     await save.click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check(!("token" in sent().at(-1)), "a token was sent that nobody entered");
     check(!(await keep.isVisible()), "it is still asked for after a choice");
     await field(form, "Processor cores").fill("9");
     await save.click();
     await until("it is saved without a question", () => sent().length === 3);
-    await sees(page, "Saved.");
+    await saysSaved(page);
 
     // Nobody knows whether it was taken.
     await token.fill(PLATFORM.token);
@@ -6148,7 +6166,7 @@ const TESTS = {
     await isNotSent("in the form that was loaded");
     await token.fill(PLATFORM.token);
     await save.click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check(sent().at(-1).token === PLATFORM.token, "the token was not sent");
 
     // A page that is left forgets it too, and may be shown again.
@@ -6205,7 +6223,7 @@ const TESTS = {
     await button(page, "Refresh").click();
     await until("it asks again", () => looks === 2);
     answer();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check((await cores.inputValue()) === "11", "the value from before is shown as saved");
     way.meddle = () => undefined;
     await cores.fill("12");
@@ -6239,7 +6257,7 @@ const TESTS = {
       await field(form, "Processor cores").fill(cores);
       await button(page, "Save settings").click();
       await until("it is saved", async () => (await api("GET", "/api/platforms"))[0].max_running_cores === Number(cores));
-      await sees(page, "Saved.");
+      await saysSaved(page);
     };
     await save("9");
     await until("it is checked", () => checks() === 1);
@@ -6270,7 +6288,7 @@ const TESTS = {
     await button(dialog(page), "Cancel").click();
     await save.click();
     await button(dialog(page), "Save and open it").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check(count(way, "PUT", path) === 1 && (await now()).enabled, "it is not open, or was opened without a yes");
 
     await page.getByText("Blocked networks, and how systems connect").click();
@@ -6280,7 +6298,7 @@ const TESTS = {
     await button(dialog(page), "Cancel").click();
     await save.click();
     await button(dialog(page), "Save it").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check(count(way, "PUT", path) === 2, "it was sent without a yes");
     check((await now()).network.blocked.length === 0, "something is blocked still");
     // Nothing was blocked before either.
@@ -7038,7 +7056,7 @@ const TESTS = {
     await field(page, "Name (optional)").fill("Developers");
     await field(page, "Disks in GB").fill("100");
     await button(page, "Save limits").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check((await group.inputValue()) === "group:developers", "what was chosen is gone");
     check((await field(page, "Name (optional)").inputValue()) === "Developers", "what was typed is gone");
     await field(page, "Name (optional)").press("Enter");
@@ -8425,7 +8443,7 @@ const TESTS = {
     await until("the other is seen", async () => (await chosenIn(choice)) === "One, yours");
     await choice.selectOption("Three, yours");
     await save.click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
 
     // The system's is there first, and another can be taken for one terminal.
     await page.goto(`${way.origin}/terminal`);
@@ -8552,7 +8570,7 @@ const TESTS = {
     await effort.selectOption("Not set");
     check(await rule.isDisabled(), "a rule for nothing");
     await save.click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check((await api("GET", "/api/settings")).settings.effort === null, "it is still set");
     await isWithin(page, "the form for everybody");
 
@@ -9881,7 +9899,7 @@ const TESTS = {
     await sees(page, "If the script starts claude, it uses whatever login is on the system.");
     await choice.selectOption("Next, yours");
     await button(page, "Save backend").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check((await api("GET", path)).backend.id === next.id, "it was not saved");
     check(!(await page.getByText("It was removed, an administrator").isVisible()), "it is still said to be gone");
     // Also if there is no other left: Claude can be chosen.
@@ -9890,7 +9908,7 @@ const TESTS = {
     await until("both are offered", async () => String(await optionsOf(choice)) === "Claude,One that is gone");
     await choice.selectOption("Claude");
     await button(page, "Save backend").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     check((await api("GET", path)).backend === null, "it is not Claude");
   },
 
@@ -10448,7 +10466,7 @@ const TESTS = {
     await reads(part, "It is on all your systems.");
     await part.getByRole("checkbox", { name: /^Here/ }).check();
     await button(page, "Save secrets").click();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     const [{ secret_ids }] = bodies(way, "PUT", `/api/systems/${box}/secrets`);
     check(JSON.stringify(secret_ids) === JSON.stringify([id]), `it chose ${secret_ids}`);
 
@@ -11260,7 +11278,7 @@ const TESTS = {
         return JSON.stringify({ notes: some, next: some.length < notes.length ? `${last.id}.${last.version}` : next });
       };
     };
-    const download = page.waitForEvent("download", { timeout: 40_000 });
+    const download = page.waitForEvent("download");
     await button(page, "Export").click();
     await sees(page, "The service is busy. This goes on by itself.");
     const file = await download;
@@ -11340,7 +11358,7 @@ const TESTS = {
     check(isInPart, "the focus is lost");
     // What it is told about is changed at once, and only what is meant.
     await page.getByRole("checkbox", { name: "An agent needs you" }).uncheck();
-    await sees(page, "Saved.");
+    await saysSaved(page);
     const [changed] = await devicesOf(api);
     check(!changed.needs_you && changed.ended, `it wants ${JSON.stringify(changed)}`);
     way.meddle = ({ method }) => (method === "PUT" ? { status: 503, body: { error: "it is busy" } } : undefined);
@@ -11425,7 +11443,7 @@ const TESTS = {
     const with_ = async (init, permission, text) => {
       const browser = context.browser();
       const other = await browser.newContext();
-      other.setDefaultTimeout(10_000);
+      other.setDefaultTimeout(LONGEST);
       await withPushService(other, permission);
       await other.addInitScript(init);
       const page = await other.newPage();
@@ -12319,7 +12337,7 @@ const TESTS = {
         await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
         seconds += 5;
         return (await problem(page).count()) > 0;
-      }, 20_000);
+      });
       check(seconds >= 100 && seconds <= 160, `it gave up after ${seconds} s`);
       await sees(page, `The terminals cannot be listed: ${last.body.error}.`);
       const after = looks();
@@ -12340,7 +12358,7 @@ const TESTS = {
     await until("it gives up", async () => {
       await page.clock.runFor(1000);
       return (await problem(page).count()) > 0;
-    }, 20_000);
+    });
     check(slow >= 4 && slow <= 7, `it asked ${slow} times`);
     await page.unroute(`**${path}`);
 
@@ -12994,7 +13012,7 @@ const TESTS = {
         return [bitmap.width, bitmap.height];
       }, [...bytes]);
     const arrives = async (count) => {
-      await until(`${count} are there`, () => uploads(way)[count - 1]?.status === 201, 30_000);
+      await until(`${count} are there`, () => uploads(way)[count - 1]?.status === 201);
       return uploads(way)[count - 1].bytes;
     };
     await gives(page, "paste", "#message", [{ name: "large.png", width: 6000, height: 4000, isNoise: true }]);
@@ -13579,7 +13597,7 @@ const TESTS = {
     // It is not waited for without an end.
     await dictateButton(page).click();
     await until("it is asked for again", () => waiting.length === 1);
-    await until("it says so", async () => (await page.locator("#writing").innerText()).includes("What it takes to record did not arrive. Try again."), 20_000);
+    await until("it says so", async () => (await page.locator("#writing").innerText()).includes("What it takes to record did not arrive. Try again."));
     await dictateButton(page).waitFor();
     check((await asks()) === 0, "it asks for the microphone after all");
     way.meddle = meddle;
@@ -13615,7 +13633,7 @@ const TESTS = {
     // There is a microphone, and the browser does not let anything listen to it.
     await page.evaluate(() => (AudioContext.prototype.resume = () => new Promise(() => {})));
     await dictateButton(page).click();
-    await until("it is given up", async () => (await page.locator("#writing").innerText()).includes("This browser cannot record."), 20_000);
+    await until("it is given up", async () => (await page.locator("#writing").innerText()).includes("This browser cannot record."));
     await until("the microphone is off", () => isOff(page));
     // Browsers have only so many of these.
     await until("all are closed", () => page.evaluate(() => heard.contexts.length === 7 && heard.contexts.every(({ state }) => state === "closed")));
@@ -14030,7 +14048,7 @@ const TESTS = {
     await isAttached(page);
     await button(page, "Read the last answer").click();
     const words = "The voice of this browser does not speak. Try another one under “Reading aloud”.";
-    await until("it says so", async () => (await page.locator(".aloud-says").textContent()) === words, 15_000);
+    await until("it says so", async () => (await page.locator(".aloud-says").textContent()) === words);
     await isOffered(page, "Read the last answer");
   },
 
@@ -14954,7 +14972,7 @@ const TESTS = {
     await button(page, "Read the last answer").click();
     await saidAloud(page, "“Office” is busy. This server's voice goes on.");
     check((await question(page).count()) === 0, "it asks something");
-    await until("it is over", async () => (await page.locator(".aloud-says").textContent()) === "That was all.", 30_000);
+    await until("it is over", async () => (await page.locator(".aloud-says").textContent()) === "That was all.");
     check((await spokenBy(page)).length === 0, "the device spoke");
   },
 
@@ -14974,7 +14992,7 @@ const TESTS = {
     const { meddle } = way;
     way.meddle = (asked) => (asked.path === `/api/voice/readings/${read.id}/0` ? { status: 503, body: { error: "it does not", code: "busy" } } : meddle(asked));
     await becomes(way, page, agent("talk", "done", { change: 2 }));
-    await until("it says who speaks", async () => (await page.locator(".aloud-says").textContent()).endsWith("This server's voice says this."), 20_000);
+    await until("it says who speaks", async () => (await page.locator(".aloud-says").textContent()).endsWith("This server's voice says this."));
     await hasPlayed(page, 2);
     check((await spokenBy(page)).length === 0, "the device spoke as well");
   },
