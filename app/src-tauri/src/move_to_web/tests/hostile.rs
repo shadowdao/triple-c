@@ -182,6 +182,15 @@ async fn whatever_the_container_answers_the_app_is_not_harmed() {
 }
 
 #[test]
+fn an_answer_is_read_only_so_far() {
+    let read = |size: u64| inside::read_all(&mut std::io::repeat(b'x').take(size), 1000);
+    assert_eq!(read(1000).map(|found| found.len()), Ok(1000));
+    // Not cut off in silence.
+    assert_eq!(read(1001), Err(MoveError::TooMuch));
+    assert_eq!(read(u64::MAX), Err(MoveError::TooMuch));
+}
+
+#[test]
 fn no_head_of_an_archive_is_believed() {
     let member = |kind: u8, name: &str, size: u64, content: &[u8]| {
         let mut head = tar::Header::new_gnu();

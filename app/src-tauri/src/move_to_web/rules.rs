@@ -212,7 +212,7 @@ fn is_name(name: &str) -> bool {
             .any(|c| matches!(c, '/' | '\\') || is_invisible(c))
 }
 
-/// Unicode's categories Cc, Cf, Cs, Co, Zl and Zp. `tests.rs` compares it with
+/// Unicode's categories Cc, Cf, Cs, Co, Zl and Zp. `tests/` compares it with
 /// Python's, which is what the system goes by.
 pub fn is_invisible(c: char) -> bool {
     c.is_control()

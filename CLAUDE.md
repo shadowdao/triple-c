@@ -1158,6 +1158,28 @@ Anthropic and Bedrock deliberately keep Claude Code's own defaults.
 - A new local window needs its own capability file (`capabilities/file-viewer.json` is the
   model), and `lib.rs`'s `on_window_event` stays guarded on `label() == "main"`.
 
+### Copy to Triple-C Web: the desktop half (`move_to_web/`)
+
+Looks through a project and packs what goes to the web service. **So far nothing calls it**: sending, the commands
+and the page are the next part (hence the `allow(dead_code)` in `lib.rs`; take it away with them). The flow is at the
+top of `move_to_web/mod.rs`, the format in `docs/superpowers/specs/2026-12-28-web-move-format.md`.
+
+- **Only what fits a pattern in `rules.rs` is copied, never "all but".** A new kind of file needs a pattern there *and*
+  in `where` of `web/server/src/moves/triple-c-move`. Links, files with a second name elsewhere, pipes and hidden files
+  stay. The list is read again for each bundle, and each name that `tar` brings is checked against what was asked for.
+- **What a skill, an agent or a command brings (`brings.rs`) is written down three times**: there, in the program in
+  the system, and in the format. Change all three; `move_to_web/tests/against_the_program.rs` asks both the same.
+  The yes is checked at the choice and again by the exact bytes that are packed.
+- **The container is only read**, by `sh`, GNU `find`, `tar` and `gzip` through `ContainerTarget`: no Python, no file
+  of ours in it, no new image. `jq` and `git` only add names to what is shown. Scripts run under `env -i`.
+- No text from the container gets into an error or the log (`error.rs` has our own words only); the test home in
+  `tests/secrets.rs` has a mark in every kind of secret. Add new kinds there.
+- What is packed lies in `<data_dir>/triple-c/moves/<project-id>/` (0700) until the system has it. Remove clears it,
+  and the start of the app sweeps what is older than 8 days. The division into bundles is saved before the first one,
+  because the system refuses a file that comes twice.
+- It has its own `claim`, not `project_lock`: Stop, Reset and Remove stay possible and only interrupt it. A project
+  that is claimed there (a migration) is refused.
+
 ### Marketplace
 
 - Code: models in `models/marketplace.rs`; host-side logic in `src/marketplace/` (`git.rs` gix

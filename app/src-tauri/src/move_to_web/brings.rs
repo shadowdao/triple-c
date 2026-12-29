@@ -4,7 +4,7 @@
 //! The rules are those of `docs/superpowers/specs/2026-12-28-web-move-format.md`
 //! ("What can run or allow something"), and the program in the system
 //! (`web/server/src/moves/triple-c-move`, `brought_by`) has them too. Change
-//! all three together. `tests.rs` compares this with the program.
+//! all three together. `tests/against_the_program.rs` asks both the same.
 //!
 //! It is a help and no protection: nothing found does not mean harmless.
 

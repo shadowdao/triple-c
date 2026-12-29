@@ -403,6 +403,52 @@ async fn what_changes_or_vanishes_meanwhile_does_no_harm() {
     assert!(bytes <= copying.plan().bytes);
 }
 
+#[tokio::test]
+async fn nothing_goes_of_a_conversation_whose_main_file_is_gone() {
+    let world = World::filled();
+    let mut copying = world.begin().await;
+    let main = world.claude.join(format!("{}.jsonl", unit(FIRST)));
+    std::fs::rename(main, world.home.join("gone")).unwrap();
+    let there = world.look().await;
+    assert_eq!(left(&there, Why::NoConversation).len(), 4);
+    let all = world.all(&mut copying).await;
+    assert!(!paths(&all).iter().any(|path| path.contains(FIRST)));
+}
+
+#[tokio::test]
+async fn a_note_that_is_written_anew_meanwhile_is_not_filled_up_with_zeros() {
+    let world = World::filled();
+    let note = world.write(&format!("{FOLDER}/memory/large.md"), vec![b'x'; 8 << 20]);
+    let mut copying = world.begin().await;
+    let is_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let is_done = is_done.clone();
+        move || {
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while !is_done.load(std::sync::atomic::Ordering::Relaxed)
+                && std::time::Instant::now() < end
+            {
+                std::fs::write(&note, vec![b'x'; 8 << 20]).unwrap();
+                std::thread::sleep(Duration::from_millis(3));
+                std::fs::write(&note, "x").unwrap();
+            }
+        }
+    });
+    for _ in 0..12 {
+        // It may give up, and be asked again.
+        match copying.bundle(&world.inside(), 1).await {
+            Ok(Some(bundle)) => {
+                let files = unpacked(&whole(&copying, &bundle).await, 1);
+                assert!(files.iter().all(|file| !file.data.contains(&0)));
+                put(&world.store, &format!("{PROJECT}/bundle-1.tar.gz"), "lost");
+            }
+            other => assert_eq!(other, Err(MoveError::Unexpected)),
+        }
+    }
+    is_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+}
+
 /// The plan as if a bundle had room for one file only.
 fn one_by_one(mut plan: Plan) -> Plan {
     plan.batches = plan
@@ -531,7 +577,10 @@ async fn another_copy_has_to_be_ended_first() {
     );
     copying.end().unwrap();
     assert!(Copying::begin(&world.store, PROJECT, &other, plan.clone()).is_ok());
-    assert!(Copying::begin(&world.store, PROJECT, "../x", plan.clone()).is_err());
+    let elsewhere = PROJECT.replace('a', "b");
+    for wrong in ["../x", "", &MOVE.replace('1', "A")] {
+        assert!(Copying::begin(&world.store, &elsewhere, wrong, plan.clone()).is_err());
+    }
     for id in ["", "..", "a/b", "a\\b", "C:"] {
         assert!(
             Copying::begin(&world.store, id, MOVE, plan.clone()).is_err(),

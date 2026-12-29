@@ -227,6 +227,7 @@ async fn what_stays_is_named_by_its_reason() {
         ]
     );
     assert_eq!(count(Why::Key), 3);
+    assert_eq!(count(Why::Hidden), 8);
     let unknown = left(&there, Why::Unknown);
     for name in [
         "something-new.json",

@@ -89,7 +89,7 @@ A conversation that is still being written goes up to its last whole line, and n
 Hooks, settings, MCP servers and plugins do not come as files. But **skills, agents and commands can bring the same**, and
 they are taken as they are. So the app has to show each of them by name, with what it brings, and get a yes for them
 **before anything is sent**. The page shows the same afterwards, from `brings` in `state MOVE items`. The app uses these
-words too, and finds them by these rules:
+words too, and finds them by these rules (`app/src-tauri/src/move_to_web/brings.rs`):
 
 | Word | Seen in | What it means |
 |---|---|---|
