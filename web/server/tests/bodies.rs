@@ -25,7 +25,7 @@ mod common;
 
 use common::enrol::{add_system, enrol, upgrade_headers, with_credential};
 use common::machine::soon;
-use common::moves::{new_code, App};
+use common::moves::App;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
@@ -186,6 +186,10 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
         if WITH_A_BODY.contains(&(route.method.clone(), route.path)) {
             continue;
         }
+        // It takes none at all: see `tests/moves.rs`.
+        if route.access == Access::MoveCode {
+            continue;
+        }
         let name = format!("{} {}", route.method, route.path);
         let id = Uuid::new_v4().to_string();
         let url = route.path.replace("{id}", &id).replace("{terminal}", &id);
@@ -217,15 +221,12 @@ async fn a_route_without_a_body_takes_at_most_a_kilobyte() {
                     let bearer = format!("Bearer {}", made.unwrap().expose());
                     request.header(header::AUTHORIZATION, bearer)
                 }
-                Access::MoveCode | Access::Move => {
+                Access::Move => {
                     // In a system of its own: there can be one move in each.
                     let name = Uuid::new_v4().to_string();
                     let system = add_system(&pool, admin, &name).await;
                     let owner = Client::signed_in(&router, &pool, admin).await;
-                    let app = match route.access {
-                        Access::MoveCode => App::with(&router, &new_code(&owner, system).await),
-                        _ => App::started(&router, &owner, system).await,
-                    };
+                    let app = App::started(&router, &owner, system).await;
                     request.header(header::AUTHORIZATION, format!("Bearer {}", app.secret))
                 }
                 _ => request

@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::sign_in;
 use crate::auth::CurrentUser;
-use crate::client_address::network;
+use crate::client_address::{customer, network};
 use crate::error::ApiError;
 use crate::memory::table;
 use crate::ports::PortId;
@@ -267,6 +267,8 @@ pub struct AgentLimit {
     asked: Mutex<Counts<CredentialKey>>,
     good: Mutex<Good>,
     keys: usize,
+    /// What `failures` has for an address.
+    by: fn(IpAddr) -> IpAddr,
 }
 
 /// How many credentials and addresses each part of [`AgentLimit`] remembers: together at
@@ -290,6 +292,7 @@ impl AgentLimit {
             asked: Mutex::new(Counts::of_few(most, MINUTE, keys)),
             good: Mutex::default(),
             keys,
+            by: network,
         }
     }
 }
@@ -313,7 +316,7 @@ impl AgentLimit {
         } else {
             // First what is its own, which says best how long to wait.
             let wait = locked(&self.wrong).wait(&credential, now);
-            let wait = wait.or_else(|| locked(&self.failures).wait(&origin(address), now));
+            let wait = wait.or_else(|| locked(&self.failures).wait(&address.map(self.by), now));
             if let Some(wait) = wait {
                 return Err(wait);
             }
@@ -327,7 +330,7 @@ impl AgentLimit {
         locked(&self.good).remove(&credential);
         locked(&self.wrong).add(credential, now);
         if locked(&self.counted).spend(credential, now).is_ok() {
-            locked(&self.failures).add(origin(address), now);
+            locked(&self.failures).add(address.map(self.by), now);
         }
     }
 
@@ -345,12 +348,16 @@ pub(crate) const MOVE_LIMIT: usize = of_credentials(MOST_OF_MOVES);
 
 /// The limit on codes and passes of the desktop app, as for those at `/mcp` and apart from
 /// them and from API tokens, so that none stops another. Each can ask 600 times a minute:
-/// that is 5 MiB a second in pieces of 512 KiB.
+/// that is 5 MiB a second in pieces of 512 KiB. Failures count for a [`customer`], who has more
+/// networks than are remembered.
 pub struct MoveLimit(AgentLimit);
 
 impl Default for MoveLimit {
     fn default() -> MoveLimit {
-        MoveLimit(AgentLimit::of(600, MOST_OF_MOVES))
+        MoveLimit(AgentLimit {
+            by: customer,
+            ..AgentLimit::of(600, MOST_OF_MOVES)
+        })
     }
 }
 
@@ -977,6 +984,33 @@ mod tests {
         limit.failed(here, key(100), after(300));
         assert!(ask(here, 100, after(300)).is_err());
         assert_eq!(ask(here, 99, after(600)), Ok(()));
+    }
+
+    /// Else whoever has more networks than are remembered uses up what is for everybody.
+    #[test]
+    fn a_customer_with_many_networks_keeps_nobody_from_their_move() {
+        let limit = MoveLimit::default();
+        let start = Instant::now();
+        let mut looked_up = 0;
+        for number in 0..3_000 {
+            let now = start + Duration::from_millis(u64::from(number) * 10);
+            let from = format!("2001:db8:0:1{:02x}::1", number % 256);
+            let from = Some(from.parse().unwrap());
+            if limit.admit(from, key(number), now).is_ok() {
+                limit.failed(from, key(number), now);
+                looked_up += 1;
+            }
+        }
+        assert_eq!(looked_up, 30);
+        let end = start + Duration::from_secs(30);
+        for (from, is_let_in) in [
+            ("2001:db8:0:1ff::2", false),
+            ("2001:db8:0:200::1", true),
+            ("192.0.2.1", true),
+        ] {
+            let place = limit.admit(Some(from.parse().unwrap()), key(5_000), end);
+            assert_eq!(place.is_ok(), is_let_in, "{from}");
+        }
     }
 
     #[test]

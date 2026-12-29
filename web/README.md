@@ -279,7 +279,7 @@ browser then never comes back here with an answer, so the service is not told, a
 - they keep the groups and admin rights of their last sign-in for that long, and the shared
   secrets count as theirs to use for 7 days after it.
 
-Ending the sessions stops the first at once, and is enough if the provider refuses the next
+Ending the sessions stops the first at once, with what the desktop app is copying into their systems, and is enough if the provider refuses the next
 sign-in, but for an admin who made [API tokens](#api-tokens-for-programs): those go on for up to
 `TCW_TOKEN_SIGN_IN_DAYS` after the last sign-in. Blocking stops all of it, whatever the provider says. See
 [below](#block-a-user) for how.
@@ -855,8 +855,9 @@ tcw() {    # The cookie goes through a pipe, so that other users of this machine
 tcw "$TCW_URL/api/users"
 ```
 
-End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
-and shuts down the VMs that this service made for them. What the desktop app is copying into them ends for good. Their agents get no more [notes](#shared-memory), at
+End the user's sessions, or block them. Both also end for good what the desktop app is copying into their systems, and
+codes for it that were not used yet. Blocking also ends their sessions, disconnects their systems
+and shuts down the VMs that this service made for them. Their agents get no more [notes](#shared-memory), at
 once, also on a system that runs on. Their own notes are kept, and nobody can read them in the meantime; what they published
 stays with the team. The VMs' disks are kept. **If updates are being installed in one, they are cut off**, and
 [it may not start again](#if-an-update-does-not-end) without a rebuild. Once the user is
@@ -873,7 +874,8 @@ tcw -X PUT -H 'Content-Type: application/json' -d '{"blocked": true}' \
     "$TCW_URL/api/users/$TCW_USER/blocked"
 ```
 
-The first answers `{"ended":1}`, with the number of sessions. The second answers nothing if it
+The first answers `{"ended":1}`, with the number of sessions. How many copies had begun and are ended is in the
+activity log, as `ended_moves`. The second answers nothing if it
 worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
 are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
 

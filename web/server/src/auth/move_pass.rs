@@ -138,17 +138,24 @@ impl<S: Sync> FromRequestParts<S> for Started {
     }
 }
 
-/// Uses up the code that a request brings.
+/// Uses up the code that a request brings. One with a body is refused before: whatever is
+/// wrong with that would be found when the code is gone.
 pub(super) async fn start(
     state: &AppState,
     headers: &HeaderMap,
+    has_body: bool,
     address: Option<IpAddr>,
 ) -> Result<Started, ApiError> {
     let code = read(headers, MoveCode::parse)?;
+    if has_body {
+        return Err(ApiError::Invalid("a code is sent without a body".into()));
+    }
     let key = CredentialKey::of(code.expose());
     let pool = state.pool.clone();
     let start = async move { moves::start(&pool, &code, address, Utc::now()).await };
-    judge(state, address, key, start).await
+    // The code is good for nothing now.
+    let good = |started: &Started| CredentialKey::of(started.pass.expose());
+    judge(state, address, key, start, good).await
 }
 
 /// The move of the pass that a request brings, whose use it notes.
@@ -171,7 +178,7 @@ pub(super) async fn admit(
         tx.commit().await.context(context)?;
         Ok(found)
     };
-    judge(state, address, key, look_up).await
+    judge(state, address, key, look_up, move |_| key).await
 }
 
 /// The one secret of a request. A browser is refused: no page has any business here, and
@@ -190,7 +197,8 @@ fn read<T>(headers: &HeaderMap, parse: impl Fn(&str) -> Option<T>) -> Result<T, 
 }
 
 /// What `finding` finds out about the secret with this key, within
-/// [`crate::routes::MoveLimit`]. Whatever is wrong with it, the refusal is the same.
+/// [`crate::routes::MoveLimit`]. Whatever is wrong with it, the refusal is the same. If it is
+/// good, `good` says what the limit is to know as good from now on.
 ///
 /// `finding` runs in a task of its own, which goes on if the client hangs up: who does not
 /// wait for the answer could else try without end.
@@ -199,6 +207,7 @@ async fn judge<T: Send + 'static>(
     address: Option<IpAddr>,
     key: CredentialKey,
     finding: impl Future<Output = Result<Option<T>>> + Send + 'static,
+    good: impl Fn(&T) -> CredentialKey + Send + 'static,
 ) -> Result<T, ApiError> {
     let limit = state.move_limit.clone();
     let place = limit.admit(address, key, Instant::now());
@@ -207,7 +216,7 @@ async fn judge<T: Send + 'static>(
         let _place = place;
         let found = finding.await;
         match &found {
-            Ok(Some(_)) => limit.is_good(key, Instant::now()),
+            Ok(Some(found)) => limit.is_good(good(found), Instant::now()),
             Ok(None) => limit.failed(address, key, Instant::now()),
             // The service's own fault.
             Err(_) => {}

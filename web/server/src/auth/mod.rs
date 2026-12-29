@@ -10,6 +10,7 @@
 use std::net::IpAddr;
 
 use anyhow::anyhow;
+use axum::body::HttpBody;
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -208,7 +209,8 @@ pub(crate) async fn guard(
         request.extensions_mut().insert(caller);
         request.extensions_mut().insert(key);
     } else if rule.access == Access::MoveCode {
-        let started = move_pass::start(&rule.state, request.headers(), address).await?;
+        let has_body = !request.body().is_end_stream();
+        let started = move_pass::start(&rule.state, request.headers(), has_body, address).await?;
         request.extensions_mut().insert(started);
     } else if rule.access == Access::Move {
         let current = move_pass::admit(&rule.state, request.headers(), address).await?;

@@ -676,6 +676,89 @@ async fn guessing_is_limited_and_holds_up_nobody_else() {
     world.finish().await;
 }
 
+/// The app comes with it for the first time from where others guessed.
+#[tokio::test]
+async fn a_new_pass_is_known_to_be_good() {
+    let world = World::new().await;
+    let code = App::with(&world.router, &new_code(&world.client, world.system).await);
+    // Before the last of what this address may get wrong.
+    for number in 0..29 {
+        let wrong = format!("{}{number:02}", &NO_PASS[..46]);
+        assert!(!App::with(&world.router, &wrong).is_let_in().await);
+    }
+    let started = code.start().await;
+    assert_eq!(started.status, StatusCode::CREATED);
+    let pass = started.json()["pass"].as_str().unwrap().to_owned();
+    // The code is as wrong as any other now, and not remembered.
+    assert_eq!(code.start().await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(code.start().await.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(App::with(&world.router, &pass).is_let_in().await);
+    world.finish().await;
+}
+
+/// It would get no pass for it.
+#[tokio::test]
+async fn a_code_with_a_body_is_refused_and_not_used_up() {
+    let world = World::new().await;
+    let code = App::with(&world.router, &new_code(&world.client, world.system).await);
+    let chunked = futures_util::stream::iter([Ok::<_, std::io::Error>("{}")]);
+    for body in [
+        Body::from("{}"),
+        Body::from(vec![b' '; 2048]),
+        Body::from_stream(chunked),
+    ] {
+        let mut request = code.request(Method::POST, "/api/move");
+        *request.body_mut() = body;
+        let reply = send(&world.router, request).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert!(reply.text().contains("without a body"), "{}", reply.text());
+        assert_eq!(world.states().await, ["waiting"]);
+    }
+    assert_eq!(code.start().await.status, StatusCode::CREATED);
+    world.finish().await;
+}
+
+/// They are the answer to a session that was stolen, which could have made a code.
+#[tokio::test]
+async fn ending_the_sessions_ends_codes_and_passes_too() {
+    let world = World::new().await;
+    let root = add_user(&world.pool, "root", true, &[]).await;
+    let of_root = add_system(&world.pool, root, "of-root").await;
+    let root = Client::signed_in(&world.router, &world.pool, root).await;
+    let other = App::started(&world.router, &root, of_root).await;
+    let second = add_system(&world.pool, world.ann, "second").await;
+    let app = world.app().await;
+    let code = App::with(&world.router, &new_code(&world.client, second).await);
+    let path = format!("/api/users/{}/end-sessions", world.ann);
+    let end = async || {
+        let reply = root.send(Method::POST, &path, None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        (reply.json(), world.log().await.pop().unwrap())
+    };
+
+    let (answer, (_, action, detail)) = end().await;
+    assert_eq!(answer, json!({ "ended": 1 }));
+    let expected = json!({ "ended": 1, "ended_moves": 1 });
+    assert_eq!((&*action, detail), ("end_sessions", expected));
+    assert!(!app.is_let_in().await);
+    assert_eq!(app.finish().await, StatusCode::UNAUTHORIZED);
+    assert_eq!(code.start().await.status, StatusCode::UNAUTHORIZED);
+    assert!(other.is_let_in().await);
+    // Without any, the entry is as it always was.
+    let (_, (_, _, detail)) = end().await;
+    assert_eq!(detail, json!({ "ended": 0 }));
+
+    // Signing out in one browser is no such answer: copying goes on for hours.
+    let client = Client::signed_in(&world.router, &world.pool, world.ann).await;
+    let app = App::started(&world.router, &client, world.system).await;
+    let reply = client.send(Method::POST, "/api/sign-out", None).await;
+    assert!(!reply.status.is_client_error(), "{}", reply.status);
+    let reply = client.get("/api/me").await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert!(app.is_let_in().await);
+    world.finish().await;
+}
+
 /// A page could make a visitor use up what their address may get wrong.
 #[tokio::test]
 async fn a_browser_is_refused_and_so_is_what_is_not_exactly_one_secret() {

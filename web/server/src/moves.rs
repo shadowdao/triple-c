@@ -316,7 +316,8 @@ pub(crate) async fn end_all(tx: &mut Transaction<'_, Postgres>, system: SystemId
     Ok(())
 }
 
-/// The same for a user who is blocked, or refused at a sign-in. Says how many had started.
+/// The same for a user who is blocked or refused at a sign-in, or whose sessions an admin
+/// ends. Says how many had started.
 pub(crate) async fn end_all_of(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<u64> {
     let mut ended = 0;
     for query in [
