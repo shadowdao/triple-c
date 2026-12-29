@@ -280,6 +280,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn debug_hides_the_key() {
+        let one = KeyFile::new(Uuid::nil(), "work", key(&["box"], ""));
+        let debug = format!("{one:?} {one:#?}");
+        assert!(debug.contains("work-00000000"), "{debug}");
+        let file = one.key.file();
+        // Of the lines between the first and the last.
+        assert!(!file.lines().any(|line| debug.contains(&line[..20])));
+    }
+
     /// A host key of `names`.
     fn line(names: &str) -> String {
         let (_, key) = KNOWN_HOSTS.lines().next().unwrap().split_once(' ').unwrap();
