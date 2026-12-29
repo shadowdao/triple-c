@@ -355,6 +355,20 @@ class Calls(Test):
             there.chmod(0o700)
         self.assertEqual(files(self.claude), {f"{FOLDER}/memory/MEMORY.md": b"mine\n"})
 
+    def test_a_project_that_may_not_be_entered_is_passed_over(self):
+        self.write("projects/-z/a.jsonl", b"{}\n")
+        closed = self.write("projects/-closed/a.jsonl", b"{}\n").parent
+        self.write("projects/-closed/memory/a.md", b"mine")
+        self.addCleanup(closed.chmod, 0o700)
+        for mode in (0o000, 0o100, 0o200, 0o300):
+            closed.chmod(mode)
+            answer = self.works("state")
+            self.assertEqual(answer["conversations"], 1, oct(mode))
+        # Its names can be read, and nothing below it.
+        closed.chmod(0o600)
+        answer = self.works("state")
+        self.assertEqual((answer["conversations"], answer["memory"]), (2, False))
+
     def test_it_can_be_asked_before_claude_was_ever_there(self):
         shutil.rmtree(self.claude)
         answer = self.works("state")
