@@ -36,7 +36,7 @@ fn pairs(of: &Value) -> impl Iterator<Item = (&str, &str)> {
 }
 
 /// Whether all that `name` stands for, which can be a pattern too, is in `pattern`.
-fn covers(pattern: &str, name: &str) -> bool {
+pub(super) fn covers(pattern: &str, name: &str) -> bool {
     let [pattern, name] = [pattern, name].map(str::to_ascii_lowercase);
     let below = pattern.strip_prefix('*');
     name == pattern || below.is_some_and(|end| name.ends_with(end))

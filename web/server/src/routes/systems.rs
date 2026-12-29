@@ -629,6 +629,7 @@ async fn went(state: &AppState, system: SystemId) -> Result<Value, ApiError> {
             "at": last.at.to_rfc3339(),
             "terminal": last.terminal,
             "problem": last.problem,
+            "ssh_key_problem": last.ssh_key_problem,
             "backend_problem": last.backend_problem,
             "settings_problem": last.settings_problem,
             "was_left_out": last.was_left_out,

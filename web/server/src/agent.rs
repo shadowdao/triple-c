@@ -111,6 +111,8 @@ pub enum AgentError {
     Refused(u16),
     /// Tokens that git had before are still there, so nothing may start.
     OldTokens,
+    /// The same with SSH keys.
+    OldKeys,
     /// What an admin enforces is not in place, for this reason, so nothing may
     /// start.
     NoSettings(&'static str),
@@ -141,6 +143,9 @@ impl AgentError {
             AgentError::Refused(_) => "the system refused the request",
             AgentError::OldTokens => {
                 "the old git tokens could not be removed from the system; restart it and try again"
+            }
+            AgentError::OldKeys => {
+                "the old SSH keys could not be removed from the system; restart it and try again"
             }
             AgentError::NoSettings(reason) => reason,
             AgentError::NotStarted => "the system could not start the command",
@@ -983,6 +988,7 @@ mod tests {
             (TooMuchOutput, false),
             (Refused(500), false),
             (OldTokens, false),
+            (OldKeys, false),
             (NoSettings(""), false),
             (NotStarted, false),
             (Shut(crate::updates::door::Shut::Start), true),

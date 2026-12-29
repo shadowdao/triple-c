@@ -1013,8 +1013,10 @@ async fn a_shared_key_for_more_servers_has_to_be_chosen_again() {
         let choice = Choice::OfSystem;
         let given = for_terminal(state, ann, system, Kind::Bash, choice, None, now);
         let given = given.await.unwrap();
-        let why = given.withheld.iter().find(|one| one.secret == id);
-        !why.is_some_and(|one| one.reason.starts_with("its servers were changed"))
+        let is_withheld = given.withheld.iter().any(|one| one.secret == id);
+        // Her own is always there.
+        assert_eq!(given.ssh_keys.len(), 2 - usize::from(is_withheld));
+        !is_withheld
     };
     let servers = |hosts: &[&str], keys: &[&str]| json!({ "hosts": hosts, "host_keys": keys });
     let then = servers(&[HOST, "*.lan"], &[&first]);
@@ -1100,11 +1102,7 @@ async fn a_shared_key_for_more_servers_has_to_be_chosen_again() {
     // For one's own there is no question.
     changed(&world.ann, &own, &["*.org"], "").await;
     let shown = of_system(&own).await;
-    assert_ne!(shown["withheld"], Value::Null);
-    assert!(
-        !shown["withheld"].as_str().unwrap().contains("servers"),
-        "{shown}"
-    );
+    assert_eq!(shown["withheld"], Value::Null);
     assert_eq!(
         world.listed(&world.ann, &own).await["chosen_for"],
         json!([])
@@ -1172,9 +1170,8 @@ async fn an_entry_has_the_fingerprint_and_the_hosts_of_a_shared_key() {
     world.setup.finish().await;
 }
 
-/// They are chosen as others are, and a system is told honestly that it has none yet.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_system_has_at_most_twenty_and_is_not_given_them_yet() {
+async fn a_system_has_at_most_twenty() {
     let world = World::new().await;
     // More are added than may be changed in a minute.
     let mut state = world.setup.state.clone();
@@ -1204,13 +1201,13 @@ async fn a_system_has_at_most_twenty_and_is_not_given_them_yet() {
     assert_eq!(listed.len(), 21);
     for secret in listed {
         let expected = match secret["id"] == required["id"] {
-            true => "a system gets at most 20 SSH keys, and others come first",
-            false => "systems do not get SSH keys yet",
+            true => json!("a system gets at most 20 SSH keys, and others come first"),
+            false => Value::Null,
         };
         assert_eq!(secret["withheld"], expected);
     }
-    // A terminal opens without them.
     world.setup.terminal().await;
+    assert_eq!(world.setup.fake.tmux().ssh_keys.len(), 20);
 
     assert_eq!(world.choose(&[]).await.status, StatusCode::NO_CONTENT);
     for number in 30..50 {
@@ -1335,5 +1332,141 @@ async fn keys_are_read_twenty_times_a_minute() {
     world
         .add(&world.ann, World::own("a", self::made(&[HOST])))
         .await;
+    world.setup.finish().await;
+}
+
+/// What the shell there makes of them is tested in `web/e2e`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_has_the_keys_before_it_starts_and_withdrawn_ones_go() {
+    let world = World::new().await;
+    let file = ed25519();
+    let one = World::own("My work", given(&file.private, &["Git.example.com"]));
+    let one = world.add(&world.ann, one).await;
+    let two = world
+        .add(&world.lea, world.of_team("deploy", made(&["box"])))
+        .await;
+    assert_eq!(
+        world.choose(&[one.clone(), two.clone()]).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let terminal = world.setup.terminal().await;
+    let name =
+        |secret: &Value, called: &str| format!("{called}-{}", &secret["id"].as_str().unwrap()[..8]);
+    let (of_one, of_two) = (name(&one, "my-work"), name(&two, "deploy"));
+    {
+        let tmux = world.setup.fake.tmux();
+        let names: Vec<_> = tmux.ssh_keys.keys().cloned().collect();
+        assert_eq!(names, [of_two.clone(), of_one.clone()]);
+        assert_eq!(public_of(&tmux.ssh_keys[&of_one]), file.public);
+        let (config, known) = tmux.ssh.clone().unwrap();
+        assert!(
+            config.contains("originalhost git.example.com exec"),
+            "{config}"
+        );
+        assert!(
+            config.contains(&format!("/dev/shm/triple-c-keys/{of_two}\n")),
+            "{config}"
+        );
+        assert!(known.starts_with("github.com ssh-ed25519 "), "{known}");
+        // They are in what writes them alone, and no secret is with root.
+        assert_eq!(
+            tmux.sessions[&terminal.to_string()].env,
+            ["TERM=xterm-256color"]
+        );
+        let mut order = Vec::new();
+        for ((user, command), env) in tmux.commands.iter().zip(&tmux.environments) {
+            let (command, env) = (command.join(" "), env.join(" "));
+            assert!(!command.contains("PRIVATE KEY"), "{command}");
+            if env.contains("PRIVATE KEY") {
+                assert_eq!(user, "claude");
+                order.push("keys");
+            } else if env.contains("TRIPLE_C_SSH_CONFIG") {
+                assert_eq!(user, "root");
+                order.push("ssh");
+            } else if command.contains("new-session") {
+                order.push("terminal");
+            }
+        }
+        assert_eq!(order, ["keys", "ssh", "terminal"]);
+    }
+
+    assert_eq!(world.choose(&[two]).await.status, StatusCode::NO_CONTENT);
+    world.setup.terminal().await;
+    assert_eq!(
+        world.setup.fake.tmux().ssh_keys.keys().collect::<Vec<_>>(),
+        [&of_two]
+    );
+    let left = world.setup.fake.tmux().ssh.clone().unwrap();
+    assert!(!left.0.contains("Git.example.com"));
+    // Who left the team loses its key.
+    let leave = "UPDATE users SET groups = '{}'";
+    sqlx::query(leave).execute(&world.setup.pool).await.unwrap();
+    for _ in 0..2 {
+        world.setup.terminal().await;
+        let tmux = world.setup.fake.tmux();
+        assert!(tmux.ssh_keys.is_empty() && tmux.ssh.is_none());
+    }
+    // Root was asked only as long as there was something.
+    let of_root = |(_, command): &&(String, Vec<String>)| command.contains(&"triple-c-ssh".into());
+    let asked = world
+        .setup
+        .fake
+        .tmux()
+        .commands
+        .iter()
+        .filter(of_root)
+        .count();
+    assert_eq!(asked, 3);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_old_keys_that_stay_keep_a_terminal_from_starting() {
+    let world = World::new().await;
+    let key = world
+        .add(&world.ann, World::own("work", made(&[HOST])))
+        .await;
+    assert_eq!(world.choose(&[key]).await.status, StatusCode::NO_CONTENT);
+    let open = async || {
+        let body = json!({ "kind": "bash", "name": "work" });
+        world
+            .ann
+            .send(Method::POST, &world.setup.path(), Some(body))
+            .await
+    };
+    let why = |code: Option<i64>, of_ssh: Option<i64>, is_not_root: bool| {
+        let mut tmux = world.setup.fake.tmux();
+        (tmux.ssh_keys_exit, tmux.ssh_exit) = (code, of_ssh);
+        tmux.is_not_root = is_not_root;
+    };
+    for (code, of_ssh, is_not_root, says) in [
+        (Some(6), None, false, "another account"),
+        (None, Some(3), false, "/etc/ssh on the system"),
+        (None, Some(5), false, "no ssh"),
+        (None, Some(7), false, "does not include"),
+        (None, None, true, "act as root"),
+        // The first of two.
+        (Some(6), Some(7), false, "another account"),
+    ] {
+        why(code, of_ssh, is_not_root);
+        let reply = open().await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+        let problem = reply.json()["ssh_key_problem"].as_str().unwrap().to_owned();
+        assert!(problem.contains(says), "{problem}");
+        assert!(!problem.contains("it is broken"), "{problem}");
+    }
+    why(None, None, false);
+    assert_eq!(open().await.json()["ssh_key_problem"], Value::Null);
+    let sessions = world.setup.fake.tmux().sessions.len();
+    world.setup.fake.tmux().broken = Some("ssh keys");
+    for secrets in [None, Some(&[][..])] {
+        if let Some(secrets) = secrets {
+            assert_eq!(world.choose(secrets).await.status, StatusCode::NO_CONTENT);
+        }
+        let reply = open().await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error(&reply).contains("old SSH keys"), "{}", reply.text());
+    }
+    assert_eq!(world.setup.fake.tmux().sessions.len(), sessions);
     world.setup.finish().await;
 }

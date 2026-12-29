@@ -6,8 +6,8 @@
 //! for the backend, which decides whether what signs Claude in is given at all.
 //!
 //! **A value leaves this service in one way: in the environment of the request
-//! that starts a terminal**, or of the one that writes git's file. It is never
-//! part of a command, which everybody on a system can read.
+//! that starts a terminal**, or of those that write git's file and the SSH keys. It
+//! is never part of a command, which everybody on a system can read.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -29,7 +29,8 @@ use crate::memory::{NoPlace, Taken};
 use crate::secrets::{self, variable_rule, Scope, SecretStore, SecretValue, SecretView};
 use crate::secrets::{VariableRule, MAX_CHOSEN};
 use crate::settings::{self, Effective, Mode, Prepared};
-use crate::ssh_keys::{self, SshKey, MOST_ON_A_SYSTEM};
+use crate::ssh_keys::on_system::{self, KeyFile};
+use crate::ssh_keys::{self, MOST_ON_A_SYSTEM};
 use crate::systems::SystemId;
 use crate::terminals::Kind;
 use crate::AppState;
@@ -46,8 +47,7 @@ pub struct Injected {
     /// `NAME=value`.
     pub env: Vec<Zeroizing<String>>,
     pub git: Vec<GitLogin>,
-    /// None yet: see [`NOT_YET`].
-    pub ssh_keys: Vec<(Uuid, Box<SshKey>)>,
+    pub ssh_keys: Vec<KeyFile>,
     pub withheld: Vec<Withheld>,
     /// What the backend is called. `None` for Claude.
     pub backend: Option<String>,
@@ -227,8 +227,6 @@ const NO_ROOM: &str = "there is no room for it: the secrets of a terminal can be
                        together, and git tokens 96 KiB";
 const CHANGED: &str = "it was being changed";
 const UNREADABLE: &str = "it cannot be read: save its value again";
-/// Nothing writes them on a system yet, so none is opened for one either.
-const NOT_YET: &str = "systems do not get SSH keys yet";
 const OTHER_SERVERS: &str = "its servers were changed by whoever manages it: look at them and \
                              choose it again";
 const TOO_MANY_KEYS: &str = "a system gets at most 20 SSH keys, and others come first";
@@ -324,9 +322,6 @@ fn leads_elsewhere(names: &[String]) -> bool {
 fn never(secret: &SecretView) -> Option<&'static str> {
     if secret.kind == "bedrock" && !matches!(secret.scope, Scope::User(_)) {
         return Some(SHARED_BEDROCK);
-    }
-    if is_ssh_key(secret) {
-        return Some(NOT_YET);
     }
     // Those of an API key or a Bedrock credential follow from its kind.
     let variable = (secret.kind == "env").then(|| secret.meta["variable"].as_str())?;
@@ -487,7 +482,7 @@ async fn judge_once(
                     if size > SMALL && given._room.is_none() {
                         given._room = Some(room(state, owner)?);
                     }
-                    given.add(secret.id, value);
+                    given.add(secret.id, &secret.name, value);
                 }
             }
         }
@@ -585,7 +580,7 @@ fn sizes(value: &SecretValue) -> (usize, usize) {
             let size = git_access::line_size(host, username, token);
             (size, size)
         }
-        SecretValue::SshKey(key) => (json_size(&key.file()), 0),
+        SecretValue::SshKey(key) => (on_system::size(key), 0),
     }
 }
 
@@ -791,7 +786,7 @@ impl Injected {
     }
 
     /// Adds what the value is for a terminal.
-    fn add(&mut self, id: Uuid, value: SecretValue) {
+    fn add(&mut self, id: Uuid, name: &str, value: SecretValue) {
         match value {
             SecretValue::AnthropicApiKey { key } => {
                 self.env.push(pair("ANTHROPIC_API_KEY", &key));
@@ -816,7 +811,7 @@ impl Injected {
                 username,
                 token,
             }),
-            SecretValue::SshKey(key) => self.ssh_keys.push((id, key)),
+            SecretValue::SshKey(key) => self.ssh_keys.push(KeyFile::new(id, name, key)),
         }
     }
 }
@@ -1017,9 +1012,14 @@ mod tests {
     fn values_are_in_no_debug_text() {
         let secret = || Zeroizing::new("marker".to_owned());
         let mut injected = Injected::default();
-        injected.add(Uuid::nil(), SecretValue::AnthropicApiKey { key: secret() });
         injected.add(
             Uuid::nil(),
+            "",
+            SecretValue::AnthropicApiKey { key: secret() },
+        );
+        injected.add(
+            Uuid::nil(),
+            "",
             SecretValue::Git {
                 host: "git.example.com".into(),
                 username: "bot".into(),

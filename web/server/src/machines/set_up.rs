@@ -25,6 +25,7 @@ use crate::git_access;
 use crate::injection::{self, Choice};
 use crate::jobs::{self, Job, JobKind, Next, Running, StepError, To};
 use crate::pages;
+use crate::ssh_keys::on_system;
 use crate::systems::{System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MOST_PER_SYSTEM};
 
@@ -40,6 +41,7 @@ const TRIES: &str = "set_up_tries";
 const TERMINAL: &str = "set_up_terminal";
 /// What it goes without, for the case that the answer to its start is lost.
 const GIT_PROBLEM: &str = "set_up_git_problem";
+const SSH_KEY_PROBLEM: &str = "set_up_ssh_key_problem";
 const BACKEND_PROBLEM: &str = "set_up_backend_problem";
 const SETTINGS_PROBLEM: &str = "set_up_settings_problem";
 /// What the log of activity says of one that was not waited for.
@@ -189,6 +191,9 @@ pub struct Last {
     pub terminal: Option<Uuid>,
     /// Why it was given up, or why it goes without the git secrets.
     pub problem: Option<String>,
+    /// Why `ssh` goes without the SSH keys.
+    #[serde(default)]
+    pub ssh_key_problem: Option<String>,
     /// Why it goes without the system's backend.
     #[serde(default)]
     pub backend_problem: Option<String>,
@@ -266,6 +271,7 @@ pub(super) async fn was_left_out(
         at: Utc::now(),
         terminal: None,
         problem: Some("the system was stopped during its first updates".into()),
+        ssh_key_problem: None,
         backend_problem: None,
         settings_problem: None,
         was_left_out: true,
@@ -290,6 +296,7 @@ struct NotYet {
 struct Started {
     terminal: TerminalId,
     git: Option<String>,
+    ssh_keys: Option<String>,
     backend: Option<String>,
     settings: Option<String>,
 }
@@ -344,11 +351,12 @@ impl MachineWork {
             return Ok(next.into());
         }
         let tries: u32 = noted(job, TRIES).unwrap_or(0);
-        let (terminal, problem, backend_problem, settings_problem) =
+        let (terminal, problem, ssh_key_problem, backend_problem, settings_problem) =
             match self.start_set_up(job, &system, &wanted).await {
                 Ok(started) => (
                     Some(started.terminal),
                     started.git,
+                    started.ssh_keys,
                     started.backend,
                     started.settings,
                 ),
@@ -374,7 +382,7 @@ impl MachineWork {
                     }
                     let (job, system) = (job.id.0, job.system.0);
                     tracing::warn!("job {job}: system {system} goes without its set-up terminal");
-                    (None, Some(reason), None, None)
+                    (None, Some(reason), None, None, None)
                 }
             };
         let entry = Entry {
@@ -391,6 +399,7 @@ impl MachineWork {
             at: Utc::now(),
             terminal: terminal.map(|terminal| terminal.0),
             problem,
+            ssh_key_problem,
             backend_problem,
             settings_problem,
             was_left_out: false,
@@ -423,6 +432,7 @@ impl MachineWork {
                 return Ok(Started {
                     terminal: earlier,
                     git: noted(job, GIT_PROBLEM),
+                    ssh_keys: noted(job, SSH_KEY_PROBLEM),
                     backend: noted(job, BACKEND_PROBLEM),
                     settings: noted(job, SETTINGS_PROBLEM),
                 });
@@ -460,6 +470,9 @@ impl MachineWork {
         let problem = git_access::sync(&agent, &given.git).await;
         let problem = problem.map_err(NotYet::asked)?.map(String::from);
         note(job, GIT_PROBLEM, &problem);
+        let ssh_keys = on_system::sync(&agent, &given.ssh_keys).await;
+        let ssh_keys = ssh_keys.map_err(NotYet::asked)?.map(String::from);
+        note(job, SSH_KEY_PROBLEM, &ssh_keys);
         let settings = given.settings.put(&agent, &mut given.env).await;
         let settings = settings.map_err(NotYet::asked)?.map(String::from);
         note(job, SETTINGS_PROBLEM, &settings);
@@ -480,6 +493,7 @@ impl MachineWork {
         Ok(Started {
             terminal,
             git: problem,
+            ssh_keys,
             backend,
             settings,
         })

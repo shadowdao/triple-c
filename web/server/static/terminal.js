@@ -1202,8 +1202,8 @@ function addCreation(place, path, system, load, latest) {
       if (signal.aborted) return;
       waiting = null;
       const created = await change("POST", path, wanted);
-      const { git_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
-      const isFine = created && !git_problem && !backend_problem && !settings_problem;
+      const { git_problem, ssh_key_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
+      const isFine = created && !git_problem && !ssh_key_problem && !backend_problem && !settings_problem;
       const hasTab = tab !== null;
       if (isFine && tab) {
         tab.show(partOf(system.id, created.id));
@@ -1228,6 +1228,7 @@ function addCreation(place, path, system, load, latest) {
       // In the terminal nobody would read it.
       without.textContent = [
         git_problem && `"${name}" was created, but without your git secrets: ${git_problem}.`,
+        ssh_key_problem && `"${name}" was created, but without your SSH keys: ${ssh_key_problem}.`,
         backend_problem &&
           `"${name}" was created, but without its backend: ${backend_problem}. If you start claude in it, ${ANY_LOGIN}.`,
         settings_problem && `"${name}" was created, but not all settings are in place: ${settings_problem}.`,

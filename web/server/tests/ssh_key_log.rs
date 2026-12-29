@@ -222,7 +222,13 @@ async fn nothing_of_a_key_is_in_a_log_an_answer_an_error_or_the_activity() {
     setup.terminal().await;
     let on_system = {
         let tmux = setup.fake.tmux();
-        format!("{:?} {:?}", tmux.commands, tmux.environments)
+        assert_eq!(tmux.ssh_keys.len(), 6);
+        // All but the one that writes the files, which has to have them.
+        let each = tmux.commands.iter().zip(&tmux.environments);
+        let rest = each.filter(|((_, command), _)| !command.contains(&"triple-c-keys".into()));
+        let environments: Vec<_> = rest.map(|(_, environment)| environment).collect();
+        assert_eq!(environments.len(), tmux.commands.len() - 1);
+        format!("{:?} {environments:?} {:?}", tmux.commands, tmux.ssh)
     };
     hidden.assert_not_in(&on_system, "a system");
 

@@ -885,11 +885,12 @@ function describeLast({ is_starting, last }) {
   }
   if (!last.terminal) return `It could not be started on ${when}: ${last.problem ?? "nobody knows why"}.`;
   const without = last.problem ? ` It went without your git secrets: ${last.problem}.` : "";
+  const keyless = last.ssh_key_problem ? ` It went without your SSH keys: ${last.ssh_key_problem}.` : "";
   const instead = last.backend_problem
     ? ` It went without its backend: ${last.backend_problem}. If the script starts claude, ${ANY_LOGIN}.`
     : "";
   const unset = last.settings_problem ? ` Not all settings are in place: ${last.settings_problem}.` : "";
-  return `Started on ${when}.${without}${instead}${unset} How it went is only in its terminal.`;
+  return `Started on ${when}.${without}${keyless}${instead}${unset} How it went is only in its terminal.`;
 }
 
 function addSetUpSettings(place, path, mine) {

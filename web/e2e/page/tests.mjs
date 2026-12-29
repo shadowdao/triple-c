@@ -11979,6 +11979,13 @@ const TESTS = {
         : undefined;
     await isClosed(await submit());
     await sees(page, '"second" was created, but without your git secrets: it is not there.');
+    way.meddle = ({ method, path: asked }) =>
+      method === "POST" && asked === path
+        ? (text) => JSON.stringify({ ...JSON.parse(text), ssh_key_problem: "there is no <b>ssh</b>" })
+        : undefined;
+    await fill("keyless");
+    await isClosed(await submit());
+    await sees(page, '"keyless" was created, but without your SSH keys: there is no <b>ssh</b>.');
     // It works without the shared memory, which is said here, and only once.
     way.meddle = ({ method, path: asked }) =>
       method === "POST" && asked === path

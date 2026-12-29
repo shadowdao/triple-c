@@ -24,6 +24,7 @@ use crate::memory::{NoPlace, Places, Taken};
 
 mod choice;
 mod hosts;
+pub mod on_system;
 mod pair;
 mod read;
 
