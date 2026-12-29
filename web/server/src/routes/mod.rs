@@ -40,6 +40,7 @@ mod limits;
 mod mcp;
 mod me;
 mod message;
+mod moves;
 mod notes;
 mod open_editor;
 mod page;
@@ -64,10 +65,11 @@ mod voice;
 mod voice_services;
 
 pub use connect::{report_refused as report_refused_connections, ConnectTiming};
-pub(crate) use limit::AWS_LIMIT;
 pub use limit::{
-    ActivityLimit, AgentLimit, AwsLimit, ConnectLimit, NotesLimit, SignInLimit, TokenLimit,
+    ActivityLimit, AgentLimit, AwsLimit, ConnectLimit, MoveLimit, NotesLimit, SignInLimit,
+    TokenLimit,
 };
+pub(crate) use limit::{AWS_LIMIT, MOVE_LIMIT};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 pub use terminals::TerminalTiming;
 
@@ -1456,6 +1458,35 @@ pub fn table() -> Vec<Route> {
                 delete(ports::close),
             )
         },
+        // The page asks this again and again while something is copied.
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/moves",
+                Access::SignedIn,
+                get(moves::list),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/moves",
+                Access::SignedIn,
+                post(moves::create),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::DELETE,
+                "/api/systems/{id}/moves/{move}",
+                Access::SignedIn,
+                delete(moves::cancel),
+            )
+        },
         // The page asks this again and again while the editor is installed.
         Route {
             object: true,
@@ -1721,6 +1752,26 @@ pub fn table() -> Vec<Route> {
             aws::PATH,
             Access::AwsCredentials,
             get(aws::credentials),
+        ),
+        // The desktop app copies a project into a system with these.
+        route(
+            Method::POST,
+            "/api/move",
+            Access::MoveCode,
+            post(moves::start),
+        ),
+        route(Method::GET, "/api/move", Access::Move, get(moves::show)),
+        route(
+            Method::DELETE,
+            "/api/move",
+            Access::Move,
+            delete(moves::give_up),
+        ),
+        route(
+            Method::POST,
+            "/api/move/finish",
+            Access::Move,
+            post(moves::finish),
         ),
         Route {
             area: Some(Area::Activity),

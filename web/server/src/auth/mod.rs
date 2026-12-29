@@ -27,6 +27,7 @@ use crate::AppState;
 
 mod area;
 mod authority;
+pub mod move_pass;
 pub mod oidc;
 pub mod policy;
 mod principal;
@@ -60,6 +61,11 @@ pub enum Access {
     /// The same for what gives a terminal credentials of AWS, with a credential of its own
     /// for that.
     AwsCredentials,
+    /// The desktop app with a code for one move into one system, which this uses up. Nobody
+    /// with a session or an API token.
+    MoveCode,
+    /// The same with the pass that it got for the code, which is good for nothing else.
+    Move,
 }
 
 /// The signed-in user. As an extractor it works only on routes that need
@@ -131,12 +137,13 @@ impl Rule {
 /// rule. The handler finds the [`CurrentUser`] and [`SessionToken`] in the
 /// request's extensions, or the [`CurrentToken`], or on an [`Access::Connector`]
 /// route what [`crate::systems::authenticate`] found, or on an [`Access::Terminal`] one
-/// the [`CurrentTerminal`], or on an [`Access::AwsCredentials`] one the [`TerminalOnAws`].
+/// the [`CurrentTerminal`], or on an [`Access::AwsCredentials`] one the [`TerminalOnAws`],
+/// or what the [`move_pass`] is for.
 ///
 /// A request with a session may name the account that it is for, in [`ACCOUNT`], and is
 /// refused if another is signed in. Its answer says whose it is.
 ///
-/// Except on those three, a request with an `Authorization` header comes with a token or
+/// Except on those, a request with an `Authorization` header comes with a token or
 /// is refused, on public routes too.
 pub(crate) async fn guard(
     State(rule): State<Rule>,
@@ -145,11 +152,15 @@ pub(crate) async fn guard(
 ) -> Result<Response, ApiError> {
     let has_its_own = matches!(
         rule.access,
-        Access::Connector | Access::Terminal | Access::AwsCredentials
+        Access::Connector
+            | Access::Terminal
+            | Access::AwsCredentials
+            | Access::MoveCode
+            | Access::Move
     );
     let has_token = !has_its_own && request.headers().contains_key(header::AUTHORIZATION);
     // A connector has no origin to name, and is refused if it does. The same holds for
-    // a terminal's agent. Nor has a program with a token, which no browser sends by
+    // a terminal's agent and for the desktop app. Nor has a program with a token, which no browser sends by
     // itself.
     if !has_its_own && !has_token {
         let needs_session = matches!(rule.access, Access::SignedIn | Access::Admin);
@@ -196,6 +207,12 @@ pub(crate) async fn guard(
             connect::admit(&rule.state, request.method(), request.headers(), address).await?;
         request.extensions_mut().insert(caller);
         request.extensions_mut().insert(key);
+    } else if rule.access == Access::MoveCode {
+        let started = move_pass::start(&rule.state, request.headers(), address).await?;
+        request.extensions_mut().insert(started);
+    } else if rule.access == Access::Move {
+        let current = move_pass::admit(&rule.state, request.headers(), address).await?;
+        request.extensions_mut().insert(current);
     } else if has_token {
         // One of them would be left out without a word.
         if session::has_cookie(request.headers(), &rule.state.config.public_url) {

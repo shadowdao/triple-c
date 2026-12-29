@@ -17,6 +17,7 @@ use super::extract::{ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, session, token, Access, Principal};
 use crate::error::ApiError;
+use crate::moves;
 use crate::secrets::SHARED_FOR;
 use crate::users::{self, Account};
 use crate::AppState;
@@ -104,6 +105,10 @@ pub async fn set_blocked(
         let revoked = token::revoke_all(&mut tx, id).await?;
         if revoked > 0 {
             detail = json!({ "revoked_tokens": revoked });
+        }
+        let ended = moves::end_all_of(&mut tx, id).await?;
+        if ended > 0 {
+            detail["ended_moves"] = ended.into();
         }
         "block"
     } else {

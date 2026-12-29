@@ -24,6 +24,7 @@ use crate::activity::{self, Actor, Entry, Outcome, Target};
 use crate::auth::session::{hash, is_token, random_token};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
+use crate::moves;
 use crate::ports;
 use crate::users;
 
@@ -719,7 +720,7 @@ pub async fn is_let_in(
 }
 
 /// Revokes every credential of the system, removes its tokens, and ends the use of its
-/// ports. Says how many credentials were revoked.
+/// ports and what is being copied into it. Says how many credentials were revoked.
 pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<u64> {
     lock(tx, system).await?;
     sqlx::query("DELETE FROM enrolments WHERE system_id = $1")
@@ -735,6 +736,7 @@ pub async fn revoke_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) ->
     .await
     .context("cannot revoke credentials")?;
     ports::end_all(tx, system).await?;
+    moves::end_all(tx, system).await?;
     Ok(done.rows_affected())
 }
 

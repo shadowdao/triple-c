@@ -39,6 +39,7 @@ pub mod log;
 pub mod machines;
 pub mod memory;
 pub mod message;
+pub mod moves;
 pub mod notes;
 pub mod pages;
 pub mod pictures;
@@ -90,6 +91,8 @@ pub struct AppState {
     pub token_limit: Arc<routes::TokenLimit>,
     /// For the credentials of agents at `/mcp`.
     pub agent_limit: Arc<routes::AgentLimit>,
+    /// For the codes and passes of the desktop app.
+    pub move_limit: Arc<routes::MoveLimit>,
     /// For what agents ask at `/mcp`.
     pub notes_limit: Arc<routes::NotesLimit>,
     /// The room for that.
@@ -202,6 +205,7 @@ impl AppState {
             activity_limit: Arc::default(),
             token_limit: Arc::default(),
             agent_limit: Arc::default(),
+            move_limit: Arc::default(),
             notes_limit: Arc::default(),
             notes_room: Arc::default(),
             ports: Arc::default(),

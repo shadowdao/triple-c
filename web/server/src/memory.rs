@@ -22,7 +22,7 @@ use crate::dictation::{MOST_BYTES, PIECE};
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
 use crate::push::{MOST_SENT, SENT, WAITING};
 use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
-use crate::routes::AWS_LIMIT;
+use crate::routes::{AWS_LIMIT, MOVE_LIMIT};
 use crate::systems::SystemId;
 use crate::voice::services::MOST as MOST_VOICE_SERVICES;
 
@@ -179,6 +179,7 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + (MOST_PLAIN + MORE_FROM_HERE) * PLAIN
     + MOST_KEPT * KEPT
     + OF_AWS
+    + MOVE_LIMIT
     + JUST_OPENED
     + MOST_LOOKS * LOOK
     + MOST_SENT * SENT

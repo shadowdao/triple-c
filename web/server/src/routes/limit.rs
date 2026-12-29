@@ -336,13 +336,43 @@ impl AgentLimit {
     }
 }
 
+/// How many each part of [`MoveLimit`] remembers. Few, for the memory that is left, but more
+/// than there are copies at once: passes that are good are only forgotten for others that
+/// are. Strangers from many addresses are held up by the limit for everybody together.
+const MOST_OF_MOVES: usize = 56;
+/// What all of it takes at most.
+pub(crate) const MOVE_LIMIT: usize = of_credentials(MOST_OF_MOVES);
+
+/// The limit on codes and passes of the desktop app, as for those at `/mcp` and apart from
+/// them and from API tokens, so that none stops another. Each can ask 600 times a minute:
+/// that is 5 MiB a second in pieces of 512 KiB.
+pub struct MoveLimit(AgentLimit);
+
+impl Default for MoveLimit {
+    fn default() -> MoveLimit {
+        MoveLimit(AgentLimit::of(600, MOST_OF_MOVES))
+    }
+}
+
+impl std::ops::Deref for MoveLimit {
+    type Target = AgentLimit;
+
+    fn deref(&self) -> &AgentLimit {
+        &self.0
+    }
+}
+
 /// The same for each part of [`AwsLimit`].
 const MOST_OF_AWS: usize = 800;
 /// What all of [`AwsLimit`] takes at most.
-pub(crate) const AWS_LIMIT: usize = counts::<Origin>(MOST_OF_AWS)
-    + 3 * counts::<CredentialKey>(MOST_OF_AWS)
-    + table::<CredentialKey, Instant>(MOST_OF_AWS)
-    + counts::<Uuid>(MOST_OF_AWS);
+pub(crate) const AWS_LIMIT: usize = of_credentials(MOST_OF_AWS) + counts::<Uuid>(MOST_OF_AWS);
+
+/// What an [`AgentLimit`] of so many takes.
+const fn of_credentials(keys: usize) -> usize {
+    counts::<Origin>(keys)
+        + 3 * counts::<CredentialKey>(keys)
+        + table::<CredentialKey, Instant>(keys)
+}
 
 /// What [`Counts`] of so many take.
 const fn counts<K>(keys: usize) -> usize {
