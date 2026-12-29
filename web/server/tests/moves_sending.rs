@@ -1646,7 +1646,12 @@ async fn plan_until(app: &App, status: StatusCode) -> Reply {
 
 #[tokio::test]
 async fn a_copy_that_nobody_knows_and_that_cannot_be_taken_back_says_why() {
-    let world = World::new().await;
+    // What it says itself is told at once, and not only after this.
+    let world = World::with(MoveTiming {
+        grace: Duration::from_secs(3600),
+        ..quick()
+    })
+    .await;
     let log = stuck(&world).await;
     world.run("DELETE FROM moves").await;
     let next = App::started(&world.setup.router, &world.client, world.system).await;
