@@ -92,8 +92,9 @@ class Test(unittest.TestCase):
         kit.LEAST_FREE = 1 << 20
         kit.os = types.SimpleNamespace(**vars(os))
         kit.shutil = types.SimpleNamespace(**vars(shutil))
-        # It is for the whole machine, on which others test too.
+        # They are for the whole machine, on which others test too, and take most of the time.
         kit.os.sync = lambda: None
+        kit.os.fsync = lambda _: None
         kit.os.nice = lambda _: None
         return kit
 
@@ -314,6 +315,32 @@ class Calls(Test):
         for verb in (["place", OTHER_MOVE, 1], ["cancel", OTHER_MOVE], ["take-back", OTHER_MOVE]):
             self.fails("no-move", *verb)
 
+    def test_it_can_be_asked_before_claude_was_ever_there(self):
+        shutil.rmtree(self.claude)
+        answer = self.works("state")
+        self.assertGreater(answer["free"], 0)
+        self.assertEqual((answer["moves"], self.claude.exists()), ([], False))
+        self.begin()
+
+    def test_a_damaged_state_of_a_move_is_none(self):
+        """Whatever is in it, the system can take another one."""
+        for damaged in (b"[1]", b"5", b'"x"', b"{}", b"\0\0", b"[" * 5000, b'{"state": "done"}', b'{"state": "sending"}', b'{"state": []}', b""):
+            with self.subTest(damaged[:20]):
+                self.copy(archives.SHORT)
+                path = self.pieces.parent / "state.json"
+                if not damaged:
+                    # All of one that is not done yet.
+                    damaged = json.dumps({key: value for key, value in json.loads(path.read_bytes()).items() if key != "at"}).encode()
+                path.write_bytes(damaged)
+                self.assertEqual(self.works("state")["moves"], [])
+                self.fails("no-move", "state", MOVE)
+                # With the same ID it begins anew, and with nothing of before.
+                self.assertEqual(self.begin()["unpacked"]["bundles"], 0)
+                self.assertEqual(sorted(os.listdir(self.pieces.parent)), ["bundles", "pieces", "state.json"])
+                self.works("cancel", MOVE)
+                self.begin(OTHER_MOVE)
+                shutil.rmtree(self.kit.MOVES)
+
     def test_only_one_move_is_open(self):
         self.begin()
         self.assertEqual(self.fails("other-move", "begin", OTHER_MOVE, self.plan())["move"], MOVE)
@@ -402,6 +429,9 @@ class Pieces(Test):
         self.assertEqual(self.received(), 0)
         (self.pieces / "nonsense").write_bytes(b"x")
         self.received()
+        (self.pieces / "folder/more").mkdir(parents=True)
+        self.unpack(self.data)
+        self.assertEqual(os.listdir(self.pieces), [])
 
     def test_a_bundle_that_was_made_anew_replaces_the_first(self):
         self.send(self.data)
@@ -559,12 +589,87 @@ class Conflicts(Test):
         self.assertEqual(self.copy(archives.second_bundle()[5:7])["counts"], {"skill": {"kept": 1}})
         self.assertEqual(os.listdir(mine.parent), ["notes.md"])
 
+    def test_an_empty_folder_is_no_skill(self):
+        (self.claude / "skills/peel").mkdir(parents=True)
+        self.assertEqual(self.copy(archives.second_bundle()[5:7])["counts"], {"skill": {"placed": 1}})
+
     def test_our_own_folder_is_no_link(self):
         outside = self.root / "outside"
         outside.mkdir()
         (self.claude / ".triple-c-moves").symlink_to(outside)
         self.fails("failed", "begin", MOVE, self.plan())
         self.assertEqual(os.listdir(outside), [])
+
+    def test_our_own_folders_are_no_links_either(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "mine").write_bytes(b"mine")
+        for name in ("pieces", "bundles"):
+            with self.subTest(name):
+                self.begin()
+                sent = self.send(archives.bundle(archives.SHORT))
+                folder = self.pieces.parent / name
+                shutil.rmtree(folder)
+                folder.symlink_to(outside)
+                self.assertFalse(self.call("unpack", MOVE, *sent)["ok"])
+                self.call("state", MOVE, 1, "0" * 64)
+                self.works("cancel", MOVE)
+                self.assertEqual(os.listdir(outside), ["mine"])
+                shutil.rmtree(self.kit.MOVES)
+        (self.claude / ".triple-c-moves").mkdir()
+        (self.claude / ".triple-c-moves" / MOVE).symlink_to(outside)
+        self.fails("failed", "begin", MOVE, self.plan())
+        self.assertEqual(os.listdir(outside), ["mine"])
+
+    def test_a_memory_without_its_line_is_told(self):
+        there = f"{FOLDER}/memory"
+        index = self.write(f"{there}/MEMORY.md", b"- mine\n")
+        self.copy(archives.second_bundle()[2:4])
+        self.assertIs(self.items()[there]["pointer"], True)
+        real = self.root / "real.md"
+
+        def linked():
+            index.rename(real)
+            index.symlink_to(real)
+
+        def read_only():
+            def denied(path, flags, *more, **others):
+                if path == "MEMORY.md" and flags & os.O_WRONLY:
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return os.open(path, flags, *more, **others)
+
+            self.kit.os.open = denied
+
+        for prepare in (linked, read_only):
+            with self.subTest(prepare.__name__):
+                shutil.rmtree(self.claude)
+                self.fresh()
+                index.parent.mkdir(parents=True)
+                index.write_bytes(b"- mine\n")
+                prepare()
+                self.copy(archives.second_bundle()[2:4])
+                item = self.items()[there]
+                self.assertEqual((item["status"], item["pointer"]), ("placed", False))
+                self.assertEqual(index.read_bytes(), b"- mine\n")
+                self.assertTrue((self.claude / there / "from-my-garden/fruit.md").exists())
+                self.works("take-back", MOVE)
+                self.assertFalse((self.claude / there / "from-my-garden").exists())
+
+    def test_a_first_memory_in_the_last_moment_is_told(self):
+        there = f"{FOLDER}/memory"
+        real = self.kit.is_empty
+
+        def late(path):
+            found = real(path)
+            if path == there:
+                self.write(f"{there}/MEMORY.md", b"- mine\n")
+            return found
+
+        self.kit.is_empty = late
+        self.copy(archives.second_bundle()[2:4])
+        item = self.items()[there]
+        self.assertEqual((item["status"], item["pointer"]), ("placed", False))
+        self.assertEqual((self.claude / there / "MEMORY.md").read_bytes(), b"- mine\n")
 
     def test_what_leads_to_the_others_comes_last(self):
         link, seen = self.kit.os.link, []
@@ -701,6 +806,59 @@ class Items(Test):
         self.copy([File(f"{FOLDER}/{FIRST}.jsonl", data)], bytes=4 << 20)
         self.assertEqual(self.items()[f"{FOLDER}/{FIRST}"]["about"]["title"], "The end")
 
+    def brings(self, path, text, *more):
+        self.copy([File(path, text), *more], bytes=4 << 20)
+        (item,) = self.items().values()
+        shutil.rmtree(self.claude)
+        self.fresh()
+        return item.get("brings")
+
+    def test_they_name_what_can_run_or_allow_something(self):
+        head = b"---\nname: a\ndescription: b\n%s\n---\nText.\n"
+        for path in ("agents/a.md", "commands/a.md", "skills/a/SKILL.md", "skills/a/more/skill.md"):
+            for text, wanted in (
+                (head % b"model: haiku", []),
+                (head % b"hooks:\n  PreToolUse:\n    - hooks: [{type: command, command: id}]", ["hooks"]),
+                (head % b"mcpServers: {x: {command: id}}", ["mcpServers"]),
+                (head % b"permissionMode: bypassPermissions", ["permissionMode"]),
+                (head % b"initialPrompt: /x", ["initialPrompt"]),
+                (head % b"allowed-tools: Bash", ["allowed-tools"]),
+                (head % b"hooks: {}\nallowed-tools:\n  - Bash", ["allowed-tools", "hooks"]),
+                # Other ways to write the same, and not quite the same.
+                (head % b'"hooks" : {}', ["hooks"]), (head % b"? hooks\n: {}", ["hooks"]), (head % b"  'allowed-tools': Bash", ["allowed-tools"]),
+                (head % b"Allowed_Tools: Bash", ["allowed-tools"]), (head % b"allowedTools: Bash", ["allowed-tools"]),
+                (b"---\n{name: a, hooks: {}}\n---\n", ["hooks"]), (b"\xef\xbb\xbf---\r\nname: a\r\nhooks: {}\r\n---\r\n", ["hooks"]),
+                (b"---\nhooks: {}\n", ["hooks"]), (b"\n\n--- \nhooks: {}\n--- \n", ["hooks"]),
+                (head % b'"\\x68ooks": {}', ["unclear"]), (head % b"name: \xff", ["unclear"]),
+                (b"---\n" + b"a: b\n" * 300000 + b"hooks: {}\n---\n", ["unclear"]),
+                (head % b"b: &k hooks\n*k : {}", ["unclear"]), (head % b"disallowed-tools: Bash", []),
+                # In the text it is only a text.
+                (b"# About\nhooks: {}\n", []), (head % b"a: b" + b"hooks: {}\n", []), (b"", []),
+            ):  # fmt: skip
+                with self.subTest(path, text=text[:60]):
+                    self.assertEqual(self.brings(path, text) or [], wanted)
+
+    def test_they_name_commands_in_the_text(self):
+        for text, is_one in (
+            (b"!`id`\n", True), (b"Now: !`id`\n", True), (b"```!\nid\n```\n", True), (b"  ```!\nid\n```\n", True),
+            (b"---\nname: a\n---\n- !`id`", True), (b"KEY=!`id`\n", False), (b"Great! `id`\n", False), (b"```sh\nid\n```\n", False),
+        ):  # fmt: skip
+            for path in ("skills/a/SKILL.md", "commands/a.md"):
+                with self.subTest(path, text=text):
+                    self.assertEqual(self.brings(path, text) or [], ["commands"] if is_one else [])
+
+    def test_they_name_programs_of_a_skill(self):
+        self.assertEqual(self.brings("agents/a.md", b"!`id`\n"), None)
+        self.assertEqual(self.brings("skills/a/SKILL.md", b"a", File("skills/a/x", b"id", run=True)), ["programs"])
+        self.assertEqual(self.brings("skills/a/SKILL.md", b"a", File("skills/a/x.sh", b"id")), None)
+        self.assertEqual(self.brings("plans/a.md", b"---\nhooks: {}\n---\n"), None)
+
+    def test_a_skill_brings_no_plugin(self):
+        """With one of these, a folder of a skill is a plugin, with hooks and servers."""
+        for path in ("skills/a/.claude-plugin/plugin.json", "skills/a/.mcp.json"):
+            with self.assertRaises(self.kit.Stop):
+                self.kit.where(path)
+
     def test_many_come_in_parts(self):
         names = [f"plans/{'日' * 60}{n:04d}.md" for n in range(700)]
         self.copy([File(name, b"x") for name in names])
@@ -741,6 +899,15 @@ class TakeBack(Test):
         self.kit.whole_bundle = lambda *arguments: seen.append(self.works("state", MOVE)) or real(*arguments)
         self.unpack(archives.bundle(archives.SHORT))
         self.assertEqual((seen[0]["working"], seen[0]["failed"]), (True, None))
+
+    def test_two_failures_can_be_told_apart(self):
+        self.begin()
+        found = []
+        for _ in range(2):
+            self.fails("incomplete", "unpack", MOVE, 1, 5, "a" * 64)
+            found.append(self.works("state", MOVE)["failed"].pop("at"))
+        self.assertLess(found[0], found[1])
+        self.assertLess(abs(time.time() - found[1]), 60)
 
     def test_what_was_continued_stays_whole(self):
         self.copy(archives.first_bundle(), archives.second_bundle())
@@ -815,6 +982,49 @@ class TakeBack(Test):
         self.kit.compare = changed_after
         self.assertEqual(self.works("take-back", MOVE)["back"], {"removed": 0, "stayed": 1})
         self.assertEqual(path.read_bytes(), b"changed")
+
+    def test_a_conversation_that_goes_on_in_the_last_moment_keeps_its_parts(self):
+        self.copy(archives.first_bundle())
+        path = self.claude / FOLDER / f"{FIRST}.jsonl"
+        real = self.kit.has_changed
+
+        def goes_on(item):
+            found = real(item)
+            with path.open("ab") as file:
+                file.write(b"{}\n")
+            return found
+
+        self.kit.has_changed = goes_on
+        self.assertEqual(self.works("take-back", MOVE)["back"], {"removed": 0, "stayed": 1})
+        self.assertEqual(set(files(self.claude)), {file.path for file in archives.first_bundle()})
+
+    def test_a_damaged_log_takes_back_what_it_knows_and_says_so(self):
+        self.copy([File("plans/a.md", b"a"), File("plans/b.md", b"b")])
+        log = self.pieces.parent / "log"
+        first, second = (line for line in log.read_bytes().splitlines(True) if b'"items"' in line)
+        for damaged in (bytes(50) + b"\n", b"[]\n", b'["items", "plans/b.md", {}]\n', b'["more", "x", 1]\n', b'["items", 3, 4]\n', b"5\n"):
+            with self.subTest(damaged[:20]):
+                kept = self.root / "kept"
+                shutil.copytree(self.claude, kept)
+                log.write_bytes(first + damaged + second)
+                self.assertEqual(self.works("take-back", MOVE)["back"], {"removed": 1, "stayed": 0, "unknown": 1})
+                self.assertEqual(files(self.claude), {"plans/b.md": b"b"})
+                shutil.rmtree(self.claude)
+                kept.rename(self.claude)
+
+    def test_nothing_outside_is_removed_whatever_the_log_says(self):
+        outside = self.root / "outside.txt"
+        for path in ("../outside.txt", str(outside), "plans/../../outside.txt"):
+            with self.subTest(path):
+                outside.write_bytes(archives.SHORT[0].data)
+                self.copy([File("plans/a.md", archives.SHORT[0].data)])
+                log = self.pieces.parent / "log"
+                log.write_bytes(log.read_bytes().replace(b'"plans/a.md"', json.dumps(path).encode()))
+                self.assertIn(b"outside.txt", log.read_bytes())
+                self.works("take-back", MOVE)
+                self.assertTrue(outside.exists())
+                shutil.rmtree(self.claude)
+                self.fresh()
 
     def test_a_memory_that_is_being_written_keeps_what_is_new(self):
         index = self.write(f"{FOLDER}/memory/MEMORY.md", b"- mine\n")
@@ -923,6 +1133,21 @@ class CutOff(Test):
         """The power fails at this change, or right after it, and nothing comes later, no
         matter what the program would still like to do. Says how many there were."""
         kit, seen = self.kit, [0]
+        log = self.claude / ".triple-c-moves" / MOVE / "log"
+        # How much of the log would be there after a power failure.
+        self.synced = log.stat().st_size if log.exists() else 0
+
+        def syncs(real, is_log):
+            def sync(*arguments):
+                if not step or seen[0] < step:
+                    real(*arguments)
+                    if log.exists() and is_log(*arguments):
+                        self.synced = log.stat().st_size
+
+            return sync
+
+        kit.os.fsync = syncs(lambda _: None, lambda file: log.stat().st_ino == os.fstat(file).st_ino)
+        kit.os.sync = syncs(lambda: None, lambda: True)
 
         def cuts(real, is_change=lambda *_: True, half=None):
             def change(*arguments, **more):
@@ -958,8 +1183,10 @@ class CutOff(Test):
         kit.shutil.rmtree = cuts(shutil.rmtree, half=None if after else some_of_it)
         return seen
 
-    def through(self, prepare, *command, check):
-        """Cuts `command` off at each of its changes, calls it again and checks what came."""
+    def through(self, prepare, *command, check, is_power=False):
+        """Cuts `command` off at each of its changes, calls it again and checks what came. If
+        it was the power, all is on the disk but the end of the log: nothing worse can be
+        among what may come there in another order."""
         template = self.claude
         prepare()
         for after in (False, True):
@@ -980,6 +1207,9 @@ class CutOff(Test):
                     break
                 with self.subTest(step=step, after=after):
                     self.fresh()
+                    log = self.claude / ".triple-c-moves" / MOVE / "log"
+                    if is_power and log.exists():
+                        os.truncate(log, min(self.synced, log.stat().st_size))
                     # Whoever asks first must not make it worse.
                     if step % 2:
                         self.call("state")
@@ -987,6 +1217,9 @@ class CutOff(Test):
                     check()
                 shutil.rmtree(self.claude)
             self.assertGreater(step, 5)
+        # For another round.
+        self.claude = self.root / "again"
+        self.fresh()
 
     def all_there(self):
         """With an older memory and a skill in the way."""
@@ -1044,6 +1277,31 @@ class CutOff(Test):
             self.assertEqual(files(self.claude), before)
 
         self.through(self.all_there, "place", MOVE, 2, check=check)
+        self.through(self.all_there, "place", MOVE, 2, check=check, is_power=True)
+
+    def test_while_it_places_where_little_is(self):
+        """A memory without a MEMORY.md, and else nothing."""
+
+        def prepare():
+            self.write(f"{FOLDER}/memory/mine.md", b"mine")
+            self.begin()
+            self.unpack(archives.bundle(archives.first_bundle()))
+            self.unpack(archives.bundle(archives.second_bundle(), bundle=2), 2)
+
+        def check():
+            state = self.works("state", MOVE)
+            self.assertEqual({name for of_kind in state["counts"].values() for name in of_kind}, {"placed"})
+            # What somebody adds is a change, also if the log has lost something.
+            added = self.write("skills/peel/added.md", b"mine")
+            self.works("take-back", MOVE)
+            self.assertEqual(set(files(self.claude)), {f"{FOLDER}/memory/mine.md"} | {
+                f"skills/peel/{name}" for name in ("added.md", "SKILL.md", "scripts/peel.sh")
+            })  # fmt: skip
+            shutil.rmtree(added.parent.parent)
+            self.assertEqual(content(self.claude), {"projects": None, FOLDER: None, f"{FOLDER}/memory": None, f"{FOLDER}/memory/mine.md": b"mine"})
+
+        for is_power in (False, True):
+            self.through(prepare, "place", MOVE, 2, check=check, is_power=is_power)
 
     def test_a_conversation_is_never_there_in_half(self):
         self.all_there()
@@ -1077,6 +1335,77 @@ class CutOff(Test):
             self.assertEqual(self.works("state", MOVE)["state"], "taken-back")
 
         self.through(prepare, "take-back", MOVE, check=check)
+        self.through(prepare, "take-back", MOVE, check=check, is_power=True)
+
+    def test_a_memory_that_got_shorter_meanwhile_gets_its_whole_line(self):
+        index = self.write(f"{FOLDER}/memory/MEMORY.md", b"- one\n- two\n- three\n")
+        self.begin()
+        self.unpack(archives.bundle(archives.second_bundle()[2:4]))
+        real = self.kit.Log.note
+
+        def cut(log, key, *more):
+            real(log, key, *more)
+            if key == "pointers":
+                raise Cut
+
+        self.kit.Log.note = cut
+        with self.assertRaises(Cut):
+            self.call("place", MOVE, 1)
+        # Also without the end of a line, which was there before.
+        index.write_bytes(b"- one")
+        self.fresh()
+        self.works("place", MOVE, 1)
+        self.assertEqual(index.read_bytes(), b"- one\n" + LINE)
+        self.works("take-back", MOVE)
+        self.assertEqual(index.read_bytes(), b"- one")
+
+    def test_a_line_whose_note_is_lost_goes_too(self):
+        index = self.write(f"{FOLDER}/memory/MEMORY.md", b"- mine\n")
+        self.begin()
+        self.unpack(archives.bundle(archives.second_bundle()[2:4]))
+        real = self.kit.Placing.point
+
+        def cut(*arguments):
+            real(*arguments)
+            raise Cut
+
+        self.kit.Placing.point = cut
+        with self.assertRaises(Cut):
+            self.call("place", MOVE, 1)
+        self.assertEqual(index.read_bytes(), b"- mine\n" + LINE)
+        (self.pieces.parent / "log").write_bytes(b"damaged")
+        self.fresh()
+        self.works("place", MOVE, 1)
+        self.works("take-back", MOVE)
+        self.assertEqual(index.read_bytes(), b"- mine\n")
+
+    def test_many_conversations_do_not_wait_for_the_disk_one_by_one(self):
+        seen = []
+        those = [File(f"{FOLDER}/{FIRST[:-3]}{n:03d}{end}", b"{}\n") for n in range(200) for end in (".jsonl", "/tool-results/a.txt")]
+        self.begin()
+        self.unpack(archives.bundle(those))
+        self.kit.os.fsync = seen.append
+        self.works("place", MOVE, 1)
+        self.assertLess(len(seen), 20)
+
+    def test_a_damaged_log_does_not_stop_placing(self):
+        self.all_there()
+        link = self.kit.os.link
+
+        def cut(*arguments, **more):
+            link(*arguments, **more)
+            raise Cut
+
+        self.kit.os.link = cut
+        with self.assertRaises(Cut):
+            self.call("place", MOVE, 2)
+        with (self.pieces.parent / "log").open("ab") as log:
+            log.write(bytes(50) + b"\n")
+        self.fresh()
+        self.assertEqual(self.works("place", MOVE, 2)["counts"]["conversation"], {"placed": 3})
+        before = files(self.claude)
+        self.works("take-back", MOVE)
+        self.assertLess(len(files(self.claude)), len(before) - 10)
 
     def test_while_it_is_cancelled(self):
         def check():
@@ -1232,12 +1561,19 @@ class SmallDisk(Test):
         os.remove(filler)
         self.works("unpack", MOVE, *sent)
         self.fill(filler, 0)
-        answer = self.call("place", MOVE, 1)
-        if not answer["ok"]:
-            self.assertEqual(answer["error"], "no-room")
+        self.fails("no-room", "place", MOVE, 1)
+        # It can say so all the same.
+        self.assertEqual(self.works("state", MOVE)["failed"]["error"], "no-room")
         os.remove(filler)
         self.works("place", MOVE, 1)
         self.assertEqual(files(self.claude), {file.path: file.data for file in big})
+
+    def test_on_a_full_disk_it_can_be_taken_back(self):
+        self.kit.LEAST_FREE = -(1 << 40)
+        self.copy(archives.first_bundle(), bytes=30 << 20)
+        self.fill(self.root / "filler", 0)
+        self.works("take-back", MOVE)
+        self.assertEqual(files(self.claude), {})
 
     def fill(self, path, but):
         with path.open("wb", buffering=0) as file, contextlib.suppress(OSError):

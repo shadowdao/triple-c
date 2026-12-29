@@ -76,11 +76,47 @@ Each following line, one per file:
 - `RESULT`: 1 to 200 of `A-Z a-z 0-9 _ . -`, the first being a letter, a digit or `_`.
 - `NAME`: 1 to 200 bytes of UTF-8. Not beginning with `.`, `-` or a space, not ending with a space, without `/`, `\` and
   characters of the Unicode categories Cc, Cf, Cs, Co, Zl and Zp. This leaves out `.git`, `.env` and everything hidden.
-- A path has at most 1,000 bytes. None may be there twice in a move, or be a file here and a folder there.
+- A path has at most 1,000 bytes. None may be there twice in a move, or be a file here and a folder there. Within a bundle
+  this is seen while unpacking, between bundles only at `place`, and then only `cancel` is left. So what is in a bundle
+  that is unpacked must not come in another one, also if the app works out its bundles anew after a restart.
 
 The work of subagents and the long outputs can be left out. The conversation goes on without them; an old helper cannot
 be continued then, and long outputs cannot be read again. Without its `UUID.jsonl` nothing of a conversation is placed.
 A conversation that is still being written goes up to its last whole line, and no further than what was announced.
+
+### What can run or allow something
+
+Hooks, settings, MCP servers and plugins do not come as files. But **skills, agents and commands can bring the same**, and
+they are taken as they are. So the app has to show each of them by name, with what it brings, and get a yes for them
+**before anything is sent**. The page shows the same afterwards, from `brings` in `state MOVE items`. The app uses these
+words too, and finds them by these rules:
+
+| Word | Seen in | What it means |
+|---|---|---|
+| `hooks` | the head | commands that run by themselves at certain moments |
+| `mcpServers` | the head | programs or addresses that are used as tools |
+| `permissionMode` | the head | how much an agent may do without asking |
+| `initialPrompt` | the head | what an agent does first when it is the main one. Commands in it run |
+| `allowed-tools` | the head | tools that are not asked for, `Bash` for example |
+| `commands` | the text of a skill or a command | ``!`…` `` at the start of a line or after a space, or a block that begins with ```` ```! ````: runs before Claude reads the text |
+| `programs` | the list | a file with `run` |
+| `unclear` | | it could not be read to its end: over 1 MiB, not UTF-8, or keys in a spelling that hides them |
+
+It is read in the file itself for agents and commands, and in each `SKILL.md` of a skill, in any case of letters. The head is
+between the first line `---` and the next one, or everything if there is no next one. A key counts at any depth, in small
+or capital letters, quoted or not, with `-`, `_` or nothing between its words. This finds rather too much, such as a key
+in a comment. The keys are those of Claude Code 2.1.358 and its description of December 2026.
+
+**`brings` is a help and no protection.** Nothing there does not mean harmless. Not seen are:
+
+- what the text asks Claude to do, and programs that Claude is told to start: a script needs no `run` for that
+- which hooks, servers and tools they are: only that there are some
+- other files of a skill, also those that its text refers to
+- a harmless looking agent or skill with the name of a built-in one, which takes its place
+- the keys that a later Claude Code gets
+- an agent that names skills (`skills`) or tools (`tools`), and one that keeps a memory (`memory`)
+
+Folders such as `.claude-plugin`, which would make a plugin of a skill, are refused, as is everything that begins with a dot.
 
 ### Limits
 
@@ -134,7 +170,10 @@ it was ended from outside: call the same again.
 A command of the service has a minute. So `unpack`, `place` and `take-back` are started detached (`POST
 /v1/exec/detached`), where nobody reads their answer, and `state MOVE` is asked every second or two: `working` says
 whether somebody works, and what went wrong is in `failed` until one of them is started again. **If neither `working` nor `failed` is there
-and the step is not done, it was killed: start it again.** Directly after the start `working` may not be true yet.
+and the step is not done, it was killed: start it again**, but not more than three times in a row without any progress,
+as a disk may be so full that not even the failure could be written. Directly after the start `working` may not be true
+yet, and an older `failed` may still be there. Each has a time in `at`: one with the same `at` as before the start is the
+old one.
 
 ### Pieces
 
@@ -178,11 +217,11 @@ and `moves`, a list of `{"move", "state"}`.
 | `move`, `files`, `bytes`, `memory` | as in the plan |
 | `state` | `sending`, `placing`, `done`, `cancelled`, `taking-back` or `taken-back` |
 | `unpacked` | `bundles`, `files`, `bytes` that are here, checked |
-| `failed` | null, or the last failure: `verb`, `error`, `bundle` with `unpack`, and often `why` |
+| `failed` | null, or the last failure: `verb`, `error`, `at` (seconds since 1970 by the clock of the system, with a fraction), `bundle` with `unpack`, and often `why` |
 | `free` | bytes |
 | `counts` | from `done` on: for each kind, how many `placed`, `same`, `kept`, `failed` |
 | `placed` | from `done` on: `files`, `bytes` |
-| `back` | from `taken-back` on: files `removed`, and things that `stayed` |
+| `back` | from `taken-back` on: files `removed`, and things that `stayed`. With `unknown`, the record of the move was damaged, and nobody knows of so many things whether they came with it. They are still there |
 | `working` | only `state`: whether a call is at work in this system, for any move |
 
 `state MOVE items FROM`: `items`, and `next`, the number to go on with, or null. Items come while it is placed. Each has
@@ -194,6 +233,8 @@ and `moves`, a list of `{"move", "state"}`.
 | `why` | `other` (there is another one), `left-out` (`memory` is `leave`), `in-the-way` (a link or a file where a folder has to be), `no-conversation`, `damaged`, or the name of an error of the system |
 | `files`, `bytes` | that belong to it |
 | `to` | where it went, if beside |
+| `pointer` | of a memory put beside: whether its line is in `MEMORY.md`. If not, because that is a link, too large, or may not be written, the notes are there, but Claude does not know of them: say so. Also false if Claude wrote its first `MEMORY.md` at that very moment; then the notes lie beside it, without a list |
+| `brings` | of a placed skill, agent or command: what it can run or allow, see above. Not there if nothing was seen |
 | `about` | of a placed conversation: `cwd` where it goes on, `title`, `last` (its last time), and `scripted`: made by `claude -p`, as scheduled tasks are. Claude Code does not list those. The first three can be null |
 | `back` | after `take-back`: `removed` or `stayed` |
 
@@ -251,6 +292,11 @@ the time of the file.
 subagents, a skill, a memory. If one file of it differs, or one was added, all of it stays. Claude Code changes a
 conversation already when it is opened. One also stays if a conversation that was written to since names its ID: with
 another account Claude Code goes on in a copy, which still reads the long outputs of the first.
+
+**After a power failure** it goes on as after a kill. What it is about to make is noted on the disk before, and what a
+file system may have lost of the rest is found out again. A `state.json` of ours that is damaged counts as no move.
+
+**On a full disk** 64 KiB that `begin` puts aside make it possible to say so, and to take a move back.
 
 **Cleaning up**, at each `state` without a move and each `begin`: a move that was sending, and has had no sign for 7 days,
 is cancelled. 30 days after a move has ended, its record goes too, and then it cannot be taken back.
