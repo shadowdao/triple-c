@@ -171,6 +171,9 @@ qm guest exec VMID -- journalctl -b --no-pager -n 50 -u 'triple-c*' -u docker
 it new since the VM started. So if a VM is cut off in the second in which its new disk is being
 formatted, its creation fails, and the system has to be created again.
 
+On EC2 it need not be zero: a new encrypted disk there reads as noise. It is formatted if the service called it new, in the
+first start of the instance, and nothing that `blkid` knows is on it.
+
 A disk that carries another system's name is refused too, as is one that names none but has files.
 
 **If the log says that the filesystem needs somebody to repair it**, Docker does not start until that is

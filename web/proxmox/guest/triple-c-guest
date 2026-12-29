@@ -2,7 +2,7 @@
 """What the Triple-C service needs inside a VM. Run as root by systemd.
 
   enrol  takes the file that the service sent, and keeps what is in it
-  data   mounts the data disk; formats it if it is new and blank
+  data   mounts the data disk; formats it if it is new and nothing is on it
   up     starts the workspace container
 
 Each can be killed at any point and run again. Nothing here prints a token.
@@ -255,13 +255,16 @@ def data():
     say("the data disk is mounted")
 
 
+def is_on_ec2():
+    return (read(VENDOR) or b"").decode(errors="replace").strip() == EC2
+
+
 def find_disk():
     deadline = time.monotonic() + DISK_SECONDS
-    is_ec2 = (read(VENDOR) or b"").decode(errors="replace").strip() == EC2
     while True:
         if os.path.exists(DISK):
             disk, trouble = DISK, None
-        elif is_ec2:
+        elif is_on_ec2():
             disk, trouble = find_ebs_disk()
         else:
             disk, trouble = None, "there is no data disk"
@@ -309,7 +312,11 @@ def prepare(disk):
     """Leaves a filesystem of ours on the disk, or stops. This is the only place
     that formats, and it does so only if all three agree: the service called the
     disk new since this machine started, blkid finds nothing on it, and it is
-    zero where filesystems and partition tables begin and end."""
+    zero where filesystems and partition tables begin and end.
+
+    On EC2 the first two have to do: a new encrypted disk is not zero there, but
+    reads as noise. The service calls one new only in the first start of an
+    instance, and then it is the one that was made with it."""
     code, text = output("blkid", "-p", "-o", "export", disk)
     if code == 0:
         found = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
@@ -322,11 +329,11 @@ def prepare(disk):
     # 2: it recognised nothing. Anything else: it could not tell.
     if code != 2:
         raise Stop(f"blkid cannot tell what is on the data disk ({code})")
-    if not is_blank(disk):
+    if not is_on_ec2() and not is_blank(disk):
         raise Stop("there is something unknown on the data disk; it is left as it is")
     if not os.path.exists(MAY_FORMAT):
-        raise Stop("the data disk is blank, but the service did not call it new")
-    say("formatting the data disk, which is new and blank")
+        raise Stop("nothing is on the data disk, but the service did not call it new")
+    say("formatting the data disk, which is new")
     run("mkfs.ext4", "-q", "-L", LABEL, "-m", "1", disk)
 
 
