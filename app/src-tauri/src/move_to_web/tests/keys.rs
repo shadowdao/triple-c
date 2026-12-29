@@ -350,6 +350,65 @@ fn a_value_is_found_wherever_it_stands_to_its_name() {
     }
 }
 
+/// Nothing with which a comment can begin makes a value one.
+#[test]
+fn a_value_that_begins_as_a_comment_does_is_found() {
+    let mut seed = 7u64;
+    let mut random = |many: usize| -> String {
+        let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            letters[(seed >> 33) as usize % letters.len()] as char
+        };
+        // One digit at least, or it can be two words.
+        format!(
+            "{}7{}",
+            next(),
+            (2..many).map(|_| next()).collect::<String>()
+        )
+    };
+    let mut values = vec!["Sommer2024".to_string()];
+    for many in [12, 16, 24, 32, 44] {
+        values.extend((0..200).map(|_| random(many)));
+    }
+    for sign in [
+        "/", "//", "/*", "#", "##", ";", "*", "-", "--", "<!--", "%", "!",
+    ] {
+        for value in &values {
+            for text in [
+                format!("password:\n  {sign}{value}\n"),
+                format!("password: # of the house\n  {sign}{value}\n"),
+                format!("password: {sign}{value}\n"),
+                format!("PASSWORD={sign}{value}\n"),
+                format!("PASSWORD=\\\n{sign}{value}\n"),
+                format!("PASSWORD=changeme {sign}{value}\n"),
+                format!("RUN x --password \\\n  {sign}{value}\n"),
+                format!("RUN x --password {sign}{value}\n"),
+                format!("command: [\"x\", \"--password\", \"{sign}{value}\"]"),
+                format!("command:\n  - --password\n  - {sign}{value}\n"),
+                format!("passwords:\n  - your-key\n  - {sign}{value}\n"),
+                format!("- name: SMTP_PASS\n  value: {sign}{value}\n"),
+            ] {
+                assert!(!is_clear(text.as_bytes()), "{text}");
+            }
+        }
+    }
+    for text in ["PASSWORD=\\\naB3dE5=", "password: <!--Sommer-->"] {
+        assert!(!is_clear(text.as_bytes()), "{text}");
+    }
+    for text in [
+        "password:\n  // of the house\n  changeme\n",
+        "password:\n  #\n  ## of the house\n  changeme\n",
+        "password: changeme # of the house\n",
+        "RUN x --password \\\n  # of the house\n  changeme\n",
+        "RUN x --no-password --port=80 -v",
+    ] {
+        assert!(is_clear(text.as_bytes()), "{text}");
+    }
+}
+
 /// Chance writes `your` too.
 #[test]
 fn a_token_is_only_made_up_if_all_of_it_is() {

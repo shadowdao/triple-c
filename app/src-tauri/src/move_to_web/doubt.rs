@@ -43,8 +43,22 @@ fn has_value(text: &str) -> bool {
         })
 }
 
+/// Only with a space behind its sign: a password can begin with any of them, also
+/// with those of other kinds of comment, which are therefore never taken for one.
 fn is_comment(line: &str) -> bool {
-    line.trim_start().starts_with(['#', '/'])
+    let line = line.trim();
+    let rest = match line.strip_prefix("//") {
+        Some(rest) => rest,
+        None if line.starts_with('#') => line.trim_start_matches('#'),
+        None => return false,
+    };
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+/// `--port` and `-p`, but not `-Sommer2024`.
+fn is_flag(word: &str) -> bool {
+    let name = word.split('=').next().unwrap_or(word);
+    word.starts_with('-') && keys::is_only_words(name)
 }
 
 /// The next line that is no comment.
@@ -89,7 +103,7 @@ fn has_argument(line: &str, below: &[&str]) -> bool {
                 .unwrap_or("")
                 .trim_end_matches([' ', '\\']),
         };
-        !value.starts_with('-') && !is_harmless(value)
+        !is_flag(value) && !is_harmless(value)
     })
 }
 
@@ -156,7 +170,7 @@ fn has_word(line: &str) -> bool {
         || words.windows(2).enumerate().any(|(at, two)| {
             let is_it = (is_netrc && (at == 0 || words.len() > 2) && two[0] == "password")
                 || (two[0].starts_with("--")
-                    && !two[1].starts_with('-')
+                    && !is_flag(two[1])
                     && two[1] != "\\"
                     && is_name(two[0]));
             is_it && !is_harmless(two[1].trim_matches(['"', '\'']))
@@ -196,9 +210,7 @@ fn in_line(line: &str, below: &[&str]) -> bool {
         };
         let value = behind.trim();
         !is_harmless_behind(behind, is_comment(line))
-            || (sign == ":"
-                && (value.is_empty() || value.starts_with('#'))
-                && is_below(line, below))
+            || (sign == ":" && (value.is_empty() || is_comment(value)) && is_below(line, below))
             || (value == "\\" && next_of(below).is_some_and(goes_on))
     })
 }
@@ -207,9 +219,12 @@ fn in_line(line: &str, below: &[&str]) -> bool {
 fn goes_on(next: &str) -> bool {
     let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let next = next.trim();
-    let is_other = next
-        .split_once('=')
-        .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(is_part));
+    let is_other = next.split_once('=').is_some_and(|(name, value)| {
+        // What only ends with it is no name, but base64.
+        !name.is_empty()
+            && name.chars().all(is_part)
+            && !value.trim_matches(['=', ' ', '\\']).is_empty()
+    });
     !is_other && !is_harmless_behind(next, false)
 }
 
@@ -237,9 +252,11 @@ fn is_below(line: &str, below: &[&str]) -> bool {
 }
 
 /// What stands behind `:` or `=`, to the end of the line.
-fn is_harmless_behind(behind: &str, is_comment: bool) -> bool {
+fn is_harmless_behind(behind: &str, in_comment: bool) -> bool {
     let value = behind.trim();
-    if value.is_empty() || (value.starts_with('#') && behind.starts_with([' ', '\t'])) {
+    if value.is_empty()
+        || (is_comment(value) && value.starts_with('#') && behind.starts_with([' ', '\t']))
+    {
         return true;
     }
     // It goes on below.
@@ -275,10 +292,10 @@ fn is_harmless_behind(behind: &str, is_comment: bool) -> bool {
     {
         return true;
     }
-    let value = value.split(" #").next().unwrap_or(value);
+    let value = value.split(" # ").next().unwrap_or(value);
     let value = value.trim_end_matches([' ', ',', ';', ')', ']', '"', '\'', '`', '\\']);
     let first = value.split_whitespace().next().unwrap_or("");
-    let is_page = is_comment
+    let is_page = in_comment
         && first.starts_with("https://")
         && !first.contains(['@', '?', '='])
         && !keys::is_opaque(first);
@@ -300,7 +317,7 @@ fn is_harmless(value: &str) -> bool {
         || value
             .strip_prefix('<')
             .and_then(|value| value.strip_suffix('>'))
-            .is_some_and(keys::is_only_words)
+            .is_some_and(|inner| !inner.starts_with('!') && keys::is_only_words(inner))
         || keys::is_placeholder(value)
 }
 
