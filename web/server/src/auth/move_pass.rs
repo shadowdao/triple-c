@@ -164,7 +164,7 @@ pub(super) async fn admit(
         let context = "cannot look up a pass";
         let mut tx = pool.begin().await.context(context)?;
         let now = Utc::now();
-        let found = CurrentMove::find(&mut tx, &pass.hash(), address, false, now).await?;
+        let found = CurrentMove::find(&mut tx, &pass.hash(), address, now).await?;
         if let Some(found) = &found {
             note_use(&mut tx, found.id, now).await?;
         }
@@ -237,12 +237,11 @@ async fn note_use(
 impl CurrentMove {
     /// The move of the pass with this hash, if that counts: the move goes on, the pass is
     /// neither too old nor unused for too long, the system still belongs to whom it did, and
-    /// they are not blocked. With `holds` the move cannot be ended until `tx` ends.
+    /// they are not blocked.
     pub(crate) async fn find(
         tx: &mut Transaction<'_, Postgres>,
         hash: &[u8],
         address: Option<IpAddr>,
-        holds: bool,
         now: DateTime<Utc>,
     ) -> Result<Option<CurrentMove>> {
         #[derive(sqlx::FromRow)]
@@ -257,31 +256,20 @@ impl CurrentMove {
             email: Option<String>,
             display_name: Option<String>,
         }
-        macro_rules! counting {
-            ($lock:literal) => {
-                concat!(
-                    "SELECT m.id, m.system_id, m.owner_id, s.name, m.started_at, m.used_at,
-                         u.subject, u.email, u.display_name
-                     FROM moves m
-                         JOIN systems s ON s.id = m.system_id AND s.owner_id = m.owner_id
-                         JOIN users u ON u.id = m.owner_id
-                     WHERE m.pass_hash = $1 AND m.started_at > $2 AND m.used_at > $3
-                         AND NOT u.blocked",
-                    $lock
-                )
-            };
-        }
-        let query = match holds {
-            true => counting!(" FOR UPDATE OF m"),
-            false => counting!(""),
-        };
-        let row: Option<Row> = sqlx::query_as(query)
-            .bind(hash)
-            .bind(now - LASTS)
-            .bind(now - IDLE)
-            .fetch_optional(&mut **tx)
-            .await
-            .context("cannot look up a pass")?;
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT m.id, m.system_id, m.owner_id, s.name, m.started_at, m.used_at, u.subject,
+                 u.email, u.display_name
+             FROM moves m
+                 JOIN systems s ON s.id = m.system_id AND s.owner_id = m.owner_id
+                 JOIN users u ON u.id = m.owner_id
+             WHERE m.pass_hash = $1 AND m.started_at > $2 AND m.used_at > $3 AND NOT u.blocked",
+        )
+        .bind(hash)
+        .bind(now - LASTS)
+        .bind(now - IDLE)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("cannot look up a pass")?;
         Ok(row.map(|row| CurrentMove {
             id: row.id,
             system: System {
@@ -297,15 +285,14 @@ impl CurrentMove {
     }
 
     /// The same move as it is now, in the transaction of a change that it makes: a request's
-    /// body takes its time. Until `tx` ends, neither can the move be ended nor its owner be
-    /// blocked.
+    /// body takes its time. Until `tx` ends, nobody can end the move or block its owner.
     pub async fn again(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         now: DateTime<Utc>,
     ) -> Result<CurrentMove, ApiError> {
         moves::hold(tx, self.system.owner_id, self.system.id).await?;
-        let found = CurrentMove::find(tx, &self.hash, self.address, true, now).await?;
+        let found = CurrentMove::find(tx, &self.hash, self.address, now).await?;
         found.ok_or(ApiError::Unauthenticated)
     }
 

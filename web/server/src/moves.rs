@@ -157,7 +157,7 @@ pub(crate) async fn start(
     .await
     .context(context)?;
     // Whoever may not use the pass gets none.
-    let found = CurrentMove::find(&mut tx, &pass.hash(), address, false, now).await?;
+    let found = CurrentMove::find(&mut tx, &pass.hash(), address, now).await?;
     let Some(current) = found else {
         return Ok(None);
     };
