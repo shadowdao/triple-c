@@ -143,7 +143,16 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
       >
         No
       </Button>
-      <Button size="md" variant="danger" disabled={copy.busy} onClick={() => void copy.cancel()}>
+      <Button
+        size="md"
+        variant="danger"
+        disabled={copy.busy}
+        onClick={() => {
+          // An earlier "Begin anew" may not have reached the service.
+          beginsAnew.current = false;
+          void copy.cancel();
+        }}
+      >
         Yes, cancel the copy
       </Button>
     </>

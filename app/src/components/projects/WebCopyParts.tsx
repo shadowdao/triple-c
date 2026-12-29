@@ -64,8 +64,22 @@ export function More({ label, children }: { label: ReactNode; children: ReactNod
   );
 }
 
+/** As a last row, if there is something without a name. */
+export const unnamed = (count: number) =>
+  count > 0 ? [`and ${count.toLocaleString("en")} more, not named here`] : [];
+
 /** So many are always shown; the others below a fold that says how many they are. */
-export function First({ rows, most = 5 }: { rows: ReactNode[]; most?: number }) {
+export function First({
+  rows: named,
+  more = 0,
+  most = 5,
+}: {
+  rows: ReactNode[];
+  /** How many there are besides, without a name. They are one row. */
+  more?: number;
+  most?: number;
+}) {
+  const rows = [...named, ...unnamed(more)];
   const list = (some: ReactNode[]) => (
     <ul className="space-y-0.5 text-xs text-[var(--text-secondary)]">
       {some.map((row, at) => (
@@ -79,7 +93,7 @@ export function First({ rows, most = 5 }: { rows: ReactNode[]; most?: number }) 
     <div className="space-y-0.5 min-w-0">
       {list(rows.slice(0, shown))}
       {rows.length > shown && (
-        <More label={`${(rows.length - shown).toLocaleString("en")} more`}>
+        <More label={`${(named.length - shown + more).toLocaleString("en")} more`}>
           <div className="max-h-56 overflow-y-auto">{list(rows.slice(shown))}</div>
         </More>
       )}
@@ -91,14 +105,12 @@ export function First({ rows, most = 5 }: { rows: ReactNode[]; most?: number }) 
 export function Behind({ files, more = 0 }: { files: WebCopyBehind[]; more?: number }) {
   return (
     <First
-      rows={[
-        ...files.map((one) => (
-          <>
-            <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
-          </>
-        )),
-        ...(more > 0 ? [`and ${more.toLocaleString("en")} more, not named here`] : []),
-      ]}
+      rows={files.map((one) => (
+        <>
+          <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
+        </>
+      ))}
+      more={more}
     />
   );
 }

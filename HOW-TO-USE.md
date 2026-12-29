@@ -530,7 +530,8 @@ this app. It is a **copy**: the project here stays as it is, and from then on th
    - your conversations, all or some of them; the work of subagents and long outputs can be left out, which makes the copy
      much smaller
    - Claude's memory and the plans of these conversations
-   - your own skills, agents and commands. One that can run or allow something says so, and is only copied if you tick it.
+   - your own skills, agents and commands. One that can run or allow something, has files that were not searched for
+     keys, or has an unusual name says so, and is only copied if you tick it.
      All files in the folder of a skill go along, except those that are named below it: what looks like a key stays here
    - the project's instructions for Claude
 3. In Triple-C Web, open the page of a system, press **Copy a project here…** and then **Copy the line**. Paste that line

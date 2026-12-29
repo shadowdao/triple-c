@@ -1,4 +1,4 @@
-import type { WebCopyChoice, WebCopyInventory } from "../../lib/types";
+import type { WebCopyChoice, WebCopyInventory, WebCopyOwn } from "../../lib/types";
 
 /** What is ticked in the dialog. */
 export interface Picked {
@@ -13,9 +13,13 @@ export interface Picked {
 
 const allOwn = (there: WebCopyInventory) => [...there.skills, ...there.agents, ...there.commands];
 
+/** It has nothing that somebody has to look at before it goes. */
+const isPlain = (one: WebCopyOwn) =>
+  one.brings.length === 0 && one.not_looked === 0 && one.unusual.length === 0;
+
 /**
- * Everything, but for what can run or allow something: for that somebody has to
- * say yes, thing by thing. And nobody has said yet that they know what
+ * Everything, but for what has such a warning: for that somebody has to say
+ * yes, thing by thing. And nobody has said yet that they know what
  * conversations can contain.
  */
 export const pickedAtFirst = (there: WebCopyInventory): Picked => ({
@@ -26,7 +30,7 @@ export const pickedAtFirst = (there: WebCopyInventory): Picked => ({
   instructions: true,
   own: new Set(
     allOwn(there)
-      .filter((one) => one.brings.length === 0)
+      .filter(isPlain)
       .map((one) => one.name),
   ),
   knows: false,

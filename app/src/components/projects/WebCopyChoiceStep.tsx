@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { WebCopyInventory, WebCopyLeft, WebCopyOwn } from "../../lib/types";
 import Button from "../ui/Button";
-import { First, Foreign, More, Names, Note, Tick } from "./WebCopyParts";
+import { First, Foreign, More, Names, Note, Tick, unnamed } from "./WebCopyParts";
 import { needsYes, type Picked } from "./webCopyChoice";
 import {
   besideText,
@@ -173,7 +173,8 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
             {title === "Skills" && (
               <p className="text-xs text-[var(--text-secondary)]">
                 All files in the folder of a skill are copied, except those named below it. What can
-                run or allow something is only copied if you tick it.
+                run or allow something, was not searched for keys or has an unusual name is only
+                copied if you tick it.
               </p>
             )}
             {all.map((one) => (
@@ -245,14 +246,12 @@ function Own({
         <div className="pl-5 space-y-1">
           {stays > 0 && (
             <First
-              rows={[
-                ...one.stays.map(({ name, why }) => (
-                  <>
-                    <Foreign mono>{name}</Foreign> ({besideText(why)})
-                  </>
-                )),
-                ...unnamed(one.more_stay),
-              ]}
+              rows={one.stays.map(({ name, why }) => (
+                <>
+                  <Foreign mono>{name}</Foreign> ({besideText(why)})
+                </>
+              ))}
+              more={one.more_stay}
             />
           )}
           {one.files.length > 0 && (
@@ -272,10 +271,6 @@ function Own({
     </div>
   );
 }
-
-/** As a last row, if there is something without a name. */
-const unnamed = (count: number) =>
-  count > 0 ? [`and ${count.toLocaleString("en")} more, not named here`] : [];
 
 function amountText({ files, folders, bytes }: WebCopyLeft): string {
   const parts = [
@@ -355,12 +350,10 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
             {leftText(why)}: {amountText(one)}
           </p>
           <First
-            rows={[
-              ...one.names
-                .filter((name) => !isTold(name))
-                .map((name) => <Foreign mono>{name}</Foreign>),
-              ...unnamed(one.unnamed),
-            ]}
+            rows={one.names
+              .filter((name) => !isTold(name))
+              .map((name) => <Foreign mono>{name}</Foreign>)}
+            more={one.unnamed}
           />
         </div>
       ))}

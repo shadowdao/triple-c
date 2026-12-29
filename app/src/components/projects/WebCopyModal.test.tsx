@@ -262,11 +262,40 @@ describe("what to copy", () => {
     expect(isFolded(key)).toBe(false);
     expect(key.closest("li")!.textContent).toBe("run.env (has a key or token in it)");
     expect(isFolded(screen.getByText("secrets8/"))).toBe(true);
-    expect(screen.getByText("6 more")).toBeTruthy();
+    // Five with a name, and the four without one.
+    expect(screen.getByText("9 more")).toBeTruthy();
     expect(screen.getByText("and 4 more, not named here")).toBeTruthy();
     const files = screen.getByText(/1,200 files to copy/).closest("details")!;
     expect(within(files).getByText("big.bin")).toBeTruthy();
     expect(files.textContent).toContain("and 1,198 more");
+  });
+
+  it("ticks nothing at first that has a warning of its own", async () => {
+    webCopyLook.mockResolvedValue(
+      inventory({
+        skills: [
+          own("skills/plain"),
+          own("skills/part", { stays: [{ name: "run.env", why: "has-key" }] }),
+          own("skills/unread", { not_looked: 1 }),
+          own("skills/runs", { brings: ["hooks"] }),
+        ],
+        agents: [own("agents/pееl.md", { unusual: ["U+0435"] })],
+        commands: [own("commands/large.md", { not_looked: 1 }), own("commands/small.md")],
+      }),
+    );
+    show(copyWith({ state: "none" }));
+    await screen.findByText(/3 conversations/);
+    const isTicked = (name: RegExp) => tick(name).checked;
+    expect([/^plain/, /^part/, /small/].map(isTicked)).toEqual([true, true, true]);
+    expect([/^unread/, /^runs/, /^pееl/, /large/].map(isTicked)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    // Each can be ticked all the same.
+    fireEvent.click(tick(/^unread/));
+    expect(isTicked(/^unread/)).toBe(true);
   });
 
   it("does not hide below a fold what somebody would think was copied", async () => {
@@ -477,6 +506,32 @@ describe("when something that was chosen is missing", () => {
     expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
     fireEvent.click(button("Copy the rest"));
     expect(copy.resume).toHaveBeenCalledWith(11);
+  });
+
+  it("counts below the fold all that is missing, not the lines", () => {
+    const names = Array.from({ length: 8 }, (_, n) => ({ name: `plans/${n}.md`, why: "gone" }));
+    show(
+      copyWith(
+        stopped({
+          problem: { code: "missing", text: "The project has changed." },
+          missing: { files: 11, of_files: 14, conversations: 0, of_conversations: 7, names },
+        }),
+      ),
+    );
+    expect(screen.getByText("6 more")).toBeTruthy();
+    expect(screen.getByText("and 3 more, not named here")).toBeTruthy();
+  });
+
+  it("closes at a Cancel after a Begin anew that the service did not hear", async () => {
+    const copy = copyWith(missing());
+    const { onClose, to } = show(copy);
+    fireEvent.click(button("Begin anew"));
+    const refused = { problem: { code: "not-cancelled", text: "The service could not be told." } };
+    to({ ...copy, view: stopped(refused) });
+    fireEvent.click(button("Cancel the copy"));
+    fireEvent.click(button("Yes, cancel the copy"));
+    to(copyWith({ state: "none" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 
   it("can be begun anew, in the same dialog", async () => {
