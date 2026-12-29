@@ -104,7 +104,7 @@ give `--from`: AWS does not see a public address there.
 
 What the policy allows: looking at the instances, images and networks of this region, and at
 which types its zones have; starting instances from an
-image with our tag, of four small types on shared hosts, with encrypted disks of at most 50 GB and ordinary
+image with our tag, of four small types on shared hosts, with encrypted disks of at most 200 GB and ordinary
 speed (3,000 IOPS, 125 MiB/s), in this network, with new network cards; and starting, stopping and deleting those with this installation's tag. **It cannot limit how many
 there are**: the platform's limit does that, and only for this service.
 
