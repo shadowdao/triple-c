@@ -957,8 +957,7 @@ impl Copies {
                     self.placed(project_id, None);
                 }
                 // As in `run::finish`: nobody here can know.
-                Err(Refusal::NotLetIn) => return Ok(self.complete(project_id, done, false)),
-                _ => return Ok(self.complete(project_id, done, true)),
+                heard => return Ok(self.complete(project_id, done, heard.is_ok())),
             }
         }
         let cancelled = tokio::time::timeout(PATIENCE, client.cancel()).await;

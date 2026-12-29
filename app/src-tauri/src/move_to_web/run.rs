@@ -169,8 +169,8 @@ pub enum Halt {
     Stuck(Problem),
     /// The service knows nothing of it any more.
     Over(Problem),
-    /// Everything was in its place, and then the pass had ended without an
-    /// answer that says why: it is there, or was taken back at that moment.
+    /// Everything was in its place, and then the service was not heard to end
+    /// it: it is there, or was taken back at that moment.
     Unseen(Box<Outcome>),
 }
 
@@ -586,8 +586,12 @@ impl<S: Source> Run<S> {
                 (self.job.placed)(None);
                 return Ok(Next::Turn);
             }
-            // All is in its place, and the service ends it by itself after a day.
-            Err(refusal) => log::warn!("Copy to Triple-C Web: the end was not told: {refusal}"),
+            // All was in its place, and the service ends it by itself after a day. It can
+            // have been taken back meanwhile, so this is not the same as an answer.
+            Err(refusal) => {
+                log::warn!("Copy to Triple-C Web: the end was not told: {refusal}");
+                return Err(Halt::Unseen(Box::new(outcome)));
+            }
         }
         // What lies here goes once it is written down what came of it: `Copies::ended`.
         Ok(Next::Done(outcome))

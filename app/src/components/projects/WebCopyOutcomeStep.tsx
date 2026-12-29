@@ -41,8 +41,9 @@ export default function WebCopyOutcomeStep({
       {isUnseen && (
         <Note>
           <p>
-            The copy has ended, but the last answer of the service did not get here. The page of the
-            system shows whether it is still there: it can have been taken back at that moment.
+            Everything was put into its place, but the last answer of the service did not get here.
+            The page of the system shows whether it is still there: it can have been taken back at
+            that moment.
           </p>
         </Note>
       )}

@@ -357,13 +357,36 @@ async fn a_list_that_goes_backwards_ends() {
 }
 
 #[tokio::test]
-async fn it_is_done_although_the_end_cannot_be_told() {
-    let service = Service::start().await;
-    let app = App::new();
-    service.instead("POST /finish", u32::MAX, 500, json!({"error": "x"}));
-    app.begun(&service).await;
-    app.done().await;
-    assert!(app.copies.kept_text(&app.project).is_none());
+async fn if_the_end_cannot_be_told_it_is_not_said_that_it_was_heard() {
+    // The last two are a proxy's.
+    for status in [500, 503, 401, 404] {
+        let service = Service::start().await;
+        let app = App::new();
+        service.instead("POST /finish", u32::MAX, status, json!({"error": "x"}));
+        app.begun(&service).await;
+        app.ended_unseen().await;
+        assert!(!service.inner().is_finished);
+        assert!(app.copies.kept_text(&app.project).is_none());
+        app.again().ended_unseen().await;
+    }
+}
+
+#[tokio::test]
+async fn nor_is_it_after_cancel() {
+    for status in [503, 401, 404] {
+        let service = Service::start().await;
+        let app = App::new();
+        // It is under way when somebody cancels, and then there is another answer.
+        service.inner().hold = Some(("POST /api/move/finish", ms(2500)));
+        service.instead("POST /finish", u32::MAX, status, json!({"error": "x"}));
+        app.begun(&service).await;
+        service.until("POST /finish").await;
+        service.inner().hold = None;
+        app.cancel().await;
+        app.ended_unseen().await;
+        assert!(!service.inner().is_finished);
+        app.again().ended_unseen().await;
+    }
 }
 
 #[tokio::test]
