@@ -1377,9 +1377,9 @@ deleted. It cannot be rebuilt, has no snapshots, and is not updated by this serv
 [what is different there](#systems-at-aws).
 
 **It costs money by the hour.** For each system AWS charges about $0.10 for every hour that it runs, with 2 cores and 8 GB of
-memory. That is about $75 a month if it is never stopped. A stopped one still costs its disks, about $3 to $6 a month. What is
-sent to the internet can cost more. These are prices of `us-west-2` in 2026. A platform without systems costs up to $1 a
-month, for the image.
+memory. That is about $75 a month if it is never stopped. A stopped one still costs its disks, about 8
+cents a month for each GB: about $4 with a disk of 30 GB, and $18 with one of 200 GB. What is sent to the internet can cost
+more. These are prices of `us-west-2` in 2026. A platform without systems costs up to $1 a month, for the image.
 
 First prepare the account as described in [Setting up AWS](aws/README.md): a network, an image, and a user or role for this
 service. `setup.sh access` asks for the ID of this installation, which the form shows. Then, on the page:
@@ -1394,7 +1394,8 @@ service. `setup.sh access` asks for the ID of this installation, which the form 
    do. It is a dry run of what is sent for a system, for each size and subnet. A dry run looks at the permissions: whether the quotas of the account and AWS itself have room for a system
    shows only when one is made.
 5. Add **sizes**: one of the four machines that the policy allows, `m7i-flex.large`, `c7i-flex.large`, `t3.large` and `t3.medium`, with a disk of 1
-   to 50 GB. An account on the free plan of AWS can only have the first two.
+   to 200 GB. An account on the free plan of AWS can only have the first two. If `setup.sh access` ran when 50 GB were the most,
+   run it again before you add a larger one.
 6. **Check again, and open it.** It opens only after a check that found no error, of the settings and sizes as they are saved.
    After another setting or a new size nothing new can be created there until it was checked again; what there is goes on.
 
@@ -1536,6 +1537,25 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
   terminal is shown in the same window. Going back leads to the list.
 - A terminal has an address, `/terminal#terminal=SYSTEM/TERMINAL`, which works only for its owner. Loading the
   tab again, or signing in again in it, leads to the same terminal.
+- **"Continue a conversation"**, beside "New terminal", lists the conversations with Claude that are on the system, the
+  newest first, with their title or first words, their folder and their age. Choose one, and Claude goes on with it in a
+  new terminal, in the folder where it was begun. If that folder is not there any more, cannot be used, or is neither in
+  `/workspace` nor in `/home/claude`, it goes on in `/workspace`. The terminal gets the backend of the system and the permission mode of
+  your settings.
+  - One that is open already leads to its terminal. Two terminals with the same conversation would not see what the
+    other one does, and only one of the two would be there later.
+  - Conversations of scheduled tasks and of other programs (`claude -p`) are not listed. There are at most 50; in a
+    terminal of Claude Code, `/resume` leads to the others.
+  - If you have signed in to another Claude account since, Claude Code asks first. Choose "Copy to … and continue": only
+    pressing Enter ends it. The copy is a conversation of its own, and the first one stays.
+  - Claude Code itself removes conversations that were not used for 30 days, unless `cleanupPeriodDays` in its settings
+    says otherwise.
+  - **The new terminal is called by the title**, or by the first words if there is none, cut to 80 characters. Like the
+    name of every terminal that is then in the memory of the service, in tmux on the system, and in
+    [notifications](#an-app-and-notifications), so it can be on a locked screen. **Settings** > **Names in
+    notifications** leaves it out there.
+  - The service reads the list on the system when you ask for it, and neither stores nor logs it. If one of your variables
+    sets `CLAUDE_CONFIG_DIR`, the conversations are in another place and are not listed.
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
@@ -2043,7 +2063,8 @@ or iPad they work only in the installed app.
   sees the address of this service's machine, when something is sent, how urgent it is, and a key that is the
   same for all from here.
 - **It says that an agent needs you or is done, and which one, but never why, nor what Claude said.** A name
-  can be too much for a locked screen as well. **Settings** > **Names in notifications** leaves out the names
+  can be too much for a locked screen as well, above all that of a terminal in which you
+  [continue a conversation](#terminals): it is the title that Claude or you gave it, or your first words. **Settings** > **Names in notifications** leaves out the names
   of terminals and systems, and an admin can enforce that for everybody. A terminal is called what it was
   named when it was opened, whatever renames it on the system. The service forgets that when it restarts:
   of terminals that were open then it says "A terminal on notebook". So it is after a system was away for more

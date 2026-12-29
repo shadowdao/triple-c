@@ -97,6 +97,7 @@ async fn fixture_for(
     let pool = &state.pool;
     let (url, body) = match path {
         "/api/systems/{id}/terminals"
+        | "/api/systems/{id}/conversations"
         | "/api/systems/{id}/terminals/{terminal}"
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"

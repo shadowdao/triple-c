@@ -699,7 +699,7 @@ async fn a_size_is_of_its_platforms_kind() {
             with(small(), "instance_type", json!("m7i.48xlarge")),
             "one of m7i-flex.large",
         ),
-        (id, with(small(), "data_gib", json!(51)), "from 1 to 50"),
+        (id, with(small(), "data_gib", json!(201)), "from 1 to 200"),
         (at_home, small(), "only for a platform at AWS"),
         (at_home, without(plain.clone(), "cores"), "missing"),
     ] {

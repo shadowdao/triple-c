@@ -4,6 +4,8 @@
 Description=Triple-C data disk
 
 [Service]
+# So that it can be read from outside, where nobody signs in. No token is in it.
+StandardOutput=journal+console
 Type=oneshot
 RemainAfterExit=yes
 # Checking a large filesystem takes a while.

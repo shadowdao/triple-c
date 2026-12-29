@@ -213,7 +213,7 @@ async fn what_the_policy_does_not_allow_is_refused() {
             (disk(n, "Encrypted"), None),
             (disk(n, "VolumeType"), Some("io2")),
             (disk(n, "VolumeType"), None),
-            (disk(n, "VolumeSize"), Some("51")),
+            (disk(n, "VolumeSize"), Some("201")),
             (disk(n, "VolumeSize"), None),
             (disk(n, "Iops"), Some("3001")),
             (disk(n, "Throughput"), Some("126")),
@@ -243,7 +243,7 @@ async fn what_the_policy_does_not_allow_is_refused() {
     assert_eq!(code(&fake, &asked), "UnauthorizedOperation");
     fake.set_installation(INSTALLATION);
     assert!(fake.states().is_empty());
-    for (n, size) in [(1, "50"), (2, "50")] {
+    for (n, size) in [(1, "200"), (2, "200")] {
         let asked = with(&asked, &disk(n, "VolumeSize"), Some(size));
         let asked = with(&asked, "ClientToken", Some(&format!("job{n}")));
         assert_eq!(code(&fake, &asked), "");
