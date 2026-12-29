@@ -922,6 +922,21 @@ async fn what_is_being_placed_comes_to_its_end_whoever_ends_the_move() {
     world.finish().await;
 }
 
+#[tokio::test]
+async fn a_placed_copy_whose_app_never_came_back_is_finished() {
+    let world = World::new().await;
+    let app = world.unpacked().await;
+    accepted(app.place(2).await);
+    assert!(app.rest().await["placed"].is_object());
+    world
+        .run("UPDATE moves SET used_at = now() - interval '2 days', started_at = now() - interval '3 days'")
+        .await;
+    let now = chrono::Utc::now();
+    moves::prune(&world.setup.pool, now).await.unwrap();
+    assert_eq!(world.one("state").await, "finished");
+    world.finish().await;
+}
+
 /// It is another program's, or somebody's who wants to harm the service.
 #[tokio::test]
 async fn nonsense_from_a_system_is_refused_and_bounded() {
@@ -940,6 +955,8 @@ async fn nonsense_from_a_system_is_refused_and_bounded() {
         r#"{"ok":true}"#.into(),
         r#"{"ok":false}"#.into(),
         r#"{"ok":false,"error":"<b>"}"#.into(),
+        // Else good, but it says that it is not, or why.
+        r#"{"ok":false,"state":"sending","unpacked":{"bundles":0,"files":0,"bytes":0}}"#.into(),
         r#"{"ok":true,"state":"sending","unpacked":{"bundles":-1,"files":0,"bytes":0}}"#.into(),
         r#"{"ok":true,"state":"sending","unpacked":{"bundles":5000,"files":0,"bytes":0}}"#.into(),
         r#"{"ok":true,"state":"sending","unpacked":{"bundles":0,"files":0,"bytes":0},"received":99999999}"#.into(),
