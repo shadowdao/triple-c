@@ -721,7 +721,7 @@ async fn a_browser_is_one_persons_and_ends_with_its_last_session() {
     for token in ["x", &random] {
         stranger.token = Some(token.to_owned());
         let out = stranger.send(Method::POST, "/api/sign-out", None);
-        let out = tokio::time::timeout(Duration::from_secs(10), out).await;
+        let out = tokio::time::timeout(common::machine::HANGS, out).await;
         assert_eq!(out.unwrap().status, StatusCode::NO_CONTENT);
     }
     held.rollback().await.unwrap();

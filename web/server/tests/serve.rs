@@ -38,7 +38,7 @@ async fn refuses(address: SocketAddr) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), refused)
+    tokio::time::timeout(common::machine::HANGS, refused)
         .await
         .expect("it still takes connections");
 }
@@ -392,7 +392,7 @@ mod binary {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(20), pruned)
+        tokio::time::timeout(common::machine::HANGS, pruned)
             .await
             .expect("not everything that has expired was removed");
         service.stop("-TERM").await;
@@ -471,7 +471,7 @@ mod binary {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             };
-            tokio::time::timeout(Duration::from_secs(20), started)
+            tokio::time::timeout(common::machine::HANGS, started)
                 .await
                 .expect("the service did not start");
 
@@ -768,7 +768,7 @@ async fn asks(proxied: SocketAddr, client: &str, path: &str) -> (TcpStream, u16)
 async fn until_answered(proxied: SocketAddr, client: &str, status: u16) {
     let start = Instant::now();
     while asks(proxied, client, "/healthz").await.1 != status {
-        assert!(start.elapsed() < Duration::from_secs(20), "never {status}");
+        assert!(start.elapsed() < common::machine::HANGS, "never {status}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -883,7 +883,7 @@ async fn a_connection_counts_for_whom_it_serves() {
     let again = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.1\r\n\r\n";
     open[0].write_all(again.as_bytes()).await.unwrap();
     let mut answer = Vec::new();
-    let first = tokio::time::timeout(Duration::from_secs(20), open[0].read_buf(&mut answer));
+    let first = tokio::time::timeout(common::machine::HANGS, open[0].read_buf(&mut answer));
     assert!(first.await.expect("no answer").unwrap() > 0);
     let read = async { while open[0].read_buf(&mut answer).await.unwrap() > 0 {} };
     let read = tokio::time::timeout(Duration::from_millis(300), read).await;
@@ -1227,7 +1227,7 @@ async fn a_port_connection_outlives_the_limit() {
 
     let start = Instant::now();
     stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(20), server)
+    tokio::time::timeout(common::machine::HANGS, server)
         .await
         .expect("it does not stop")
         .unwrap();
@@ -1281,7 +1281,7 @@ async fn a_connection_that_lasts_takes_no_other_request() {
         if path == "/after" {
             let start = Instant::now();
             while port_requests(&hub) == 0 {
-                assert!(start.elapsed() < Duration::from_secs(20));
+                assert!(start.elapsed() < common::machine::HANGS);
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
@@ -1314,7 +1314,7 @@ async fn a_websocket_to_a_port_can_begin_late() {
     let (address, hub, _stop, server) = lasting_server(longest, longest).await;
     let request = format!("ws://{address}/ws");
     let connecting = tokio_tungstenite::connect_async(request);
-    let connected = tokio::time::timeout(Duration::from_secs(20), connecting).await;
+    let connected = tokio::time::timeout(common::machine::HANGS, connecting).await;
     let (mut socket, _) = connected.unwrap().unwrap();
     use futures_util::{SinkExt, StreamExt};
     tokio::time::sleep(longest * 3).await;
@@ -1393,7 +1393,7 @@ async fn the_kernel_asks_who_is_still_there() {
             break;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < common::machine::HANGS,
             "it never asks: {timer}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
