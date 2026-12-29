@@ -24,6 +24,7 @@ use crate::host::{AttachedExec, ExecChunk};
 mod against_the_program;
 #[cfg(target_os = "linux")]
 mod hostile;
+mod keys;
 mod live;
 #[cfg(target_os = "linux")]
 mod packing;
@@ -120,6 +121,8 @@ struct World {
     home: PathBuf,
     workspace: PathBuf,
     store: PathBuf,
+    /// Scripts in the place of ours that have this text in them.
+    instead: Mutex<Vec<(String, String)>>,
 }
 
 fn unit(id: &str) -> String {
@@ -138,6 +141,7 @@ impl World {
             home,
             workspace,
             store: root.path().join("store"),
+            instead: Mutex::default(),
             _root: root,
         }
     }
@@ -190,10 +194,19 @@ impl World {
         world
     }
 
+    /// As if somebody in the container had put another program there.
+    #[cfg(target_os = "linux")]
+    fn instead(&self, of: &str, script: &str) {
+        let mut all = self.instead.lock().unwrap();
+        all.retain(|(part, _)| part != of);
+        all.push((of.to_string(), script.to_string()));
+    }
+
     fn inside(&self) -> Inside {
         Inside::Here {
             home: self.home.clone(),
             workspace: self.workspace.clone(),
+            instead: self.instead.lock().unwrap().clone(),
         }
     }
 

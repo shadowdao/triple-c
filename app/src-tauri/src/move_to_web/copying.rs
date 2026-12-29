@@ -7,10 +7,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::about::is_read;
+use super::about::{is_main, is_read};
 use super::brings::{self, Word, Words};
 use super::error::MoveError;
 use super::inside::{self, broken, Inside};
+use super::keys;
 use super::listing::Listing;
 use super::pack::{self, hex, Entry};
 use super::plan::{is_cut, Plan, Planned, GROWTH};
@@ -71,8 +72,10 @@ pub enum StayedWhy {
     Grown,
     /// A conversation without one whole line.
     Empty,
-    /// It brings more than the person said yes to.
+    /// It brings more than the person said yes to, or has other files than then.
     Changed,
+    /// A key or a token is in it since it was chosen.
+    HasKey,
 }
 
 /// A bundle that lies on this computer.
@@ -401,12 +404,32 @@ impl Copying {
                 }),
             }
         }
+        // A skill that has other files now is another skill.
+        let chosen: BTreeSet<&str> = planned.iter().map(|file| file.path.as_str()).collect();
+        let units: BTreeSet<&str> = of_skills(planned).collect();
+        let changed: BTreeSet<String> = listing
+            .files
+            .iter()
+            .filter(|(path, file)| {
+                units.contains(file.place.unit.as_str())
+                    && !chosen.contains(path.as_str())
+                    && !self.plan.with_key.contains(*path)
+            })
+            .map(|(_, file)| file.place.unit.clone())
+            .collect();
+        let mut parts: BTreeMap<String, usize> = BTreeMap::new();
+        for unit in of_skills(planned) {
+            *parts.entry(unit.to_string()).or_default() += 1;
+        }
+
         let raw = self.folder.part()?;
         let mut read = Taken {
             raw,
             end: 0,
             entries: Vec::new(),
             units: HashMap::new(),
+            changed,
+            parts,
             growth: 0,
             stayed,
             shrank: false,
@@ -416,7 +439,8 @@ impl Copying {
         }
         let (input, arguments) = inside::names(waiting.keys().map(String::as_str));
         let go_through = move |from: &mut dyn Read| {
-            inside::read_archive(from, |head, content| {
+            let most = waiting.len();
+            inside::read_archive(from, most, |head, content| {
                 // One that was not asked for, or came before.
                 let wanted = waiting.remove(&head.path).ok_or(MoveError::Unexpected)?;
                 read.take(wanted, head, content, growth)
@@ -429,11 +453,19 @@ impl Copying {
             Ok(read)
         };
         let (mut read, said) = inside
-            .run(inside::PACK, &arguments, input, go_through)
+            .run_for(inside::TO_PACK, inside::PACK, &arguments, input, go_through)
             .await?;
         read.shrank = said.shrank;
         Ok(read)
     }
+}
+
+/// The skill of each file that belongs to one.
+fn of_skills(files: &[Planned]) -> impl Iterator<Item = &str> {
+    files
+        .iter()
+        .filter(|file| file.kind == Kind::Skill)
+        .map(|file| file.unit.as_str())
 }
 
 impl Made {
@@ -460,6 +492,10 @@ struct Taken {
     entries: Vec<Entry>,
     /// Of skills, agents and commands, by path.
     units: HashMap<String, (Kind, String)>,
+    /// Skills that have other files than when they were chosen.
+    changed: BTreeSet<String>,
+    /// How many files each skill had then.
+    parts: BTreeMap<String, usize>,
     growth: u64,
     stayed: Vec<Stayed>,
     shrank: bool,
@@ -566,55 +602,80 @@ impl Taken {
         Ok(())
     }
 
-    /// Between the yes and now somebody, or Claude, may have written hooks
-    /// into a skill. It is judged by exactly the bytes that would go.
+    /// Between the yes and now somebody, or Claude, may have written hooks or
+    /// a key into a skill. It is judged by exactly the bytes that would go, and
+    /// goes as it was then, as a whole, or stays.
     fn leave_what_changed(
         &mut self,
         agreed: &BTreeMap<String, Words>,
     ) -> Result<Vec<Stayed>, MoveError> {
-        let mut now: BTreeMap<&str, (Words, bool)> = BTreeMap::new();
+        #[derive(Default)]
+        struct Now {
+            words: Words,
+            has_main: bool,
+            files: usize,
+        }
+        let mut now: BTreeMap<&str, Now> = BTreeMap::new();
+        let mut with_key: BTreeSet<String> = BTreeSet::new();
         for entry in &self.entries {
             let Some((kind, unit)) = self.units.get(&entry.path) else {
                 continue;
             };
-            let (words, is_whole) = now.entry(unit).or_default();
+            let now = now.entry(unit).or_default();
+            now.files += 1;
             if entry.run {
-                words.insert(Word::Programs);
+                now.words.insert(Word::Programs);
+            }
+            now.has_main |= is_main(*kind, unit, &entry.path);
+            let mut beginning = Vec::new();
+            (&self.raw.file).seek(SeekFrom::Start(entry.start))?;
+            let most = entry
+                .size
+                .min(brings::MOST_READ.max(keys::MOST_READ) as u64);
+            (&self.raw.file).take(most).read_to_end(&mut beginning)?;
+            if keys::in_text(&beginning) {
+                with_key.insert(entry.path.clone());
             }
             if is_read(*kind, &entry.path) {
-                let mut beginning = Vec::new();
-                (&self.raw.file).seek(SeekFrom::Start(entry.start))?;
-                let most = entry.size.min(brings::MOST_READ as u64);
-                (&self.raw.file).take(most).read_to_end(&mut beginning)?;
-                words.extend(brings::in_file(
-                    &beginning,
-                    entry.size,
-                    *kind == Kind::Agent,
-                ));
-                *is_whole |=
-                    *kind != Kind::Skill || entry.path.len() == unit.len() + "/SKILL.md".len();
+                let is_agent = *kind == Kind::Agent;
+                now.words
+                    .extend(brings::in_file(&beginning, entry.size, is_agent));
             }
         }
-        let bad: BTreeSet<String> = now
-            .into_iter()
-            .filter(|(unit, (words, is_whole))| {
-                !is_whole
+        let bad: BTreeSet<&str> = now
+            .iter()
+            .filter(|(unit, now)| {
+                !now.has_main
+                    || self.changed.contains(**unit)
+                    || self
+                        .parts
+                        .get(**unit)
+                        .is_some_and(|then| *then != now.files)
                     || !agreed
-                        .get(*unit)
-                        .is_some_and(|agreed| words.is_subset(agreed))
+                        .get(**unit)
+                        .is_some_and(|agreed| now.words.is_subset(agreed))
             })
-            .map(|(unit, _)| unit.to_string())
+            .map(|(unit, _)| *unit)
+            .chain(
+                with_key
+                    .iter()
+                    .map(|path| self.units[path.as_str()].1.as_str()),
+            )
             .collect();
         let mut stayed = Vec::new();
-        let units = &self.units;
         self.entries.retain(|entry| {
-            let is_bad = units
+            let is_bad = self
+                .units
                 .get(&entry.path)
-                .is_some_and(|(_, unit)| bad.contains(unit));
+                .is_some_and(|(_, unit)| bad.contains(unit.as_str()));
             if is_bad {
                 stayed.push(Stayed {
                     path: entry.path.clone(),
-                    why: StayedWhy::Changed,
+                    why: if with_key.contains(&entry.path) {
+                        StayedWhy::HasKey
+                    } else {
+                        StayedWhy::Changed
+                    },
                 });
             }
             !is_bad

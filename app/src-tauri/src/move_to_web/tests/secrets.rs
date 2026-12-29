@@ -22,6 +22,7 @@ const SECRETS: &[(&str, &str)] = &[
     (".claude/state/x.json", "%"),
     (".claude/debug/log.txt", "%"),
     (".claude/telemetry/x.json", "%"),
+    (".claude/downloads/x.json", "%"),
     (".claude/statsig/x", "%"),
     (".claude/cache/x.json", "%"),
     (".claude/remote-settings.json", "%"),
@@ -125,14 +126,18 @@ pub fn secret_home() -> World {
     world
 }
 
-/// All that this part of the app has written to the log, in all tests.
+/// All that the app has written to the log, in all tests.
 struct Log(std::sync::Mutex<String>);
 
 impl log::Log for Log {
-    fn enabled(&self, _: &log::Metadata) -> bool {
-        true
+    fn enabled(&self, of: &log::Metadata) -> bool {
+        // The libraries log what crosses the line, which the app does not keep.
+        of.target().starts_with("triple_c")
     }
     fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
         self.0
             .lock()
             .unwrap()
@@ -143,11 +148,43 @@ impl log::Log for Log {
 
 static LOG: Log = Log(std::sync::Mutex::new(String::new()));
 
-#[tokio::test]
-async fn no_mark_is_in_a_bundle_a_log_or_an_error() {
+fn listen_to_the_log() {
     if log::set_logger(&LOG).is_ok() {
         log::set_max_level(log::LevelFilter::Trace);
     }
+}
+
+/// On AWS the agent is in the container, and somebody may have replaced it.
+#[tokio::test]
+async fn what_an_agent_answers_is_not_in_the_log() {
+    use futures_util::SinkExt;
+    listen_to_the_log();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (line, _) = listener.accept().await.unwrap();
+        let mut line = tokio_tungstenite::accept_async(line).await.unwrap();
+        let _ = line.next().await;
+        let answer = r#"{"type":"error","error":"tcw-mark-95\n[INFO] a line that nobody wrote"}"#;
+        let answer = tokio_tungstenite::tungstenite::Message::text(answer);
+        line.send(answer).await.unwrap();
+        let _ = line.next().await;
+    });
+    let agent = crate::host::AgentEndpoint::loopback(port, "made-up".to_string());
+    let inside = Inside::Container(crate::host::ContainerTarget::Agent(agent));
+    let error = inventory::look(&inside, &known()).await.unwrap_err();
+    assert!(!format!("{error}{error:?}").contains(MARK));
+    let log = LOG.0.lock().unwrap();
+    assert!(log.contains("could not start reading in the AWS workspace"));
+    assert!(
+        !log.contains(MARK) && !log.contains("nobody wrote"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn no_mark_is_in_a_bundle_a_log_or_an_error() {
+    listen_to_the_log();
     let world = secret_home();
     let there = world.look().await;
     let shown = format!("{there:?}{}", serde_json::to_string(&there).unwrap());
@@ -226,18 +263,88 @@ async fn what_stays_is_named_by_its_reason() {
             "skills/peel/ssh",
         ]
     );
-    assert_eq!(count(Why::Key), 3);
+    assert_eq!(count(Why::Key), 4);
     assert_eq!(count(Why::Hidden), 8);
+    // Folders that are not gone through.
+    for (why, names) in [
+        (Why::Plugins, &["plugins/"][..]),
+        (
+            Why::History,
+            &[
+                "file-history/",
+                "history.jsonl",
+                "image-cache/",
+                "paste-cache/",
+            ],
+        ),
+        (
+            Why::State,
+            &[
+                "cache/",
+                "debug/",
+                "downloads/",
+                "shell-snapshots/",
+                "telemetry/",
+            ],
+        ),
+    ] {
+        let found = left(&there, why);
+        assert!(names.iter().all(|name| found.contains(name)), "{found:?}");
+    }
+    let folders = |why| stays.left[&why].folders;
+    assert_eq!(
+        (
+            folders(Why::Plugins),
+            folders(Why::History),
+            folders(Why::State)
+        ),
+        (1, 3, 5)
+    );
     let unknown = left(&there, Why::Unknown);
     for name in [
         "something-new.json",
         "something-new/deep/file.md",
         "settings.json.bak",
-        "skills/no-skill/key",
         "projects/-workspace/11111111-1111-4111-8111-111111111111/precompact.json",
     ] {
         assert!(unknown.contains(&name), "{name}: {unknown:?}");
     }
+}
+
+#[tokio::test]
+async fn what_people_want_is_named_among_many_others() {
+    let world = World::filled();
+    for number in 0..300 {
+        world.write(
+            &format!("{FOLDER}/{FIRST}/subagents/model-calls/{number}"),
+            "x",
+        );
+        let id = format!("{number:08}-1111-4111-8111-111111111111");
+        world.write(&format!("{FOLDER}/{id}/other"), "x");
+    }
+    let kept = [
+        "agent-memory/helper/MEMORY.md",
+        "output-styles/a.md",
+        "projects/-workspace/memory/team/note.md",
+        "rules/style.md",
+        "workflows/a.js",
+    ];
+    for path in kept.into_iter().chain(["new-thing/a.md", "loose.txt"]) {
+        world.write(path, "x");
+    }
+    let there = world.look().await;
+    let mut found = left(&there, Why::NotYet);
+    found.sort_unstable();
+    assert_eq!(found, kept);
+    let unknown = &there.not_copied.left[&Why::Unknown];
+    assert_eq!(unknown.files, 602);
+    let names = left(&there, Why::Unknown);
+    assert!(names.contains(&"new-thing/a.md") && names.contains(&"loose.txt"));
+    // Five of a folder, then the folder, and the rest is said to have no name.
+    let calls = names.iter().filter(|name| name.contains("model-calls/"));
+    assert!(calls.count() <= 6);
+    assert_eq!(names.len(), 52);
+    assert!(unknown.unnamed >= 240, "{}", unknown.unnamed);
 }
 
 #[tokio::test]

@@ -31,6 +31,9 @@ fn an_address_is_shown_without_what_could_be_a_secret() {
             None,
         ),
         ("https://example.com/a%40b", None),
+        // A token as a folder.
+        ("https://example.com/a1b2c3d4e5f6a7b8c9d0e1f2/a.git", None),
+        ("git@example.com:a1b2c3d4e5f6a7b8c9d0e1f2/a.git", None),
         ("ext::sh -c 'echo pw'", None),
         ("/home/someone/repository", None),
         ("file:///home/someone/a", None),
@@ -114,4 +117,24 @@ fn errors_of_the_disk_name_no_file() {
     assert_eq!(full, MoveError::NoRoom);
     let other: MoveError = std::fs::File::open("/tcw-mark/nowhere").unwrap_err().into();
     assert!(!format!("{other}{other:?}").contains("tcw-mark"));
+}
+
+/// More than can be shown is counted.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_is_too_much_to_name_is_counted() {
+    let world = super::World::new();
+    let servers: Vec<String> = (0..502).map(|n| format!("\"s{n:03}\":{{}}")).collect();
+    let text = format!("{{\"mcpServers\":{{{}}}}}", servers.join(","));
+    super::put(&world.home, ".claude.json", text);
+    let git = "{ for n in $(seq 1 102); do printf '/w/%s\\0000\\0000\\0000\\000end\\000' $n; done; printf 'all\\0'; } | gzip -1";
+    world.instead("--no-optional-locks", git);
+    let stays = world.look().await.not_copied;
+    if let Some(servers) = &stays.mcp_servers {
+        assert_eq!((servers.len(), stays.more_mcp_servers), (500, 2));
+    }
+    assert_eq!(
+        (stays.repositories.unwrap().len(), stays.more_repositories),
+        (100, 2)
+    );
 }

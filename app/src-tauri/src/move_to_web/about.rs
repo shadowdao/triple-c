@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::brings::{self, Word, Words};
 use super::error::MoveError;
 use super::inside::{self, broken, read_all, Inside};
+use super::keys;
 use super::listing::Listing;
 use super::rules::{shown, Kind, Why};
 
@@ -25,7 +26,7 @@ cd "$H/.claude" 2>/dev/null || exit 4
     printf '%s\t' "$p"
     { head -c 131072 "$p"; echo; tail -c 131072 "$p"; } 2>/dev/null | gzip -1 | base64 -w0
     printf '\t'
-    grep -aoE '"slug":"[A-Za-z0-9_-]{1,200}"' "$p" 2>/dev/null | sort -u | head -n 100 | tr '\n' ' '
+    grep -aoE '"slug":"[A-Za-z0-9_-]{1,200}"' "$p" 2>/dev/null | sort -u | head -n 101 | tr '\n' ' '
     echo
   done
   echo end
@@ -35,6 +36,10 @@ cd "$H/.claude" 2>/dev/null || exit 4
 const MOST_ENDS: u64 = 2 * 131_072 + 1;
 /// Packed and in base64, never longer than this.
 const MOST_LINE: u64 = 1 << 20;
+/// Of one conversation. The script sends one more, by which it is known.
+const MOST_PLANS: usize = 100;
+/// Of all that is kept of all conversations, in bytes.
+const MOST_TOLD: usize = 64 << 20;
 
 /// What a conversation says of itself. Claude Code describes these files
 /// nowhere, so nothing here has to be there.
@@ -48,6 +53,17 @@ pub struct Told {
     /// Made by `claude -p`, as scheduled tasks are.
     pub scripted: bool,
     pub plans: BTreeSet<String>,
+    /// It names more plans than are looked for.
+    pub has_more_plans: bool,
+}
+
+impl Told {
+    fn size(&self) -> usize {
+        let texts = [&self.title, &self.last, &self.cwd].into_iter().flatten();
+        texts.map(String::len).sum::<usize>()
+            + self.plans.iter().map(|plan| plan.len() + 64).sum::<usize>()
+            + 256
+    }
 }
 
 /// By unit. Those that are gone meanwhile are missing.
@@ -62,8 +78,9 @@ pub async fn conversations(
     let input: String = units.iter().map(|unit| format!("{unit}.jsonl\n")).collect();
     let arguments = [input.len().to_string()];
     let read = move |from: &mut dyn Read| {
-        let units: HashSet<String> = units.into_iter().collect();
+        let mut units: HashSet<String> = units.into_iter().collect();
         let mut found = BTreeMap::new();
+        let mut kept = 0;
         let mut from = BufReader::new(from);
         loop {
             let mut line = Vec::new();
@@ -83,8 +100,8 @@ pub async fn conversations(
                 .next()
                 .and_then(|path| path.strip_suffix(".jsonl"))
                 .unwrap_or("");
-            // One that was not asked for.
-            if !units.contains(unit) {
+            // One that was not asked for, or came before.
+            if !units.remove(unit) {
                 return Err(MoveError::Unexpected);
             }
             let ends = parts.next().unwrap_or("");
@@ -97,16 +114,22 @@ pub async fn conversations(
                 .take(MOST_ENDS)
                 .read_to_end(&mut text);
             let mut told = told(&text);
-            told.plans = parts
-                .next()
-                .unwrap_or("")
-                .split_whitespace()
-                .filter_map(|plan| {
-                    plan.strip_prefix("\"slug\":\"")?
-                        .strip_suffix('"')
-                        .map(String::from)
-                })
-                .collect();
+            for (number, plan) in parts.next().unwrap_or("").split_whitespace().enumerate() {
+                let plan = plan
+                    .strip_prefix("\"slug\":\"")
+                    .and_then(|plan| plan.strip_suffix('"'))
+                    .filter(|plan| plan.len() <= 200)
+                    .ok_or(MoveError::Unexpected)?;
+                match number {
+                    ..MOST_PLANS => _ = told.plans.insert(plan.to_string()),
+                    MOST_PLANS => told.has_more_plans = true,
+                    _ => return Err(MoveError::Unexpected),
+                }
+            }
+            kept += told.size();
+            if kept > MOST_TOLD {
+                return Err(MoveError::TooManyFiles);
+            }
             found.insert(unit.to_string(), told);
         }
     };
@@ -160,6 +183,7 @@ pub fn told(text: &[u8]) -> Told {
             .filter(|cwd| cwd.starts_with('/') && cwd.len() <= 1000 && shown(cwd, 1000) == *cwd),
         scripted: entrypoint.as_deref() == Some("sdk-cli"),
         plans: BTreeSet::new(),
+        has_more_plans: false,
     }
 }
 
@@ -215,6 +239,8 @@ pub struct Names {
     /// None if they could not be read.
     pub mcp_servers: Option<BTreeSet<String>>,
     pub plugins: Option<BTreeSet<String>>,
+    /// How many more there are of the two than are told of.
+    pub more: [u64; 2],
     /// Units that the marketplace has put there.
     pub market: BTreeSet<String>,
     /// Units that Triple-C puts there at each start.
@@ -249,9 +275,9 @@ fn parse_names(from: &mut dyn Read) -> Result<Names, MoveError> {
             continue;
         }
         let names: Option<Vec<String>> = serde_json::from_str(value.trim()).ok();
-        let into = match kind {
-            "mcp" => &mut found.mcp_servers,
-            "plugin" => &mut found.plugins,
+        let (into, more) = match kind {
+            "mcp" => (&mut found.mcp_servers, &mut found.more[0]),
+            "plugin" => (&mut found.plugins, &mut found.more[1]),
             "market" => {
                 let below = |path: &String| {
                     path.split_once("/.claude/")
@@ -274,7 +300,13 @@ fn parse_names(from: &mut dyn Read) -> Result<Names, MoveError> {
                         .iter()
                         .map(|name| shown(name, 100))
                         .filter(|name| !name.is_empty());
-                    into.extend(names.take(MOST_SHOWN - into.len().min(MOST_SHOWN)));
+                    for name in names {
+                        if into.len() < MOST_SHOWN || into.contains(&name) {
+                            into.insert(name);
+                        } else {
+                            *more += 1;
+                        }
+                    }
                 }
             }
             None => *into = None,
@@ -301,6 +333,11 @@ pub fn is_read(kind: Kind, path: &str) -> bool {
     }
 }
 
+/// The file without which nothing of it has a use.
+pub fn is_main(kind: Kind, unit: &str, path: &str) -> bool {
+    is_read(kind, path) && (kind != Kind::Skill || path.len() == unit.len() + "/SKILL.md".len())
+}
+
 /// Takes the skills, agents and commands out that Triple-C or its marketplace
 /// brought, which come back by themselves or are installed again, and folders
 /// in `skills` that are none. What it took are the names.
@@ -310,9 +347,7 @@ pub fn only_own(listing: &mut Listing, names: &Names) -> (BTreeSet<String>, BTre
         .files
         .iter()
         .filter(|(path, file)| {
-            file.place.kind == Kind::Skill
-                && is_read(Kind::Skill, path)
-                && path.len() == file.place.unit.len() + "/SKILL.md".len()
+            file.place.kind == Kind::Skill && is_main(Kind::Skill, &file.place.unit, path)
         })
         .map(|(_, file)| file.place.unit.clone())
         .collect();
@@ -339,64 +374,120 @@ pub fn only_own(listing: &mut Listing, names: &Names) -> (BTreeSet<String>, BTre
     taken
 }
 
-/// What each of these brings, by unit. `wanted` says which are asked for.
-pub async fn brought(
+/// What was found in the files of a skill, an agent or a command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Looked {
+    pub brings: Words,
+    /// Files in which nobody has looked for keys: they are large, or many.
+    pub not_looked: u64,
+}
+
+/// In all skills together, so much is read to look for keys.
+const MOST_LOOKED: u64 = 64 << 20;
+
+/// Reads these, by unit: `wanted` says which are asked for. Files with a key
+/// in them are taken out of the listing, and with its main file a skill.
+pub async fn look_into(
     inside: &Inside,
-    listing: &Listing,
+    listing: &mut Listing,
     wanted: impl Fn(&str) -> bool,
-) -> Result<BTreeMap<String, Words>, MoveError> {
-    let mut found: BTreeMap<String, Words> = BTreeMap::new();
+) -> Result<BTreeMap<String, Looked>, MoveError> {
+    let mut found: BTreeMap<String, Looked> = BTreeMap::new();
     let mut read = BTreeMap::new();
+    let mut size = 0;
     for (path, file) in &listing.files {
         let is_own = matches!(file.place.kind, Kind::Skill | Kind::Agent | Kind::Command);
         if !is_own || !wanted(&file.place.unit) {
             continue;
         }
-        let words = found.entry(file.place.unit.clone()).or_default();
-        if file.run && file.place.kind == Kind::Skill {
-            words.insert(Word::Programs);
-        }
-        if is_read(file.place.kind, path) {
+        let looked = found.entry(file.place.unit.clone()).or_default();
+        let is_read = is_read(file.place.kind, path);
+        let is_looked = file.size <= keys::MOST_READ as u64 && size + file.size <= MOST_LOOKED;
+        if is_read {
             // Until it has been read.
-            words.insert(Word::Unclear);
+            looked.brings.insert(Word::Unclear);
+        }
+        if is_looked {
+            size += file.size;
+        } else {
+            looked.not_looked += 1;
+        }
+        if is_read || is_looked {
             read.insert(path.clone(), file.place.clone());
         }
     }
-    if read.is_empty() {
-        return Ok(found);
+    let (mut words, mut missing, mut bad) = (Vec::new(), read, Vec::new());
+    if !missing.is_empty() {
+        let (input, arguments) = inside::names(missing.keys().map(String::as_str));
+        let go_through = move |from: &mut dyn Read| {
+            let most = missing.len();
+            inside::read_archive(from, most, |head, content| {
+                // One that was not asked for, or came before.
+                let place = missing.remove(&head.path).ok_or(MoveError::Unexpected)?;
+                let mut beginning = Vec::new();
+                content
+                    .take(brings::MOST_READ.max(keys::MOST_READ) as u64)
+                    .read_to_end(&mut beginning)
+                    .map_err(broken)?;
+                if keys::in_text(&beginning) {
+                    bad.push(head.path);
+                } else if is_read(place.kind, &head.path) {
+                    let one = brings::in_file(&beginning, head.size, place.kind == Kind::Agent);
+                    words.push((place.unit, one));
+                }
+                Ok(())
+            })?;
+            Ok((words, missing, bad))
+        };
+        (words, missing, bad) = inside
+            .run(inside::PACK, &arguments, input, go_through)
+            .await?
+            .0;
     }
-    let (input, arguments) = inside::names(read.keys().map(String::as_str));
-    let go_through = move |from: &mut dyn Read| {
-        let mut words = Vec::new();
-        inside::read_archive(from, |head, content| {
-            // One that was not asked for, or came before.
-            let place = read.remove(&head.path).ok_or(MoveError::Unexpected)?;
-            let mut beginning = Vec::new();
-            content
-                .take(brings::MOST_READ as u64)
-                .read_to_end(&mut beginning)
-                .map_err(broken)?;
-            let one = brings::in_file(&beginning, head.size, place.kind == Kind::Agent);
-            words.push((place.unit, one));
-            Ok(())
-        })?;
-        Ok((read, words))
-    };
-    let ((read, words), _) = inside
-        .run(inside::PACK, &arguments, input, go_through)
-        .await?;
-    // A file that could not be read stays unclear.
-    let missing: BTreeSet<String> = read.into_values().map(|place| place.unit).collect();
+
+    for path in bad {
+        let Some(file) = listing.files.get(&path) else {
+            continue;
+        };
+        let (kind, unit) = (file.place.kind, file.place.unit.clone());
+        listing.leave_with_key(&path);
+        if is_main(kind, &unit, &path) {
+            found.remove(&unit);
+            let rest: Vec<String> = listing
+                .files
+                .iter()
+                .filter(|(_, file)| file.place.unit == unit)
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in rest {
+                listing.leave_with_key(&path);
+            }
+        }
+    }
+
     let mut clear: BTreeMap<String, Words> = BTreeMap::new();
     for (unit, one) in words {
         clear.entry(unit).or_default().extend(one);
     }
-    for (unit, words) in &mut found {
-        if let Some(clear) = clear.get(unit) {
-            if !missing.contains(unit) {
-                words.remove(&Word::Unclear);
+    // A file that could not be read stays unclear.
+    let unclear: HashSet<String> = missing
+        .into_iter()
+        .filter(|(path, place)| is_read(place.kind, path))
+        .map(|(_, place)| place.unit)
+        .collect();
+    for file in listing.files.values() {
+        if file.run && file.place.kind == Kind::Skill {
+            if let Some(looked) = found.get_mut(&file.place.unit) {
+                looked.brings.insert(Word::Programs);
             }
-            words.extend(clear);
+        }
+    }
+    for (unit, looked) in &mut found {
+        if let Some(clear) = clear.get(unit) {
+            if !unclear.contains(unit) {
+                looked.brings.remove(&Word::Unclear);
+            }
+            looked.brings.extend(clear);
         }
     }
     Ok(found)

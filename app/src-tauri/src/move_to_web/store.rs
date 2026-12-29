@@ -1,4 +1,4 @@
-//! Where copies under way lie on this computer: `<data_dir>/triple-c/moves/`,
+//! Where copies under way lie on this computer: `<data_local_dir>/triple-c/moves/`,
 //! a folder for each project. The app chooses it; no path of it comes from the
 //! page or goes there. Whole conversations are in it, so only the user can
 //! read it, and nothing stays longer than it is needed: a bundle goes once the
@@ -22,7 +22,8 @@ const FORGOTTEN: Duration = Duration::from_secs(8 * 24 * 3600);
 const PART_LEFT: Duration = Duration::from_secs(24 * 3600);
 
 pub fn root() -> Result<PathBuf, MoveError> {
-    let data = dirs::data_dir().ok_or(MoveError::Disk {
+    // On Windows `data_dir` can be copied to a server of the company.
+    let data = dirs::data_local_dir().ok_or(MoveError::Disk {
         kind: "no data folder".to_string(),
     })?;
     Ok(data.join("triple-c").join("moves"))

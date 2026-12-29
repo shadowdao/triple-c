@@ -9,11 +9,13 @@ use super::brings::Words;
 use super::error::MoveError;
 use super::git::{self, Repository};
 use super::inside::Inside;
-use super::listing::{Left, Listing};
-use super::rules::{shown, Kind, Why};
+use super::listing::{AllBeside, Beside, Left, Listing};
+use super::rules::{is_invisible, shown, Kind, Why};
 
 /// Of the newest of these the titles are read. Others are listed without.
 const MOST_READ: usize = 3_000;
+/// Of one skill.
+const MOST_FILES: usize = 1_000;
 
 /// All names and texts in it but those of the environment come from the
 /// container: they are cut and cleaned, and have to be shown as text.
@@ -21,6 +23,8 @@ const MOST_READ: usize = 3_000;
 pub struct Inventory {
     /// The newest first.
     pub conversations: Vec<Conversation>,
+    /// Of so many, the oldest, no title was read: there are too many.
+    pub without_titles: u64,
     pub memory: Vec<Memory>,
     pub skills: Vec<Own>,
     pub agents: Vec<Own>,
@@ -46,6 +50,8 @@ pub struct Conversation {
     pub work: Amount,
     /// The plans that come with it.
     pub plans: Vec<String>,
+    /// It names more plans than are looked for: some may stay.
+    pub has_more_plans: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -76,6 +82,20 @@ pub struct Own {
     /// What it can run or allow. **Has to be shown, and a yes got for it**,
     /// before anything is sent; the yes comes back as [`super::plan::Yes`].
     pub brings: Words,
+    /// All of its files that go, below its name, if it is a skill: the first
+    /// thousand. `amount` says how many there are.
+    pub files: Vec<String>,
+    /// What is in its folder and stays, with the reason: **has to be shown**,
+    /// because the skill may not work without it. A folder has a `/` behind it.
+    pub stays: Vec<Beside>,
+    /// How many more stay than are in `stays`.
+    pub more_stay: u64,
+    /// So many of its files are too large, or there were too many, to look for
+    /// keys in them. They go.
+    pub not_looked: u64,
+    /// `U+0435` and so on: letters in its name that are not ASCII, and spaces
+    /// in a row. The name can look like another one, so show them.
+    pub unusual: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -85,6 +105,10 @@ pub struct NotCopied {
     /// None if they could not be read.
     pub mcp_servers: Option<Vec<String>>,
     pub plugins: Option<Vec<String>>,
+    /// How many more there are than are named here.
+    pub more_mcp_servers: u64,
+    pub more_plugins: u64,
+    pub more_repositories: u64,
     /// Skills that Triple-C itself installs, and what is from its marketplace.
     pub from_triple_c: Vec<String>,
     pub from_marketplace: Vec<String>,
@@ -94,7 +118,8 @@ pub struct NotCopied {
     pub other_plans: Vec<String>,
     /// All other files in `~/.claude`.
     pub left: BTreeMap<Why, Left>,
-    /// Some folder could not be read, so there may be more.
+    /// Some folder could not be read, or Claude Code was told to use another
+    /// one, so there may be more.
     pub is_incomplete: bool,
 }
 
@@ -125,15 +150,19 @@ pub async fn find(inside: &Inside) -> Result<Found, MoveError> {
     })
 }
 
+/// The variable that moves everything of Claude Code elsewhere.
+const ELSEWHERE: &str = "CLAUDE_CONFIG_DIR";
+
 pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError> {
     let (found, repositories) = tokio::join!(find(inside), git::repositories(inside));
     let Found {
-        listing,
+        mut listing,
         names,
         from_triple_c,
         from_marketplace,
     } = found?;
-    let newest = {
+    let mut looked = about::look_into(inside, &mut listing, |_| true).await?;
+    let newest: Vec<String> = {
         let mut all: Vec<(u64, &str)> = main_files(&listing)
             .map(|(unit, _, time)| (time, unit))
             .collect();
@@ -143,11 +172,8 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             .map(|(_, unit)| unit.to_string())
             .collect()
     };
-    let (told, brought) = tokio::join!(
-        about::conversations(inside, newest),
-        about::brought(inside, &listing, |_| true)
-    );
-    let (mut told, brought) = (told?, brought?);
+    let without_titles = main_files(&listing).count() - newest.len();
+    let mut told = about::conversations(inside, newest).await?;
 
     let mut all: Vec<Conversation> = Vec::new();
     let mut amounts: BTreeMap<(&str, Kind), Amount> = BTreeMap::new();
@@ -165,6 +191,7 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             cwd,
             scripted,
             plans,
+            has_more_plans,
         } = told.remove(unit).unwrap_or_default();
         let plans: Vec<String> = plans_of(&listing, &plans).map(String::from).collect();
         used.extend(plans.iter().cloned());
@@ -181,6 +208,7 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
                 .copied()
                 .unwrap_or_default(),
             plans,
+            has_more_plans,
         });
     }
     all.sort_by(|one, other| {
@@ -190,16 +218,41 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             .then_with(|| one.name.cmp(&other.name))
     });
 
-    let own = |kind| {
+    let mut files: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (path, file) in &listing.files {
+        let unit = file.place.unit.as_str();
+        if let (Kind::Skill, Some(name)) = (file.place.kind, path.get(unit.len() + 1..)) {
+            let files = files.entry(unit).or_default();
+            if files.len() < MOST_FILES {
+                files.push(name.to_string());
+            }
+        }
+    }
+    let mut own = |kind| {
         amounts
             .iter()
             .filter(|((_, other), _)| *other == kind)
-            .map(|((unit, _), amount)| Own {
-                name: unit.to_string(),
-                amount: *amount,
-                brings: brought.get(*unit).cloned().unwrap_or_default(),
+            .map(|((unit, _), amount)| {
+                let looked = looked.remove(*unit).unwrap_or_default();
+                let AllBeside { names, more } =
+                    listing.beside.get(*unit).cloned().unwrap_or_default();
+                Own {
+                    name: unit.to_string(),
+                    amount: *amount,
+                    brings: looked.brings,
+                    files: files.remove(unit).unwrap_or_default(),
+                    stays: names,
+                    more_stay: more,
+                    not_looked: looked.not_looked,
+                    unusual: unusual(unit),
+                }
             })
-            .collect()
+            .collect::<Vec<_>>()
+    };
+    let (skills, agents, commands) = (own(Kind::Skill), own(Kind::Agent), own(Kind::Command));
+    let (repositories, more_repositories) = match repositories {
+        Ok((found, more)) => (Some(found), more),
+        Err(_) => (None, 0),
     };
     let list = |names: BTreeSet<String>| names.into_iter().collect::<Vec<_>>();
     Ok(Inventory {
@@ -212,9 +265,10 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
                 amount: *amount,
             })
             .collect(),
-        skills: own(Kind::Skill),
-        agents: own(Kind::Agent),
-        commands: own(Kind::Command),
+        without_titles: without_titles as u64,
+        skills,
+        agents,
+        commands,
         instructions: known.instructions.as_ref().map(|text| text.len() as u64),
         not_copied: NotCopied {
             environment: known.environment.clone(),
@@ -222,17 +276,35 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             plugins: names.plugins.map(list),
             from_triple_c: list(from_triple_c),
             from_marketplace: list(from_marketplace),
-            repositories: repositories.ok(),
+            more_mcp_servers: names.more[0],
+            more_plugins: names.more[1],
+            more_repositories,
+            repositories,
             other_plans: listing
                 .files
                 .iter()
                 .filter(|(path, file)| file.place.kind == Kind::Plan && !used.contains(*path))
                 .map(|(path, _)| shown(path, 300))
                 .collect(),
-            is_incomplete: listing.is_incomplete,
+            is_incomplete: listing.is_incomplete
+                || known.environment.iter().any(|name| name == ELSEWHERE),
             left: listing.left,
         },
     })
+}
+
+fn unusual(name: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut before = None;
+    for c in name.chars() {
+        let is_odd = !c.is_ascii() || is_invisible(c) || (c == ' ' && before == Some(' '));
+        let code = format!("U+{:04X}", u32::from(c));
+        if is_odd && found.len() < 20 && !found.contains(&code) {
+            found.push(code);
+        }
+        before = Some(c);
+    }
+    found
 }
 
 /// Unit, size and time of each conversation.

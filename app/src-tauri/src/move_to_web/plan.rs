@@ -64,6 +64,9 @@ pub struct Plan {
     pub(super) batches: Vec<Vec<Planned>>,
     /// What may be in each skill, agent and command.
     pub(super) agreed: BTreeMap<String, Words>,
+    /// Files of these in which a key was found: they are known to be there.
+    #[serde(default)]
+    pub(super) with_key: BTreeSet<String>,
     /// As they were then.
     pub(super) instructions: Option<String>,
 }
@@ -73,8 +76,14 @@ pub async fn choose(inside: &Inside, known: &Known, choice: &Choice) -> Result<P
     if !choice.knows && (!choice.conversations.is_empty() || choice.memory) {
         return Err(MoveError::NotAgreed);
     }
-    let found = find(inside).await?;
-    let listing = &found.listing;
+    let mut listing = find(inside).await?.listing;
+    let agreed: BTreeMap<String, Words> = choice
+        .own
+        .iter()
+        .map(|yes| (yes.name.clone(), yes.brings.clone()))
+        .collect();
+    let looked = about::look_into(inside, &mut listing, |unit| agreed.contains_key(unit)).await?;
+    let listing = &listing;
 
     let conversations: BTreeSet<&str> = choice.conversations.iter().map(String::as_str).collect();
     let there: HashSet<&str> = main_files(listing).map(|(unit, ..)| unit).collect();
@@ -83,14 +92,11 @@ pub async fn choose(inside: &Inside, known: &Known, choice: &Choice) -> Result<P
             name: rules::shown(gone, 300),
         });
     }
-    let agreed: BTreeMap<String, Words> = choice
-        .own
-        .iter()
-        .map(|yes| (yes.name.clone(), yes.brings.clone()))
-        .collect();
-    let brought = about::brought(inside, listing, |unit| agreed.contains_key(unit)).await?;
     for (name, words) in &agreed {
-        if !brought.get(name).is_some_and(|now| now.is_subset(words)) {
+        if !looked
+            .get(name)
+            .is_some_and(|now| now.brings.is_subset(words))
+        {
             return Err(MoveError::Changed {
                 name: rules::shown(name, 300),
             });
@@ -131,7 +137,9 @@ pub async fn choose(inside: &Inside, known: &Known, choice: &Choice) -> Result<P
         .instructions
         .clone()
         .filter(|text| choice.instructions && !text.trim().is_empty());
-    divide(chosen, agreed, instructions)
+    let mut plan = divide(chosen, agreed, instructions)?;
+    plan.with_key = listing.with_key.clone();
+    Ok(plan)
 }
 
 /// The small things first, then one conversation after another. A skill is
@@ -197,6 +205,7 @@ fn divide(
         bytes,
         batches,
         agreed,
+        with_key: BTreeSet::new(),
         instructions,
     })
 }

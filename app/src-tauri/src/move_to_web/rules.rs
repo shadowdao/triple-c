@@ -4,10 +4,12 @@
 //!
 //! The patterns are those of `docs/superpowers/specs/2026-12-28-web-move-format.md`
 //! ("Paths"), which the program in the system checks again. There is no list
-//! of secrets to leave out that could be incomplete; [`looks_like_a_key`] is
-//! only an additional help for what people put into their skills.
+//! of secrets to leave out that could be incomplete; `keys.rs` is
+//! an additional help for what people put into their skills.
 
 use serde::{Deserialize, Serialize};
+
+use super::keys;
 
 pub const FORMAT: u32 = 1;
 /// The largest that a `ustar` head can say.
@@ -62,8 +64,10 @@ pub enum Why {
     State,
     /// A name that begins with a dot.
     Hidden,
-    /// It looks like a key or a password file.
+    /// Its name, or that of a folder it is in, is one of keys or passwords.
     Key,
+    /// There is a private key or a token in it.
+    HasKey,
     /// A link, or a file that is also somewhere else.
     Link,
     /// Neither a file nor a folder.
@@ -73,6 +77,8 @@ pub enum Why {
     TooLarge,
     /// Belongs to a conversation that is not there.
     NoConversation,
+    /// The user or Claude wrote it to keep it, and this app does not copy it yet.
+    NotYet,
     /// Of a kind that this app does not know.
     Unknown,
 }
@@ -93,6 +99,10 @@ const NEVER: &[(&str, Why)] = &[
     ("image-cache", Why::History),
     ("scheduler", Why::Scheduler),
     ("plugins", Why::Plugins),
+    ("agent-memory", Why::NotYet),
+    ("rules", Why::NotYet),
+    ("output-styles", Why::NotYet),
+    ("workflows", Why::NotYet),
     (INSTRUCTIONS, Why::State),
     ("session-env", Why::State),
     ("shell-snapshots", Why::State),
@@ -136,6 +146,27 @@ pub fn place_of(path: &str) -> Result<Place, Why> {
     })
 }
 
+/// What is named of something that stays: the hidden folder, or that of keys,
+/// and not each file in it.
+pub fn named(path: &str, why: Why) -> &str {
+    let parts: Vec<&str> = path.split('/').collect();
+    let at = match why {
+        Why::Hidden => parts.iter().position(|part| part.starts_with('.')),
+        Why::Key => keys::in_path(&parts[1..]).map(|at| at + 1),
+        _ => None,
+    };
+    match at {
+        Some(at) => {
+            &path[..parts[..=at]
+                .iter()
+                .map(|part| part.len() + 1)
+                .sum::<usize>()
+                - 1]
+        }
+        None => path,
+    }
+}
+
 fn in_project(rest: &[&str]) -> Result<(Kind, usize), Why> {
     let Some((folder, rest)) = rest.split_first() else {
         return Err(Why::Unknown);
@@ -152,6 +183,11 @@ fn in_project(rest: &[&str]) -> Result<(Kind, usize), Why> {
         ["memory", file] => {
             a_text(&[file], 1)?;
             Ok((Kind::Memory, start + "memory".len()))
+        }
+        // Notes in folders, which the system does not take.
+        ["memory", folders @ .., file] if !folders.is_empty() && file.ends_with(".md") => {
+            all_names(&rest[1..])?;
+            Err(Why::NotYet)
         }
         [id, "custom-title.json"] if is_id(id) => of_conversation(Kind::Conversation),
         [id, "subagents", file] if is_id(id) && is_agent(file) => of_conversation(Kind::Work),
@@ -184,7 +220,7 @@ fn in_skill(rest: &[&str]) -> Result<(), Why> {
     if rest.len() > 8 {
         return Err(Why::Name);
     }
-    if rest.iter().any(|name| looks_like_a_key(name)) {
+    if keys::in_path(rest).is_some() {
         return Err(Why::Key);
     }
     Ok(())
@@ -253,30 +289,6 @@ fn is_agent(file: &str) -> bool {
 
 fn is_result(file: &str) -> bool {
     is_made_of(file, 200, "_.-") && !file.starts_with(['.', '-'])
-}
-
-/// Files in a skill that are keys by their usual names. Only a help: the
-/// person is told that skills are copied as they are.
-fn looks_like_a_key(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    let (stem, end) = name.rsplit_once('.').unwrap_or((&name, ""));
-    matches!(
-        end,
-        "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "ppk" | "kdbx" | "env" | "netrc"
-    ) || matches!(
-        name.as_str(),
-        "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | "env" | "netrc"
-    ) || (matches!(end, "" | "json" | "yaml" | "yml" | "toml" | "ini" | "txt")
-        && matches!(
-            stem,
-            "credentials"
-                | "credential"
-                | "secrets"
-                | "secret"
-                | "token"
-                | "passwords"
-                | "password"
-        ))
 }
 
 /// Text from the container in one line, without what a page or a terminal
