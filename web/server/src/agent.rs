@@ -113,6 +113,8 @@ pub enum AgentError {
     OldTokens,
     /// The same with SSH keys.
     OldKeys,
+    /// `ssh` would still use a key that was withdrawn, as a file on the disk says.
+    OldHosts,
     /// What an admin enforces is not in place, for this reason, so nothing may
     /// start.
     NoSettings(&'static str),
@@ -146,6 +148,11 @@ impl AgentError {
             }
             AgentError::OldKeys => {
                 "the old SSH keys could not be removed from the system; restart it and try again"
+            }
+            // The file is still there after a restart.
+            AgentError::OldHosts => {
+                "ssh on the system still knows of SSH keys that were withdrawn, and /etc/ssh there \
+                 cannot be changed; repair or rebuild the system and try again"
             }
             AgentError::NoSettings(reason) => reason,
             AgentError::NotStarted => "the system could not start the command",
@@ -989,6 +996,7 @@ mod tests {
             (Refused(500), false),
             (OldTokens, false),
             (OldKeys, false),
+            (OldHosts, false),
             (NoSettings(""), false),
             (NotStarted, false),
             (Shut(crate::updates::door::Shut::Start), true),

@@ -1558,8 +1558,10 @@ async fn what_old_keys_say_of_hosts_does_not_hold_without_a_word() {
             why(None, of_ssh, is_not_root);
             let reply = open().await;
             assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
-            let expected = "the old SSH keys could not be removed";
-            assert!(error(&reply).contains(expected), "{}", reply.text());
+            // A restart does not help: it is on the disk.
+            let why = error(&reply);
+            assert!(why.contains("repair or rebuild the system"), "{why}");
+            assert!(!why.contains("restart"), "{why}");
         }
         // It is enough if "ssh" does not read it any more.
         let before = world.setup.fake.tmux().ssh.clone();

@@ -408,8 +408,10 @@ the server can give you. `ssh-keyscan HOST` prints one too, but only of whoever 
 
 **What to know:**
 
-- **The private half cannot be seen again**, not by an administrator either. It is stored encrypted, without its passphrase.
+- **The private half cannot be seen again** here, not by an administrator either. It is stored encrypted, without its passphrase.
   Whoever uses a system that gets the key can read and copy it there.
+- **Whoever runs the server or a platform can get at the keys.** The server has the database and the master key that opens it. And whoever
+  runs the Proxmox or the AWS account can read the memory of the systems there.
 - **On a system it is only in memory**, in `/dev/shm/triple-c-keys`, and never on the disk, in a snapshot or in `~/.ssh`. Before each
   terminal, exactly the keys that its owner may use then are put there. So a change counts for the whole system with the
   next terminal, also in those that are open.
@@ -431,8 +433,12 @@ do little, such as a deploy key for one repository. Its hosts and host keys are 
 those who have chosen it are not given it any more** until they have looked at both, tick **Choose it again** in the settings of their system and save. A key
 that an administrator requires is given to every system without that question.
 
-**If a terminal says that it is without your SSH keys**, it says why too, and works for the rest. Only if old keys, or what they say of
-their hosts, cannot be removed from a system does no terminal open there, because a withdrawn one could be among them: restart the system.
+**If a terminal says that it is without your SSH keys**, it says why too, and works for the rest. No terminal opens only where a withdrawn key could
+still be used, and it says which of these it is:
+
+- Old keys cannot be removed from the memory of the system: restart it.
+- `/etc/ssh` on the system still names a withdrawn key and cannot be changed. A restart does not help, since that is on its disk:
+  repair or rebuild the system.
 
 **For administrators:** `ssh` on a system learns of the keys from `/etc/ssh/ssh_config.d/50-triple-c.conf`, `/etc/ssh/triple-c_known_hosts` and
 `/etc/ssh/triple-c_known_hosts.d`, which this service writes as root. Nothing secret is in them. Before a new version of this service is released,

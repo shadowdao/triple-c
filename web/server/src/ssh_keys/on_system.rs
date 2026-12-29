@@ -149,7 +149,7 @@ pub async fn sync(
     let told = configure(agent, keys).await?;
     let says = |word: &[u8]| done.stdout.split(|byte| *byte == b'\n').any(|l| l == word);
     if !told.is_old_gone && says(b"withdrawn") {
-        return Err(AgentError::OldKeys);
+        return Err(AgentError::OldHosts);
     }
     if !told.is_old_gone && says(b"read") {
         return Ok(Some(OLD_STAY));

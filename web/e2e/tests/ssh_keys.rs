@@ -615,7 +615,7 @@ async fn only_old_keys_that_stay_keep_a_terminal_from_starting() {
     assert!(problem.contains("from before still hold"), "{problem}");
     for keys in [&other[..], &[]] {
         let refused = soon(on_system::sync(&client, keys)).await;
-        assert_eq!(refused, Err(AgentError::OldKeys));
+        assert_eq!(refused, Err(AgentError::OldHosts));
     }
     for tool in ["mv", "rm"] {
         put(&format!("/opt/was/{tool}"), tool);
