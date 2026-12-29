@@ -88,6 +88,15 @@ pub struct Bundle {
     pub bytes: u64,
 }
 
+/// How much of what was agreed cannot go, and of how much.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Missing {
+    pub files: u64,
+    pub of_files: u64,
+    pub conversations: u64,
+    pub of_conversations: u64,
+}
+
 pub struct Piece {
     pub data: Vec<u8>,
     pub sha256: String,
@@ -229,6 +238,29 @@ impl Copying {
             .iter()
             .flat_map(|made| &made.stayed)
             .chain(self.record.end.iter().flatten())
+    }
+
+    /// What was agreed and cannot go. A conversation that had nothing in it was
+    /// nothing then, too.
+    pub fn missing(&self) -> Missing {
+        let mut missing = Missing {
+            of_files: self.plan.files,
+            ..Missing::default()
+        };
+        let is_main =
+            |unit: &str, path: &str| path.strip_prefix(unit).is_some_and(|end| end == ".jsonl");
+        let mut there: BTreeSet<&str> = BTreeSet::new();
+        for file in self.plan.batches.iter().flatten() {
+            if file.kind == Kind::Conversation && is_main(&file.unit, &file.path) {
+                there.insert(&file.path);
+            }
+        }
+        missing.of_conversations = there.len() as u64;
+        for one in self.stayed().filter(|one| one.why != StayedWhy::Empty) {
+            missing.files += 1;
+            missing.conversations += u64::from(there.contains(one.path.as_str()));
+        }
+        missing
     }
 
     /// Bundle `number`, from 1. If it is on the disk it is that one; if not, it

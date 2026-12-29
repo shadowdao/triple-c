@@ -49,6 +49,12 @@ pub struct Inner {
     /// How many bytes of pieces came.
     pub bytes: usize,
     pub most_piece: Option<usize>,
+    /// The answer to this is held back for so long; it is done at once.
+    pub hold: Option<(&'static str, Duration)>,
+    /// It names another number of files each time.
+    pub circle: u64,
+    /// Its list has only empty pages, and always another one.
+    pub is_endless: bool,
 }
 
 #[derive(Clone)]
@@ -151,7 +157,15 @@ impl Inner {
     fn handle(&mut self, method: &str, path: &str, query: &str, body: &[u8]) -> Response {
         let parts: Vec<&str> = path.split('/').skip(1).collect();
         match (method, &parts[..]) {
+            ("GET", [""]) if self.circle > 0 => {
+                self.circle += 1;
+                answer(200, json!({"files": self.circle, "unpacked": 0}))
+            }
             ("GET", [""]) => self.shown(),
+            ("GET", ["items"]) if self.is_endless => {
+                let from: u64 = query.strip_prefix("from=").unwrap().parse().unwrap();
+                answer(200, json!({"items": [], "next": from + 1}))
+            }
             ("GET", ["system"]) => answer(200, self.room.clone()),
             ("PUT", ["plan"]) => {
                 self.plan = Some(serde_json::from_slice(body).unwrap());
@@ -224,6 +238,23 @@ impl Inner {
 }
 
 async fn handle(
+    service: State<Service>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let what = format!("{method} {}", uri.path());
+    let hold = service.inner().hold;
+    let answer = handled(service, method, uri, headers, body).await;
+    match hold {
+        Some((at, long)) if at == what => tokio::time::sleep(long).await,
+        _ => {}
+    }
+    answer
+}
+
+async fn handled(
     State(service): State<Service>,
     method: Method,
     uri: Uri,

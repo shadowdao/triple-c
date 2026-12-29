@@ -8,7 +8,7 @@ import Modal from "../ui/Modal";
 import SegmentedControl from "../ui/SegmentedControl";
 import WebCopyChoiceStep from "./WebCopyChoiceStep";
 import WebCopyOutcomeStep from "./WebCopyOutcomeStep";
-import { Foreign, Note } from "./WebCopyParts";
+import { Behind, Foreign, Note } from "./WebCopyParts";
 import { choiceOf, pickedAtFirst, whatIsMissing, type Picked } from "./webCopyChoice";
 import { STOPPED_PROJECT, several, size, stageText, timeLeft } from "./webCopyText";
 
@@ -40,6 +40,8 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
   const [notes, setNotes] = useState<WebCopyNotes>("beside");
   const [asksCancel, setAsksCancel] = useState(false);
 
+  const refresh = useRef(copy.refresh);
+  refresh.current = copy.refresh;
   const isNew = view.state === "none";
   const looks = useRef(0);
   const look = useCallback(async () => {
@@ -52,11 +54,19 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
       setThere(found);
       setPicked(pickedAtFirst(found));
     } catch (e) {
-      if (mine === looks.current) setLookError(String(e));
+      if (mine !== looks.current) return;
+      setLookError(String(e));
+      // Perhaps because a copy is under way, and then that has to be shown.
+      refresh.current();
     }
   }, [project.id]);
+  // The dialog was closed while it signed in, and that goes on. To look now would be refused.
+  const [isSigningIn, setIsSigningIn] = useState(copy.busy);
   useEffect(() => {
-    if (!isNew || !isRunning) return;
+    if (!copy.busy) setIsSigningIn(false);
+  }, [copy.busy]);
+  useEffect(() => {
+    if (!isNew || !isRunning || isSigningIn) return;
     setIsAtLine(false);
     void look();
     return () => {
@@ -64,11 +74,10 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
       // Reading in the container need not go on for nobody.
       commands.webCopyStopLooking(project.id).catch(() => {});
     };
-  }, [isNew, isRunning, look, project.id]);
+  }, [isNew, isRunning, isSigningIn, look, project.id]);
 
   // Another window, or an unlocked keychain, may have changed it since.
-  const { refresh } = copy;
-  useEffect(refresh, [refresh]);
+  useEffect(() => refresh.current(), []);
 
   // Another step: what was asked or went wrong in the last one is over.
   const { clearError } = copy;
@@ -89,10 +98,20 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
 
   // It was cancelled or put away: there is nothing more to see.
   const wasThere = useRef(false);
+  const beginsAnew = useRef(false);
   useEffect(() => {
-    if (view.state !== "none") wasThere.current = true;
-    else if (wasThere.current) onClose();
+    if (view.state !== "none") {
+      wasThere.current = true;
+    } else if (wasThere.current) {
+      wasThere.current = false;
+      if (beginsAnew.current) beginsAnew.current = false;
+      else onClose();
+    }
   }, [view.state, onClose]);
+  const beginAnew = async () => {
+    beginsAnew.current = true;
+    if (!(await copy.cancel())) beginsAnew.current = false;
+  };
 
   const close = () => {
     // Whoever has seen what came of it is done with it.
@@ -110,7 +129,18 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
       <span className="mr-auto text-xs text-[var(--text-secondary)]">
         Cancel it? What has arrived is removed there.
       </span>
-      <Button size="md" variant="ghost" disabled={copy.busy} onClick={() => setAsksCancel(false)}>
+      <Button
+        size="md"
+        variant="ghost"
+        // One of its own, not the button that was in this place: only that takes the focus.
+        key="no"
+        autoFocus
+        disabled={copy.busy}
+        onClick={() => {
+          setAsksCancel(false);
+          top.current?.focus();
+        }}
+      >
         No
       </Button>
       <Button size="md" variant="danger" disabled={copy.busy} onClick={() => void copy.cancel()}>
@@ -142,7 +172,7 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
           </Note>
         ) : (
           <p role="status" className="text-[13px] text-[var(--text-secondary)]">
-            Looking through the project…
+            {isSigningIn ? "Signing in…" : "Looking through the project…"}
           </p>
         );
         footer = (
@@ -201,7 +231,8 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
                   type="text"
                   value={line}
                   onChange={(e) => setLine(e.target.value)}
-                  disabled={copy.busy}
+                  // Not disabled: that would take the focus out of the dialog.
+                  readOnly={copy.busy}
                   autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="off"
@@ -228,7 +259,8 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
             <Button
               size="md"
               variant="primary"
-              disabled={copy.busy || !line.trim()}
+              unavailable={copy.busy || !line.trim()}
+              unavailableReason={copy.busy ? "It is signing in." : "Paste the line first."}
               onClick={() => void signIn()}
             >
               Sign in
@@ -264,7 +296,7 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
       body = <OnItsWay view={view} />;
       footer = cancel ?? (
         <>
-          {view.can_cancel && askCancel}
+          {askCancel}
           <Button size="md" variant="ghost" onClick={close}>
             Hide
           </Button>
@@ -282,12 +314,28 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
                 The system says: <Foreign mono>{view.problem.said}</Foreign>
               </p>
             )}
+            {view.missing && (
+              <Behind
+                files={view.missing.names}
+                more={view.missing.files - view.missing.names.length}
+              />
+            )}
           </Note>
+          {view.missing && (
+            <p className="text-[13px] text-[var(--text-secondary)]">
+              You can copy the rest, or cancel this copy and begin anew with a new code.
+            </p>
+          )}
         </div>
       );
       footer = cancel ?? (
         <>
           {view.can_cancel && askCancel}
+          {view.missing && (
+            <Button size="md" disabled={copy.busy} onClick={() => void beginAnew()}>
+              Begin anew
+            </Button>
+          )}
           {view.can_forget && (
             <Button size="md" disabled={copy.busy} onClick={() => void copy.forget()}>
               Put it away
@@ -301,9 +349,9 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
               size="md"
               variant="primary"
               disabled={copy.busy}
-              onClick={() => void copy.resume()}
+              onClick={() => void copy.resume(view.missing?.files)}
             >
-              Continue
+              {view.missing ? "Copy the rest" : "Continue"}
             </Button>
           )}
         </>

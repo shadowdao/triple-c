@@ -4,8 +4,10 @@
 
 use serde::Serialize;
 
-use super::client::{BadLine, Failure, Refusal, Said};
+use super::client::{word, BadLine, Failure, Refusal, Said};
+use super::copying::Missing;
 use super::error::MoveError;
+use super::run::Lack;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
@@ -28,7 +30,7 @@ const BY_ITSELF: &str = "It goes on by itself.";
 impl Problem {
     pub fn new(code: &str, text: impl Into<String>) -> Problem {
         Problem {
-            code: code.to_string(),
+            code: word(code),
             text: text.into(),
             said: None,
         }
@@ -47,6 +49,8 @@ impl Problem {
             Refusal::NotLetIn => ENDED,
             Refusal::Said(said) => match code {
                 "" if said.status == 429 => "The service has a lot to do.",
+                "" if matches!(said.status, 401 | 403 | 407) => "Something between this computer and the service, such as a proxy, wants a sign-in or refuses the \
+                     copy.",
                 "" => "The service does not answer now. It may be restarting.",
                 _ => trouble(code),
             },
@@ -70,16 +74,16 @@ impl Problem {
                  code was not used, and is good for 10 minutes.",
             Refusal::Broke | Refusal::Slow => "No answer came. The code may be used all the same: then cancel the copy on the page of the system, \
                  and get a new code.",
-            Refusal::Certificate => "This computer does not trust the certificate of the service, so nothing was sent. If your company has a \
+            Refusal::Certificate => "This computer does not trust the certificate of the service, so nothing of the project was sent. If your company has a \
                  certificate authority of its own, it has to be in the certificate store of this computer.",
-            Refusal::Elsewhere => "This address leads to another one, so nothing was sent. Get a new code on the page of the service and \
+            Refusal::Elsewhere => "This address leads to another one, so nothing of the project was sent. Get a new code on the page of the service and \
                  paste the line as it is there.",
             Refusal::NotLetIn => "This code has been used or has ended. Get a new one in Triple-C Web. It is good for 10 minutes, once.",
             Refusal::Strange => STRANGE,
             Refusal::Said(said) => match said.status {
                 404 | 405 => TOO_OLD,
                 429 => "There were too many wrong codes from here. Wait ten minutes, then get a new one.",
-                403 | 407 | 413 => NOT_THROUGH,
+                401 | 403 | 407 | 413 => NOT_THROUGH,
                 500.. => "The service does not answer now. It may be restarting. Try again in a minute; the code is good for 10 \
                  minutes.",
                 _ => STRANGE,
@@ -105,7 +109,7 @@ impl Problem {
             Some(code) => Problem::new(code, of_code(code, said)),
             None => match said.status {
                 404 | 405 => Problem::new("too-old", TOO_OLD),
-                403 | 407 | 413 => Problem::new("not-through", NOT_THROUGH),
+                401 | 403 | 407 | 413 => Problem::new("not-through", NOT_THROUGH),
                 _ => Problem::new("strange", STRANGE),
             },
         };
@@ -115,17 +119,56 @@ impl Problem {
 
     /// The system could not unpack or place.
     pub fn failed(failure: &Failure) -> Problem {
+        let text = of_fault(&failure.error, failure.needed, failure.free);
+        let said = failure.why.as_deref();
         Problem {
-            code: failure.error.clone(),
-            text: of_fault(&failure.error, failure.needed, failure.free),
-            said: failure
-                .why
-                .as_deref()
-                .map(|why| super::rules::shown(why, 300)),
+            said: said.map(|why| super::rules::shown(why, 300)),
+            ..Problem::new(&failure.error, text)
         }
+    }
+
+    /// While it is put into its place the service lets nobody cancel it.
+    pub fn while_placing(self) -> Problem {
+        // Some of the texts say that it can be cancelled.
+        let text = match self.text.contains("ancel") {
+            true => "The system could not put the copy into its place. Continue to try again."
+                .to_string(),
+            false => self.text,
+        };
+        Problem {
+            text: format!("{text} {TAKE_BACK}"),
+            ..self
+        }
+    }
+
+    pub fn missing(lack: &Lack) -> Problem {
+        let Missing {
+            files,
+            of_files,
+            conversations,
+            of_conversations,
+        } = lack.count;
+        let what = match conversations {
+            0 => format!("{files} of {of_files} files that you chose"),
+            _ => format!("{conversations} of {of_conversations} conversations that you chose ({files} of {of_files} files)"),
+        };
+        Problem::new(
+            "missing",
+            format!("The project has changed: {what} cannot be copied any more. Nothing was put into its place in the system yet."),
+        )
+    }
+
+    pub fn too_late() -> Problem {
+        Problem::new(
+            "too-late",
+            format!("The system is putting the copy into its place already, so it cannot be cancelled any more. Continue to see what \
+                 comes of it. {TAKE_BACK}"),
+        )
     }
 }
 
+const TAKE_BACK: &str =
+    "You can also put it away here, and take it back on the page of the system.";
 const ENDED: &str = "The service does not know this copy any more. It was cancelled on the page, it is more than a day since it last \
      went on, or the sign-in of its owner was ended. Get a new code to begin again.";
 

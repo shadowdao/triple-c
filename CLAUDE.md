@@ -1188,10 +1188,21 @@ never a "move".
   that is claimed there (a migration) is refused.
 - **The run is in Rust, not in the page** (`copies.rs`): closing the dialog only hides it. The page is told by the event
   `web-copy-changed` and asks `web_copy_state` once; after an event an older answer is dropped (`useWebCopy.ts`). After
-  a restart nothing goes on by itself: plan and bundle on the disk plus the keychain say what is there.
+  a restart nothing goes on by itself: plan and bundle on the disk plus the keychain say what is there. What came of a
+  copy (`done.json`) stays until somebody has closed it.
+- **Only one window of the app works on a copy**: it holds the lock on `lock` in the copy's folder (`store::Hold`), which
+  the system releases with the program. Every command that changes something goes through `Copies::hold`, which also
+  notices that another window has begun another copy. Never delete the lock file but with the project.
+- **Nothing is cancelled because the dialog is opened or closed**, but looking. Once the code is sent, whoever gives up
+  has to cancel at the service with the pass that comes: the sign-in runs in a task of its own for that.
+- **Never "done" while something that was agreed is missing**: `place_all` stops before anything gets into its place
+  (`Halt::Missing`), and going on needs the number of files that somebody was shown.
+- **Whoever is on the way is not the service.** Only a 401 with the service's `{"error": …}` ends the pass; a word of the
+  service becomes a code only through `client::word`. Only what is more than ever before counts as progress.
 - **Neither code, pass nor address goes back to the page**, into an error or the log. Only `client.rs` talks to the
   service, with `Secret` (its `Debug` says nothing). The pass is in the keychain together with its address
-  (`web-copy-pass`), so it can only go where it came from; it goes at the end, on Cancel and with the project.
+  (`web-copy-pass`), so it can only go where it came from; it goes at the end, on Cancel and with the project. The host
+  is not logged either.
   `web_copy_open` opens the pasted address and takes none.
 - **https only, certificates as this computer trusts them, no redirects, bounded answers.** http to loopback is
   compiled in for tests only. `ca_cert_path` in the settings is for containers and is not used here, as for all other

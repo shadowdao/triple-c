@@ -59,7 +59,7 @@ const inventory = (more: Partial<WebCopyInventory> = {}): WebCopyInventory => ({
     more_mcp_servers: 0,
     more_plugins: 0,
     more_repositories: 0,
-    from_triple_c: [],
+    from_triple_c: ["skills/triple-c"],
     from_marketplace: [],
     repositories: [
       {
@@ -69,6 +69,7 @@ const inventory = (more: Partial<WebCopyInventory> = {}): WebCopyInventory => ({
         changed: 1,
         stashes: 0,
       },
+      { folder: "/workspace/b", remotes: [], not_pushed: 0, changed: 0, stashes: null },
     ],
     other_plans: [],
     left: { unknown: { files: 12, bytes: 100, folders: 0, names: ["odd.bin"], unnamed: 0 } },
@@ -87,7 +88,7 @@ const signedIn = (more = {}): WebCopyView => ({
   trouble: null,
   ...more,
 });
-const going = (more = {}, can_cancel = true): WebCopyView => ({
+const going = (more = {}): WebCopyView => ({
   state: "going",
   to: TO,
   progress: {
@@ -98,7 +99,6 @@ const going = (more = {}, can_cancel = true): WebCopyView => ({
     waiting: null,
     ...more,
   },
-  can_cancel,
 });
 const stopped = (more = {}): WebCopyView => ({
   state: "stopped",
@@ -231,6 +231,8 @@ describe("what to copy", () => {
       /1 MCP server, to be added again there/,
       /plugins could not be read/,
       /Files of unknown kinds: 12 files/,
+      /1 thing that Triple-C installs by itself/,
+      /all commits are pushed. Stashes could not be counted/,
     ]) {
       expect(within(not).getAllByText((_, node) => text.test(node?.textContent ?? "")).length).toBeGreaterThan(0);
     }
@@ -383,7 +385,10 @@ describe("where to", () => {
     fireEvent.change(screen.getByLabelText("Address and code"), { target: { value: LINE } });
     const busy = copyWith({ state: "none" }, { busy: true });
     to(busy);
-    fireEvent.submit(screen.getByLabelText("Address and code").closest("form")!);
+    const field = screen.getByLabelText<HTMLInputElement>("Address and code");
+    // A field that is disabled would lose the focus.
+    expect([field.readOnly, field.disabled]).toEqual([true, false]);
+    fireEvent.submit(field.closest("form")!);
     expect(busy.signIn).not.toHaveBeenCalled();
     to(copyWith({ state: "none" }, { error: "This code has been used or has ended." }));
     expect(screen.getByRole("alert").textContent).toContain("has been used");
@@ -422,9 +427,12 @@ describe("on its way", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("cannot be cancelled any more while it is put into its place", () => {
-    show(copyWith(going({ stage: "placing" }, false)));
-    expect(screen.queryByRole("button", { name: "Cancel the copy" })).toBeNull();
+  it("can be cancelled at any time, and the focus is on No then", () => {
+    show(copyWith(going({ stage: "placing" })));
+    fireEvent.click(button("Cancel the copy"));
+    expect(document.activeElement).toBe(button("No"));
+    fireEvent.click(button("No"));
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
   });
 });
 
@@ -444,6 +452,62 @@ describe("when it has stopped", () => {
     expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
     fireEvent.click(button("Put it away"));
     expect(over.forget).toHaveBeenCalled();
+  });
+});
+
+describe("when something that was chosen is missing", () => {
+  const missing = () =>
+    stopped({
+      problem: { code: "missing", text: "The project has changed: 5 of 7 conversations are gone." },
+      missing: {
+        files: 11,
+        of_files: 14,
+        conversations: 5,
+        of_conversations: 7,
+        names: [{ name: "plans/beans.md", why: "gone" }],
+      },
+    });
+
+  it("names it, and copies the rest only for somebody who has seen how much it is", () => {
+    const copy = copyWith(missing());
+    show(copy);
+    const name = screen.getByText("plans/beans.md");
+    expect(name.closest("details")).toBeNull();
+    expect(screen.getByText("and 10 more, not named here")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    fireEvent.click(button("Copy the rest"));
+    expect(copy.resume).toHaveBeenCalledWith(11);
+  });
+
+  it("can be begun anew, in the same dialog", async () => {
+    const copy = copyWith(missing());
+    const { onClose, to } = show(copy);
+    fireEvent.click(button("Begin anew"));
+    expect(copy.cancel).toHaveBeenCalled();
+    to(copyWith({ state: "none" }));
+    await screen.findByText(/3 conversations/);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe("opened again while it signs in", () => {
+  it("waits for that, and then shows where it goes", async () => {
+    const busy = copyWith({ state: "none" }, { busy: true });
+    const { to } = show(busy);
+    expect(screen.getByRole("status").textContent).toBe("Signing in…");
+    expect(webCopyLook).not.toHaveBeenCalled();
+    to(copyWith(signedIn(), { busy: true }));
+    expect(button("Start")).toBeTruthy();
+  });
+
+  it("looks through the project if that has failed, and asks again if it is refused", async () => {
+    webCopyLook.mockRejectedValueOnce("A copy of this project is under way already.");
+    const { to } = show(copyWith({ state: "none" }, { busy: true }));
+    const copy = copyWith({ state: "none" }, { error: "This code has ended." });
+    to(copy);
+    await screen.findByText(/under way already/);
+    // Once when it was opened by the other one, and once for the refusal.
+    expect(copy.refresh).toHaveBeenCalled();
   });
 });
 
@@ -474,7 +538,9 @@ describe("done", () => {
     expect(text).toContain("skill peel");
     expect(text).toContain("~/.claude/projects/-workspace/memory/from-api");
     expect(text).toContain("Claude does not know of it");
+    expect(text).toContain("Not everything that you chose came: 1 file was not sent.");
     expect(text).toContain("plans/beans.md was gone");
+    expect(screen.getByText("plans/beans.md").closest("details")).toBeNull();
     expect(text).toContain("two copies");
     fireEvent.click(button("Open in Triple-C Web"));
     // The page gives no address: Rust opens the one that was pasted.

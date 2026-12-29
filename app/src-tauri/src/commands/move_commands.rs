@@ -139,13 +139,15 @@ pub async fn web_copy_start(
     state.web_copies.start(&project_id, source, notes).await
 }
 
+/// `without` is how many files are missing, if somebody was shown that and wants the rest.
 #[tauri::command]
 pub async fn web_copy_continue(
     project_id: String,
+    without: Option<u64>,
     state: State<'_, AppState>,
 ) -> Result<View, String> {
     let source = stored(&state, &project_id)?;
-    state.web_copies.resume(&project_id, source).await
+    state.web_copies.resume(&project_id, source, without).await
 }
 
 #[tauri::command]
@@ -153,8 +155,8 @@ pub async fn web_copy_cancel(
     project_id: String,
     state: State<'_, AppState>,
 ) -> Result<View, String> {
-    let source = stored(&state, &project_id)?;
-    state.web_copies.cancel(&project_id, source).await
+    stored(&state, &project_id)?;
+    state.web_copies.cancel(&project_id).await
 }
 
 /// Puts away what is left here, without telling the service.

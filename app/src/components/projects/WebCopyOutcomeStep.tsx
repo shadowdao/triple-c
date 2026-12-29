@@ -1,6 +1,6 @@
 import type { WebCopyOutcome, WebCopyThing, WebCopyTo } from "../../lib/types";
-import { First, Foreign, More } from "./WebCopyParts";
-import { inOne, kindText, several, stayedText, thingName, thingsWith, whyText } from "./webCopyText";
+import { Behind, Foreign, More, Note } from "./WebCopyParts";
+import { inOne, kindText, several, thingName, thingsWith, whyText } from "./webCopyText";
 
 /** What came, what was left as it was, and what is different there. */
 export default function WebCopyOutcomeStep({ to, outcome }: { to: WebCopyTo; outcome: WebCopyOutcome }) {
@@ -18,7 +18,7 @@ export default function WebCopyOutcomeStep({ to, outcome }: { to: WebCopyTo; out
             <strong>
               <Foreign>{to.system}</Foreign>
             </strong>
-            : {placed}. All of it was checked there.
+            : {placed}. What came was checked there.
           </>
         ) : (
           <>
@@ -49,16 +49,13 @@ export default function WebCopyOutcomeStep({ to, outcome }: { to: WebCopyTo; out
         </div>
       )}
       {outcome.stayed.length > 0 && (
-        <div className="space-y-1">
-          <p>{several(outcome.stayed.length, "file was", "files were")} not sent:</p>
-          <First
-            rows={outcome.stayed.map((one) => (
-              <>
-                <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
-              </>
-            ))}
-          />
-        </div>
+        <Note>
+          <p>
+            Not everything that you chose came:{" "}
+            {several(outcome.stayed.length, "file was", "files were")} not sent.
+          </p>
+          <Behind files={outcome.stayed} />
+        </Note>
       )}
       {outcome.more > 0 && <p>{several(outcome.more, "more is", "more are")} not listed here.</p>}
       {outcome.is_without_names && (kept || failed) && (

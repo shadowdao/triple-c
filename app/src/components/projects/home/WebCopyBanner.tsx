@@ -51,12 +51,16 @@ function Text({ view }: { view: Exclude<WebCopyView, { state: "none" }> }) {
       return view.problem.code === "elsewhere" ? (
         <>Another window of Triple-C is copying this project.</>
       ) : (
-        <>A copy to Triple-C Web is not finished.</>
+        <>
+          A copy to Triple-C Web is not finished
+          {view.missing && ": something that you chose is missing"}.
+        </>
       );
     case "done":
       return (
         <>
-          This project was copied to <Foreign>{view.to.host}</Foreign>.
+          This project was copied to <Foreign>{view.to.host}</Foreign>
+          {view.outcome.stayed.length > 0 && ", but not everything that you chose"}.
         </>
       );
   }

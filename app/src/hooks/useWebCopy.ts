@@ -25,7 +25,7 @@ export interface WebCopy {
   signIn: (line: string, choice: WebCopyChoice) => Promise<boolean>;
   askRoom: () => Promise<boolean>;
   start: (notes: WebCopyNotes) => Promise<boolean>;
-  resume: () => Promise<boolean>;
+  resume: (without?: number) => Promise<boolean>;
   cancel: () => Promise<boolean>;
   forget: () => Promise<boolean>;
   open: () => Promise<boolean>;
@@ -115,7 +115,10 @@ export function useWebCopy(projectId: string): WebCopy {
       (notes) => run(() => commands.webCopyStart(projectId, notes)),
       [run, projectId],
     ),
-    resume: useCallback(() => run(() => commands.webCopyContinue(projectId)), [run, projectId]),
+    resume: useCallback(
+      (without) => run(() => commands.webCopyContinue(projectId, without ?? null)),
+      [run, projectId],
+    ),
     cancel: useCallback(() => run(() => commands.webCopyCancel(projectId)), [run, projectId]),
     forget: useCallback(() => run(() => commands.webCopyForget(projectId)), [run, projectId]),
     open: useCallback(() => run(() => commands.webCopyOpen(projectId)), [run, projectId]),

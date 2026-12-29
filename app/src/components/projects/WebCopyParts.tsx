@@ -1,4 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import type { WebCopyBehind } from "../../lib/types";
+import { stayedText } from "./webCopyText";
 
 /** A checkbox with its text; everything of the text can be clicked. */
 export function Tick({
@@ -82,6 +84,22 @@ export function First({ rows, most = 5 }: { rows: ReactNode[]; most?: number }) 
         </More>
       )}
     </div>
+  );
+}
+
+/** What was chosen and was not sent, with the reason. */
+export function Behind({ files, more = 0 }: { files: WebCopyBehind[]; more?: number }) {
+  return (
+    <First
+      rows={[
+        ...files.map((one) => (
+          <>
+            <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
+          </>
+        )),
+        ...(more > 0 ? [`and ${more.toLocaleString("en")} more, not named here`] : []),
+      ]}
+    />
   );
 }
 

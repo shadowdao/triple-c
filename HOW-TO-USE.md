@@ -530,7 +530,8 @@ this app. It is a **copy**: the project here stays as it is, and from then on th
    - your conversations, all or some of them; the work of subagents and long outputs can be left out, which makes the copy
      much smaller
    - Claude's memory and the plans of these conversations
-   - your own skills, agents and commands. One that can run or allow something says so, and is only copied if you tick it
+   - your own skills, agents and commands. One that can run or allow something says so, and is only copied if you tick it.
+     All files in the folder of a skill go along, except those that are named below it: what looks like a key stays here
    - the project's instructions for Claude
 3. In Triple-C Web, open the page of a system, press **Copy a project here…** and then **Copy the line**. Paste that line
    into the app. The code in it is good for 10 minutes, once. **Give it to nobody.**
@@ -546,11 +547,15 @@ and clone it there.
 
 **While it copies** you can hide the dialog and go on working; a bar in the project says how far it is. Keep Triple-C open
 and the project running. If the connection breaks, or the service restarts or installs updates, it goes on by itself. If you
-stop the project or close Triple-C, open the project again and press **Continue**. It can wait for a day.
+stop the project or close Triple-C, open the project again and press **Continue**. It can wait for a day. Only one window
+of Triple-C copies a project at a time.
+
+**If something that you chose is gone meanwhile**, for example because the project was reset, the copy stops before anything
+gets into its place, and names what is missing. You can copy the rest, begin anew with a new code, or cancel.
 
 **What is in the system already stays.** The same conversation is not copied twice. A skill of the same name stays as it is
 there. Claude's notes are put beside those that are there, or left out, as you choose. At the end you see what came and what
-was left as it was. On the page of the system you can also take a copy back.
+was left as it was; that stays until you close it. On the page of the system you can also take a copy back.
 
 | It says | What to do |
 |---|---|

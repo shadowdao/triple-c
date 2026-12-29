@@ -1,0 +1,435 @@
+//! What a safety review found, and ways that no test had gone: services and
+//! proxies that say wrong things, and people who close the dialog.
+
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::sending::{code_of, memory, open, App};
+use super::service::{Service, CODE};
+use crate::move_to_web::copies::{Keep, View};
+use crate::move_to_web::run::{Notes, Stage};
+
+fn ms(count: u64) -> Duration {
+    Duration::from_millis(count)
+}
+
+// ── a dialog that is opened again ────────────────────────────────────────────
+
+/// Closed while the service holds back this answer, and opened again.
+async fn opened_again_during(at: &'static str) -> (Service, App) {
+    let service = Service::start().await;
+    let app = App::new();
+    let choice = app.choice().await;
+    service.inner().hold = Some((at, ms(1500)));
+    let line = service.line();
+    let signing = app
+        .copies
+        .sign_in(&app.project, app.source(), &line, &choice);
+    let again = async {
+        app.copies.stop_looking(&app.project);
+        let at = at.replacen("/api/move", "/", 1).replace("//", "/");
+        service.until(&at).await;
+        app.copies.look(&app.project, app.source()).await
+    };
+    let (signed, looked) = tokio::join!(signing, again);
+    assert!(looked.unwrap_err().contains("under way"));
+    assert!(matches!(signed, Ok(View::SignedIn { .. })), "{signed:?}");
+    (service, app)
+}
+
+#[tokio::test]
+async fn a_dialog_that_is_opened_again_does_not_lose_the_pass() {
+    let (service, app) = opened_again_during("POST /api/move").await;
+    assert!(app.copies.kept_text(&app.project).unwrap().len() > 100);
+    app.start().await;
+    app.done().await;
+    assert!(service.inner().is_finished);
+}
+
+#[tokio::test]
+async fn the_page_hears_of_the_sign_in_before_the_system_has_answered() {
+    let (_service, app) = opened_again_during("GET /api/move/system").await;
+    let seen = app.seen.lock().unwrap().clone();
+    assert!(
+        matches!(seen.first(), Some(View::SignedIn { free: None, .. })),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_project_that_is_removed_while_it_signs_in_leaves_nothing_at_the_service() {
+    let service = Service::start().await;
+    let app = App::new();
+    let choice = app.choice().await;
+    service.inner().hold = Some(("POST /api/move", ms(700)));
+    let line = service.line();
+    let signing = app
+        .copies
+        .sign_in(&app.project, app.source(), &line, &choice);
+    let removing = async {
+        service.until("POST /").await;
+        app.copies.remove(&app.project).await;
+    };
+    let (signed, ()) = tokio::join!(signing, removing);
+    assert!(signed.is_err());
+    service.until("DELETE /").await;
+    assert!(service.inner().is_cancelled);
+    assert!(app.copies.kept_text(&app.project).is_none() && app.folder_is_empty());
+}
+
+// ── something that was agreed is missing ─────────────────────────────────────
+
+/// One bundle is there when the project gets an empty home.
+async fn reset_in_the_middle() -> (Service, App) {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("PUT /bundles/2", u32::MAX, 503, json!({"code": "absent"}));
+    app.sign_in(&service.line()).await.unwrap();
+    app.divide(None);
+    app.start().await;
+    service.until("PUT /bundles/2").await;
+    app.copies.kill_for_tests(&app.project).await;
+    let app = app.again();
+    std::fs::rename(&app.world.claude, app.world.home.join("before")).unwrap();
+    std::fs::create_dir_all(&app.world.claude).unwrap();
+    service.inner().instead.clear();
+    app.resume().await;
+    (service, app)
+}
+
+#[tokio::test]
+async fn it_is_not_done_when_something_that_was_agreed_is_missing() {
+    let (service, app) = reset_in_the_middle().await;
+    assert_eq!(
+        app.stopped().await,
+        ("missing".to_string(), [true, true, false])
+    );
+    assert_eq!(service.count("POST /place"), 0);
+    // Whoever only presses Continue is asked again.
+    app.resume().await;
+    assert_eq!(app.stopped().await.0, "missing");
+    assert_eq!(app.cancel().await, View::None);
+    assert!(service.inner().is_cancelled);
+}
+
+#[tokio::test]
+async fn whoever_has_seen_what_is_missing_can_have_the_rest() {
+    let (service, app) = reset_in_the_middle().await;
+    let View::Stopped { missing, .. } = app.ended().await else {
+        panic!("{:?}", app.view());
+    };
+    let lack = missing.unwrap();
+    assert_eq!(lack.count.files, lack.names.len() as u64);
+    assert!(lack.count.files > 5 && lack.count.files < lack.count.of_files);
+    let count = (lack.count.conversations, lack.count.of_conversations);
+    assert_eq!(count, (2, 2));
+    // Another number than what is missing now is no yes.
+    app.go_on(Some(lack.count.files - 1)).await;
+    assert_eq!(app.stopped().await.0, "missing");
+    app.go_on(Some(lack.count.files)).await;
+    assert_eq!(app.done().await.stayed, lack.names);
+    assert!(service.inner().is_finished);
+}
+
+// ── others on the way ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_401_of_somebody_else_ends_nothing() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("PUT /bundles/2", 1, 401, json!("<html>sign in here</html>"));
+    app.begun(&service).await;
+    app.done().await;
+    assert!(app.waited_for().contains(&"refused".to_string()));
+
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    service.instead("DELETE /", 1, 401, json!("<html>sign in here</html>"));
+    // Nobody has cancelled anything.
+    assert_eq!(code_of(&app.cancel().await), "not-cancelled");
+    assert!(app.copies.kept_text(&app.project).is_some());
+    assert_eq!(app.cancel().await, View::None);
+    assert!(service.inner().is_cancelled);
+}
+
+#[tokio::test]
+async fn no_word_of_the_service_gets_into_a_code() {
+    let word = format!("x\n[INFO] nobody wrote this {}", "y".repeat(100_000));
+    let trouble = json!({"files": 9, "unpacked": 0, "work": "unpack", "trouble": {"code": word}});
+    let failure = json!({"files": 9, "unpacked": 0, "failure": {"work": "unpack", "error": word}});
+    for (last, status) in [
+        (failure, 200),
+        (json!({"code": word, "error": "x"}), 409),
+        (json!({"code": "failed", "reason": word, "error": "x"}), 409),
+    ] {
+        let service = Service::start().await;
+        let app = App::new();
+        app.sign_in(&service.line()).await.unwrap();
+        service.instead("GET /", 1, 200, json!({"files": 9, "unpacked": 0}));
+        service.instead("POST /bundles/1/unpack", 1, 202, json!({"files": 9}));
+        service.instead("GET /", 1, 200, trouble.clone());
+        service.instead("GET /", 20, status, last);
+        app.start().await;
+        let code = app.stopped().await.0;
+        for code in app.waited_for().iter().chain([&code]) {
+            let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            assert!(code.len() <= 40 && code.chars().all(is_plain), "{code:.60}");
+        }
+    }
+}
+
+// ── a service that never comes to an end ─────────────────────────────────────
+
+#[tokio::test]
+async fn a_service_that_says_something_else_each_time_is_not_asked_for_ever() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    service.inner().circle = 1;
+    let no = json!({"code": "wrong_bundle"});
+    service.instead("POST /bundles/1/unpack", u32::MAX, 409, no);
+    app.start().await;
+    assert_eq!(app.stopped().await.0, "strange");
+    assert!(service.count("GET /") < 40);
+}
+
+#[tokio::test]
+async fn a_service_that_loses_what_was_sent_does_not_get_it_for_ever() {
+    let service = Service::start().await;
+    let app = App::new();
+    // Some of it arrives, then all is gone, and so on.
+    let some = |received| json!({"code": "wrong_offset", "received": received});
+    for _ in 0..200 {
+        service.instead("PUT /bundles/1/0", 1, 200, json!({"received": 10}));
+        service.instead("PUT /bundles/1/10", 1, 409, some(0));
+    }
+    app.sign_in(&service.line()).await.unwrap();
+    app.start().await;
+    assert_eq!(app.stopped().await.0, "strange");
+    assert!(service.count("PUT /bundles/1") < 40);
+}
+
+#[tokio::test]
+async fn a_list_without_an_end_ends() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.inner().is_endless = true;
+    app.begun(&service).await;
+    app.done().await;
+    assert_eq!(service.count("GET /items"), 1);
+}
+
+#[tokio::test]
+async fn a_list_that_goes_backwards_ends() {
+    let service = Service::start().await;
+    let app = App::new();
+    let one = json!({"kind": "skill", "name": "a", "status": "kept"});
+    service.instead("GET /items", 1, 200, json!({"items": [one], "next": 7}));
+    service.instead(
+        "GET /items",
+        u32::MAX,
+        200,
+        json!({"items": [one], "next": 7}),
+    );
+    app.begun(&service).await;
+    assert_eq!(app.done().await.kept.len(), 2);
+}
+
+#[tokio::test]
+async fn it_is_done_although_the_end_cannot_be_told() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.instead("POST /finish", u32::MAX, 500, json!({"error": "x"}));
+    app.begun(&service).await;
+    app.done().await;
+    assert!(app.copies.kept_text(&app.project).is_none());
+}
+
+#[tokio::test]
+async fn there_is_a_way_out_while_it_is_put_into_its_place() {
+    let service = Service::start().await;
+    let app = App::new();
+    let placing = json!({"files": 9, "unpacked": 3, "is_placing": true, "work": "place"});
+    app.begun(&service).await;
+    service.until("POST /bundles/3/unpack").await;
+    service.instead("GET /", u32::MAX, 200, placing);
+    service.instead("DELETE /", u32::MAX, 409, json!({"code": "placing"}));
+    let is_placing =
+        |view| matches!(view, View::Going { progress, .. } if progress.stage == Stage::Placing);
+    while !is_placing(app.view()) {
+        tokio::time::sleep(ms(20)).await;
+    }
+    let view = app.cancel().await;
+    assert_eq!(code_of(&view), "too-late");
+    assert_eq!(app.stopped().await.1, [true, false, true]);
+    assert_eq!(app.copies.forget(&app.project).await.unwrap(), View::None);
+    assert!(app.folder_is_empty());
+}
+
+// ── ways that no test had gone ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_pass_is_only_used_for_the_copy_that_it_is_from() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    let kept = app.copies.kept_text(&app.project).unwrap();
+    let mut kept: Value = serde_json::from_str(&kept).unwrap();
+    kept["copy"] = json!(uuid::Uuid::new_v4().to_string());
+    let keep = memory();
+    let Keep::Memory(all) = &keep else {
+        unreachable!()
+    };
+    let other = kept.to_string();
+    all.lock()
+        .unwrap()
+        .insert(app.project.clone(), other.clone());
+    // After a restart.
+    let copies = open(&app.world, keep, &app.seen);
+    assert_eq!(code_of(&copies.view(&app.project)), "no-pass");
+    // And while it is shown.
+    let Keep::Memory(all) = app.copies.kept_for_tests() else {
+        unreachable!()
+    };
+    all.lock().unwrap().insert(app.project.clone(), other);
+    let before = service.count("");
+    let started = app
+        .copies
+        .start(&app.project, app.source(), Notes::Beside)
+        .await;
+    assert!(started.is_err());
+    assert_eq!(service.count(""), before);
+}
+
+#[tokio::test]
+async fn a_service_that_does_not_know_our_form_gets_nothing() {
+    let service = Service::start().await;
+    let app = App::new();
+    service.inner().room["formats"] = json!([2, 3]);
+    let view = app.sign_in(&service.line()).await.unwrap();
+    assert_eq!(code_of(&view), "other_format");
+    assert_eq!(app.stopped().await.1, [false, true, false]);
+    let start = app
+        .copies
+        .start(&app.project, app.source(), Notes::Beside)
+        .await;
+    assert!(start.is_err());
+    assert_eq!(service.count("PUT"), 0);
+}
+
+#[tokio::test]
+async fn a_copy_that_was_taken_back_on_the_page_is_over() {
+    for back in [json!({"back": {}}), json!({"work": "take-back"})] {
+        let service = Service::start().await;
+        let app = App::new();
+        app.sign_in(&service.line()).await.unwrap();
+        service.instead("GET /", u32::MAX, 200, back);
+        app.start().await;
+        let over = ("taken-back".to_string(), [false, false, true]);
+        assert_eq!(app.stopped().await, over);
+        assert!(app.folder_is_empty());
+        assert!(app.copies.kept_text(&app.project).is_none());
+    }
+}
+
+#[tokio::test]
+async fn why_nothing_goes_on_is_told() {
+    let service = Service::start().await;
+    let app = App::new();
+    app.sign_in(&service.line()).await.unwrap();
+    let shut = json!({"files": 9, "unpacked": 0, "work": "unpack", "trouble": {"code": "shut"}});
+    service.instead("GET /", 3, 200, shut);
+    app.start().await;
+    app.done().await;
+    assert_eq!(app.waited_for(), ["shut"]);
+}
+
+#[tokio::test]
+async fn a_plan_that_is_not_taken_can_only_be_cancelled() {
+    for code in ["other_plan", "wrong_plan", "too_much"] {
+        let service = Service::start().await;
+        let app = App::new();
+        app.sign_in(&service.line()).await.unwrap();
+        service.instead("PUT /plan", 1, 409, json!({"code": code}));
+        app.start().await;
+        let stuck = (code.to_string(), [false, true, false]);
+        assert_eq!(app.stopped().await, stuck);
+        assert_eq!(app.cancel().await, View::None);
+    }
+}
+
+#[tokio::test]
+async fn pieces_that_arrive_damaged_each_time_stop_it() {
+    let service = Service::start().await;
+    let app = App::new();
+    let damaged = json!({"code": "wrong_checksum"});
+    service.instead("PUT /bundles/1/", u32::MAX, 422, damaged);
+    app.begun(&service).await;
+    assert_eq!(
+        app.stopped().await,
+        ("wrong_checksum".to_string(), [true, true, false])
+    );
+    assert!(service.count("PUT /bundles/1/") < 20);
+}
+
+#[tokio::test]
+async fn what_cannot_be_placed_cannot_be_cancelled_but_put_away() {
+    let failure = json!({"work": "place", "error": "refused", "why": "bad"});
+    let placing = json!({"files": 9, "unpacked": 3, "is_placing": true, "failure": failure});
+    let refused = json!({"code": "failed", "reason": "wrong-user"});
+    // Before it has begun it can still be cancelled.
+    for (at, status, body, can) in [
+        ("GET /", 200, placing, [true, false, true]),
+        ("POST /place", 409, refused, [true, true, false]),
+    ] {
+        let service = Service::start().await;
+        let app = App::new();
+        app.begun(&service).await;
+        service.until("POST /bundles/3/unpack").await;
+        service.instead(at, u32::MAX, status, body);
+        assert_eq!(app.stopped().await.1, can, "{at}");
+        let end = match can[1] {
+            true => app.copies.cancel(&app.project).await,
+            false => app.copies.forget(&app.project).await,
+        };
+        assert_eq!(end.unwrap(), View::None);
+    }
+}
+
+#[tokio::test]
+async fn what_a_service_says_at_the_sign_in_is_looked_at() {
+    let service = Service::start().await;
+    let app = App::new();
+    let name = "gar\u{202e}den\n".repeat(100);
+    service.inner().system = json!({"id": 1, "name": name});
+    let view = app.sign_in(&service.line()).await.unwrap();
+    let View::SignedIn { to, .. } = view else {
+        panic!("{view:?}")
+    };
+    assert!(to.system.starts_with("gar") && to.system.chars().count() <= 101);
+    assert!(!to.system.contains(['\u{202e}', '\n']));
+
+    let service = Service::start().await;
+    let app = App::new();
+    let bad = json!({"pass": super::service::PASS, "id": "../x", "system": {"name": "a"}});
+    service.instead("POST /", 1, 201, bad);
+    assert!(app.sign_in(&service.line()).await.is_err());
+    assert!(app.copies.kept_text(&app.project).is_none());
+}
+
+#[tokio::test]
+async fn a_host_is_not_taken_for_a_certificate() {
+    let app = App::new();
+    let line = format!("https://certificates.invalid/move#{CODE}");
+    let error = app.sign_in(&line).await.unwrap_err();
+    assert!(error.contains("cannot be reached"), "{error}");
+}
+
+#[tokio::test]
+async fn the_whole_address_is_shown() {
+    let line = format!("https://example.com/~mallory/move#{CODE}");
+    let (address, _) = crate::move_to_web::client::read_line(&line).unwrap();
+    assert_eq!(address.host(), "example.com/~mallory");
+}

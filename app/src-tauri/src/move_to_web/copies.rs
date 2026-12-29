@@ -21,7 +21,7 @@ use super::inventory::{self, Inventory};
 use super::plan::{self, Choice};
 use super::problem::Problem;
 use super::rules;
-use super::run::{Halt, Job, Notes, Outcome, Progress, Run, Source, Stage, Timing};
+use super::run::{Halt, Job, Lack, Notes, Outcome, Progress, Run, Source, Timing};
 use super::store::{self, Folder, Hold};
 use crate::storage::secure;
 
@@ -138,7 +138,6 @@ pub enum View {
     Going {
         to: To,
         progress: Progress,
-        can_cancel: bool,
     },
     Stopped {
         /// None: the pass is gone, so nobody knows any more.
@@ -149,6 +148,9 @@ pub enum View {
         /// The service has nothing of it any more, or cannot be told: it can only
         /// be put away here.
         can_forget: bool,
+        /// Continue then needs the number of files that are missing.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        missing: Option<Box<Lack>>,
     },
     Done {
         to: To,
@@ -170,6 +172,18 @@ const ELSEWHERE: &str = "Another window of Triple-C is copying this project. It 
 /// How often somebody who has just let go is waited for.
 const HOLD_TRIES: u32 = 50;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Doing {
+    /// Nothing, or something that whoever comes next waits for.
+    #[default]
+    Other,
+    /// Nothing is lost if somebody ends it.
+    Looking,
+    /// Also when only asking how much room there is.
+    AskingRoom,
+    SigningIn,
+}
+
 #[derive(Default)]
 struct Entry {
     view: View,
@@ -177,10 +191,9 @@ struct Entry {
     copy: Option<String>,
     /// Only for "Open" at the end.
     address: Option<Address>,
-    /// Ends looking through the project, and signing in.
+    /// Ends what is being done. Signing in only with the project.
     stop: CancellationToken,
-    /// Then nothing is lost if somebody ends it.
-    is_looking: bool,
+    doing: Doing,
     run: Option<JoinHandle<()>>,
     /// Commands for one project come one after another.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -263,19 +276,22 @@ impl Copies {
         view
     }
 
-    /// Ends what is only looked through, and waits until it is our turn.
+    /// Ends what is only asked or looked through, and waits until it is our turn.
+    /// Not a sign-in: the code would be used, and nobody would have the pass.
     async fn turn(
         &self,
         project_id: &str,
     ) -> (tokio::sync::OwnedMutexGuard<()>, CancellationToken) {
         let turn = self.with(project_id, |entry| {
-            entry.stop.cancel();
+            if matches!(entry.doing, Doing::Looking | Doing::AskingRoom) {
+                entry.stop.cancel();
+            }
             entry.turn.clone()
         });
         let guard = turn.lock_owned().await;
         let stop = CancellationToken::new();
         self.with(project_id, |entry| {
-            (entry.stop, entry.is_looking) = (stop.clone(), false);
+            (entry.stop, entry.doing) = (stop.clone(), Doing::Other);
         });
         (guard, stop)
     }
@@ -349,6 +365,7 @@ impl Copies {
                     can_continue: false,
                     can_cancel: false,
                     can_forget: false,
+                    missing: None,
                 },
             };
         }
@@ -390,6 +407,7 @@ impl Copies {
             can_continue,
             can_cancel: can_continue,
             can_forget: !can_continue,
+            missing: None,
         };
         let view = match self.kept(project_id) {
             Err(_) => {
@@ -443,12 +461,21 @@ impl Copies {
     }
 
     pub async fn look(&self, project_id: &str, source: impl Source) -> Result<Inventory, String> {
-        let (_turn, stop) = self.turn(project_id).await;
-        // Somebody signed in meanwhile, behind a dialog that was closed.
-        if !matches!(self.view(project_id), View::None) {
-            return Err("A copy of this project is under way already.".to_string());
+        let under_way = || "A copy of this project is under way already.".to_string();
+        // The dialog was closed meanwhile, and opened again. That ends nothing.
+        let is_free = || {
+            let doing = self.with(project_id, |entry| entry.doing);
+            matches!(doing, Doing::Other | Doing::Looking)
+                && matches!(self.view(project_id), View::None)
+        };
+        if !is_free() {
+            return Err(under_way());
         }
-        self.with(project_id, |entry| entry.is_looking = true);
+        let (_turn, stop) = self.turn(project_id).await;
+        if !is_free() {
+            return Err(under_way());
+        }
+        self.with(project_id, |entry| entry.doing = Doing::Looking);
         let _claim = super::claim(project_id)?;
         let look = async {
             let inside = source.inside().await?;
@@ -463,7 +490,7 @@ impl Copies {
     /// The page is gone: whoever only looks need not go on.
     pub fn stop_looking(&self, project_id: &str) {
         self.with(project_id, |entry| {
-            if entry.is_looking {
+            if entry.doing == Doing::Looking {
                 entry.stop.cancel();
             }
         });
@@ -480,11 +507,16 @@ impl Copies {
     ) -> Result<View, String> {
         let (address, code) = client::read_line(line).map_err(|bad| Problem::from(bad).text)?;
         let (_turn, stop) = self.turn(project_id).await;
-        let work = self.signed_in(project_id, source, address, code, choice);
-        match stop.run_until_cancelled(work).await {
-            Some(done) => done,
-            None => Err("This was stopped.".to_string()),
-        }
+        self.with(project_id, |entry| entry.doing = Doing::SigningIn);
+        let signed = self
+            .signed_in(project_id, source, address, code, choice, &stop)
+            .await;
+        self.with(project_id, |entry| entry.doing = Doing::Other);
+        let (client, to, needed) = signed?;
+        // Now the page may go on, whatever the system says.
+        self.with(project_id, |entry| entry.doing = Doing::AskingRoom);
+        let asked = stop.run_until_cancelled(self.asked(project_id, &client, to, needed));
+        Ok(asked.await.unwrap_or_else(|| self.view(project_id)))
     }
 
     async fn signed_in(
@@ -494,15 +526,23 @@ impl Copies {
         address: Address,
         code: Secret,
         choice: &Choice,
-    ) -> Result<View, String> {
+        stop: &CancellationToken,
+    ) -> Result<(Client, To, u64), String> {
+        let stopped = || "This was stopped.".to_string();
         let claim = super::claim(project_id)?;
         let is_free = matches!(self.view(project_id), View::None | View::Done { .. });
         let hold = match self.hold(project_id).await? {
             Ok(hold) if is_free => hold,
             _ => return Err("An earlier copy of this project is not finished.".to_string()),
         };
-        let inside = source.inside().await?;
-        let plan = plan::choose(&inside, &source.known(), choice).await?;
+        let choose = async {
+            let inside = source.inside().await?;
+            plan::choose(&inside, &source.known(), choice).await
+        };
+        let plan = stop
+            .run_until_cancelled(choose)
+            .await
+            .ok_or_else(stopped)??;
         let root = self.root()?;
         // Without a keychain the copy could not go on after a restart.
         let no_keychain = |_| {
@@ -511,8 +551,21 @@ impl Copies {
         };
         self.keep.save(project_id, "-").map_err(no_keychain)?;
 
-        let host = address.host();
-        let signed = Client::sign_in(address.clone(), code).await;
+        // For itself: whatever becomes of this, the answer has the pass, without
+        // which nobody can cancel what the service has begun.
+        let mut signing = tokio::spawn(Client::sign_in(address.clone(), code));
+        let signed = tokio::select! {
+            signed = &mut signing => signed.unwrap_or(Err(Refusal::Broke)),
+            () = stop.cancelled() => {
+                self.keep.remove(project_id);
+                tokio::spawn(async move {
+                    if let Ok(Ok((client, _))) = signing.await {
+                        let _ = client.cancel().await;
+                    }
+                });
+                return Err(stopped());
+            }
+        };
         let (client, about) = match signed {
             Ok(signed) => signed,
             Err(refusal) => {
@@ -521,7 +574,7 @@ impl Copies {
                 return Err(Problem::signing_in(&refusal).text);
             }
         };
-        log::info!("Copy to Triple-C Web: signed in at {host}");
+        log::info!("Copy to Triple-C Web: signed in");
         let kept = Kept {
             address: address.as_str().to_string(),
             pass: client.pass().expose().to_string(),
@@ -553,9 +606,9 @@ impl Copies {
             has_memory: true,
             trouble: None,
         };
-        self.with(project_id, |entry| entry.view = view);
+        self.show(project_id, view);
         drop((hold, claim));
-        Ok(self.asked(project_id, &client, to, needed).await)
+        Ok((client, to, needed))
     }
 
     /// How much room there is, once more: somebody may have started the system.
@@ -569,6 +622,7 @@ impl Copies {
         };
         let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
         let client = kept.client().ok_or_else(no_copy)?;
+        self.with(project_id, |entry| entry.doing = Doing::AskingRoom);
         let asked = stop.run_until_cancelled(self.asked(project_id, &client, to, needed));
         Ok(asked.await.unwrap_or_else(|| self.view(project_id)))
     }
@@ -581,8 +635,7 @@ impl Copies {
                 problem: Problem::lasting(&Refusal::NotLetIn),
                 can_continue: false,
                 can_cancel: false,
-                can_forget: true,
-            },
+                can_forget: true, missing: None },
             Ok(room) if !room.formats.contains(&rules::FORMAT) => View::Stopped {
                 to: Some(to),
                 problem: Problem::new(
@@ -592,8 +645,7 @@ impl Copies {
                 ),
                 can_continue: false,
                 can_cancel: true,
-                can_forget: false,
-            },
+                can_forget: false, missing: None },
             Ok(room) => View::SignedIn {
                 to,
                 needed,
@@ -641,14 +693,16 @@ impl Copies {
         let mut kept = self.kept(project_id)?.ok_or_else(no_copy)?;
         kept.notes = Some(notes);
         self.save(project_id, &kept)?;
-        self.run(project_id, source, kept, hold).await
+        self.run(project_id, source, kept, hold, None).await
     }
 
-    /// After it has stopped, or after a restart of the app.
+    /// After it has stopped, or after a restart of the app. `without`: somebody
+    /// was shown that so many files are missing, and wants the rest.
     pub async fn resume(
         self: &Arc<Self>,
         project_id: &str,
         source: impl Source,
+        without: Option<u64>,
     ) -> Result<View, String> {
         let _turn = self.turn(project_id).await;
         match self.view(project_id) {
@@ -664,7 +718,7 @@ impl Copies {
             Err(there) => return Ok(there),
         };
         let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
-        self.run(project_id, source, kept, hold).await
+        self.run(project_id, source, kept, hold, without).await
     }
 
     async fn run(
@@ -673,6 +727,7 @@ impl Copies {
         source: impl Source,
         kept: Kept,
         hold: Hold,
+        without: Option<u64>,
     ) -> Result<View, String> {
         let claim = super::claim(project_id)?;
         let root = self.root()?.clone();
@@ -687,11 +742,9 @@ impl Copies {
 
         let (all, id, there) = (self.clone(), project_id.to_string(), to.clone());
         let tell = Arc::new(move |progress: Progress| {
-            let can_cancel = !matches!(progress.stage, Stage::Placing | Stage::Finishing);
             let view = View::Going {
                 to: there.clone(),
                 progress,
-                can_cancel,
             };
             all.show(&id, view);
         });
@@ -703,6 +756,7 @@ impl Copies {
             move_id: kept.copy.clone(),
             project: kept.project.clone(),
             notes: kept.notes.unwrap_or(Notes::Beside),
+            without,
             timing: self.timing,
             tell,
         });
@@ -711,7 +765,6 @@ impl Copies {
             View::Going {
                 to: to.clone(),
                 progress: run.progress(&copying),
-                can_cancel: true,
             },
         );
         let (all, id, address) = (self.clone(), project_id.to_string(), kept.address);
@@ -733,6 +786,7 @@ impl Copies {
                 can_continue,
                 can_cancel,
                 can_forget,
+                missing: None,
             }
         };
         let view = match ended {
@@ -761,10 +815,15 @@ impl Copies {
                     outcome: done.outcome,
                 }
             }
-            Err(Halt::Stop {
-                problem,
-                can_cancel,
-            }) => stopped(problem, true, can_cancel, false),
+            Err(Halt::Stop(problem)) => stopped(problem, true, true, false),
+            Err(Halt::Placing(problem)) => stopped(problem, true, false, true),
+            Err(Halt::Missing(lack)) => {
+                let mut view = stopped(Problem::missing(&lack), true, true, false);
+                if let View::Stopped { missing, .. } = &mut view {
+                    *missing = Some(lack);
+                }
+                view
+            }
             Err(Halt::Stuck(problem)) => stopped(problem, false, true, false),
             Err(Halt::Over(problem)) => {
                 // Nothing of it is good for anything now, conversations least of all.
@@ -794,11 +853,7 @@ impl Copies {
     }
 
     /// Everywhere: the service has the system remove what came.
-    pub async fn cancel(
-        self: &Arc<Self>,
-        project_id: &str,
-        source: impl Source,
-    ) -> Result<View, String> {
+    pub async fn cancel(&self, project_id: &str) -> Result<View, String> {
         let _turn = self.turn(project_id).await;
         let before = self.view(project_id);
         let to = match &before {
@@ -813,7 +868,7 @@ impl Copies {
         if let View::Done { .. } = self.view(project_id) {
             return Ok(self.view(project_id));
         }
-        let hold = match self.hold(project_id).await? {
+        let _hold = match self.hold(project_id).await? {
             Ok(hold) => hold,
             Err(there) => return Ok(there),
         };
@@ -829,8 +884,18 @@ impl Copies {
         };
         log::warn!("Copy to Triple-C Web: not cancelled: {refusal}");
         if matches!(refusal.code(), Some("placing" | "placed")) {
-            // Too late: then it has to come to its end.
-            return self.run(project_id, source, kept, hold).await;
+            // Perhaps for ever, so there has to be a way out.
+            return Ok(self.show(
+                project_id,
+                View::Stopped {
+                    to,
+                    problem: Problem::too_late(),
+                    can_continue: true,
+                    can_cancel: false,
+                    can_forget: true,
+                    missing: None,
+                },
+            ));
         }
         let problem = Problem::new(
             "not-cancelled",
@@ -843,6 +908,7 @@ impl Copies {
             can_continue: kept.notes.is_some(),
             can_cancel: true,
             can_forget: true,
+            missing: None,
         };
         Ok(self.show(project_id, view))
     }

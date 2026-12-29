@@ -28,7 +28,6 @@ const going = (done: number): WebCopyView => ({
   state: "going",
   to,
   progress: { stage: "sending", done, all: 9, seconds_left: null, waiting: null },
-  can_cancel: true,
 });
 const say = (view: WebCopyView, project_id = "p1") =>
   act(async () => (heard.handler as Handler)({ payload: { project_id, view } }));

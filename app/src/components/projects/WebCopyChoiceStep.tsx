@@ -170,6 +170,12 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
         {own.map(({ title, all }) => (
           <fieldset key={title} className="space-y-1.5 min-w-0">
             <legend className="text-[13px] font-medium text-[var(--text-primary)]">{title}</legend>
+            {title === "Skills" && (
+              <p className="text-xs text-[var(--text-secondary)]">
+                All files in the folder of a skill are copied, except those named below it. What can
+                run or allow something is only copied if you tick it.
+              </p>
+            )}
             {all.map((one) => (
               <Own
                 key={one.name}
@@ -378,6 +384,12 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
           )}
         </div>
       )}
+      {not.from_triple_c.length > 0 && (
+        <p>
+          {several(not.from_triple_c.length, "thing", "things")} that Triple-C installs by itself. It
+          does so there, too.
+        </p>
+      )}
       {not.from_marketplace.length > 0 && (
         <p>
           {several(not.from_marketplace.length, "thing", "things")} from the marketplace. Install them
@@ -416,10 +428,12 @@ function repositoryText({
   stashes: number | null;
 }): string {
   if (not_pushed === null || changed === null) return "what is not pushed could not be found out.";
+  const uncounted = stashes === null ? " Stashes could not be counted." : "";
   const open = [
     not_pushed > 0 && `${several(not_pushed, "commit is", "commits are")} not pushed`,
     changed > 0 && `${several(changed, "file is", "files are")} changed`,
     stashes && `${several(stashes, "stash is", "stashes are")} only here`,
   ].filter((one): one is string => Boolean(one));
-  return open.length > 0 ? `${inOne(open)}.` : "all is pushed.";
+  if (open.length > 0) return `${inOne(open)}.${uncounted}`;
+  return uncounted ? `all commits are pushed.${uncounted}` : "all is pushed.";
 }

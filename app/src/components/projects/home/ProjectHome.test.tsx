@@ -88,7 +88,7 @@ describe("Copy to Triple-C Web", () => {
   it("is in the menu, and its bar gives way to the dialog", () => {
     const to = { host: "web.example.com", system: "garden", account: "ann" };
     const progress = { stage: "sending", done: 1, all: 2, seconds_left: null, waiting: null };
-    webCopy.view = { state: "going", to, progress, can_cancel: true };
+    webCopy.view = { state: "going", to, progress };
     render(<ProjectHome projectId={project.id} active />);
     expect(screen.getByRole("status", { name: "Copy to Triple-C Web" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "More actions" }));

@@ -597,8 +597,9 @@ export const webCopyAskRoom = (projectId: string) =>
   invoke<WebCopyView>("web_copy_ask_room", { projectId });
 export const webCopyStart = (projectId: string, notes: WebCopyNotes) =>
   invoke<WebCopyView>("web_copy_start", { projectId, notes });
-export const webCopyContinue = (projectId: string) =>
-  invoke<WebCopyView>("web_copy_continue", { projectId });
+/** `without`: so many files are missing, somebody was shown that, and wants the rest. */
+export const webCopyContinue = (projectId: string, without: number | null = null) =>
+  invoke<WebCopyView>("web_copy_continue", { projectId, without });
 export const webCopyCancel = (projectId: string) =>
   invoke<WebCopyView>("web_copy_cancel", { projectId });
 /** Puts away what is left on this computer; the service is not told. */

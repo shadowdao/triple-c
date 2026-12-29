@@ -135,12 +135,17 @@ impl App {
     }
 
     pub async fn resume(&self) {
-        let going = self.copies.resume(&self.project, self.source()).await;
+        self.go_on(None).await;
+    }
+
+    pub async fn go_on(&self, without: Option<u64>) {
+        let source = self.source();
+        let going = self.copies.resume(&self.project, source, without).await;
         assert!(matches!(going.unwrap(), View::Going { .. }));
     }
 
     pub async fn cancel(&self) -> View {
-        let cancelled = self.copies.cancel(&self.project, self.source()).await;
+        let cancelled = self.copies.cancel(&self.project).await;
         cancelled.unwrap()
     }
 
@@ -219,7 +224,7 @@ impl App {
     }
 }
 
-fn open(world: &World, keep: Keep, seen: &Arc<Mutex<Vec<View>>>) -> Arc<Copies> {
+pub(super) fn open(world: &World, keep: Keep, seen: &Arc<Mutex<Vec<View>>>) -> Arc<Copies> {
     let seen = seen.clone();
     let tell = Arc::new(move |_: &str, view: &View| seen.lock().unwrap().push(view.clone()));
     Copies::for_tests(world.store.clone(), keep, FAST, tell)
@@ -237,7 +242,7 @@ fn only_an_https_address_with_a_code_is_a_line() {
     let below = format!("https://web.example.com:8443/tools/move#{CODE}");
     let (address, _) = read_line(&below).unwrap();
     assert_eq!(address.as_str(), "https://web.example.com:8443/tools/");
-    assert_eq!(address.host(), "web.example.com:8443");
+    assert_eq!(address.host(), "web.example.com:8443/tools");
 
     for (line, why) in [
         (String::new(), BadLine::Other),
@@ -377,7 +382,8 @@ async fn who_refuses_a_code_is_told_apart() {
     for (status, body, words) in [
         (404, json!(html), "too old for copies"),
         (403, json!(html), "/api/move"),
-        (401, json!({}), "Get a new one"),
+        (401, json!({"error": "not signed in"}), "Get a new one"),
+        (401, json!(html), "/api/move"),
         (429, json!({}), "Wait ten minutes"),
         (502, json!(html), "Try again in a minute"),
         (200, json!(html), "does not understand"),
@@ -678,7 +684,7 @@ async fn a_crash_right_at_the_end_does_not_lose_what_came_of_it() {
 
 // ── two windows of the app ───────────────────────────────────────────────────
 
-fn code_of(view: &View) -> &str {
+pub(super) fn code_of(view: &View) -> &str {
     match view {
         View::Stopped { problem, .. } => &problem.code,
         other => panic!("{other:?}"),
@@ -700,13 +706,16 @@ async fn two_windows_do_not_go_on_with_the_same_copy() {
     assert_eq!(code_of(&app.view()), "app-ended");
     assert_eq!(code_of(&other.view(&app.project)), "app-ended");
     app.resume().await;
-    let refused = other.resume(&app.project, app.source()).await.unwrap();
+    let refused = other
+        .resume(&app.project, app.source(), None)
+        .await
+        .unwrap();
     assert_eq!(code_of(&refused), "elsewhere");
     assert_eq!(code_of(&other.view(&app.project)), "elsewhere");
     // Nor can it be cancelled from there, or put away.
     assert!(other.forget(&app.project).await.is_err());
     assert_eq!(
-        code_of(&other.cancel(&app.project, app.source()).await.unwrap()),
+        code_of(&other.cancel(&app.project).await.unwrap()),
         "elsewhere"
     );
     assert!(!service.inner().is_cancelled);
@@ -715,7 +724,10 @@ async fn two_windows_do_not_go_on_with_the_same_copy() {
     app.copies.kill_for_tests(&app.project).await;
     assert_eq!(code_of(&other.view(&app.project)), "app-ended");
     service.inner().instead.clear();
-    let going = other.resume(&app.project, app.source()).await.unwrap();
+    let going = other
+        .resume(&app.project, app.source(), None)
+        .await
+        .unwrap();
     assert!(matches!(going, View::Going { .. }));
     while !matches!(other.view(&app.project), View::Done { .. }) {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -827,7 +839,7 @@ async fn a_full_system_stops_it_and_it_can_be_continued() {
 async fn a_pass_that_has_ended_takes_everything_here_with_it() {
     let service = Service::start().await;
     let app = App::new();
-    service.instead("POST /bundles/2", 1, 401, json!({}));
+    service.instead("POST /bundles/2", 1, 401, json!({"error": "not signed in"}));
     app.begun(&service).await;
     assert_eq!(
         app.stopped().await,
@@ -978,11 +990,8 @@ async fn it_is_too_late_to_cancel_once_it_is_put_in_place() {
     service.instead("GET /items", 2, 503, json!({"code": "absent"}));
     app.begun(&service).await;
     service.until("GET /items").await;
-    let after = app.cancel().await;
-    assert!(
-        matches!(after, View::Going { .. } | View::Done { .. }),
-        "{after:?}"
-    );
+    assert_eq!(code_of(&app.cancel().await), "too-late");
+    app.resume().await;
     app.done().await;
     assert!(service.inner().is_finished);
 }
@@ -1083,6 +1092,8 @@ async fn names_from_the_system_are_cleaned_and_only_differences_are_listed() {
     let gone = app.world.claude.join("agents/gardener.md");
     std::fs::rename(gone, app.world.home.join("away")).unwrap();
     app.start().await;
+    assert_eq!(app.stopped().await.0, "missing");
+    app.go_on(Some(1)).await;
     let outcome = app.done().await;
     assert_eq!(outcome.kept.len(), 1);
     assert_eq!(outcome.kept[0].name, "peel");
@@ -1124,14 +1135,10 @@ async fn progress_only_grows_and_ends_with_everything() {
     app.begun(&service).await;
     app.done().await;
     let seen = app.seen.lock().unwrap();
-    let steps: Vec<(Stage, u64, u64, bool)> = seen
+    let steps: Vec<(Stage, u64, u64)> = seen
         .iter()
         .filter_map(|view| match view {
-            View::Going {
-                progress,
-                can_cancel,
-                ..
-            } => Some((progress.stage, progress.done, progress.all, *can_cancel)),
+            View::Going { progress, .. } => Some((progress.stage, progress.done, progress.all)),
             _ => None,
         })
         .collect();
@@ -1141,9 +1148,6 @@ async fn progress_only_grows_and_ends_with_everything() {
     );
     let last = steps.last().unwrap();
     assert_eq!((last.0, last.1), (Stage::Finishing, last.2));
-    assert!(steps
-        .iter()
-        .all(|(stage, .., can)| *can != matches!(stage, Stage::Placing | Stage::Finishing)));
 }
 
 #[test]

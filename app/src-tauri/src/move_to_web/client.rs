@@ -109,13 +109,15 @@ impl Address {
         self.0.as_str()
     }
 
-    /// Name, and port if it is an unusual one. Letters of other alphabets are
-    /// `xn--…`, so that none of them passes for another.
+    /// Name, port if it is an unusual one, and the folder: below one name can be
+    /// services of several people. Letters of other alphabets are `xn--…` or
+    /// `%…`, so that none of them passes for another.
     pub fn host(&self) -> String {
         let host = self.0.host_str().unwrap_or_default();
+        let folder = self.0.path().trim_end_matches('/');
         match self.0.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
+            Some(port) => format!("{host}:{port}{folder}"),
+            None => format!("{host}{folder}"),
         }
     }
 }
@@ -196,6 +198,16 @@ impl Refusal {
             Refusal::Said(said) => Some(said.status),
             _ => None,
         }
+    }
+}
+
+/// A code as the service has them. What is none could be a whole line for the
+/// log, so nothing of it is kept.
+pub fn word(text: &str) -> String {
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+    match text.len() {
+        1..=40 if text.bytes().all(is_plain) => text.to_string(),
+        _ => "unknown".to_string(),
     }
 }
 
@@ -484,14 +496,10 @@ impl Client {
         if status.is_redirection() {
             return Err(Refusal::Elsewhere);
         }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(Refusal::NotLetIn);
-        }
         let wait = answer
             .headers()
             .get(RETRY_AFTER)
-            .and_then(|wait| wait.to_str().ok()?.parse().ok())
-            .map(|wait| Duration::from_secs(wait).min(MOST_WAIT));
+            .and_then(|wait| how_long(wait.to_str().ok()?));
         let mut said = Said {
             status: status.as_u16(),
             wait,
@@ -499,19 +507,31 @@ impl Client {
         };
         // A proxy answers with a page: then the status is all there is.
         if let Ok(more) = read::<More>(answer).await {
-            said.code = more.code.map(|code| rules::shown(&code, 40));
+            // The service says it in its own way, and only then the pass is over.
+            // A proxy that wants a sign-in for itself ends nothing.
+            if status == StatusCode::UNAUTHORIZED && more.error.is_some() {
+                return Err(Refusal::NotLetIn);
+            }
+            said.code = more.code.map(|code| word(&code));
             said.received = more.received;
             said.needed = more.needed;
             said.free = more.free;
-            said.reason = more.reason.map(|reason| rules::shown(&reason, 40));
+            said.reason = more.reason.map(|reason| word(&reason));
             said.why = more.why.map(|why| rules::shown(&why, 300));
         }
         Err(Refusal::Said(Box::new(said)))
     }
 }
 
+/// Whoever names a year is asked again before.
+fn how_long(retry_after: &str) -> Option<Duration> {
+    let seconds = retry_after.parse().ok()?;
+    Some(Duration::from_secs(seconds).min(MOST_WAIT))
+}
+
 #[derive(Deserialize)]
 struct More {
+    error: Option<String>,
     code: Option<String>,
     received: Option<u64>,
     needed: Option<u64>,
@@ -533,6 +553,8 @@ async fn read<T: DeserializeOwned>(mut answer: reqwest::Response) -> Result<T, R
 
 /// The text of such an error names the address, so none of it is kept.
 fn broken(error: reqwest::Error) -> Refusal {
+    // Nor is it looked at: the name of a host can have any word in it.
+    let error = error.without_url();
     if error.is_timeout() {
         return match error.is_connect() {
             true => Refusal::NoConnection,
@@ -550,5 +572,17 @@ fn broken(error: reqwest::Error) -> Refusal {
     match error.is_connect() {
         true => Refusal::NoConnection,
         false => Refusal::Broke,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_makes_us_wait_for_a_year() {
+        assert_eq!(how_long("7"), Some(Duration::from_secs(7)));
+        assert_eq!(how_long("31536000"), Some(MOST_WAIT));
+        assert_eq!(how_long("Fri, 31 Dec 1999 23:59:59 GMT"), None);
     }
 }

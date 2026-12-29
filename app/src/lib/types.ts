@@ -1764,6 +1764,22 @@ export interface WebCopyThing {
   pointer: boolean | null;
 }
 
+/** Something that was chosen and was not sent. */
+export interface WebCopyBehind {
+  name: string;
+  why: "gone" | "grown" | "empty" | "changed" | "has-key";
+}
+
+/** `move_to_web::run::Lack`: what was chosen and is not there any more. */
+export interface WebCopyLack {
+  files: number;
+  of_files: number;
+  conversations: number;
+  of_conversations: number;
+  /** The first of them. */
+  names: WebCopyBehind[];
+}
+
 /** `move_to_web::run::Outcome`. */
 export interface WebCopyOutcome {
   placed: { files: number; bytes: number; counts: Record<string, Record<string, number>> };
@@ -1771,7 +1787,7 @@ export interface WebCopyOutcome {
   kept: WebCopyThing[];
   failed: WebCopyThing[];
   beside: WebCopyThing[];
-  stayed: { name: string; why: "gone" | "grown" | "empty" | "changed" | "has-key" }[];
+  stayed: WebCopyBehind[];
   more: number;
 }
 
@@ -1787,7 +1803,7 @@ export type WebCopyView =
       has_memory: boolean;
       trouble: WebCopyProblem | null;
     }
-  | { state: "going"; to: WebCopyTo; progress: WebCopyProgress; can_cancel: boolean }
+  | { state: "going"; to: WebCopyTo; progress: WebCopyProgress }
   | {
       state: "stopped";
       to: WebCopyTo | null;
@@ -1795,5 +1811,7 @@ export type WebCopyView =
       can_continue: boolean;
       can_cancel: boolean;
       can_forget: boolean;
+      /** Continuing then needs `files` of it. */
+      missing?: WebCopyLack;
     }
   | { state: "done"; to: WebCopyTo; outcome: WebCopyOutcome };

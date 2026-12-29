@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::client::{Client, Item, Placed, Refusal, Shown, Work};
-use super::copying::{Bundle, Copying, StayedWhy, MOST_PIECE};
+use super::copying::{Bundle, Copying, Missing, Stayed, StayedWhy, MOST_PIECE};
 use super::error::MoveError;
 use super::inside::Inside;
 use super::inventory::Known;
@@ -74,6 +74,7 @@ const TRIES: u32 = 5;
 /// The page shows so many names of a group.
 const MOST_NAMES: usize = 200;
 const MOST_ITEMS: usize = 200_000;
+const MOST_PAGES: usize = 1_000;
 /// Between two reports of a number that only grows.
 const REPORT_EVERY: Duration = Duration::from_millis(400);
 /// Before that, a guess at the time would jump about.
@@ -136,11 +137,25 @@ pub struct Behind {
     pub why: StayedWhy,
 }
 
+/// What was agreed and is not there any more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Lack {
+    #[serde(flatten)]
+    pub count: Missing,
+    /// The first of them.
+    pub names: Vec<Behind>,
+}
+
 /// Why a run has ended before the copy has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Halt {
     /// Somebody has to do something; then it can go on.
-    Stop { problem: Problem, can_cancel: bool },
+    Stop(Problem),
+    /// Something that was agreed is not there any more. Somebody has to say
+    /// whether the rest is worth it, before anything gets into its place.
+    Missing(Box<Lack>),
+    /// It is being put into its place, so the service lets nobody cancel it.
+    Placing(Problem),
     /// It can only be cancelled, and begun again with a new code.
     Stuck(Problem),
     /// The service knows nothing of it any more.
@@ -148,10 +163,7 @@ pub enum Halt {
 }
 
 fn stop(problem: impl Into<Problem>) -> Halt {
-    Halt::Stop {
-        problem: problem.into(),
-        can_cancel: true,
-    }
+    Halt::Stop(problem.into())
 }
 
 impl From<MoveError> for Halt {
@@ -184,6 +196,8 @@ pub struct Job<S> {
     /// The name that the service is told, the same each time.
     pub project: String,
     pub notes: Notes,
+    /// Somebody has seen that so many files are missing, and wants the rest.
+    pub without: Option<u64>,
     pub timing: Timing,
     pub tell: Arc<dyn Fn(Progress) + Send + Sync>,
 }
@@ -201,6 +215,9 @@ pub struct Run<S> {
     failures: u32,
     interrupted: u32,
     planned: u32,
+    /// The most that was unpacked, and whether it was being placed. Only what is
+    /// more than ever before is progress; a service can say anything else.
+    best: Option<(u32, bool)>,
 }
 
 impl<S: Source> Run<S> {
@@ -222,6 +239,7 @@ impl<S: Source> Run<S> {
             failures: 0,
             interrupted: 0,
             planned: 0,
+            best: None,
         }
     }
 
@@ -238,14 +256,16 @@ impl<S: Source> Run<S> {
         self.now = self.progress(&copying);
         let mut copying = Some(copying);
         let client = self.job.client.clone();
-        let mut last = None;
         loop {
             let shown = self.patiently(u32::MAX, || client.show()).await;
             let shown = shown.map_err(|refusal| self.halt(&refusal))?;
             // A service that contradicts itself must not keep us busy without an end.
-            let is_at = (shown.unpacked, shown.is_placing, shown.files);
-            if last != Some(is_at) {
-                last = Some(is_at);
+            let is_at = (shown.unpacked, shown.is_placing);
+            if self
+                .best
+                .is_none_or(|(unpacked, is_placing)| is_at.0 > unpacked || is_at.1 && !is_placing)
+            {
+                self.best = Some(is_at);
                 (self.in_vain, self.failures) = (0, 0);
             }
             let next = self.turn(&mut copying, shown).await?;
@@ -288,10 +308,7 @@ impl<S: Source> Run<S> {
         if shown.is_placing {
             // Too late to cancel: it only goes forward.
             if let Some(failure) = shown.failure.filter(|_| !self.is_first) {
-                return Err(Halt::Stop {
-                    problem: Problem::failed(&failure),
-                    can_cancel: false,
-                });
+                return Err(Halt::Placing(Problem::failed(&failure).while_placing()));
             }
             return self.place(shown.unpacked).await;
         }
@@ -318,7 +335,7 @@ impl<S: Source> Run<S> {
         }
         self.now.done = open.bytes_of(shown.unpacked);
         if open.bundles() == Some(shown.unpacked) {
-            return self.place_all(shown.unpacked).await;
+            return self.place_all(open, shown.unpacked).await;
         }
 
         let number = shown.unpacked + 1;
@@ -329,7 +346,7 @@ impl<S: Source> Run<S> {
                 self.report(None);
                 match self.pack(open, number).await? {
                     Some(bundle) => bundle,
-                    None => return self.place_all(shown.unpacked).await,
+                    None => return self.place_all(open, shown.unpacked).await,
                 }
             }
         };
@@ -366,6 +383,8 @@ impl<S: Source> Run<S> {
         if self.planned > TRIES {
             return Err(stop(Problem::lasting(&Refusal::Strange)));
         }
+        // All is sent again, and that is progress again.
+        (self.best, self.in_vain) = (None, 0);
         if let Some(old) = copying.take_if(|open| open.made() > 0) {
             let plan = old.plan().clone();
             old.end()?;
@@ -396,7 +415,7 @@ impl<S: Source> Run<S> {
             Err(refusal) => return self.or_look(Err(refusal)),
         };
         self.since.get_or_insert((Instant::now(), before));
-        let mut stuck = 0;
+        let (mut stuck, mut most) = (0, there);
         while there < bundle.size {
             self.now.done = before + part(bundle, there);
             self.report(None);
@@ -440,13 +459,13 @@ impl<S: Source> Run<S> {
                     continue;
                 }
             };
-            if now > bundle.size || now <= there {
+            if now > bundle.size || now <= most {
                 stuck += 1;
                 if stuck > TRIES {
                     return Err(stop(Problem::lasting(&Refusal::Strange)));
                 }
             } else {
-                stuck = 0;
+                (stuck, most) = (0, now);
             }
             there = now.min(bundle.size);
         }
@@ -458,12 +477,20 @@ impl<S: Source> Run<S> {
         self.or_look(begun.map(drop))
     }
 
-    async fn place_all(&mut self, bundles: u32) -> Result<Next, Halt> {
+    async fn place_all(&mut self, copying: &Copying, bundles: u32) -> Result<Next, Halt> {
         if bundles == 0 {
             return Err(Halt::Stuck(Problem::new(
                 "nothing-left",
                 "Nothing of what you chose is there any more, so there is nothing to copy. Cancel this copy.",
             )));
+        }
+        let count = copying.missing();
+        if count.files > 0 && self.job.without != Some(count.files) {
+            let names = copying.stayed().filter(|one| one.why != StayedWhy::Empty);
+            return Err(Halt::Missing(Box::new(Lack {
+                count,
+                names: names.take(MOST_NAMES).map(Behind::of).collect(),
+            })));
         }
         self.place(bundles).await
     }
@@ -490,24 +517,19 @@ impl<S: Source> Run<S> {
             placed,
             ..Outcome::default()
         };
-        let stayed = copying.as_ref().map(|open| {
-            open.stayed()
-                .map(|one| Behind {
-                    name: rules::shown(&one.path, 300),
-                    why: one.why,
-                })
-                .collect::<Vec<_>>()
-        });
-        for one in stayed.unwrap_or_default() {
-            put(&mut outcome.stayed, one, &mut outcome.more);
+        for one in copying.iter().flat_map(|open| open.stayed()) {
+            put(&mut outcome.stayed, Behind::of(one), &mut outcome.more);
         }
         let (mut from, mut seen) = (0, 0);
-        loop {
+        for _ in 0..MOST_PAGES {
             // All is in its place, so nobody has to wait long for a list.
             let Ok(page) = self.patiently(TRIES, || client.items(from)).await else {
                 outcome.is_without_names = true;
                 break;
             };
+            if page.items.is_empty() {
+                break;
+            }
             seen += page.items.len();
             page.items
                 .into_iter()
@@ -517,10 +539,12 @@ impl<S: Source> Run<S> {
                 _ => break,
             }
         }
-        match self.patiently(u32::MAX, || client.finish()).await {
+        match self.patiently(TRIES, || client.finish()).await {
             // The answer to an earlier one was lost.
             Ok(()) | Err(Refusal::NotLetIn) => {}
-            Err(refusal) => return self.or_look(Err(refusal)),
+            Err(refusal) if refusal.code() == Some("not_placed") => return Ok(Next::Turn),
+            // All is in its place, and the service ends it by itself after a day.
+            Err(refusal) => log::warn!("Copy to Triple-C Web: the end was not told: {refusal}"),
         }
         // What lies here goes once it is written down what came of it: `Copies::ended`.
         Ok(Next::Done(outcome))
@@ -546,10 +570,11 @@ impl<S: Source> Run<S> {
         match (refusal, refusal.code()) {
             (Refusal::NotLetIn, _) => Halt::Over(problem),
             (_, Some("other_plan" | "wrong_plan" | "too_much")) => Halt::Stuck(problem),
-            _ => Halt::Stop {
-                problem,
-                can_cancel: self.now.stage != Stage::Placing,
-            },
+            // Only if it has begun: before that it can be cancelled.
+            _ if self.best.is_some_and(|(_, is_placing)| is_placing) => {
+                Halt::Placing(problem.while_placing())
+            }
+            _ => Halt::Stop(problem),
         }
     }
 
@@ -595,7 +620,7 @@ impl<S: Source> Run<S> {
                     Some(_) => false,
                     // A proxy says such things while the service restarts.
                     None if matches!(said.status, 403..=405) => tries < TRIES,
-                    None => matches!(said.status, 408 | 409 | 429 | 500..),
+                    None => matches!(said.status, 401 | 408 | 409 | 429 | 500..),
                 };
                 // What it names, but longer if that was not enough again and again.
                 let wait = said.wait.map(|wait| match tries {
@@ -639,6 +664,15 @@ impl<S: Source> Run<S> {
         }
         self.told = Some(Instant::now());
         (self.job.tell)(self.now.clone());
+    }
+}
+
+impl Behind {
+    fn of(one: &Stayed) -> Behind {
+        Behind {
+            name: rules::shown(&one.path, 300),
+            why: one.why,
+        }
     }
 }
 
