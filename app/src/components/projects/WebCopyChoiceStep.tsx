@@ -1,9 +1,18 @@
 import { useState } from "react";
-import type { WebCopyInventory, WebCopyOwn } from "../../lib/types";
+import type { WebCopyInventory, WebCopyLeft, WebCopyOwn } from "../../lib/types";
 import Button from "../ui/Button";
-import { Foreign, More, Names, Note, Tick } from "./WebCopyParts";
+import { First, Foreign, More, Names, Note, Tick } from "./WebCopyParts";
 import { needsYes, type Picked } from "./webCopyChoice";
-import { bringsText, inOne, leftText, ownName, several, size } from "./webCopyText";
+import {
+  besideText,
+  bringsText,
+  inOne,
+  isMissed,
+  leftText,
+  ownName,
+  several,
+  size,
+} from "./webCopyText";
 
 /** So many conversations are shown at first; there can be thousands. */
 const ROWS = 100;
@@ -25,6 +34,7 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
   const sum = (sizes: number[]) => sizes.reduce((all, one) => all + one, 0);
   const work = sum(chosen.map((one) => one.work.bytes));
   const plans = new Set(chosen.flatMap((one) => one.plans)).size;
+  const withMorePlans = chosen.filter((one) => one.has_more_plans).length;
   const notes = sum(there.memory.map((one) => one.amount.files));
   const own = [
     { title: "Skills", all: there.skills },
@@ -54,6 +64,16 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
         that you can go on there. The project here stays as it is.
       </p>
 
+      {there.not_copied.is_incomplete && (
+        <Note>
+          <p>
+            Not everything could be looked through: a folder could not be read, or{" "}
+            <code className="font-mono text-xs">CLAUDE_CONFIG_DIR</code> is set and Claude keeps its
+            files elsewhere. There may be more than is shown here, and that is not copied.
+          </p>
+        </Note>
+      )}
+
       <section aria-label="What to copy" className="space-y-3">
         {conversations.length === 0 ? (
           <p className="text-[13px] text-[var(--text-secondary)]">
@@ -65,7 +85,13 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
               checked={chosen.length === conversations.length}
               isPartly={chosen.length > 0 && chosen.length < conversations.length}
               onChange={(all) => pick(conversations.map((one) => one.name), all)}
-              hint={`The newest is from ${day(conversations[0].time)}.`}
+              hint={
+                <>
+                  The newest is from {day(conversations[0].time)}.
+                  {there.without_titles > 0 &&
+                    ` The oldest ${there.without_titles.toLocaleString("en")} are listed without a title.`}
+                </>
+              }
             >
               {chosen.length === conversations.length
                 ? several(conversations.length, "conversation", "conversations")
@@ -122,6 +148,12 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
             {several(plans, "plan", "plans")} of these conversations
           </Tick>
         )}
+        {withMorePlans > 0 && (
+          <p className="pl-5 text-xs text-[var(--warning)]">
+            {several(withMorePlans, "conversation names", "conversations name")} more than 100 plans.
+            Some of these plans may stay here.
+          </p>
+        )}
         {notes > 0 && (
           <Tick checked={picked.memory} onChange={(memory) => onChange({ ...picked, memory })}>
             Claude&rsquo;s memory ({several(notes, "note", "notes")})
@@ -139,20 +171,12 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
           <fieldset key={title} className="space-y-1.5 min-w-0">
             <legend className="text-[13px] font-medium text-[var(--text-primary)]">{title}</legend>
             {all.map((one) => (
-              <Tick
+              <Own
                 key={one.name}
-                checked={picked.own.has(one.name)}
+                one={one}
+                isChosen={picked.own.has(one.name)}
                 onChange={(isChosen) => pickOwn(one, isChosen)}
-                hint={
-                  one.brings.length > 0 && (
-                    <span className="text-[var(--warning)]">
-                      Brings {bringsText(one.brings)}. Only copy it if you know it.
-                    </span>
-                  )
-                }
-              >
-                <Foreign>{ownName(one.name)}</Foreign>
-              </Tick>
+              />
             ))}
           </fieldset>
         ))}
@@ -172,15 +196,107 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
   );
 }
 
+/** A skill, an agent or a command, with everything that somebody has to know before the yes. */
+function Own({
+  one,
+  isChosen,
+  onChange,
+}: {
+  one: WebCopyOwn;
+  isChosen: boolean;
+  onChange: (isChosen: boolean) => void;
+}) {
+  const stays = one.stays.length + one.more_stay;
+  const warnings = [
+    one.unusual.length > 0 &&
+      `Its name has unusual characters (${one.unusual.join(", ")}) and can look like another one.`,
+    one.brings.length > 0 && `Brings ${bringsText(one.brings)}. Only copy it if you know it.`,
+    one.not_looked > 0 &&
+      `${several(one.not_looked, "file was", "files were")} not searched for keys. Look yourself before you copy it.`,
+    stays > 0 &&
+      `${several(stays, "part", "parts")} of it ${stays === 1 ? "stays" : "stay"} here, so it may not work there:`,
+  ].filter((text): text is string => Boolean(text));
+  return (
+    <div className="space-y-1">
+      <Tick
+        checked={isChosen}
+        onChange={onChange}
+        hint={
+          warnings.length > 0 && (
+            <span className="text-[var(--warning)]">
+              {warnings.map((text) => (
+                <span key={text} className="block">
+                  {text}
+                </span>
+              ))}
+            </span>
+          )
+        }
+      >
+        <Foreign>{ownName(one.name)}</Foreign>
+      </Tick>
+      {(stays > 0 || one.files.length > 0) && (
+        <div className="pl-5 space-y-1">
+          {stays > 0 && (
+            <First
+              rows={[
+                ...one.stays.map(({ name, why }) => (
+                  <>
+                    <Foreign mono>{name}</Foreign> ({besideText(why)})
+                  </>
+                )),
+                ...unnamed(one.more_stay),
+              ]}
+            />
+          )}
+          {one.files.length > 0 && (
+            <More label={`${several(one.amount.files, "file", "files")} to copy, ${size(one.amount.bytes)}`}>
+              <div className="max-h-56 overflow-y-auto">
+                <Names names={one.files} />
+              </div>
+              {one.amount.files > one.files.length && (
+                <p className="text-xs">
+                  and {(one.amount.files - one.files.length).toLocaleString("en")} more
+                </p>
+              )}
+            </More>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** As a last row, if there is something without a name. */
+const unnamed = (count: number) =>
+  count > 0 ? [`and ${count.toLocaleString("en")} more, not named here`] : [];
+
+function amountText({ files, folders, bytes }: WebCopyLeft): string {
+  const parts = [
+    files > 0 && `${several(files, "file", "files")}, ${size(bytes)}`,
+    folders > 0 && several(folders, "whole folder", "whole folders"),
+  ].filter((part): part is string => Boolean(part));
+  return inOne(parts);
+}
+
 function NotCopied({ there }: { there: WebCopyInventory }) {
   const not = there.not_copied;
-  const list = (names: string[] | null, one: string, more: string) =>
+  const list = (names: string[] | null, others: number, one: string, more: string) =>
     names === null
       ? `The ${more} could not be read.`
-      : names.length > 0 && `${several(names.length, one, more)}, to be added again there.`;
-  const servers = list(not.mcp_servers, "MCP server", "MCP servers");
-  const plugins = list(not.plugins, "plugin", "plugins");
-  const left = Object.entries(not.left);
+      : names.length + others > 0 &&
+        `${several(names.length + others, one, more)}, to be added again there.`;
+  const servers = list(not.mcp_servers, not.more_mcp_servers, "MCP server", "MCP servers");
+  const plugins = list(not.plugins, not.more_plugins, "plugin", "plugins");
+  // What stays of a skill in the list above is told there.
+  const skills = there.skills.map((one) => `${one.name}/`);
+  const isTold = (name: string) => skills.some((skill) => name.startsWith(skill));
+  const all = Object.entries(not.left);
+  const missed = all.filter(
+    ([why, { names, unnamed }]) =>
+      isMissed(why) && (unnamed > 0 || names.length === 0 || !names.every(isTold)),
+  );
+  const left = all.filter(([why]) => !isMissed(why));
   return (
     <section
       aria-label="Not copied"
@@ -189,8 +305,8 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
       <h3 className="font-medium text-[var(--text-primary)]">Not copied</h3>
       <div className="space-y-1">
         <p>
-          Sign-ins, keys, tokens and environment variables, so that they stay on this computer. Set up
-          there what you need.
+          Sign-ins, keys, tokens and environment variables, so that they stay on this computer, and
+          settings, hooks and scheduled tasks. Set up there what you need.
         </p>
         {not.environment.length > 0 && (
           <More label={several(not.environment.length, "variable", "variables")}>
@@ -202,7 +318,13 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
         <p>Your files. Push them, and clone them there.</p>
         {not.repositories === null && <p>What is not pushed could not be found out.</p>}
         {not.repositories && not.repositories.length > 0 && (
-          <More label={several(not.repositories.length, "repository", "repositories")}>
+          <More
+            label={several(
+              not.repositories.length + not.more_repositories,
+              "repository",
+              "repositories",
+            )}
+          >
             <ul className="space-y-1.5 text-xs">
               {not.repositories.map((one) => (
                 <li key={one.folder}>
@@ -214,16 +336,34 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
                   ))}
                 </li>
               ))}
+              {unnamed(not.more_repositories).map((text) => (
+                <li key={text}>{text}</li>
+              ))}
             </ul>
           </More>
         )}
       </div>
+      {missed.map(([why, one]) => (
+        <div key={why} className="space-y-1">
+          <p>
+            {leftText(why)}: {amountText(one)}
+          </p>
+          <First
+            rows={[
+              ...one.names
+                .filter((name) => !isTold(name))
+                .map((name) => <Foreign mono>{name}</Foreign>),
+              ...unnamed(one.unnamed),
+            ]}
+          />
+        </div>
+      ))}
       {servers && (
         <div className="space-y-1">
           <p>{servers}</p>
           {not.mcp_servers && (
             <More label="Show">
-              <Names names={not.mcp_servers} />
+              <Names names={[...not.mcp_servers, ...unnamed(not.more_mcp_servers)]} />
             </More>
           )}
         </div>
@@ -233,7 +373,7 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
           <p>{plugins}</p>
           {not.plugins && (
             <More label="Show">
-              <Names names={not.plugins} />
+              <Names names={[...not.plugins, ...unnamed(not.more_plugins)]} />
             </More>
           )}
         </div>
@@ -247,10 +387,10 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
       {(left.length > 0 || not.other_plans.length > 0) && (
         <More label="Other files of Claude Code">
           <ul className="space-y-1.5 text-xs">
-            {left.map(([why, { files, bytes, names }]) => (
+            {left.map(([why, one]) => (
               <li key={why}>
-                {leftText(why)}: {several(files, "file", "files")}, {size(bytes)}
-                <Names names={names} />
+                {leftText(why)}: {amountText(one)}
+                <Names names={[...one.names, ...unnamed(one.unnamed)]} />
               </li>
             ))}
             {not.other_plans.length > 0 && (
@@ -262,7 +402,6 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
           </ul>
         </More>
       )}
-      {not.is_incomplete && <p>Some folders could not be read, so there may be more.</p>}
     </section>
   );
 }

@@ -8,6 +8,11 @@ export const WEB_COPY_CHANGED = "web-copy-changed";
 
 const NONE: WebCopyView = { state: "none" };
 
+/** Another window of the app copies the project, and sends no events here. */
+const isElsewhere = (view: WebCopyView) =>
+  view.state === "stopped" && view.problem.code === "elsewhere";
+const LOOK_EVERY = 5_000;
+
 export interface WebCopy {
   view: WebCopyView;
   /** A command is under way. */
@@ -15,6 +20,8 @@ export interface WebCopy {
   /** Why the last command did not do it, in our own words. */
   error: string | null;
   clearError: () => void;
+  /** Asks where it is once more: another window may have gone on with it. */
+  refresh: () => void;
   signIn: (line: string, choice: WebCopyChoice) => Promise<boolean>;
   askRoom: () => Promise<boolean>;
   start: (notes: WebCopyNotes) => Promise<boolean>;
@@ -37,17 +44,21 @@ export function useWebCopy(projectId: string): WebCopy {
   const [error, setError] = useState<string | null>(null);
   // An answer may be older than an event that overtook it.
   const events = useRef(0);
+  const project = useRef(projectId);
+  project.current = projectId;
+  const show = useCallback(async () => {
+    const before = events.current;
+    const now = await commands.webCopyState(projectId);
+    if (project.current === projectId && before === events.current && now) setView(now);
+  }, [projectId]);
+  // A project that is just being removed has none.
+  const refresh = useCallback(() => void show().catch(() => {}), [show]);
 
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     setView(NONE);
     setError(null);
-    const show = async () => {
-      const before = events.current;
-      const now = await commands.webCopyState(projectId);
-      if (!cancelled && before === events.current && now) setView(now);
-    };
     listen<{ project_id: string; view: WebCopyView }>(WEB_COPY_CHANGED, ({ payload }) => {
       if (cancelled || payload.project_id !== projectId) return;
       events.current += 1;
@@ -59,14 +70,19 @@ export function useWebCopy(projectId: string): WebCopy {
       })
       .catch(() => {})
       // Only once nothing can be missed any more.
-      .then(show)
-      // A project that is just being removed has none.
-      .catch(() => {});
+      .then(() => !cancelled && refresh());
     return () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [projectId]);
+  }, [projectId, refresh]);
+
+  const waits = isElsewhere(view);
+  useEffect(() => {
+    if (!waits) return;
+    const timer = setInterval(refresh, LOOK_EVERY);
+    return () => clearInterval(timer);
+  }, [waits, refresh]);
 
   const run = useCallback(async (command: () => Promise<WebCopyView | void>) => {
     setBusy(true);
@@ -88,6 +104,7 @@ export function useWebCopy(projectId: string): WebCopy {
     view,
     busy,
     error,
+    refresh,
     clearError: useCallback(() => setError(null), []),
     signIn: useCallback(
       (line, choice) => run(() => commands.webCopySignIn(projectId, line, choice)),

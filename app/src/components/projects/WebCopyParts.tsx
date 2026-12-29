@@ -62,6 +62,29 @@ export function More({ label, children }: { label: ReactNode; children: ReactNod
   );
 }
 
+/** So many are always shown; the others below a fold that says how many they are. */
+export function First({ rows, most = 5 }: { rows: ReactNode[]; most?: number }) {
+  const list = (some: ReactNode[]) => (
+    <ul className="space-y-0.5 text-xs text-[var(--text-secondary)]">
+      {some.map((row, at) => (
+        <li key={at}>{row}</li>
+      ))}
+    </ul>
+  );
+  // A fold for a single one would take as much room.
+  const shown = rows.length <= most + 1 ? rows.length : most;
+  return (
+    <div className="space-y-0.5 min-w-0">
+      {list(rows.slice(0, shown))}
+      {rows.length > shown && (
+        <More label={`${(rows.length - shown).toLocaleString("en")} more`}>
+          <div className="max-h-56 overflow-y-auto">{list(rows.slice(shown))}</div>
+        </More>
+      )}
+    </div>
+  );
+}
+
 export function Names({ names, mono = true }: { names: string[]; mono?: boolean }) {
   return (
     <ul className="space-y-0.5 text-xs text-[var(--text-secondary)]">

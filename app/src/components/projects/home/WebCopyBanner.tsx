@@ -48,7 +48,11 @@ function Text({ view }: { view: Exclude<WebCopyView, { state: "none" }> }) {
         </>
       );
     case "stopped":
-      return <>A copy to Triple-C Web is not finished.</>;
+      return view.problem.code === "elsewhere" ? (
+        <>Another window of Triple-C is copying this project.</>
+      ) : (
+        <>A copy to Triple-C Web is not finished.</>
+      );
     case "done":
       return (
         <>

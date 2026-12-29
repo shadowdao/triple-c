@@ -33,7 +33,7 @@ vi.mock("../../../hooks/useContainerMigration", () => ({
 }));
 const webCopy = vi.hoisted(() => ({ view: { state: "none" } as unknown }));
 vi.mock("../../../hooks/useWebCopy", () => ({
-  useWebCopy: () => ({ ...webCopy, busy: false, error: null, clearError: vi.fn(), forget: vi.fn() }),
+  useWebCopy: () => ({ ...webCopy, busy: false, error: null, clearError: vi.fn(), refresh: vi.fn(), forget: vi.fn() }),
 }));
 vi.mock("./OverviewTab", () => ({ default: () => <div>overview</div> }));
 

@@ -66,6 +66,10 @@ export default function WebCopyModal({ project, isRunning, copy, onClose }: Prop
     };
   }, [isNew, isRunning, look, project.id]);
 
+  // Another window, or an unlocked keychain, may have changed it since.
+  const { refresh } = copy;
+  useEffect(refresh, [refresh]);
+
   // Another step: what was asked or went wrong in the last one is over.
   const { clearError } = copy;
   useEffect(() => {

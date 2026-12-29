@@ -3,7 +3,12 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import WebCopyModal from "./WebCopyModal";
 import WebCopyBanner from "./home/WebCopyBanner";
 import type { WebCopy } from "../../hooks/useWebCopy";
-import type { WebCopyInventory, WebCopyOutcome, WebCopyView } from "../../lib/types";
+import type {
+  WebCopyInventory,
+  WebCopyOutcome,
+  WebCopyOwn,
+  WebCopyView,
+} from "../../lib/types";
 
 const { webCopyLook, webCopyStopLooking } = vi.hoisted(() => ({
   webCopyLook: vi.fn(),
@@ -23,16 +28,27 @@ const one = (n: number, more = {}) => ({
   bytes: 1024 * 1024,
   work: { files: 1, bytes: 1024 },
   plans: [],
+  has_more_plans: false,
+  ...more,
+});
+
+const own = (name: string, more: Partial<WebCopyOwn> = {}): WebCopyOwn => ({
+  name,
+  amount: { files: 1, bytes: 10 },
+  brings: [],
+  files: ["SKILL.md"],
+  stays: [],
+  more_stay: 0,
+  not_looked: 0,
+  unusual: [],
   ...more,
 });
 
 const inventory = (more: Partial<WebCopyInventory> = {}): WebCopyInventory => ({
   conversations: [one(1), one(2, { plans: ["plans/beans.md"] }), one(3, { scripted: true })],
   memory: [{ folder: "-workspace", amount: { files: 2, bytes: 10 } }],
-  skills: [
-    { name: "skills/peel", amount: { files: 1, bytes: 10 }, brings: [] },
-    { name: "skills/boil", amount: { files: 1, bytes: 10 }, brings: ["hooks", "programs"] },
-  ],
+  without_titles: 0,
+  skills: [own("skills/peel"), own("skills/boil", { brings: ["hooks", "programs"] })],
   agents: [],
   commands: [],
   instructions: 12,
@@ -40,6 +56,9 @@ const inventory = (more: Partial<WebCopyInventory> = {}): WebCopyInventory => ({
     environment: ["GARDEN_KEY"],
     mcp_servers: ["water"],
     plugins: null,
+    more_mcp_servers: 0,
+    more_plugins: 0,
+    more_repositories: 0,
     from_triple_c: [],
     from_marketplace: [],
     repositories: [
@@ -52,7 +71,7 @@ const inventory = (more: Partial<WebCopyInventory> = {}): WebCopyInventory => ({
       },
     ],
     other_plans: [],
-    left: { unknown: { files: 12, bytes: 100, names: ["odd.bin"] } },
+    left: { unknown: { files: 12, bytes: 100, folders: 0, names: ["odd.bin"], unnamed: 0 } },
     is_incomplete: false,
   },
   ...more,
@@ -108,6 +127,7 @@ const copyWith = (view: WebCopyView, more: Partial<WebCopy> = {}): WebCopy => ({
   busy: false,
   error: null,
   clearError: vi.fn(),
+  refresh: vi.fn(),
   signIn: vi.fn(async () => true),
   askRoom: vi.fn(async () => true),
   start: vi.fn(async () => true),
@@ -214,6 +234,86 @@ describe("what to copy", () => {
     ]) {
       expect(within(not).getAllByText((_, node) => text.test(node?.textContent ?? "")).length).toBeGreaterThan(0);
     }
+  });
+
+  it("says at once what of a skill stays here, and why", async () => {
+    const stays = Array.from({ length: 9 }, (_, n) => ({ name: `secrets${n}/`, why: "key" }));
+    const peel = own("skills/peel", {
+      stays: [{ name: "run.env", why: "has-key" }, ...stays],
+      more_stay: 4,
+      not_looked: 2,
+      unusual: ["U+0435"],
+      files: ["SKILL.md", "big.bin"],
+      amount: { files: 1200, bytes: 10 },
+    });
+    webCopyLook.mockResolvedValue(inventory({ skills: [peel] }));
+    show(copyWith({ state: "none" }));
+    await screen.findByText(/3 conversations/);
+    const isFolded = (node: Element) => Boolean(node.closest("details:not([open])"));
+    for (const text of [
+      /14 parts of it stay here, so it may not work there/,
+      /2 files were not searched for keys/,
+      /U\+0435/,
+    ])
+      expect(isFolded(screen.getByText(text))).toBe(false);
+    const key = screen.getByText("run.env");
+    expect(isFolded(key)).toBe(false);
+    expect(key.closest("li")!.textContent).toBe("run.env (has a key or token in it)");
+    expect(isFolded(screen.getByText("secrets8/"))).toBe(true);
+    expect(screen.getByText("6 more")).toBeTruthy();
+    expect(screen.getByText("and 4 more, not named here")).toBeTruthy();
+    const files = screen.getByText(/1,200 files to copy/).closest("details")!;
+    expect(within(files).getByText("big.bin")).toBeTruthy();
+    expect(files.textContent).toContain("and 1,198 more");
+  });
+
+  it("does not hide below a fold what somebody would think was copied", async () => {
+    const left = (names: string[], more = {}) => ({
+      files: names.length,
+      bytes: 10,
+      folders: 0,
+      names,
+      unnamed: 0,
+      ...more,
+    });
+    const there = inventory();
+    there.without_titles = 1500;
+    there.conversations[0].has_more_plans = true;
+    there.not_copied = {
+      ...there.not_copied,
+      is_incomplete: true,
+      more_mcp_servers: 7,
+      left: {
+        "has-key": left(["agents/cook.md"]),
+        "not-yet": left(["rules/"], { files: 0, folders: 1, unnamed: 3 }),
+        // Told with the skill, and not twice.
+        key: left(["skills/peel/secrets/"]),
+        history: left(["history.jsonl"]),
+        "new-reason": left(["later.bin"]),
+      },
+    };
+    webCopyLook.mockResolvedValue(there);
+    show(copyWith({ state: "none" }));
+    await screen.findByText(/3 conversations/);
+    const isFolded = (name: string) =>
+      Boolean(screen.getByText(name).closest("details:not([open])"));
+    expect(["agents/cook.md", "rules/", "later.bin", "history.jsonl"].map(isFolded)).toEqual([
+      false,
+      false,
+      false,
+      true,
+    ]);
+    expect(screen.queryByText("skills/peel/secrets/")).toBeNull();
+    const text = screen.getByRole("dialog").textContent;
+    for (const part of [
+      "Not everything could be looked through",
+      "The oldest 1,500 are listed without a title",
+      "1 conversation names more than 100 plans",
+      "8 MCP servers, to be added again there",
+      "1 whole folder",
+      "and 3 more, not named here",
+    ])
+      expect(text).toContain(part);
   });
 
   it("lists thousands of conversations bit by bit", async () => {
@@ -393,7 +493,7 @@ describe("texts of others", () => {
     webCopyLook.mockResolvedValue(
       inventory({
         conversations: [one(1, { title: HOSTILE }), one(2, { title: LONG })],
-        skills: [{ name: `skills/${HOSTILE}`, amount: { files: 1, bytes: 1 }, brings: [] }],
+        skills: [own(`skills/${HOSTILE}`)],
       }),
     );
     show(copyWith({ state: "none" }), true, HOSTILE);

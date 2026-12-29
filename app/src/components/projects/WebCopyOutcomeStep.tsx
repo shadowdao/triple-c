@@ -1,5 +1,5 @@
 import type { WebCopyOutcome, WebCopyThing, WebCopyTo } from "../../lib/types";
-import { Foreign, More } from "./WebCopyParts";
+import { First, Foreign, More } from "./WebCopyParts";
 import { inOne, kindText, several, stayedText, thingName, thingsWith, whyText } from "./webCopyText";
 
 /** What came, what was left as it was, and what is different there. */
@@ -49,15 +49,16 @@ export default function WebCopyOutcomeStep({ to, outcome }: { to: WebCopyTo; out
         </div>
       )}
       {outcome.stayed.length > 0 && (
-        <More label={`${several(outcome.stayed.length, "file", "files")} could not be read here`}>
-          <ul className="space-y-1 text-xs">
-            {outcome.stayed.map((one, at) => (
-              <li key={at}>
+        <div className="space-y-1">
+          <p>{several(outcome.stayed.length, "file was", "files were")} not sent:</p>
+          <First
+            rows={outcome.stayed.map((one) => (
+              <>
                 <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
-              </li>
+              </>
             ))}
-          </ul>
-        </More>
+          />
+        </div>
       )}
       {outcome.more > 0 && <p>{several(outcome.more, "more is", "more are")} not listed here.</p>}
       {outcome.is_without_names && (kept || failed) && (

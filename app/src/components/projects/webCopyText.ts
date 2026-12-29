@@ -27,7 +27,9 @@ const LEFT: Record<string, string> = {
   plugins: "Files of plugins",
   state: "Files that are only true in this container",
   hidden: "Hidden files",
-  key: "Files that look like keys or passwords",
+  key: "Keys or passwords, by their names",
+  "has-key": "Files with a key or a token in them",
+  "not-yet": "Your own files that this app does not copy yet",
   link: "Links",
   special: "Neither files nor folders",
   name: "Names that the system would not take",
@@ -37,6 +39,27 @@ const LEFT: Record<string, string> = {
 };
 
 export const leftText = (why: string) => LEFT[why] ?? LEFT.unknown;
+
+/**
+ * Of these somebody would think that they were copied, so they are not put
+ * below a fold. The others are Claude Code's own.
+ */
+const MISSED = ["has-key", "key", "not-yet", "too-large", "name", "link", "special", "unknown"];
+
+export const isMissed = (why: string) => MISSED.includes(why) || !(why in LEFT);
+
+/** The same reasons, behind the name of one file of a skill. */
+const BESIDE: Record<string, string> = {
+  key: "named like a key or password",
+  "has-key": "has a key or token in it",
+  "too-large": "too large",
+  link: "a link",
+  hidden: "hidden",
+  name: "a name that the system would not take",
+  special: "neither a file nor a folder",
+};
+
+export const besideText = (why: string) => BESIDE[why] ?? "of a kind that is not copied";
 
 /** Why the system's own stayed, or something could not be put in its place. */
 const WHY: Record<string, string> = {
@@ -54,7 +77,8 @@ const STAYED: Record<string, string> = {
   gone: "was gone, or could not be read",
   grown: "has grown too much meanwhile",
   empty: "has nothing in it",
-  changed: "has changed and can run more than you said yes to",
+  changed: "has changed since you chose it",
+  "has-key": "has a key or a token in it now",
 };
 
 export const stayedText = (why: string) => STAYED[why] ?? STAYED.gone;

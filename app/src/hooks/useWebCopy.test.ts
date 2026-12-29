@@ -71,6 +71,25 @@ describe("useWebCopy", () => {
     expect(result.current.view).toEqual(going(7));
   });
 
+  it("looks again while another window copies the project", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const problem = { code: "elsewhere", text: "Another window." };
+      const can = { can_continue: false, can_cancel: false, can_forget: false };
+      state.mockResolvedValue({ state: "stopped", to: null, problem, ...can });
+      const { result } = renderHook(() => useWebCopy("p1"));
+      await waitFor(() => expect(result.current.view.state).toBe("stopped"));
+      state.mockResolvedValue({ state: "none" });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5_000)));
+      expect(result.current.view).toEqual({ state: "none" });
+      const asked = state.mock.calls.length;
+      await act(async () => void (await vi.advanceTimersByTimeAsync(20_000)));
+      expect(state).toHaveBeenCalledTimes(asked);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the reason when a command is refused", async () => {
     cancel.mockRejectedValue("The keychain did not open.");
     const { result } = renderHook(() => useWebCopy("p1"));

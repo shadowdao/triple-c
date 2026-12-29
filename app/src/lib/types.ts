@@ -1651,12 +1651,31 @@ export interface WebCopyConversation {
   /** Subagents and long outputs. */
   work: WebCopyAmount;
   plans: string[];
+  /** It names more plans than are looked for: some may stay. */
+  has_more_plans: boolean;
 }
 
 export interface WebCopyOwn {
   name: string;
   amount: WebCopyAmount;
   brings: WebCopyBrings[];
+  /** Of a skill, the first thousand that go; `amount.files` is how many there are. */
+  files: string[];
+  /** In its folder, but not copied. `why` as in `WebCopyNotCopied.left`; a folder ends in `/`. */
+  stays: { name: string; why: string }[];
+  more_stay: number;
+  /** So many of its files go though nobody looked for keys in them. */
+  not_looked: number;
+  /** `U+0435`: letters of its name that can look like others. */
+  unusual: string[];
+}
+
+/** `move_to_web::listing::Left`. */
+export interface WebCopyLeft extends WebCopyAmount {
+  /** Whole folders; how much is in them nobody knows. */
+  folders: number;
+  names: string[];
+  unnamed: number;
 }
 
 export interface WebCopyRepository {
@@ -1673,18 +1692,24 @@ export interface WebCopyNotCopied {
   environment: string[];
   mcp_servers: string[] | null;
   plugins: string[] | null;
+  /** How many more there are than are named here. */
+  more_mcp_servers: number;
+  more_plugins: number;
+  more_repositories: number;
   from_triple_c: string[];
   from_marketplace: string[];
   repositories: WebCopyRepository[] | null;
   other_plans: string[];
   /** By `move_to_web::rules::Why`. */
-  left: Record<string, WebCopyAmount & { names: string[] }>;
+  left: Record<string, WebCopyLeft>;
   is_incomplete: boolean;
 }
 
 /** `move_to_web::inventory::Inventory`: what a copy could have. */
 export interface WebCopyInventory {
   conversations: WebCopyConversation[];
+  /** Of so many, the oldest, no title was read. */
+  without_titles: number;
   memory: { folder: string; amount: WebCopyAmount }[];
   skills: WebCopyOwn[];
   agents: WebCopyOwn[];
@@ -1746,7 +1771,7 @@ export interface WebCopyOutcome {
   kept: WebCopyThing[];
   failed: WebCopyThing[];
   beside: WebCopyThing[];
-  stayed: { name: string; why: "gone" | "grown" | "empty" | "changed" }[];
+  stayed: { name: string; why: "gone" | "grown" | "empty" | "changed" | "has-key" }[];
   more: number;
 }
 
