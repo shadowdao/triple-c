@@ -319,6 +319,7 @@ pub async fn create(
     state.activity_limit.change(user.id, Instant::now())?;
     let chosen =
         injection::choose(&mut tx, user.id, &new.secret_ids, &new.seen, Utc::now()).await?;
+    injection::check_seen(&chosen, &new.seen, &[])?;
     let backend = find_backend(&mut tx, user.id, new.backend_id).await?;
     let unknown = || ApiError::Invalid("there is no such size".into());
     // One that is kept from the user is the same to them.
@@ -461,7 +462,8 @@ pub async fn secrets(
 pub struct Choice {
     secret_ids: Vec<Uuid>,
     /// The versions of those of them that were looked at, each as the list has it. A shared SSH
-    /// key whose servers were changed is given again only if it is among these.
+    /// key has to be among these to be chosen, and to be given again once its servers were
+    /// changed.
     #[serde(default)]
     seen: injection::Seen,
     /// That of the choice that this one replaces.
@@ -484,8 +486,9 @@ pub async fn choose_secrets(
         injection::choose(&mut tx, user.id, &new.secret_ids, &new.seen, Utc::now()).await?;
     systems::lock(&mut tx, system.id).await?;
     let before = injection::chosen(&mut *tx, system.id).await?;
-    let before = before.into_iter().map(|(id, _)| id).collect();
-    check_version(&new.version, &version_of_secrets(before))?;
+    let before: Vec<_> = before.into_iter().map(|(id, _)| id).collect();
+    check_version(&new.version, &version_of_secrets(before.clone()))?;
+    injection::check_seen(&chosen, &new.seen, &before)?;
     injection::save(&mut tx, system.id, &chosen, &new.seen).await?;
     activity::record(&mut tx, choice(user.into(), &system, &chosen)).await?;
     tx.commit().await.context(context)?;

@@ -8,7 +8,7 @@ use axum::http::{Method, StatusCode};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
 use ssh_key::public::EcdsaPublicKey;
 use ssh_key::{Cipher, Kdf, PrivateKey};
@@ -744,10 +744,25 @@ impl World {
         format!("/api/systems/{}/secrets", self.setup.system.0)
     }
 
+    /// Having looked at those that were not chosen before.
     async fn choose(&self, secrets: &[Value]) -> Reply {
+        let there = self.ann.get(&self.of_system()).await.json();
+        let there = there["secrets"].as_array().unwrap();
+        let mut seen = Map::new();
+        for secret in secrets {
+            let is_it = |one: &&Value| one["id"] == secret["id"] && one["chosen"] == true;
+            if !there.iter().any(|one| is_it(&one)) {
+                let version = self.listed(&self.ann, secret).await["version"].clone();
+                seen.insert(secret["id"].as_str().unwrap().into(), version);
+            }
+        }
+        self.choose_seen(secrets, seen.into()).await
+    }
+
+    async fn choose_seen(&self, secrets: &[Value], seen: Value) -> Reply {
         let ids: Vec<_> = secrets.iter().map(|secret| &secret["id"]).collect();
         let version = version(&self.ann, &self.of_system()).await;
-        let body = json!({ "secret_ids": ids, "version": version });
+        let body = json!({ "secret_ids": ids, "seen": seen, "version": version });
         let path = self.of_system();
         self.ann.send(Method::PUT, &path, Some(body)).await
     }
@@ -1098,15 +1113,7 @@ async fn a_shared_key_for_more_servers_has_to_be_chosen_again() {
     // Whoever changes something else has not looked at it.
     assert_eq!(world.choose(&both).await.status, StatusCode::NO_CONTENT);
     assert!(!is_given().await);
-    let seen = async |seen: Value| {
-        let version = version(&world.ann, &world.of_system()).await;
-        let ids = [&deploy["id"], &own["id"]];
-        let body = json!({ "secret_ids": ids, "seen": seen, "version": version });
-        world
-            .ann
-            .send(Method::PUT, &world.of_system(), Some(body))
-            .await
-    };
+    let seen = async |seen: Value| world.choose_seen(&both, seen).await;
     let id = deploy["id"].as_str().unwrap();
     let looked_at = of_system(&deploy).await["version"].clone();
     // It was changed once more after they looked.
@@ -1121,10 +1128,14 @@ async fn a_shared_key_for_more_servers_has_to_be_chosen_again() {
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
     assert!(is_given().await);
     assert_eq!(of_system(&deploy).await["chosen_for"], Value::Null);
-    // To leave it out and choose it is to choose it again.
+    // To leave it out and choose it is to choose it for the first time.
     changed(&world.lea, &deploy, &[HOST, "*.org"], "").await;
     assert!(!is_given().await);
     assert_eq!(world.choose(&[]).await.status, StatusCode::NO_CONTENT);
+    let reply = seen(json!({})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    let there = world.ann.get(&world.of_system()).await.json();
+    assert_eq!(there["secrets"], json!([]));
     assert_eq!(world.choose(&both).await.status, StatusCode::NO_CONTENT);
     assert!(is_given().await);
 
@@ -1157,6 +1168,62 @@ async fn a_shared_key_for_more_servers_has_to_be_chosen_again() {
     forget.execute(&world.setup.pool).await.unwrap();
     assert!(!is_given().await);
     assert_eq!(of_system(&deploy).await["chosen_for"], servers(&[], &[]));
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_chooses_a_shared_key_has_looked_at_its_servers() {
+    let world = World::new().await;
+    let of_team = world.of_team("deploy", made(&[HOST]));
+    let of_team = world.add(&world.lea, of_team).await;
+    let own = world
+        .add(&world.ann, World::own("work", made(&[HOST])))
+        .await;
+    let both = [of_team.clone(), own.clone()];
+    let id = of_team["id"].as_str().unwrap();
+    let why = "\"deploy\" is an SSH key that others manage, and it was not said that you have \
+               looked at its servers: open the page again, look at them and choose it there";
+
+    let reply = world.choose_seen(&both, json!({})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error(&reply), why);
+    let changed = json!({ "name": "deploy", "ssh_key": { "hosts": [HOST, "box"] } });
+    world.put(&world.lea, &of_team, changed).await;
+    let old = json!({ id: of_team["version"] });
+    let reply = world.choose_seen(&both, old).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    let now = world.listed(&world.ann, &of_team).await["version"].clone();
+    let reply = world.choose_seen(&both, json!({ id: now })).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    // It is chosen now, so it can stay without another look, and one's own never needs one.
+    for keys in [&both[..1], &both] {
+        let reply = world.choose_seen(keys, json!({})).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    }
+
+    // The same for a new system, which comes before all that it needs besides.
+    let path = "/api/systems";
+    let create = async |seen: Value| {
+        let size = sqlx::query_scalar::<_, Uuid>("SELECT id FROM sizes LIMIT 1");
+        let size = size.fetch_optional(&world.setup.pool).await.unwrap();
+        let body = json!({
+            "name": "new", "size_id": size.unwrap_or_default(), "secret_ids": [id], "seen": seen,
+        });
+        world.ann.send(Method::POST, path, Some(body)).await
+    };
+    let reply = create(json!({})).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error(&reply), why);
+    let now = world.listed(&world.ann, &of_team).await["version"].clone();
+    assert_ne!(error(&create(json!({ id: now })).await), why);
+
+    // Who requires it has looked, and nobody has a choice.
+    let require = json!({ "name": "deploy", "required": true });
+    world.put(&world.root, &of_team, require).await;
+    for keys in [&[][..], &both] {
+        let reply = world.choose_seen(keys, json!({})).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    }
     world.setup.finish().await;
 }
 

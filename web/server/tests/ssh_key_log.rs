@@ -216,7 +216,17 @@ async fn nothing_of_a_key_is_in_a_log_an_answer_an_error_or_the_activity() {
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
     }
     let of_system = format!("/api/systems/{}/secrets", setup.system.0);
-    let body = json!({ "secret_ids": ids, "version": version(&ann, &of_system).await });
+    let listed = ann.get("/api/secrets").await.json();
+    let listed = listed.as_array().unwrap().iter();
+    let seen = listed.map(|one| {
+        (
+            one["id"].as_str().unwrap().to_owned(),
+            one["version"].clone(),
+        )
+    });
+    let seen: serde_json::Map<_, _> = seen.filter(|(id, _)| ids.contains(&json!(id))).collect();
+    let version = version(&ann, &of_system).await;
+    let body = json!({ "secret_ids": ids, "seen": seen, "version": version });
     let reply = ann.send(Method::PUT, &of_system, Some(body)).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
     setup.terminal().await;

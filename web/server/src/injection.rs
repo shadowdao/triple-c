@@ -850,7 +850,7 @@ pub type Seen = HashMap<Uuid, String>;
 /// each other's way or none of their systems could have one.
 ///
 /// `seen` has the versions of some of them that whoever chooses has looked at: a conflict if
-/// one is another by now.
+/// one is another by now. Call [`check_seen`] too.
 ///
 /// Pass the transaction of the change, after
 /// [`crate::auth::authorize_change`] and before anything of the system is
@@ -907,6 +907,24 @@ pub async fn choose(
         )));
     }
     Ok(chosen)
+}
+
+/// Fails if one of `chosen` is a shared SSH key that the system does not have among `before`,
+/// and is not among `seen` either: it may have been changed since somebody looked, and to
+/// choose it is to agree to its servers.
+pub fn check_seen(chosen: &[SecretView], seen: &Seen, before: &[Uuid]) -> Result<(), ApiError> {
+    let is_unseen = |secret: &&SecretView| {
+        let is_known = before.contains(&secret.id) || seen.contains_key(&secret.id);
+        is_for_servers(secret) && !secret.terms.required && !is_known
+    };
+    match chosen.iter().find(is_unseen) {
+        Some(secret) => Err(ApiError::Invalid(format!(
+            "\"{}\" is an SSH key that others manage, and it was not said that you have looked at \
+             its servers: open the page again, look at them and choose it there",
+            secret.name
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Fails as a conflict if two of the user's own secrets that are on all of their systems
