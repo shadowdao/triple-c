@@ -1045,7 +1045,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Backends**: those [for everybody and for teams](#backends-ollama-litellm-and-amazon-bedrock).
 - **Variables**: [variables and secrets](#variables-and-secrets) for everybody and of all teams, and which
   are required. An admin's own are on the page of systems.
-- **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced.
+- **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced, and who may use [the editor](#the-editor).
 - **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
   All notes of a team can be deleted here, which its own deletion needs.
 - **Voice**: whether the containers for [dictation](#dictation) and for [this server's own voice](#this-servers-own-voice) answer, where they are and what is wrong with them, who may dictate, and who may have answers [read aloud](#reading-aloud), and by which voices.
