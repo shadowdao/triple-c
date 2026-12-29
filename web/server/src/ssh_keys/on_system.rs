@@ -46,6 +46,9 @@ const NOT_WRITTEN: &str = "the SSH keys could not be put in place: /dev/shm/trip
                            system cannot be written, or belongs to another account there";
 const NOT_CONFIGURED: &str = "ssh does not know of the SSH keys: /etc/ssh on the system cannot be \
                               written";
+const OLD_STAY: &str = "ssh does not know of the SSH keys as they are now: /etc/ssh on the system \
+                        cannot be written, so the hosts and the host keys from before still hold; \
+                        repair it or rebuild the system, and open another terminal";
 const NOT_ROOT: &str = "ssh does not know of the SSH keys: this service is not allowed to act as \
                         root on the system";
 const NO_SSH: &str = "the SSH keys are of no use: there is no ssh on the system";
@@ -122,7 +125,8 @@ pub(crate) fn size(key: &SshKey) -> usize {
 }
 
 /// Makes `keys` all that the system has from this service. Says why if `ssh` does not have
-/// them: a terminal can start without. It fails if older ones may still be there.
+/// them: a terminal can start without. It fails if older ones may still be there, or what they
+/// say of their hosts.
 pub async fn sync(
     agent: &AgentClient,
     keys: &[KeyFile],
@@ -138,27 +142,38 @@ pub async fn sync(
         6 => Some(NOT_WRITTEN),
         _ => return Err(AgentError::OldKeys),
     };
-    if keys.is_empty() {
-        // Without the keys it says nothing that is not so, but for hosts that nobody asked for.
-        if !done.stdout.is_empty() {
-            configure(agent, keys).await?;
-        }
+    if keys.is_empty() && done.stdout.is_empty() {
         return Ok(problem);
     }
     // Also if they could not be written: it has more than the keys.
-    let configured = configure(agent, keys).await?;
-    Ok(problem.or(configured))
+    let told = configure(agent, keys).await?;
+    let says = |word: &[u8]| done.stdout.split(|byte| *byte == b'\n').any(|l| l == word);
+    if !told.is_old_gone && says(b"withdrawn") {
+        return Err(AgentError::OldKeys);
+    }
+    if !told.is_old_gone && says(b"read") {
+        return Ok(Some(OLD_STAY));
+    }
+    // Without keys, what is left is nothing that "ssh" reads.
+    Ok(problem.or(told.problem.filter(|_| !keys.is_empty())))
 }
 
-async fn configure(
-    agent: &AgentClient,
-    keys: &[KeyFile],
-) -> Result<Option<&'static str>, AgentError> {
+/// What became of telling `ssh`.
+struct Told {
+    problem: Option<&'static str>,
+    /// Whether it certainly reads nothing of keys from before.
+    is_old_gone: bool,
+}
+
+async fn configure(agent: &AgentClient, keys: &[KeyFile]) -> Result<Told, AgentError> {
     let config = config(keys);
     if config.len() > MAX_CONFIG {
         // What is there now is for other keys.
-        Box::pin(configure(agent, &[])).await?;
-        return Ok(Some(TOO_LONG));
+        let told = Box::pin(configure(agent, &[])).await?;
+        return Ok(Told {
+            problem: Some(TOO_LONG),
+            ..told
+        });
     }
     let mut variables = vec![Zeroizing::new(format!("{CONFIG}={config}"))];
     if !keys.is_empty() {
@@ -174,16 +189,21 @@ async fn configure(
     // With its path: the user can put another one before it.
     let command = ["/bin/sh", "-c", CONFIGURE, "triple-c-ssh", &host].map(String::from);
     let done = terminals::run_as_root(agent, command.to_vec(), &variables).await;
-    match done.map(|done| done.exit_code) {
-        Ok(0) => Ok(None),
-        Ok(5) => Ok(Some(NO_SSH)),
-        Ok(7) => Ok(Some(NOT_INCLUDED)),
-        Ok(_) => Ok(Some(NOT_CONFIGURED)),
-        Err(AgentError::Refused(_)) => Ok(Some(NOT_ROOT)),
+    let (problem, is_old_gone) = match done.map(|done| done.exit_code) {
+        Ok(0) => (None, true),
+        Ok(3) => (Some(NOT_CONFIGURED), true),
+        Ok(5) => (Some(NO_SSH), true),
+        Ok(7) => (Some(NOT_INCLUDED), true),
+        Ok(_) => (Some(NOT_CONFIGURED), false),
+        Err(AgentError::Refused(_)) => (Some(NOT_ROOT), false),
         // No terminal would start either.
-        Err(error) if error.is_out_of_reach() => Err(error),
-        Err(_) => Ok(Some(NOT_CONFIGURED)),
-    }
+        Err(error) if error.is_out_of_reach() => return Err(error),
+        Err(_) => (Some(NOT_CONFIGURED), false),
+    };
+    Ok(Told {
+        problem,
+        is_old_gone,
+    })
 }
 
 /// The file for `/etc/ssh/ssh_config.d`, empty without keys. A host has no signs that mean

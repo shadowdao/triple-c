@@ -396,7 +396,9 @@ async fn a_host_is_known_or_refused_and_never_taken_on_trust() {
         "[altssh.gitlab.com]:443",
         "[altssh.bitbucket.org]:443",
     ] {
-        let found = root(&format!("ssh-keygen -F '{host}' -f {KNOWN} | grep -c found"));
+        let found = root(&format!(
+            "ssh-keygen -F '{host}' -f {KNOWN} | grep -c found"
+        ));
         assert_eq!(found, "3\n", "{host}");
     }
 }
@@ -563,7 +565,7 @@ async fn only_old_keys_that_stay_keep_a_terminal_from_starting() {
         // Something there cannot be replaced.
         (
             "rm -f CONF; mkdir -p CONF/x",
-            "rm -r CONF",
+            "rm -rf CONF",
             "cannot be written",
         ),
     ] {
@@ -576,6 +578,51 @@ async fn only_old_keys_that_stay_keep_a_terminal_from_starting() {
         root(&with_names(after));
         assert_eq!(sync(&client, &keys).await, None, "{after}");
     }
+    // What is of a key that is not there any more goes at least, also if nothing can be put
+    // in its place.
+    let other = [pair
+        .file(
+            "b",
+            &["b.example.com"],
+            &format!("b.example.com {}", pair.public),
+        )
+        .await];
+    root(
+        r#"mkdir -p /opt/real /opt/was
+        cp -L /usr/bin/mv /usr/bin/rm /opt/real && cp -P /usr/bin/mv /usr/bin/rm /opt/was
+        printf '%s\n' '#!/bin/sh' 'case "$*" in */etc/ssh/*) exit 1 ;; esac' \
+            'exec "/opt/real/${0##*/}" "$@"' > /opt/fails && chmod 755 /opt/fails"#,
+    );
+    let put = |from: &str, tool: &str| {
+        root(&format!(
+            "cp -P {from} /opt/next && /opt/real/mv -fT /opt/next /usr/bin/{tool}"
+        ));
+    };
+    let in_etc = format!("ls -d {CONFIG} {KNOWN}* 2>/dev/null || true");
+    put("/opt/fails", "mv");
+    let problem = sync(&client, &other).await.unwrap();
+    assert!(problem.contains("cannot be written"), "{problem}");
+    assert_eq!(root(&in_etc), "");
+    // If not even that can go, no terminal starts, unless it is of the same keys.
+    put("/opt/was/mv", "mv");
+    assert_eq!(sync(&client, &keys).await, None);
+    let before = root(&in_etc);
+    assert_eq!(before.lines().count(), 2, "{before}");
+    for tool in ["mv", "rm"] {
+        put("/opt/fails", tool);
+    }
+    let problem = sync(&client, &keys).await.unwrap();
+    assert!(problem.contains("from before still hold"), "{problem}");
+    for keys in [&other[..], &[]] {
+        let refused = soon(on_system::sync(&client, keys)).await;
+        assert_eq!(refused, Err(AgentError::OldKeys));
+    }
+    for tool in ["mv", "rm"] {
+        put(&format!("/opt/was/{tool}"), tool);
+    }
+    assert_eq!(sync(&client, &[]).await, None);
+    assert_eq!(root(&in_etc), "");
+
     // Root's own configuration can run programs.
     root("mkdir -p /root/.ssh && echo 'Match exec \"touch /tmp/ran\"' > /root/.ssh/config");
     assert_eq!(sync(&client, &keys).await, None);

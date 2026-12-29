@@ -1517,6 +1517,66 @@ async fn a_terminal_has_the_keys_before_it_starts_and_withdrawn_ones_go() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_old_keys_say_of_hosts_does_not_hold_without_a_word() {
+    let world = World::new().await;
+    let key = world
+        .add(&world.ann, World::own("work", made(&[HOST])))
+        .await;
+    assert_eq!(world.choose(&[key]).await.status, StatusCode::NO_CONTENT);
+    let open = async || {
+        let body = json!({ "kind": "bash", "name": "work" });
+        world
+            .ann
+            .send(Method::POST, &world.setup.path(), Some(body))
+            .await
+    };
+    let why = |code: Option<i64>, of_ssh: Option<i64>, is_not_root: bool| {
+        let mut tmux = world.setup.fake.tmux();
+        (tmux.ssh_keys_exit, tmux.ssh_exit) = (code, of_ssh);
+        tmux.is_not_root = is_not_root;
+    };
+    assert_eq!(open().await.json()["ssh_key_problem"], Value::Null);
+    // What was said of hosts before stays in force, but of no key that is not wanted.
+    for (code, of_ssh, is_not_root) in [
+        (None, Some(4), false),
+        (None, Some(127), false),
+        (None, None, true),
+        (Some(6), Some(4), false),
+    ] {
+        why(code, of_ssh, is_not_root);
+        let reply = open().await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+        let problem = reply.json()["ssh_key_problem"].as_str().unwrap().to_owned();
+        assert!(problem.contains("from before still hold"), "{problem}");
+    }
+    let other = world
+        .add(&world.ann, World::own("other", made(&[HOST])))
+        .await;
+    for keys in [&[other][..], &[]] {
+        assert_eq!(world.choose(keys).await.status, StatusCode::NO_CONTENT);
+        for (of_ssh, is_not_root) in [(Some(4), false), (Some(127), false), (None, true)] {
+            why(None, of_ssh, is_not_root);
+            let reply = open().await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+            let expected = "the old SSH keys could not be removed";
+            assert!(error(&reply).contains(expected), "{}", reply.text());
+        }
+        // It is enough if "ssh" does not read it any more.
+        let before = world.setup.fake.tmux().ssh.clone();
+        why(None, Some(3), false);
+        let reply = open().await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+        assert_eq!(world.setup.fake.tmux().ssh, None);
+        let problem = reply.json()["ssh_key_problem"].clone();
+        assert_eq!(problem.is_null(), keys.is_empty(), "{problem}");
+        world.setup.fake.tmux().ssh = before;
+    }
+    why(None, None, false);
+    assert_eq!(open().await.json()["ssh_key_problem"], Value::Null);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_old_keys_that_stay_keep_a_terminal_from_starting() {
     let world = World::new().await;
     let key = world

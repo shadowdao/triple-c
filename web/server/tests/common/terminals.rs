@@ -481,9 +481,14 @@ impl Fake {
                     (name.to_owned(), file.to_owned())
                 });
                 let all: BTreeMap<_, _> = each.collect();
-                let says = match all.is_empty() && tmux.ssh.is_some() {
-                    true => "there\nthere\n",
-                    false => "",
+                let is_withdrawn = |config: &str| {
+                    let mut named = config.split("IdentityFile /dev/shm/triple-c-keys/").skip(1);
+                    all.is_empty() || named.any(|it| !all.contains_key(it.lines().next().unwrap()))
+                };
+                let says = match &tmux.ssh {
+                    Some((config, _)) if is_withdrawn(config) => "there\nthere\nread\nwithdrawn\n",
+                    Some(_) => "there\nthere\nread\n",
+                    None => "",
                 };
                 let code = tmux.ssh_keys_exit.unwrap_or(0);
                 tmux.ssh_keys = if code == 0 { all } else { BTreeMap::new() };
@@ -492,6 +497,10 @@ impl Fake {
             ["/bin/sh", "-c", script, "triple-c-ssh", _] => {
                 assert!(script.contains("TRIPLE_C_SSH_CONFIG"), "{script}");
                 if let Some(code) = tmux.ssh_exit {
+                    // Then it could be taken away at least.
+                    if code == 3 {
+                        tmux.ssh = None;
+                    }
                     return ("it is broken".into(), code);
                 }
                 let of = |name| env.iter().find_map(|pair| pair.strip_prefix(name));

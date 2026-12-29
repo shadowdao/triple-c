@@ -4,7 +4,8 @@
 # which is part of the shell: a program's arguments can be read by everybody, and
 # no program is started before they are out of the environment.
 #
-# Prints "there" if root has something to remove when there are no keys.
+# Prints "there" if there is something of root's part. If "ssh" reads that, it prints
+# "read" too, and "withdrawn" if that is about a key which is not among these.
 #
 # Exit codes: 0 all is well; 6 nothing could be written, or the folder is
 # somebody else's. With any other, keys from before may still be there.
@@ -38,12 +39,34 @@ clear() {
     ! is_ours
 }
 
+is_wanted() {
+    name=$1
+    shift
+    for one; do
+        [ "${one%%"$break"*}" != "$name" ] || return 0
+    done
+    return 1
+}
+
+config=/etc/ssh/ssh_config.d/50-triple-c.conf
+for of_root in "$config" /etc/ssh/triple-c_known_hosts /etc/ssh/triple-c_known_hosts.d; do
+    [ ! -e "$of_root" ] || echo there
+done
+if [ -e "$config" ]; then
+    echo read
+    if [ -f "$config" ] && [ -r "$config" ] && [ $# != 0 ]; then
+        while read -r word path; do
+            case $word:$path in
+                "IdentityFile:$dir"/*) is_wanted "${path##*/}" "$@" || echo withdrawn ;;
+            esac
+        done < "$config"
+    else
+        echo withdrawn
+    fi
+fi
+
 if [ $# = 0 ]; then
     clear 2>/dev/null || exit 1
-    for of_root in /etc/ssh/ssh_config.d/50-triple-c.conf /etc/ssh/triple-c_known_hosts \
-        /etc/ssh/triple-c_known_hosts.d; do
-        [ ! -e "$of_root" ] || echo there
-    done
     exit 0
 fi
 if is_ours && [ -d "$dir" ] && [ ! -L "$dir" ]; then
@@ -53,15 +76,6 @@ else
     # Fails if somebody else was faster.
     mkdir -m 700 "$dir" 2>/dev/null || exit 6
 fi
-
-is_wanted() {
-    name=$1
-    shift
-    for one; do
-        [ "${one%%"$break"*}" != "$name" ] || return 0
-    done
-    return 1
-}
 
 # Those that were withdrawn first. All else that is in there goes too.
 for file in "$dir"/* "$dir"/.*; do

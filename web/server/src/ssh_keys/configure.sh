@@ -4,8 +4,9 @@
 # TRIPLE_C_KNOWN_HOSTS_1, _2 and so on those of each key: the name of the file, a
 # line break, and what is in it. $1 is one of the hosts.
 #
-# Exit codes: 0 all is well; 3 a file could not be written or removed; 5 there is
-# no ssh; 7 it does not read what is in /etc/ssh/ssh_config.d.
+# Exit codes: 0 all is well; 3 a file could not be written, and "ssh" reads nothing
+# of ours; 5 there is no ssh; 7 it does not read what is in /etc/ssh/ssh_config.d.
+# With any other it may still read what was there before.
 
 # The one it is given begins with folders of the user's.
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -17,9 +18,14 @@ file=/etc/ssh/ssh_config.d/50-triple-c.conf
 known=/etc/ssh/triple-c_known_hosts
 break='
 '
+# The one that names the others first: without it "ssh" does not read them.
+remove_all() {
+    rm -rf "$file" 2>/dev/null
+    [ ! -e "$file" ] || exit 4
+    rm -rf "$known" "$known.d" "$known.new" "$file.new" 2>/dev/null
+}
 if [ -z "${TRIPLE_C_SSH_CONFIG-}" ]; then
-    # The one that names the others first.
-    rm -rf "$file" 2>/dev/null && rm -rf "$known" "$known.d" 2>/dev/null || exit 3
+    remove_all || exit 3
     exit 0
 fi
 
@@ -48,7 +54,11 @@ put_all() {
         case $names in *"/${one##*/}/"*) ;; *) rm -rf "$one" || return ;; esac
     done
 }
-put_all 2>/dev/null || exit 3
+if ! put_all 2>/dev/null; then
+    # What it says is of keys and hosts from before.
+    remove_all
+    exit 3
+fi
 command -v ssh >/dev/null || exit 5
 # Only the file for everybody: root's own can run programs and wait for them.
 timeout 10 ssh -G -F /etc/ssh/ssh_config "$host" 2>/dev/null </dev/null |
