@@ -78,6 +78,7 @@ macro_rules! in_a_browser {
 }
 
 in_a_browser! {
+    without_a_helper_the_page_says_that_waking_is_not_set_up
     a_neighbour_cannot_ask_with_the_session
     a_page_is_offered_and_opened_by_a_press
     only_pages_are_offered_and_said_as_they_are
@@ -255,7 +256,12 @@ in_a_browser! {
 
 /// The same with systems that have these conversations.
 async fn browse_with_conversations(name: &'static str) {
-    let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
+    browse_with_conversations_and(name, &[]).await;
+}
+
+async fn browse_with_conversations_and(name: &'static str, settings: &[(&str, &str)]) {
+    let look = Duration::from_millis(20);
+    let site = Site::with_settings(|_| {}, |timing| timing.look = look, settings).await;
     let of = |n: u32, title: Option<String>, folder: &str, is: &str, hours: u32| {
         let id = n.to_string().repeat(32);
         let mut id: Vec<char> = id.chars().collect();
@@ -273,6 +279,23 @@ async fn browse_with_conversations(name: &'static str) {
     ];
     browse_on(&site, name).await;
     site.finish().await;
+}
+
+/// And with a backend that could be woken, as in [`browse_waking`].
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sleeping_backend_is_woken_before_a_conversation_goes_on() {
+    let settings = [("TCW_WAKE_SOCKET", "/nowhere/wake.sock")];
+    let name = "a_sleeping_backend_is_woken_before_a_conversation_goes_on";
+    browse_with_conversations_and(name, &settings).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sleeping_backend_is_woken_before_a_copied_conversation_goes_on() {
+    let settings = [("TCW_WAKE_SOCKET", "/nowhere/wake.sock")];
+    let name = "a_sleeping_backend_is_woken_before_a_copied_conversation_goes_on";
+    browse_with_conversations_and(name, &settings).await;
 }
 
 macro_rules! with_conversations {
@@ -1187,6 +1210,34 @@ async fn the_extension_is_offered_where_it_runs() {
     .await;
     browse_on(&site, "the_extension_is_offered_where_it_runs").await;
     site.finish().await;
+}
+
+/// Where computers could be woken, though nobody is there to do it: what it says is the test's.
+async fn browse_waking(name: &'static str) {
+    let settings = [("TCW_WAKE_SOCKET", "/nowhere/wake.sock")];
+    let look = Duration::from_millis(20);
+    let site = Site::with_settings(|_| {}, |timing| timing.look = look, &settings).await;
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+macro_rules! waking {
+    ($($name:ident)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            browse_waking(stringify!($name)).await;
+        }
+    )*};
+}
+
+waking! {
+    a_sleeping_backend_is_woken_before_claude_starts
+    somebody_need_not_wait_for_a_sleeping_backend
+    the_tab_of_a_new_terminal_says_that_its_backend_is_woken
+    nobody_gets_a_terminal_that_they_did_not_wait_for
+    a_backend_is_woken_from_the_settings_of_a_system
+    typing_after_a_pause_wakes_the_backend
 }
 
 /// With a provider that people really go to.

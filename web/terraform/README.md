@@ -194,7 +194,7 @@ locals {
 | `triplec_default_limits` | the limits | `default` |
 | `triplec_group_limits` | `group`, the limits; optional `name` | the group |
 | `triplec_user_limits` | `user_id`, the limits | the user's ID |
-| `triplec_backend` | `scope` (`team` or `global`), `kind` (`ollama_cloud`, `ollama`, `compatible` or `bedrock`), `name`, `model`; `team_id` for a team; `address` for `ollama` and `compatible`; `region` for `bedrock`; optional `small_model`, `key` with `key_version`, and for `bedrock` `role_arn` | ID |
+| `triplec_backend` | `scope` (`team` or `global`), `kind` (`ollama_cloud`, `ollama`, `compatible` or `bedrock`), `name`, `model`; `team_id` for a team; `address` for `ollama` and `compatible`; `region` for `bedrock`; optional `small_model`, `key` with `key_version`, for `ollama` and `compatible` `mac_address`, and for `bedrock` `role_arn` | ID |
 | `triplec_backend_rule` | `scope` (`everybody`, `group` or `user`), `backends`, `own_backends`, `own_keys`, `claude_login`; `group` or `user_id` as the scope says; optional `name` for a group | `everybody`, `group=` with the group, or `user=` with the ID |
 
 The limits are `max_systems`, `max_cores`, `max_memory_mib` and `max_data_gib`, which all have to be there, and `sizes`.
@@ -210,6 +210,10 @@ snapshot: `terraform destroy` would take away somebody's way back.
 **`bedrock`** needs a key, as `ACCESS_KEY_ID:SECRET_ACCESS_KEY` of an IAM user, a `role_arn`, or both. What that user and that
 role may do, and what it costs whom, is in the
 [service's README](../README.md#backends-ollama-litellm-and-amazon-bedrock). It needs a service with migration 22 or later.
+
+**`mac_address`** is the hardware address of the backend's computer, if Triple-C is to
+[wake it](../README.md#waking-the-computer-of-a-backend). It needs a service with migration 37 or later. Without it, the
+provider works with an older one too.
 
 **`triplec_backend_rule`** says [what people may open Claude Code with](../README.md#only-these-backends): `backends` are the
 shared ones that may be used, `[]` for none, and the three others whether people may use backends, keys and a login at Claude

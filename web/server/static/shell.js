@@ -21,6 +21,10 @@
   let tellExtension;
   const extension = new Promise((resolve) => (tellExtension = resolve));
 
+  // Whether the computers of backends can be woken here, once that is known.
+  let tellWaking;
+  globalThis.canWakeBackends = new Promise((resolve) => (tellWaking = resolve));
+
   // Says it in `place`, after `text`. Otherwise `place` stays empty.
   globalThis.offerExtension = async (place, text = "") => {
     const address = await extension;
@@ -84,6 +88,7 @@
       if (me.is_admin) addAdminLink();
       setProposals(me.proposals);
       tellExtension(me.extension[kindOfBrowser()]);
+      tellWaking(me.wakes_backends);
     } catch (error) {
       // Signing out must be possible all the same.
       document.getElementById("who").textContent = "Account";

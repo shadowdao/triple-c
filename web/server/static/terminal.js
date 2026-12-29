@@ -122,6 +122,7 @@ function sendTyped({ socket }, bytes) {
 // answers of its own as if they were typed.
 function noteUse(event) {
   const now = performance.now();
+  if (event.isTrusted && shown) globalThis.wakeForTyping?.(shown, event.type);
   if (!event.isTrusted || !isOpen(shown?.socket) || now - shown.lastUsed < USED_EVERY) return;
   shown.lastUsed = now;
   shown.socket.send(JSON.stringify({ type: "used" }));
@@ -317,6 +318,7 @@ async function sayLater(mine, most = NAME_TRIES) {
     if (found?.kind) {
       mine.system = found.system;
       mine.kind = found.kind;
+      mine.backend = found.backend;
       sayTerminal(found);
       globalThis.warnOfUpdate?.(mine);
       return startWriting(mine, found.kind);
@@ -650,6 +652,7 @@ function openTerminal(terminal, find = null) {
   shown = newTerminal(`/api/systems/${encodeURIComponent(system.id)}/terminals/${encodeURIComponent(id)}`);
   shown.system = system;
   shown.kind = terminal.kind;
+  shown.backend = terminal.backend;
   shown.find = find;
   startWriting(shown, terminal.kind);
   showAgents();
@@ -937,7 +940,16 @@ function openEmptyTab(name) {
   const close = () => tab.close();
   window.addEventListener("pagehide", close);
   const isOver = () => window.removeEventListener("pagehide", close);
+  // Each text takes the place of the one before, and of its buttons.
+  const say = (text) => {
+    if (tab.closed || page.body.firstChild.textContent === text) return;
+    page.body.replaceChildren();
+    added(page.body, "p", text).role = "status";
+  };
   return {
+    say,
+    offer: (text, onClick) => tab.closed || addedButton(page.body, text, "", onClick),
+    isClosed: () => tab.closed,
     // Whether it is still there to show it.
     show: (part) => {
       isOver();
@@ -962,8 +974,8 @@ const noteMemorySaid = (system, why) => sessionStorage.setItem(memorySaid(system
 // comes back from the one that is shown here.
 const toSay = new Map();
 
-// What makes a terminal in which a conversation goes on, by the ID of its system: for all
-// that shows some.
+// `continueIt`, which makes a terminal in which a conversation goes on, and `stopWaiting`, by the
+// ID of the system: for all that shows some.
 const continuations = new Map();
 
 // Leads from this dialog to the terminal in which a conversation is open, as a press on its row
@@ -977,7 +989,8 @@ function goToConversation(system, terminal, dialog) {
 
 // Asks which conversation of this system goes on in a new terminal. `create` makes one for
 // the ID and the title of it, says what is wrong in the place it is given, and closes what has asked.
-function askForConversation(system, create) {
+// `stopWaiting` says whether it only waits for a backend that sleeps, and ends that.
+function askForConversation(system, create, stopWaiting) {
   const path = `/api/systems/${encodeURIComponent(system.id)}/conversations`;
   const mine = listing;
   const dialog = added(document.body, "dialog", "", "confirm conversations");
@@ -1069,10 +1082,11 @@ function askForConversation(system, create) {
     close.focus();
     look();
   });
-  const close = addedButton(actions, "Close", "", () => isBusy || dialog.close());
   // What is being created cannot be taken back.
-  dialog.addEventListener("cancel", (event) => isBusy && event.preventDefault());
-  dialog.addEventListener("keydown", (event) => event.key === "Escape" && isBusy && event.preventDefault());
+  const mayClose = () => !isBusy || stopWaiting();
+  const close = addedButton(actions, "Close", "", () => mayClose() && dialog.close());
+  dialog.addEventListener("cancel", (event) => mayClose() || event.preventDefault());
+  dialog.addEventListener("keydown", (event) => event.key === "Escape" && !mayClose() && event.preventDefault());
   dialog.addEventListener("close", () => {
     dialog.remove();
     if (shown) shown.term.focus();
@@ -1106,7 +1120,7 @@ function addCreation(place, path, system, load, latest) {
   });
   const goOn = addedButton(both, "Continue a conversation", "wraps", () => {
     without.textContent = "";
-    askForConversation(system, continueIt);
+    askForConversation(system, continueIt, stopWaiting);
   });
   goOn.ariaLabel = `Continue a conversation on ${system.name}`;
   const unsaid = toSay.get(system.id);
@@ -1155,7 +1169,16 @@ function addCreation(place, path, system, load, latest) {
   problem.role = "alert";
   const actions = added(form, "div", "", "actions");
   const submit = added(actions, "button", "Create terminal", "primary");
-  addedButton(actions, "Cancel", "", () => show(false));
+  // Ends the waiting for a backend that sleeps. Null once a terminal is being created.
+  let waiting = null;
+  const stopWaiting = () => {
+    waiting?.abort();
+    return waiting !== null;
+  };
+  addedButton(actions, "Cancel", "", () => {
+    stopWaiting();
+    show(false);
+  });
 
   // Creates a terminal and shows it. `close` closes what has asked for it, and `refused` is
   // told of an error once that is said.
@@ -1164,6 +1187,7 @@ function addCreation(place, path, system, load, latest) {
     const { kind, name } = wanted;
     problem.textContent = "";
     let tab = openEmptyTab(name);
+    const { signal } = (waiting = new AbortController());
     try {
       // It gets what is set when it is made.
       const why = await whyNotAllIsSaved();
@@ -1172,6 +1196,11 @@ function addCreation(place, path, system, load, latest) {
         problem.textContent = `The terminal was not created: ${why}`;
         return;
       }
+      const chosen = wanted.backend ?? latest().backend?.id;
+      if (kind === "claude" && !(await wakeFirst(ofSystem, chosen, problem, tab, signal))) return;
+      // Also if there was nothing to wake.
+      if (signal.aborted) return;
+      waiting = null;
       const created = await change("POST", path, wanted);
       const { git_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
       const isFine = created && !git_problem && !backend_problem && !settings_problem;
@@ -1225,7 +1254,7 @@ function addCreation(place, path, system, load, latest) {
     const name = [...(title ?? "Conversation")].slice(0, MAX_NAME).join("");
     return create({ kind: "claude", name, conversation }, latest().backend?.name, ...rest);
   };
-  continuations.set(system.id, continueIt);
+  continuations.set(system.id, { continueIt, stopWaiting });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const { kind, name } = Object.fromEntries(new FormData(form));

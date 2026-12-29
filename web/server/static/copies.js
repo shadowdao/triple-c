@@ -876,6 +876,8 @@ function showWhatCame(system, path, isConnected) {
   const actions = added(dialog, "div", "", "actions");
   const problem = addProblem(actions);
   let isBusy = false;
+  // Says whether what is being created only waits for a backend that sleeps, and ends that.
+  let stopWaiting = () => false;
   let shownAt = -Infinity;
   const items = [];
   let next = 0;
@@ -885,16 +887,17 @@ function showWhatCame(system, path, isConnected) {
   const goOn = async (button, item) => {
     if (isBusy || isTooSoon(button, shownAt)) return;
     problem.textContent = "";
-    const continueIt = continuations.get(system.id);
-    if (!continueIt) {
+    const continuation = continuations.get(system.id);
+    if (!continuation) {
       problem.textContent = `The terminals of ${system.name} are not shown yet. Try again in a moment.`;
       return;
     }
     isBusy = true;
+    stopWaiting = continuation.stopWaiting;
     button.ariaDisabled = "true";
     setText(note, "Creating the terminal.");
     const conversation = item.name.split("/").pop();
-    await continueIt(conversation, item.about?.title, problem, () => dialog.close(), async ({ status }) => {
+    await continuation.continueIt(conversation, item.about?.title, problem, () => dialog.close(), async ({ status }) => {
       if (status !== 409) return;
       // It is open already, most likely: that terminal is what somebody wants.
       const found = await ask(`/api/systems/${encodeURIComponent(system.id)}/conversations`).catch(() => null);
@@ -1014,10 +1017,11 @@ function showWhatCame(system, path, isConnected) {
     load();
   });
   again.hidden = true;
-  const close = addedButton(actions, "Close", "", () => isBusy || dialog.close());
   // What is being created cannot be taken back.
-  dialog.addEventListener("cancel", (event) => isBusy && event.preventDefault());
-  dialog.addEventListener("keydown", (event) => event.key === "Escape" && isBusy && event.preventDefault());
+  const mayClose = () => !isBusy || stopWaiting();
+  const close = addedButton(actions, "Close", "", () => mayClose() && dialog.close());
+  dialog.addEventListener("cancel", (event) => mayClose() || event.preventDefault());
+  dialog.addEventListener("keydown", (event) => event.key === "Escape" && !mayClose() && event.preventDefault());
   dialog.addEventListener("close", () => {
     dialog.remove();
     if (shown) shown.term.focus();

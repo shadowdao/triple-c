@@ -45,7 +45,13 @@ async fn main() -> ExitCode {
         (Some(argument), None) if argument == "--health" => {
             check_health().await.inspect_err(|e| eprintln!("{e}"))
         }
-        _ => Err("usage: triple-c-web [--health]".to_string()).inspect_err(|e| eprintln!("{e}")),
+        (Some(argument), None) if argument == "wake-helper" => {
+            let setting = std::env::var("RUST_LOG").ok();
+            log::subscriber(setting.as_deref(), std::io::stdout).init();
+            help_waking().await.inspect_err(|e| tracing::error!("{e}"))
+        }
+        _ => Err("usage: triple-c-web [--health | wake-helper]".to_string())
+            .inspect_err(|e| eprintln!("{e}")),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -57,6 +63,21 @@ async fn main() -> ExitCode {
 async fn check_health() -> Result<(), String> {
     let listen = config::listen_address(|name| std::env::var(name).ok())?;
     serve::health(listen).await
+}
+
+/// What the container of `compose.wake.example.yml` runs. It knows nothing of the service, and
+/// needs none of its settings.
+#[cfg(unix)]
+async fn help_waking() -> Result<(), String> {
+    let stop = serve::stop_signal().map_err(|e| format!("cannot handle signals: {e}"))?;
+    let settings =
+        triple_c_web::wake::helper::Settings::from_vars(|name| std::env::var(name).ok())?;
+    triple_c_web::wake::helper::run(settings, stop).await
+}
+
+#[cfg(not(unix))]
+async fn help_waking() -> Result<(), String> {
+    Err("it needs Unix sockets".into())
 }
 
 async fn run() -> Result<(), String> {

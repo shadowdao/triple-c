@@ -1588,6 +1588,8 @@ async fn the_way_back_keeps_the_rest() {
     };
     // The later migrations first. That of platforms at AWS has no way back in the README, only a
     // backup.
+    let waking = command("ALTER TABLE backends DROP COLUMN mac_address;");
+    waking.execute(&world.pool).await.unwrap();
     command("ALTER TABLE moves DROP COLUMN plan_files")
         .execute(&world.pool)
         .await

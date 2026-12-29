@@ -1988,7 +1988,7 @@ ul.rows {
   background: var(--bg-overlay);
 }
 
-.conversations > .actions > .problem {
+.conversations > .actions > :is(.problem, .waking) {
   flex-basis: 100%;
 }
 
@@ -2087,8 +2087,20 @@ ul.rows {
   gap: var(--space-2);
 }
 
-.new-terminal .problem:empty {
+.new-terminal .problem:empty,
+.waking:empty {
   display: none;
+}
+
+/* While a backend that sleeps is being woken, and what to do if it does not wake up. */
+.waking {
+  display: grid;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.waking p {
+  margin: 0;
 }
 
 /* A terminal. It has all the room below the bar. Whatever is said is laid over

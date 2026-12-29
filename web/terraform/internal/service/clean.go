@@ -23,6 +23,30 @@ func CleanLabel(name *string) *string {
 	return &clean
 }
 
+// macForm has the ways to write a hardware address that the service takes.
+var macForm = regexp.MustCompile(`^([0-9A-Fa-f]{12}|[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(-[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{4}(\.[0-9A-Fa-f]{4}){2})$`)
+
+// CheckMac refuses what is no hardware address. The service also looks whether it is that of one card.
+func CheckMac(mac string) error {
+	if !macForm.MatchString(mac) {
+		return errors.New("mac_address must be the hardware address of one network card, such as 00:00:5e:00:53:01")
+	}
+	return nil
+}
+
+// CleanMac is a hardware address in lower case, with colons.
+func CleanMac(mac string) string {
+	if CheckMac(mac) != nil {
+		return mac
+	}
+	digits := strings.ToLower(strings.NewReplacer(":", "", "-", "", ".", "").Replace(mac))
+	pairs := make([]string, 0, 6)
+	for i := 0; i < len(digits); i += 2 {
+		pairs = append(pairs, digits[i:i+2])
+	}
+	return strings.Join(pairs, ":")
+}
+
 // CleanAddress is that of a backend: without the port that is the usual one, without slashes at the end, and
 // with the host in lower case.
 func CleanAddress(address string) string {

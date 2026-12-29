@@ -582,6 +582,37 @@ func TestABackendOnBedrockIsComparedByItsRegionAndRole(t *testing.T) {
 	}
 }
 
+func TestAHardwareAddressIsSentOnlyWhereThereIsOneOrWas(t *testing.T) {
+	sent := Backend{Kind: "ollama", Address: new("http://a")}
+	if _, isThere := sent.body(Key{})["mac_address"]; isThere {
+		t.Error("a service from before that would refuse this")
+	}
+	sent.WithMac = true
+	if mac, isThere := sent.body(Key{})["mac_address"]; !isThere || mac.(*string) != nil {
+		t.Error("the service has to be told that there is none any more")
+	}
+	const clean = "00:00:5e:00:53:af"
+	now := sent
+	now.MacAddress = new(clean)
+	if now.Is(sent, Key{}) {
+		t.Error("another hardware address is no difference")
+	}
+	for _, given := range []string{clean, "00-00-5E-00-53-AF", "0000.5e00.53af", "00005E0053AF"} {
+		sent.MacAddress = new(given)
+		if CheckMac(given) != nil || !now.Is(sent, Key{}) {
+			t.Error(given)
+		}
+	}
+	for _, given := range []string{"", "00:00:5e:00:53", "00:00-5e:00:53:af", "00:00:5e:00:53:ag", "192.0.2.1"} {
+		if CheckMac(given) == nil {
+			t.Error(given)
+		}
+	}
+	if _, isThere := (Backend{Kind: Bedrock, WithMac: true}).body(Key{})["mac_address"]; isThere {
+		t.Error("nobody can wake that")
+	}
+}
+
 func TestARuleThatOnlyLostRemovedBackendsIsStillTheSame(t *testing.T) {
 	was := BackendRule{Backends: []string{"A", "b"}, OwnKeys: true, Version: "1"}
 	for _, one := range []struct{ rules, backends, want string }{

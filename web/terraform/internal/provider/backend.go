@@ -33,6 +33,7 @@ type backendModel struct {
 	SmallModel types.String `tfsdk:"small_model"`
 	Region     types.String `tfsdk:"region"`
 	RoleARN    types.String `tfsdk:"role_arn"`
+	MacAddress types.String `tfsdk:"mac_address"`
 	// Only ever in the configuration.
 	Key        types.String `tfsdk:"key"`
 	KeyVersion types.String `tfsdk:"key_version"`
@@ -51,6 +52,7 @@ func (m backendModel) backend() service.Backend {
 		SmallModel: m.SmallModel.ValueStringPointer(),
 		Region:     m.Region.ValueStringPointer(),
 		RoleARN:    m.RoleARN.ValueStringPointer(),
+		MacAddress: m.MacAddress.ValueStringPointer(),
 	}
 }
 
@@ -106,6 +108,11 @@ func (r *backendResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Description: "Only for bedrock: the role that gives access. The key takes it on, or the service with its own role " +
 					"in AWS if there is no key.",
 			},
+			"mac_address": schema.StringAttribute{
+				Optional: true, Validators: []validator.String{checked(service.CheckMac)},
+				Description: "The hardware address of its computer, such as 00:00:5e:00:53:01, if that sleeps when nobody needs it " +
+					"and is to be woken. Only for ollama and compatible.",
+			},
 			"key": schema.StringAttribute{
 				Optional: true, WriteOnly: true, Sensitive: true,
 				Description: "For bedrock ACCESS_KEY_ID:SECRET_ACCESS_KEY of an IAM user. Is in no state and no plan. It is sent only when key_version changes. Needs Terraform 1.11 or " +
@@ -147,6 +154,9 @@ func (r *backendResource) ValidateConfig(ctx context.Context, req resource.Valid
 	}
 	if !m.Kind.IsUnknown() && !isBedrock && !m.RoleARN.IsUnknown() && !m.RoleARN.IsNull() {
 		refuse("role_arn", "Only bedrock has a role.")
+	}
+	if !m.Kind.IsUnknown() && !service.HasAddress(m.Kind.ValueString()) && !m.MacAddress.IsUnknown() && !m.MacAddress.IsNull() {
+		refuse("mac_address", "Only ollama and compatible run on a computer that can be woken.")
 	}
 	if !m.Key.IsUnknown() && !m.KeyVersion.IsUnknown() && m.Key.IsNull() != m.KeyVersion.IsNull() {
 		refuse("key_version", "key and key_version go together: Terraform does not see that a key is another one, so the "+
@@ -232,6 +242,11 @@ func (r *backendResource) Create(ctx context.Context, req resource.CreateRequest
 
 // check looks at what was not known yet when the configuration was validated.
 func (m backendModel) check(diags *diag.Diagnostics) {
+	if !m.MacAddress.IsNull() {
+		if err := service.CheckMac(m.MacAddress.ValueString()); err != nil {
+			diags.AddAttributeError(path.Root("mac_address"), "This value will not do", err.Error())
+		}
+	}
 	if m.Address.IsNull() {
 		return
 	}
@@ -271,6 +286,7 @@ func (r *backendResource) Read(ctx context.Context, req resource.ReadRequest, re
 	state.SmallModel = types.StringPointerValue(now.SmallModel)
 	state.Region = types.StringPointerValue(now.Region)
 	state.RoleARN = types.StringPointerValue(now.RoleARN)
+	state.MacAddress = keep(state.MacAddress, now.MacAddress, service.CleanMac)
 	state.HasKey = types.BoolValue(now.HasKey)
 	state.Version = types.StringValue(now.Version)
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
@@ -291,6 +307,7 @@ func (r *backendResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	backend := plan.backend()
 	backend.Version = state.Version.ValueString()
+	backend.WithMac = !state.MacAddress.IsNull()
 	version, err := r.UpdateBackend(ctx, state.ID.ValueString(), backend, key)
 	if err != nil {
 		resp.Diagnostics.AddError("The backend was not changed", explained(err, false))

@@ -492,6 +492,13 @@ impl Entering {
     }
 }
 
+/// Who has the computer of which backend woken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Waking {
+    pub user: Uuid,
+    pub backend: Uuid,
+}
+
 /// The limit on what users do that is recorded, and that costs them nothing.
 pub struct ActivityLimit {
     /// Everything that is changed: 30 a minute, for each user and each API token. A
@@ -517,6 +524,11 @@ pub struct ActivityLimit {
     entering: Mutex<Counts<Uuid>>,
     /// Who was recorded to enter which port: once in 10 minutes.
     entered: Mutex<Counts<Entering>>,
+    /// Looks at a backend that may sleep: 60 a minute. A page that waits for one asks about
+    /// every five seconds.
+    waking: Mutex<Counts<Uuid>>,
+    /// Who was recorded to wake which: once in 10 minutes.
+    woken: Mutex<Counts<Waking>>,
 }
 
 impl Default for ActivityLimit {
@@ -546,6 +558,8 @@ impl ActivityLimit {
             speaking: Mutex::new(Counts::new(60, MINUTE)),
             entering: Mutex::new(Counts::new(60, MINUTE)),
             entered: Mutex::new(Counts::new(1, TEN_MINUTES)),
+            waking: Mutex::new(Counts::new(60, MINUTE)),
+            woken: Mutex::new(Counts::new(1, TEN_MINUTES)),
         }
     }
 }
@@ -618,6 +632,17 @@ impl ActivityLimit {
 
     pub(super) fn entered(&self, what: Entering, now: Instant) {
         locked(&self.entered).add(what, now);
+    }
+
+    /// Counts a look at a backend that may sleep, if `user` may have one more.
+    pub(super) fn wake(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.waking).spend(user, now);
+        spent.map_err(ApiError::TooMany)
+    }
+
+    /// Whether to record this. Of two at once only the first is.
+    pub(super) fn is_first_waking(&self, what: Waking, now: Instant) -> bool {
+        locked(&self.woken).spend(what, now).is_ok()
     }
 }
 

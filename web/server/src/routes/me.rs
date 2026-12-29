@@ -32,6 +32,8 @@ pub async fn show(
             "chromium": state.config.extension_chromium_url,
             "firefox": state.config.extension_firefox_url,
         },
+        // Whether the computers of backends can be woken here.
+        "wakes_backends": state.config.wake_socket.is_some(),
     })))
 }
 

@@ -165,6 +165,8 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_SPEECH_URL` | empty | Where the container is that reads aloud with [this server's own voice](#this-servers-own-voice), such as `http://tts:9877`. `http` only for an address of a private network. Without it the devices of people read, or voice services. |
 | `TCW_SPEECH_TOKEN` | empty | The secret that that one asks for, `TTS_TOKEN` in its environment, as above. |
 | `TCW_VOICE_CA` | empty | The certificate, as PEM, of an authority of your own, if these containers have certificates of it. No other is trusted for them then. With `TCW_VOICE_CA_FILE` it is a file. |
+| `TCW_WAKE_SOCKET` | empty | Where the helper listens that [wakes the computers of backends](#waking-the-computer-of-a-backend): the full path of a file. `compose.wake.yml` sets it for both. Without it nobody can be woken. |
+| `TCW_WAKE_BROADCAST` | empty | Only for this helper: up to 16 IPv4 addresses, separated by commas, that it sends to. If empty, those of all networks of its machine but Docker's. |
 
 At least one of `TCW_ADMIN_GROUP` and `TCW_ADMIN_SUBJECT` must be set. Without
 `TCW_ALLOWED_GROUP` or `TCW_ALLOW_ALL_USERS=true`, only admins can sign in. **An allowed group
@@ -428,7 +430,8 @@ to know:
   without a word. `claude daemon stop --any` ends the process, and the next one takes the environment of
   its own terminal. Claude Code may propose to write `ANTHROPIC_BASE_URL` to `~/.claude/settings.json`: do
   not, because that sends all terminals of the system there, also those with Claude.
-- The service never calls a backend itself, so it cannot say whether an address or key is right. The
+- The service never calls a backend itself, so it cannot say whether an address or key is right.
+  If its computer sleeps, it can be [woken](#waking-the-computer-of-a-backend). The
   address has to be reachable **from the system**, not from the service: `localhost` is the system itself.
 - With `http://` the key, prompts and code travel unencrypted. The list says so (`is_plain`), and whether
   an address looks like one of a private network (`is_private`), which a system elsewhere cannot reach.
@@ -509,7 +512,7 @@ tcw -X DELETE "$TCW_URL/api/backends/$TCW_BACKEND"
 ```
 
 `PUT /api/backends/{id}` takes all fields of a new one but its scope. A `key` that is left out stays as it
-is, and `null` removes it. To keep a new key out of the shell's history and the list of processes, write
+is, and `null` removes it. So does a `mac_address`. To keep a new key out of the shell's history and the list of processes, write
 the body to a file that only you can read and send it with `-d @file`.
 
 #### Only these backends
@@ -568,6 +571,87 @@ tcw -X DELETE "$TCW_URL/api/backend-rules?everybody"
 `version` works as for [limits](#what-each-user-may-have), with `version_of_none` for a rule that is not there
 yet. `GET /api/me/backend-rule` says what is left to the user who asks. With Terraform it is
 `triplec_backend_rule`.
+
+### Waking the computer of a backend
+
+Some people run Ollama or another model server on a computer that sleeps when nobody needs it. Triple-C can wake it: before
+Claude Code starts with that backend, when somebody presses **Wake up** in the settings of their system, and when somebody types
+again in a terminal of Claude after five minutes without. It is off until an administrator sets it up, and only for backends of
+the kinds `ollama` and `compatible` with a hardware address.
+
+**When it can work.** The computer is woken by a packet to all in its network. So this machine, the one with Triple-C, has to be
+**in the same network as the computer**, with an IPv4 address there. Through a router, a VPN or from AWS to somebody's home it does
+not work, and between VLANs only if the router is set up to pass it on. The computer should be connected by **cable: over Wi-Fi most
+cannot be woken**.
+
+**So far this has not been tried with a computer that really sleeps**, only that the packets are right and arrive in networks of
+containers. The steps for the computer have not been tried either. Those for Windows, Linux and macOS follow the documentation of
+Microsoft, ethtool and Apple; the names in a BIOS are the usual ones, and differ. If something is other than here, the
+documentation of your computer counts.
+
+**Prepare the computer:**
+
+1. In its BIOS or UEFI, switch on what is called *Wake on LAN*, *Power on by PCI-E* or similar, and switch off *ErP*, *EuP* or
+   *Deep Sleep*, which take the power from the network card.
+2. In its system, let the network card wake it:
+   - **Windows:** in the Device Manager, in the properties of the network card, allow it under *Power Management* to wake the
+     computer, only by a *magic packet*, and switch on *Wake on Magic Packet* under *Advanced*. Let it
+     sleep or hibernate: Microsoft supports no waking after a shutdown. Some computers can do it all the same, if *fast
+     startup* is switched off in the power options.
+   - **Linux:** `sudo ethtool -s eth0 wol g`, with the name of your card. Often that is gone after a restart, so make it
+     permanent where your system sets up its network. `sudo ethtool eth0` then says `Wake-on: g`.
+   - **macOS:** switch on *Wake for network access* in the settings for energy, on a MacBook under *Battery > Options*. That is
+     for a Mac that sleeps, not for one that is shut down.
+3. Let the model server start by itself with the computer, before anybody signs in if it is shut down in between, and let the
+   systems reach it: its own firewall has to let them in, and Ollama has to listen on more than `localhost` (`OLLAMA_HOST=0.0.0.0`).
+4. Note its hardware address, also called MAC address, of the card with the cable: `ipconfig /all` on Windows, `ip link` on Linux.
+   Give the computer an address that stays the same, for example by a reservation in the router.
+
+**Set up Triple-C:**
+
+1. Copy `compose.wake.example.yml` to `compose.wake.yml`, and add it in `.env`: `COMPOSE_FILE=compose.yml:compose.wake.yml`, or
+   after the other files that stand there. If the updater installs new versions, add it to `compose_files` in its settings too.
+2. Run `docker compose up -d --build`. `docker compose logs wake` says `listening at`.
+3. Enter the **hardware address** of the backend, on the page where its address is.
+4. Let the computer go to sleep and press **Wake up** in the settings of a system that has this backend.
+
+This starts a small helper from the same image, because the service itself is in a network of Docker's that such a packet does not
+leave. The helper is in the network of this machine, but opens no port there: only the service can speak to it, through a file in
+a volume. The program sends wake-up packets and does nothing else, runs without root and capabilities, and takes a few MB of
+memory. **If somebody took it over all the same**, they could reach what this machine reaches in its networks, also programs
+that listen only on its `localhost`, which the service itself cannot. That is why it is a container of its own that takes
+nothing but a hardware address. It may send one packet to
+the same computer in 2 seconds, and 120 a minute in all. An update by the updater does not exchange it, which does no harm.
+
+**If the computer does not wake up:** `docker compose logs wake` says which address a packet was sent for, and to where. By itself
+the helper sends to each network that this machine is in, but those of Docker. If that is not right, name the broadcast addresses
+in `.env`, separated by commas, such as `TCW_WAKE_BROADCAST=192.0.2.255`, and run `docker compose up -d`. Then try with another
+program from this machine, such as `wakeonlan`: if that does not wake it either, it is the computer or its network.
+
+**If it is awake, and the page still says that it wakes it up**, the system does not reach it: for the page both look the same. The
+firewall of the computer or of the network may keep the system out, [private addresses](#add-a-platform) may not be
+allowed for its platform, and a system at AWS usually does not reach a network at home. Try it in a shell of that system:
+`curl -v http://192.0.2.7:11434`, with the address of the backend. For such systems choose another backend. **Start anyway** is
+there from the beginning.
+
+What to know:
+
+- **Whether the backend answers is asked from the system**, with `curl` at its address, because often only systems may reach it.
+  Any answer will do, also an error such as 401 or 404, but not 502, 503 or 504, which a proxy gives for a server that is off.
+  No key is sent, and so a certificate that is not trusted counts as an answer too. If the system cannot tell, nobody waits.
+- The page sends again every few seconds until there is an answer, or somebody presses **Start anyway**. After three minutes it gives
+  up, and offers to try again. If the page is closed, nothing goes on.
+- **A terminal that is only open keeps no computer awake**, and nothing asks regularly. But Claude Code at work does not keep it
+  awake for sure either: set the computer so that it does not sleep while the model server works.
+- Whoever may use a backend may wake it. Nobody can name another address when waking, only the saved one is used. But everybody can
+  add backends of their own, and so wake any computer in the networks of the helper. A packet does nothing else to it.
+- The hardware address is shown to those who can change the backend, and to admins. That somebody woke a computer is in the activity
+  log as `wake_backend`, once in 10 minutes for each person and backend.
+
+In the API it is the `mac_address` of a backend. `can_wake` says whether there is one and the helper is set up. The page wakes it
+with `POST /api/systems/{id}/backend/wake` and `{}`, or `{"backend": "ID"}` for another one than the system's, and asks again every
+five seconds as long as `state` in the answer is `silent`. `problem` then says why no packet was sent. This needs the session of a person: it is in no area of an
+[API token](#api-tokens-for-programs), as systems are not.
 
 ### Settings for Claude Code
 
@@ -3510,20 +3594,28 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**To go back to the version from before [waking the computer of a backend](#waking-the-computer-of-a-backend)**, no backup is
+needed, as long as no later version has changed the database. Stop the service (`docker compose stop web`), and in the database run
+`ALTER TABLE backends DROP COLUMN mac_address; DELETE FROM _sqlx_migrations WHERE description = 'waking';`.
+If the [helper](#waking-the-computer-of-a-backend) runs, end it with `docker compose stop wake` and take `compose.wake.yml` out of
+`COMPOSE_FILE`. Then get the older source and run `docker compose up -d --build`. The hardware addresses of backends are lost, and
+nothing else.
+
 **To go back to the version whose copies from the desktop app had only a code and a pass**, but could not send anything yet, no backup is
-needed, as long as no later version has changed the database. Cancel or finish all copies first: what they left in a system is else
+needed, as long as no later version has changed the database, or what it changed is taken back: first the hardware addresses of
+backends, as above. Cancel or finish all copies first: what they left in a system is else
 removed only by the next copy into it. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE moves DROP COLUMN plan_files, DROP COLUMN plan_bytes, DROP COLUMN unpacked, DROP COLUMN sent, DROP COLUMN bundle_sha256, DROP COLUMN bundle_size, DROP COLUMN received, DROP COLUMN work, DROP COLUMN tries, DROP COLUMN begun_at, DROP COLUMN failed_at, DROP COLUMN look_at, DROP COLUMN is_placing, DROP COLUMN left_over, DROP COLUMN failure, DROP COLUMN failure_noted, DROP COLUMN placed, DROP COLUMN back; DELETE FROM _sqlx_migrations WHERE description = 'move progress';`.
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before copies from the desktop app** ("Copy to Triple-C Web"), no backup is needed, as long as
-no later version has changed the database, or what it changed is taken back: first how far they are, as above. Stop the service (`docker compose stop web`), and in the database run
+no later version has changed the database, or what it changed is taken back: first the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
 `DROP TABLE moves; DELETE FROM _sqlx_migrations WHERE description = 'moves';`.
 Then get the older source and run `docker compose up -d --build`. Copies that were not finished cannot go on, and which there were is
 only in the activity log.
 
 **To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first the two of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+database, or what it changed is taken back: first the hardware addresses of backends and the two of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
 `triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
 service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
 
@@ -3563,7 +3655,7 @@ AWS first**, and look in the console: a restored database does not know them. Th
 so for every version before it: the ways below begin only once a database is restored that does not have the change. An update from a version
 before platforms at AWS brings both changes at once, and then only the backup leads back.
 
-**If you go back by more than one of the ways in this file**, take the newest first: emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.

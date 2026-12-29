@@ -37,6 +37,7 @@ const CAPTURE: &str = include_str!("../../static/capture.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const UPDATES: &str = include_str!("../../static/updates.js");
 const BACKENDS: &str = include_str!("../../static/backends.js");
+const WAKING: &str = include_str!("../../static/waking.js");
 const BACKEND_RULES: &str = include_str!("../../static/backend-rules.js");
 const TEAMS: &str = include_str!("../../static/teams.js");
 const SETTINGS: &str = include_str!("../../static/settings.js");
@@ -108,6 +109,7 @@ pub fn version() -> &'static str {
             CAPTURE,
             MANAGE,
             BACKENDS,
+            WAKING,
             BACKEND_RULES,
             TEAMS,
             SETTINGS,
@@ -246,6 +248,11 @@ pub async fn manage_script(headers: HeaderMap) -> Response {
 /// The lists, forms and choices of backends, for both pages that have them.
 pub async fn backends_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, BACKENDS)
+}
+
+/// Waking the computers of backends, for the page of systems and terminals.
+pub async fn waking_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, WAKING)
 }
 
 pub async fn teams_script(headers: HeaderMap) -> Response {
