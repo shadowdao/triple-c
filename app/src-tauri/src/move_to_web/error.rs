@@ -57,7 +57,7 @@ impl std::fmt::Display for MoveError {
                 "Claude's folder in this project has more files than can be looked through. Nothing was copied."
             }
             MoveError::NothingChosen => "Nothing is chosen that could be copied.",
-            MoveError::NotAgreed => "Conversations can contain passwords and keys. Confirm that first.",
+            MoveError::NotAgreed => "What you have chosen can contain passwords and keys. Confirm that first.",
             MoveError::Changed { name } => {
                 return write!(f, "{} has changed since it was shown. Look through the project again.", name)
             }

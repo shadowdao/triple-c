@@ -9,6 +9,7 @@ use super::brings::Words;
 use super::error::MoveError;
 use super::git::{self, Repository};
 use super::inside::Inside;
+use super::keys;
 use super::listing::{AllBeside, Beside, Left, Listing};
 use super::rules::{is_invisible, shown, Kind, Why};
 
@@ -31,6 +32,8 @@ pub struct Inventory {
     pub commands: Vec<Own>,
     /// Bytes of the project's instructions in the app, if it has any.
     pub instructions: Option<u64>,
+    /// There is a key or a token in them: they need `knows` too.
+    pub instructions_have_key: bool,
     pub not_copied: NotCopied,
 }
 
@@ -128,6 +131,13 @@ pub struct NotCopied {
 pub struct Known {
     pub instructions: Option<String>,
     pub environment: Vec<String>,
+}
+
+impl Known {
+    pub fn has_key(&self) -> bool {
+        let text = self.instructions.as_deref().unwrap_or("");
+        text.as_bytes().chunks(keys::MOST_READ).any(keys::in_text)
+    }
 }
 
 /// What may go in the end: without what Triple-C and the marketplace brought.
@@ -270,6 +280,7 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
         agents,
         commands,
         instructions: known.instructions.as_ref().map(|text| text.len() as u64),
+        instructions_have_key: known.has_key(),
         not_copied: NotCopied {
             environment: known.environment.clone(),
             mcp_servers: names.mcp_servers.map(list),

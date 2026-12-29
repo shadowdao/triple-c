@@ -131,8 +131,8 @@ pub fn place_of(path: &str) -> Result<Place, Why> {
     let found = match first {
         "projects" => in_project(rest),
         "plans" => a_text(rest, 1).map(|()| (Kind::Plan, path.len())),
-        "agents" => a_text(rest, 6).map(|()| (Kind::Agent, path.len())),
-        "commands" => a_text(rest, 6).map(|()| (Kind::Command, path.len())),
+        "agents" => an_own(rest).map(|()| (Kind::Agent, path.len())),
+        "commands" => an_own(rest).map(|()| (Kind::Command, path.len())),
         "skills" => in_skill(rest).map(|()| (Kind::Skill, "skills/".len() + rest[0].len())),
         _ => Err(Why::Unknown),
     }?;
@@ -152,7 +152,10 @@ pub fn named(path: &str, why: Why) -> &str {
     let parts: Vec<&str> = path.split('/').collect();
     let at = match why {
         Why::Hidden => parts.iter().position(|part| part.starts_with('.')),
-        Why::Key => keys::in_path(&parts[1..]).map(|at| at + 1),
+        // Beside others in `tokens`, those of a design can go.
+        Why::Key => keys::in_path(&parts[1..])
+            .map(|at| at + 1)
+            .filter(|at| !matches!(parts[*at], "token" | "tokens")),
         _ => None,
     };
     match at {
@@ -211,12 +214,29 @@ fn a_text(rest: &[&str], deepest: usize) -> Result<(), Why> {
     Ok(())
 }
 
+/// An agent or a command. Only a name that is a token itself is one of a key.
+fn an_own(rest: &[&str]) -> Result<(), Why> {
+    a_text(rest, 6)?;
+    if rest.iter().any(|part| keys::in_text(part.as_bytes())) {
+        return Err(Why::Key);
+    }
+    Ok(())
+}
+
+/// The only hidden files of a skill that go. The program in the system takes
+/// the same.
+const HIDDEN_SAMPLES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
 fn in_skill(rest: &[&str]) -> Result<(), Why> {
     // A file directly in `skills` is none.
     if rest.len() < 2 {
         return Err(Why::Unknown);
     }
-    all_names(rest)?;
+    let (folders, file) = rest.split_at(rest.len() - 1);
+    all_names(folders)?;
+    if !HIDDEN_SAMPLES.contains(&file[0]) {
+        all_names(file)?;
+    }
     if rest.len() > 8 {
         return Err(Why::Name);
     }

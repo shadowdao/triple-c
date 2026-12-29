@@ -388,7 +388,9 @@ def where(path):
         if first in ("plans", "agents", "commands") and path.endswith(".md") and all(map(is_name, rest)):
             if 1 <= len(rest) <= (1 if first == "plans" else 6):
                 return first[:-1], path
-        if first == "skills" and 2 <= len(rest) <= 8 and all(map(is_name, rest)):
+        # Of what is hidden only the examples, in which there is nothing.
+        is_sample = rest[-1:] and rest[-1] in (".env.example", ".env.sample", ".env.template")
+        if first == "skills" and 2 <= len(rest) <= 8 and all(map(is_name, rest[:-1] if is_sample else rest)):
             return "skill", "/".join(parts[:2])
     return refuse("the name of a file is not one that may be copied")
 
