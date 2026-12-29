@@ -7,7 +7,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { chromium } from "playwright-core";
-import { asked as means, check, noteWhatIsNew } from "./browser.mjs";
+import { asked as means, check, LONGEST, noteWhatIsNew } from "./browser.mjs";
 
 export const SERVICE = "https://tcw.example.com";
 const COOKIE = "__Host-tcw";
@@ -149,7 +149,7 @@ export async function start({ keepsPages = false } = {}) {
   // A browser of its own, with this session or nobody's.
   const another = async (session, options = {}) => {
     const context = await browser.newContext({ ignoreHTTPSErrors: true, ...options });
-    context.setDefaultTimeout(15_000);
+    context.setDefaultTimeout(LONGEST);
     await context.addInitScript(noteWhatIsNew);
     context.on("page", (page) => {
       const isOwn = () => page.url().startsWith(SERVICE);
