@@ -322,7 +322,7 @@ nobody may set `PATH`, `HOME`, `TERM`, `TMUX`, `TMUX_TMPDIR` or names starting w
 ### Variables and secrets
 
 **Variables and secrets** in the menu of the account has one's own: environment variables, Claude API
-keys, Bedrock credentials and access to git. Whoever manages a team has the team's there as well, and
+keys, Bedrock credentials, access to git, and [SSH keys](#ssh-keys) for other servers. Whoever manages a team has the team's there as well, and
 admins have those of all teams and for everybody on [their page](#the-page-for-admins). It also says what
 a system gets, what it does not get, and why.
 
@@ -353,7 +353,7 @@ owner may use then:
 
 - API keys, Bedrock credentials and variables are in the environment of that terminal and of nothing
   else. A changed or withdrawn secret reaches only terminals that are opened after it: **open ones
-  keep the old value** until they are ended.
+  keep the old value** until they are ended. SSH keys change for the whole system, [see there](#ssh-keys).
 - Git tokens are for HTTPS, in a file in the system's memory (`/dev/shm/triple-c-git`), which is
   written anew before each terminal. A withdrawn token is gone with the next one. A helper of the
   user's own that saves passwords, such as `store` or `cache`, does not get them from git 2.46 or
@@ -383,6 +383,67 @@ another, with the `version` that this answer has, as `{"version": "…"}`: if so
 since, nothing runs, and the answer has status 409. Repositories that are there already are left alone.
 
 **How many secrets.** 200 of their own for each user, 500 for each team and 500 global ones.
+
+### SSH keys
+
+With an SSH key your systems sign in elsewhere: to git over SSH, or to a server. It is one of the kinds under **Variables and
+secrets**, for oneself, for a team or for everybody.
+
+**To set one up:**
+
+1. Press **Add one** and choose **SSH key**. **Make a new key** is best: nobody has had it before, and it can do no more than what
+   you let it in for. Or use one that you have, from a file or pasted: Ed25519, ECDSA or RSA, in the format of OpenSSH. If it has a
+   passphrase, that is used once to open it, and not kept.
+2. Enter the hosts that it is for, as you type them after `ssh` or as they are in the address of a repository, one on each line.
+   `*.example.com` is for all names below `example.com`.
+3. Press **Copy public key**, and add it at the other side: on GitHub under *Settings > SSH and GPG keys*, on a server as a line in
+   `~/.ssh/authorized_keys`.
+4. Choose it in the settings of a system, unless it is on all of yours, and open a terminal there. Try it with
+   `ssh -T git@github.com`, or `ssh USER@HOST`.
+
+**By which key a server is known.** GitHub, GitLab.com and Bitbucket are known already, also under their names for port 443
+(`ssh.github.com`, `altssh.gitlab.com`, `altssh.bitbucket.org`). For another server, connect once in a terminal and answer the
+question of `ssh`; scripts and agents cannot answer it. Or enter its line of a `known_hosts` file under **Host keys**, which whoever runs
+the server can give you. `ssh-keyscan HOST` prints one too, but only of whoever answers there: compare it.
+
+**What to know:**
+
+- **The private half cannot be seen again**, not by an administrator either. It is stored encrypted, without its passphrase.
+  Whoever uses a system that gets the key can read and copy it there.
+- **On a system it is only in memory**, in `/dev/shm/triple-c-keys`, and never on the disk, in a snapshot or in `~/.ssh`. Before each
+  terminal, exactly the keys that its owner may use then are put there. So a change counts for the whole system with the
+  next terminal, also in those that are open.
+- **After a restart of a system its scheduled jobs have no keys until somebody opens a terminal there.** The same is so for all that
+  starts by itself.
+- `ssh`, `git`, `scp`, `sftp` and `rsync` find the key by the host, also in scripts. What does not read the configuration for everybody goes without:
+  **`sudo ssh`**, since root is somebody else, and **`ssh -F FILE`**, which reads only that file. Name the key there, with
+  `-i /dev/shm/triple-c-keys/NAME`; `ls /dev/shm/triple-c-keys` has the names.
+- Hosts count as they are typed. If your `~/.ssh/config` has an alias, add the alias to the hosts of the key.
+- Your own keys in `~/.ssh` are tried after these. If you have keys of other names there, name them in `~/.ssh/config`.
+- **Several keys for one host** are tried one after the other. Many servers give up after six. And of host keys, those of all keys for that
+  host count, also when you sign in with a key of your own, and even if your own `known_hosts` says something else.
+- A system gets at most 20 of them, and a key can have 20 hosts. If all together are for too many, `ssh` learns of none, and the new terminal says so.
+- **Deleting a key here does not end it.** Whoever has copied it can still use it: remove its public half at the other server. The page
+  shows it once more after deleting. The same is so for the old one if you replace a key.
+
+**Keys of a team or for everybody.** All who can use such a key can copy it, and the other server cannot tell who it was. So use one that may
+do little, such as a deploy key for one repository. Its hosts and host keys are shown where it is chosen. **If whoever manages it adds some later,
+those who have chosen it are not given it any more** until they have looked at both, tick **Choose it again** in the settings of their system and save. A key
+that an administrator requires is given to every system without that question.
+
+**If a terminal says that it is without your SSH keys**, it says why too, and works for the rest. Only if old keys, or what they say of
+their hosts, cannot be removed from a system does no terminal open there, because a withdrawn one could be among them: restart the system.
+
+**For administrators:** `ssh` on a system learns of the keys from `/etc/ssh/ssh_config.d/50-triple-c.conf`, `/etc/ssh/triple-c_known_hosts` and
+`/etc/ssh/triple-c_known_hosts.d`, which this service writes as root. Nothing secret is in them. Before a new version of this service is released,
+the keys of the three companies in `server/src/ssh_keys/known_hosts` are to be compared with what they publish: the addresses are in `hosts.rs` beside it.
+
+In the API a key is made with `POST /api/secrets` and
+`{"scope": "user", "name": "work", "ssh_key": {"make": true, "hosts": ["github.com"], "host_keys": ""}}`, or with `private_key` and
+`passphrase` instead of `make`. The answer and the lists have the public half, the fingerprint and the hosts under `meta`. What is left out
+of `ssh_key` in `PUT /api/secrets/{id}` stays. Whoever chooses a shared key in `PUT /api/systems/{id}/secrets` or `POST /api/systems` says
+which version of it they have looked at, as `"seen": {"ID": "VERSION"}` with the `version` from the list: otherwise the answer has status 400, or 409 if it
+is another one by now.
 
 ### Backends: Ollama, LiteLLM and Amazon Bedrock
 
@@ -584,10 +645,10 @@ the kinds `ollama` and `compatible` with a hardware address.
 not work, and between VLANs only if the router is set up to pass it on. The computer should be connected by **cable: over Wi-Fi most
 cannot be woken**.
 
-**So far this has not been tried with a computer that really sleeps**, only that the packets are right and arrive in networks of
-containers. The steps for the computer have not been tried either. Those for Windows, Linux and macOS follow the documentation of
-Microsoft, ethtool and Apple; the names in a BIOS are the usual ones, and differ. If something is other than here, the
-documentation of your computer counts.
+**So far this has been tried with one computer**: a Linux PC on a cable, which was switched off and answered 60 seconds after the
+first packet. Windows and macOS have not been tried. The steps for them follow the documentation of Microsoft and Apple, those for Linux
+that of ethtool; the names in a BIOS are the usual ones, and differ. If something is other than here, the documentation of your
+computer counts.
 
 **Prepare the computer:**
 
@@ -3600,7 +3661,7 @@ lost. The newer version can be started on the restored database at any time, and
 database. Stop the service (`docker compose stop web`), and in the database run
 `DELETE FROM secrets WHERE kind = 'ssh_key'; ALTER TABLE system_secrets DROP COLUMN chosen_for; ALTER TABLE secrets DROP CONSTRAINT secrets_kind_check, ADD CONSTRAINT secrets_kind_check CHECK (kind IN ('anthropic_api_key', 'bedrock', 'git', 'env')); DELETE FROM _sqlx_migrations WHERE description = 'ssh keys';`.
 Then get the older source and run `docker compose up -d --build`. The SSH keys that were saved are lost, also those that were
-made here and are nowhere else.
+made here and are nowhere else. Systems that are running keep them in memory until they are restarted.
 
 **To go back to the version from before [waking the computer of a backend](#waking-the-computer-of-a-backend)**, no backup is
 needed, as long as no later version has changed the database, or what it changed is taken back: first SSH keys, as above. Stop the service (`docker compose stop web`), and in the database run
