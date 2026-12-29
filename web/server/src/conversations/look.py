@@ -129,7 +129,8 @@ def state(folder):
 def seconds(moment):
     """The time in a line, or None."""
     try:
-        found = datetime.datetime.fromisoformat(moment)
+        # Before 3.11, Python does not know the Z.
+        found = datetime.datetime.fromisoformat(re.sub("Z$", "+00:00", moment))
         return found.timestamp() if found.tzinfo else None
     except (TypeError, ValueError, OverflowError):
         return None
