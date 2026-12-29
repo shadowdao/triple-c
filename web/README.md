@@ -2751,9 +2751,19 @@ what nobody has changed since. If placing fails, the owner can have it tried aga
 taken back in the same way, also without the app. A copy that has ended is tried again once an hour by itself. What is left of a copy that was cancelled is removed as soon as the system is
 there and lets people in, also if the service was restarted in between.
 
+**Taking back removes only what is certainly of this copy and unchanged.** A conversation, a skill or a memory stays as a whole if anything
+in it was changed or added since, and so does all of which it cannot be told any more.
+
+**In one case the service takes a copy back by itself:** when the next copy into the system begins, and an earlier one is there that
+stopped half way with a failure, but that the service does not know to be under way. That is so after an older [backup](#backups) of the
+database was put back, or if the system belonged to another service before. Nobody could ask for it then, and only one copy at a
+time can be open in a system. If the database still has that copy, its owner sees on the page what becomes of it. If it cannot be
+taken back, the app is told why (`other_copy_failed`), and it is tried again each time that a copy begins. An earlier copy that is all in its place is never
+touched, and one that was cut off without a failure is placed to its end.
+
 ### What administrators see
 
-In the activity log are, with who and which system: `create_move_code`, `start_move`, `finish_move`, `cancel_move`, `retry_move` (the owner had placing tried again), `take_back_move`, and
+In the activity log are, with who and which system: `create_move_code`, `start_move`, `finish_move`, `cancel_move`, `retry_move` (the owner had placing tried again), `take_back_move` (with `"by": "service"` if [the service did that by itself](#if-something-gets-in-the-way)), and
 `ended_moves` when an admin ended them. `place_move` says how many files and bytes there were, and how many things of each kind were
 placed, were there already or failed. If unpacking, placing or taking back fails, there is an entry `unpack_move`, `place_move`
 or `take_back_move` with the result `failed` and one word for the reason, but only the first time. **Neither the name of the project

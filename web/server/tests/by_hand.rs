@@ -182,7 +182,7 @@ fn ended(child: Child) -> (bool, String) {
 fn until(what: &str, is_so: impl Fn() -> bool) {
     let start = Instant::now();
     while !is_so() {
-        assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+        assert!(start.elapsed() < common::machine::HANGS, "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }

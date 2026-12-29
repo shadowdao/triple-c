@@ -11,6 +11,7 @@ import { startFirefox } from "./firefox.mjs";
 
 const MOST = 400_000;
 const SLOWEST = 120_000;
+const WAITS = "LONGEST_ANSWER = 2000";
 const ADDRESS = "http://localhost:8250/callback?code=s3cret%2Fa+b&state=x==";
 
 // What a program in a terminal writes: the machine of the test shows everybody what
@@ -51,6 +52,18 @@ setTimeout(() => {
 const own = fs.mkdtempSync(`${directory}/service-${which}-`);
 const file = fs.readdirSync(`${directory}/packages`).find((name) => name.includes(`-${which}.`));
 const way = await startProxy(process.env.SESSION);
+// The page waits 2 s for the extension and then goes on without it, as with one that was
+// removed. That is tested elsewhere. Here the extension has to answer, however slowly this
+// machine starts it.
+way.meddle = ({ path, headers }) => {
+  if (path !== "/sign-in.js") return undefined;
+  // All of it, and not compressed, nor only that it is as it was.
+  for (const name of ["accept-encoding", "if-none-match", "if-modified-since"]) delete headers[name];
+  return (text) => {
+    check(text.includes(WAITS), "the page waits in another way");
+    return text.replace(WAITS, `LONGEST_ANSWER = ${SLOWEST}`);
+  };
+};
 // The browser is told that the service is on this computer, as it is.
 const service = way.origin.replace("127.0.0.1", "localhost");
 // Signs in after a press, as a provider does.
@@ -116,12 +129,17 @@ try {
   // As the stand-in for a browser says it if the program waits there itself.
   writer.type(["waits", "open"].map((kind) => `\x1b]7777;${kind};${Buffer.from(page).toString("base64")};end\x07`).join(""));
   await has(terminal, "Your browser extension brings it there.");
+  // A press that counts makes the button wait for the extension, and then takes it away: a
+  // second one would wait for a button that never comes back.
+  const canOpen = () =>
+    terminal.evaluate(() => [...document.querySelectorAll("button")].some((one) => one.textContent === "Open" && one.ariaDisabled !== "true"));
   await until("it is opened", async () => {
-    if ((await terminal.text()).includes("Sign in in the window")) return true;
     // A press can come too soon, as above.
     await pause(1000);
-    await terminal.click("Open").catch(() => {});
-    return false;
+    if (await canOpen()) await terminal.click("Open");
+    const text = await terminal.text();
+    check(!text.includes("It was opened in a new tab"), "the page went on without the extension");
+    return text.includes("Sign in in the window");
   }, SLOWEST);
   await until("a window has come", async () => (await windows()) === before + 1, SLOWEST);
   await browser.inWindow("/authorize", (there) => there.click("Sign in"));

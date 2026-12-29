@@ -1206,7 +1206,7 @@ async fn a_disk_is_not_replaced_on_an_old_look() {
         },
     );
     let worker = site.worker();
-    let ended = tokio::time::timeout(Duration::from_secs(40), ended(site.pool(), before.system));
+    let ended = tokio::time::timeout(common::machine::HANGS, ended(site.pool(), before.system));
     assert_eq!(ended.await.unwrap().0, "failed");
     worker.stop().await;
     let changes = changes(&site, &before);

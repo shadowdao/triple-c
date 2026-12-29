@@ -25,7 +25,11 @@ STATE = Path("/var/lib/triple-c-update")
 BOOT = Path("/etc/test-boot-id")
 REPAIR = Path("/etc/systemd/system/multi-user.target.wants/triple-c-update-repair.service")
 CID = "c" * 64
-LONG = 50  # for what has to happen
+LONG = 300  # for what has to happen: the disk of a busy machine may stall for a minute
+
+# In a script of a package: it goes on when the test says so, and not after a while, which may be
+# over before the test has looked.
+GATE = "while [ ! -e /etc/go ]; do sleep 0.05; done\n"
 
 DOCKER = f"""#!/usr/bin/python3 -I
 import os, sys
@@ -168,7 +172,8 @@ class Test(unittest.TestCase):
         index("/ws")
 
     def clean(self):
-        subprocess.run(["pkill", "-9", "-f", "triple-c-update _"])  # this container's own
+        # This container's own, also what a test that failed has left waiting.
+        self.cut()
         for root in ("/", "/ws"):
             names = sh("dpkg-query", "-W", "-f", "${Package} ${Maintainer}\n", root=root).stdout
             ours = [line.split()[0] for line in names.splitlines() if line.endswith(" nobody")]
@@ -177,7 +182,7 @@ class Test(unittest.TestCase):
             for path in ("repo", "var/lib/triple-c-update", "var/lib/apt/lists"):
                 shutil.rmtree(Path(root, path), ignore_errors=True)
             os.makedirs(Path(root, "var/lib/apt/lists/partial"))
-        for path in ("/etc/no-docker", "/etc/no-workspace", "/etc/no-units", "/etc/go-on", "/ws/etc/go-on", "/etc/after-cut", "/run/reboot-required", "/tmp/systemctl", str(REPAIR)):
+        for path in ("/etc/no-docker", "/etc/no-workspace", "/etc/no-units", "/etc/go-on", "/ws/etc/go-on", "/etc/go", "/ws/etc/go", "/etc/after-cut", "/run/reboot-required", "/tmp/systemctl", str(REPAIR)):
             if os.path.lexists(path):
                 os.remove(path)
 
@@ -226,9 +231,10 @@ class Test(unittest.TestCase):
         subprocess.run(["pkill", "-9", "-f", "triple-c-update _"])
         subprocess.run(["pkill", "-9", "apt-get"])
         subprocess.run(["pkill", "-9", "dpkg"])
-        for _ in range(100):
-            if subprocess.run(["pgrep", "dpkg|apt-get"], stdout=subprocess.DEVNULL).returncode:
-                break
+        end = time.monotonic() + LONG
+        # One that waits for the disk ends late.
+        while subprocess.run(["pgrep", "dpkg|apt-get"], stdout=subprocess.DEVNULL).returncode == 0:
+            self.assertLess(time.monotonic(), end)
             time.sleep(0.1)
 
     # An update
@@ -239,9 +245,7 @@ class Test(unittest.TestCase):
         index()
         put("zz", "1")
         self.assertEqual(self.kit("check")["vm"]["waiting"], 0)  # no lists yet
-        self.kit("prepare")
-        while self.kit("state")["preparing"]:
-            time.sleep(0.1)
+        self.prepared()
         said = self.kit("check")
         self.assertEqual((said["vm"]["waiting"], said["workspace"]["waiting"]), (4, 1))
         self.assertIsNone(said["prepare_failed"])
@@ -297,9 +301,7 @@ class Test(unittest.TestCase):
             self.assertEqual(Path(root, "etc/conf-of-it").read_text(), "mine")
 
     def test_what_is_needed(self):
-        self.kit("prepare", "--need", "aa=2")
-        while self.kit("state")["preparing"]:
-            time.sleep(0.1)
+        self.prepared("--need", "aa=2")
         needs = [part for need in ("aa=2", "aa=1", "aa", "aa=3", "nothing=1") for part in ("--need", need)]
         self.assertEqual([n["is"] for n in self.kit("check", *needs)["needs"]], ["old", "met", "old", "not_offered", "absent"])
         put("aa", "2")
@@ -343,12 +345,17 @@ class Test(unittest.TestCase):
             with self.subTest(path):
                 self.clean()
                 self.setUp()
-                Path(KIT).write_text(Path(KIT).read_text().replace("WORKSPACE_LOCK_SECONDS = 120", "WORKSPACE_LOCK_SECONDS = 5"))
+                text = Path(KIT).read_text()
+                half = "clock() + (end - clock()) / 2)"
+                self.assertIn(half, text)
+                # A smaller part than half of the time, which is long here.
+                text = text.replace(half, half.replace("/ 2", "/ 20"))
+                Path(KIT).write_text(text.replace("WORKSPACE_LOCK_SECONDS = 120", "WORKSPACE_LOCK_SECONDS = 5"))
                 lock = Lock("/ws/var/" + path, 600)
                 try:
-                    # Half of it is waited for the workspace. The rest is for the VM.
-                    self.run_kit(seconds=60)
-                    run = self.until("ended", "restarting", "cancelled", seconds=5 * LONG)
+                    # That part of it is waited for the workspace. The rest is for the VM.
+                    self.run_kit()
+                    run = self.until("ended", "restarting", "cancelled", seconds=2 * LONG)
                 finally:
                     lock.free()
                 self.assertEqual((run["result"], version("aa"), version("aa", "/ws")), ("locked", "2", "1"))
@@ -391,13 +398,13 @@ class Test(unittest.TestCase):
         self.assertEqual(self.kit("state")["run"]["step"], "cancelled")
 
     def test_called_off_after_it_has_begun(self):
-        make("aa", "2", scripts={"preinst": "touch /tmp/begun; sleep 4\n"})
+        make("aa", "2", scripts={"preinst": f"touch /tmp/begun; {GATE}"})
         index()
         Path("/tmp/begun").unlink(missing_ok=True)
         identity = self.run_kit()
-        while not Path("/tmp/begun").exists():
-            time.sleep(0.05)
+        self.wait_for(Path("/tmp/begun"))
         self.assertEqual(self.kit("cancel", identity)["run"]["step"], "installing")
+        Path("/etc/go").touch()
         self.until("ended", "restarting")
         self.assertEqual(version("aa"), "2")
 
@@ -434,9 +441,7 @@ class Test(unittest.TestCase):
                     self.assertEqual(sh("dpkg", "--audit", root=one).stdout, "")
 
     def test_a_package_that_was_not_downloaded_is_not_ok(self):
-        self.kit("prepare")
-        while self.kit("state")["preparing"]:
-            time.sleep(0.1)
+        self.prepared()
         next((STATE / "archives").glob("aa_*")).unlink()
         Path("/repo/aa_2_all.deb").unlink()
         self.run_kit()
@@ -455,15 +460,12 @@ class Test(unittest.TestCase):
     def cut_at(self, name, moment, order=()):
         """Cuts the power in a script of this package, and starts the VM again without
         Docker, a network, sources or lists."""
-        make(name, "2", fields=dict(order).get(name, ""), scripts={moment: "test -e /etc/after-cut || { touch /tmp/now; sleep 60; }\n"})
+        make(name, "2", fields=dict(order).get(name, ""), scripts={moment: "test -e /etc/after-cut || { touch /tmp/now; sleep 600; }\n"})
         index()
         for path in ("/tmp/now", "/etc/after-cut"):
             Path(path).unlink(missing_ok=True)
         self.run_kit()
-        end = time.monotonic() + LONG
-        while not Path("/tmp/now").exists():
-            self.assertLess(time.monotonic(), end, self.log())
-            time.sleep(0.05)
+        self.wait_for(Path("/tmp/now"))
         self.cut()
         Path("/etc/after-cut").touch()
         self.addCleanup(Path("/etc/no-docker").touch)
@@ -528,12 +530,11 @@ class Test(unittest.TestCase):
         self.assertEqual(version("late"), "3")
 
     def test_a_kit_that_was_killed_alone(self):
-        make("aa", "2", scripts={"preinst": "test -e /etc/after-cut || { touch /tmp/now; sleep 60; }\n"})
+        make("aa", "2", scripts={"preinst": "test -e /etc/after-cut || { touch /tmp/now; sleep 600; }\n"})
         index()
         Path("/tmp/now").unlink(missing_ok=True)
         self.run_kit()
-        while not Path("/tmp/now").exists():
-            time.sleep(0.05)
+        self.wait_for(Path("/tmp/now"))
         Path("/etc/after-cut").touch()
         self.cut()
         self.assertEqual(self.until("ended", "restarting")["result"], "cut_off")
@@ -544,8 +545,8 @@ class Test(unittest.TestCase):
         Path(root, "var/lib/dpkg/updates/0001").touch()
         self.assertIn("dpkg was interrupted", sh("apt-get", "--download-only", "upgrade", root=root).stderr)
 
-    def prepared(self):
-        self.kit("prepare")
+    def prepared(self, *needs):
+        self.kit("prepare", *needs)
         end = time.monotonic() + LONG
         while (said := self.kit("state"))["preparing"]:
             self.assertLess(time.monotonic(), end)
@@ -557,7 +558,7 @@ class Test(unittest.TestCase):
             with self.subTest(root):
                 self.clean()
                 self.setUp()
-                make("half", "1", root, scripts={"postinst": "touch /etc/go-on; sleep 3\n"})
+                make("half", "1", root, scripts={"postinst": f"touch /etc/go-on; {GATE}"})
                 sh("dpkg", "--unpack", "/repo/half_1_all.deb", root=root)
                 self.interrupt(root)
                 self.assertEqual(self.prepared(), "interrupted")
@@ -566,6 +567,7 @@ class Test(unittest.TestCase):
                 identity = self.run_kit()
                 self.wait_for(Path(root, "etc/go-on"))
                 self.assertEqual(self.kit("cancel", identity)["run"]["step"], "installing")
+                Path(root, "etc/go").touch()
                 self.assertEqual(self.until("ended", "restarting")["result"], "ok")
                 self.assertEqual((version("aa", root), version("half", root)), ("2", "1"))
 
@@ -580,7 +582,7 @@ class Test(unittest.TestCase):
             with self.subTest(is_switched_off=is_switched_off):
                 self.clean()
                 self.setUp()
-                make("aa", "2", "/ws", scripts={"preinst": "touch /etc/go-on; test -e /etc/after-cut || sleep 8\n"})
+                make("aa", "2", "/ws", scripts={"preinst": f"touch /etc/go-on; test -e /etc/after-cut || {GATE}"})
                 index("/ws")
                 Path("/ws/etc/after-cut").unlink(missing_ok=True)
                 self.run_kit()
@@ -595,6 +597,8 @@ class Test(unittest.TestCase):
                     self.cut()
                     Path("/ws/etc/after-cut").touch()
                     self.start()
+                else:
+                    Path("/ws/etc/go").touch()
                 run = self.until("ended", "restarting")
                 self.assertEqual(run["result"], "cut_off")
                 if not is_switched_off:
@@ -610,7 +614,7 @@ class Test(unittest.TestCase):
             with self.subTest(root):
                 self.clean()
                 self.setUp()
-                make("theirs", "1", root, scripts={"postinst": "touch /etc/go-on; sleep 8\n"})
+                make("theirs", "1", root, scripts={"postinst": f"touch /etc/go-on; {GATE}"})
                 index(root)
                 sh("apt-get", "update", root=root)
                 # It comes when ours has installed everything, and before the restart.
@@ -623,13 +627,20 @@ class Test(unittest.TestCase):
                 text = Path(KIT).read_text()
                 before = "    restarts = may_restart and"
                 self.assertIn(before, text)
-                Path(KIT).write_text(text.replace(before, f"    open('/etc/now', 'w').close(); time.sleep(3)\n{before}"))
+                begun = Path(root, "etc/go-on")
+                lets = f"    open('/etc/now', 'w').close()\n    while not os.path.exists('{begun}'): time.sleep(0.05)\n"
+                Path(KIT).write_text(text.replace(before, lets + before))
                 self.run_kit()
                 self.assertEqual(self.until("restarting")["result"], "ok")
-                self.wait_for(Path(root, "etc/go-on"))
+                self.wait_for(begun)
                 self.assertNotEqual(version("theirs", root), "1")
+                asked = lambda: Path("/tmp/systemctl").read_text() if Path("/tmp/systemctl").exists() else ""  # noqa: E731
+                # It looks each second whether they are done.
+                time.sleep(3)
+                self.assertNotIn("reboot", asked())
+                Path(root, "etc/go").touch()
                 end = time.monotonic() + LONG
-                while "reboot" not in (Path("/tmp/systemctl").read_text() if Path("/tmp/systemctl").exists() else ""):
+                while "reboot" not in asked():
                     self.assertLess(time.monotonic(), end)
                     time.sleep(0.05)
                 self.assertEqual(version("theirs", root), "1")
@@ -689,9 +700,7 @@ class Test(unittest.TestCase):
     def test_security_is_counted(self):
         release = Path("/repo/Release")
         release.write_text("Suite: x-security\nOrigin: Test\nLabel: Test\n" + release.read_text())
-        self.kit("prepare")
-        while self.kit("state")["preparing"]:
-            time.sleep(0.1)
+        self.prepared()
         self.assertEqual(self.kit("check")["vm"]["security"], 3)
 
 

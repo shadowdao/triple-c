@@ -15,8 +15,11 @@ export function check(isSo, what) {
   if (!isSo) throw new Error(what);
 }
 
+// How long to wait for what has to come: the disk of a busy machine may stall for many seconds.
+export const LONGEST = 60_000;
+
 // Waits until it is so. A page changes a moment after what is done to it.
-export async function until(what, isSo, most = 10_000) {
+export async function until(what, isSo, most = LONGEST) {
   const end = Date.now() + most;
   for (;;) {
     if (await isSo()) return;
@@ -190,7 +193,7 @@ export async function start({ opensTabs = false, allowsMicrophone = false } = {}
   if (process.env.SOUND) args.push(`--use-file-for-fake-audio-capture=${process.env.SOUND}`);
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined, args });
   const context = await browser.newContext();
-  context.setDefaultTimeout(10_000);
+  context.setDefaultTimeout(LONGEST);
   await context.addInitScript(noteWhatIsNew);
   if (!opensTabs) await context.addInitScript(() => (window.open = () => null));
   const problems = [];

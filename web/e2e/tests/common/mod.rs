@@ -14,7 +14,7 @@ use uuid::Uuid;
 #[path = "../../../server/tests/common/machine.rs"]
 pub mod machine;
 
-use machine::{agent, wire, AGENT_TOKEN};
+use machine::{agent, wire, AGENT_TOKEN, HANGS};
 
 /// The agent on a port of its own, and the service's way to it: a stream of the
 /// connection, which a connector joins to that port. The connection is there
@@ -51,30 +51,78 @@ pub async fn connect(agent_token: &str) -> (AgentClient, Registration) {
     (hub.agent(caller.system).unwrap(), registration)
 }
 
-/// The addresses that programs hand to the page whose terminal this is, with all
-/// that it shows until there are `most`, or nothing more comes for `quiet`. Of what
-/// comes before the first only the end is kept.
+/// A page that has a terminal open, and all that it was sent since [`Page::forget`].
 #[allow(dead_code)]
-pub async fn pages(page: &mut Attached, most: usize, quiet: Duration) -> (Vec<String>, Vec<u8>) {
-    let (mut found, mut all) = (Vec::new(), Vec::new());
-    while found.len() < most {
-        let Ok(Ok(Output::Data(piece))) = tokio::time::timeout(quiet, page.output.next()).await
-        else {
-            break;
-        };
-        all.extend_from_slice(&piece);
-        let text = String::from_utf8_lossy(&all);
-        if !text.contains("\x1b]7777;") {
-            // Or a terminal that prints without end would be read again and again.
-            all.drain(..all.len().saturating_sub(1 << 16));
-            continue;
-        }
-        let asked = text.split("\x1b]7777;open;").skip(1);
+pub struct Page {
+    attached: Attached,
+    sent: Vec<u8>,
+}
+
+#[allow(dead_code)]
+impl Page {
+    pub fn new(attached: Attached) -> Page {
+        let sent = Vec::new();
+        Page { attached, sent }
+    }
+
+    pub fn drawn(&self) -> String {
+        String::from_utf8_lossy(&self.sent).into_owned()
+    }
+
+    /// The addresses that programs have handed to it.
+    pub fn asked(&self) -> Vec<String> {
+        let drawn = self.drawn();
+        let asked = drawn.split("\x1b]7777;open;").skip(1);
         let whole = asked.filter_map(|one| one.split_once(";end\x07"));
         let addresses = whole.map(|(address, _)| STANDARD.decode(address).unwrap());
-        found = addresses
+        addresses
             .map(|one| String::from_utf8(one).unwrap())
-            .collect();
+            .collect()
     }
-    (found, all)
+
+    pub fn forget(&mut self) {
+        self.sent.clear();
+    }
+
+    /// `false` if the terminal has ended.
+    async fn takes(&mut self) -> bool {
+        let Ok(Output::Data(piece)) = self.attached.output.next().await else {
+            return false;
+        };
+        self.sent.extend_from_slice(&piece);
+        if !self.drawn().contains("\x1b]7777;") {
+            // Or a terminal that prints without end would be read again and again.
+            self.sent.drain(..self.sent.len().saturating_sub(1 << 16));
+        }
+        true
+    }
+
+    /// Reads until `is_there`, for what has to come. A machine may be busy with something
+    /// else for many seconds, so how long nothing has come says nothing.
+    pub async fn until(&mut self, what: &str, is_there: impl Fn(&Page) -> bool) {
+        let reads = async {
+            while !is_there(self) {
+                assert!(self.takes().await, "the terminal has ended: {what}");
+            }
+        };
+        if tokio::time::timeout(HANGS, reads).await.is_err() {
+            panic!("it does not come: {what}. There is {:?}", self.drawn());
+        }
+    }
+
+    pub async fn until_drawn(&mut self, text: &str) {
+        self.until(text, |page| page.drawn().contains(text)).await;
+    }
+
+    /// Until so many addresses were handed over.
+    pub async fn until_asked(&mut self, count: usize) {
+        let what = format!("{count} addresses");
+        self.until(&what, |page| page.asked().len() >= count).await;
+    }
+
+    /// Reads until nothing comes for `quiet`, for what must not come. Only of use after
+    /// something that would have come later.
+    pub async fn until_quiet(&mut self, quiet: Duration) {
+        while let Ok(true) = tokio::time::timeout(quiet, self.takes()).await {}
+    }
 }
