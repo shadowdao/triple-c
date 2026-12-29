@@ -387,9 +387,16 @@ async fn a_host_is_known_or_refused_and_never_taken_on_trust() {
         let answer = says(&client, &ssh("alias")).await;
         assert!(answer.contains(alias), "{answer}");
     }
-    // The three that everybody knows are found.
-    for host in ["github.com", "gitlab.com", "bitbucket.org"] {
-        let found = root(&format!("ssh-keygen -F {host} -f {KNOWN} | grep -c found"));
+    // The three that everybody knows are found, on port 443 too.
+    for host in [
+        "github.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "[ssh.github.com]:443",
+        "[altssh.gitlab.com]:443",
+        "[altssh.bitbucket.org]:443",
+    ] {
+        let found = root(&format!("ssh-keygen -F '{host}' -f {KNOWN} | grep -c found"));
         assert_eq!(found, "3\n", "{host}");
     }
 }

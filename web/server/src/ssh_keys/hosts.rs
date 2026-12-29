@@ -33,8 +33,19 @@ const MAX_TEXT: usize = 16 * 1024;
 /// - Bitbucket: <https://bitbucket.org/site/ssh>. The fingerprints are in
 ///   <https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/>
 ///
+/// They have the same keys at the names for port 443, for whoever is behind a firewall:
+///
+/// - GitHub: <https://docs.github.com/en/authentication/troubleshooting-ssh/using-ssh-over-the-https-port>
+///   shows the same fingerprint for `[ssh.github.com]:443`.
+/// - GitLab.com: `altssh.gitlab.com`, on the page above together with the keys.
+/// - Bitbucket: <https://www.atlassian.com/blog/bitbucket/ssh-host-key-changes> takes the lines
+///   above for `[altssh.bitbucket.org]:443`.
+///
 /// Read on 2026-12-29.
 pub(super) const KNOWN_HOSTS: &str = include_str!("known_hosts");
+
+/// Whose hosts these are. Nobody else has a name below them.
+const KNOWN_DOMAINS: [&str; 3] = ["github.com", "gitlab.com", "bitbucket.org"];
 
 /// The hosts of a key, at least one, and lines for a `known_hosts` file that name no others.
 ///
@@ -169,8 +180,8 @@ const HASHED: &str = "has hidden names, which begin with |: get it with names th
                       such as with \"ssh-keyscan HOST\"";
 const NO_HOST: &str = "names something that is no host of this key: add that to its hosts, or \
                        take it out of the line";
-const KNOWN: &str = "is for github.com, gitlab.com or bitbucket.org, or a pattern that they are \
-                     below: their keys are known already, so take it out";
+const KNOWN: &str = "is for github.com, gitlab.com or bitbucket.org, a name below one of them, or \
+                     a pattern that they are below: their keys are known already, so take it out";
 const NO_KEY: &str = "has no public key of a host: Ed25519, ECDSA or RSA";
 
 /// The line as it is written, or what is wrong with it.
@@ -213,18 +224,17 @@ fn without_port(name: &str) -> Option<&str> {
     is_port(port).then_some(name)
 }
 
-/// Whether this name of a line is one of [`KNOWN_HOSTS`], or a pattern that one is below. On
-/// another port too.
+/// Whether this name of a line is one of [`KNOWN_DOMAINS`], below one, or a pattern that one is
+/// below. On another port too.
 fn is_for_known(name: &str) -> bool {
     let name = without_port(name).unwrap_or(name).to_ascii_lowercase();
-    let mut known = KNOWN_HOSTS
-        .lines()
-        .filter_map(|line| line.split(' ').next());
-    known.any(|host| {
-        host == name
+    KNOWN_DOMAINS.iter().any(|domain| {
+        let above = name.strip_suffix(domain);
+        let is_below = above.is_some_and(|above| above.is_empty() || above.ends_with('.'));
+        is_below
             || name
                 .strip_prefix('*')
-                .is_some_and(|end| host.ends_with(end))
+                .is_some_and(|end| domain.ends_with(end))
     })
 }
 
@@ -283,9 +293,15 @@ mod tests {
             "SHA256:FC73VB6C4OQLSCrjEayhMp9UMxS97caD/Yyi2bhW/J0",
             "SHA256:46OSHA1Rmj8E8ERTC6xkNcmGOw9oFxYr0WF6zWW8l1E",
         ];
-        for host in ["bitbucket.org", "ssh.bitbucket.org"] {
+        assert_eq!(fingerprints("[ssh.github.com]:443"), github);
+        assert_eq!(fingerprints("[altssh.gitlab.com]:443"), gitlab);
+        for host in [
+            "bitbucket.org",
+            "ssh.bitbucket.org",
+            "[altssh.bitbucket.org]:443",
+        ] {
             assert_eq!(fingerprints(host), bitbucket);
         }
-        assert_eq!(lines.len(), 12);
+        assert_eq!(lines.len(), 21);
     }
 }

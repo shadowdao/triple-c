@@ -582,6 +582,8 @@ async fn nobody_says_the_keys_of_hosts_that_everybody_knows() {
         "*.bitbucket.org",
         "gitlab.com",
         "ssh.github.com",
+        "altssh.gitlab.com",
+        "*.hub.com",
     ];
     let key = ed25519().public;
     let with = |names: &str| {
@@ -599,17 +601,26 @@ async fn nobody_says_the_keys_of_hosts_that_everybody_knows() {
         "*.com",
         "[*.com]:443",
         "*.org",
-        "ssh.github.com,github.com",
+        // Where they are reached on port 443.
+        "ssh.github.com",
+        "[SSH.github.com]:443",
+        "[altssh.gitlab.com]:443",
+        "altssh.bitbucket.org",
+        "*.github.com",
+        "[*.gitlab.com]:443",
+        "a.bitbucket.org",
+        "*.b.github.com",
+        "xgithub.com,ssh.github.com",
     ] {
         let why = refused(with(names)).await;
         let expected = "line 1 of the host keys is for github.com, gitlab.com or bitbucket.org";
         assert!(why.starts_with(expected), "{names}: {why}");
     }
     for names in [
-        "ssh.github.com",
         "*.example.com",
-        "a.bitbucket.org",
         "xgithub.com",
+        "github.com.example.com",
+        "*.hub.com",
     ] {
         read(with(names)).await.unwrap();
     }
