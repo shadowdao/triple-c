@@ -12801,7 +12801,7 @@ const TESTS = {
         const { work, failure } = await well(app("GET", ""));
         check(!failure, JSON.stringify(failure));
         return work === null;
-      }, 40_000);
+      });
     for (const number of [1, 2]) {
       const bundle = readFileSync(new URL(`../../moves/samples/good-${number}.tar.gz`, import.meta.url));
       const sha256 = createHash("sha256").update(bundle).digest("hex");
@@ -12822,7 +12822,7 @@ const TESTS = {
     await inDialog(page, "Close").click();
     await atCopy(page, "Take back").click();
     await inDialog(page, "Take it back").click();
-    await until("it is taken back", () => page.locator(".copy-title").getByText("A copy was taken back").isVisible(), 40_000);
+    await until("it is taken back", () => page.locator(".copy-title").getByText("A copy was taken back").isVisible());
     await sees(page, "files were removed.");
     check(!(await page.locator(".copies").textContent()).includes("stay"), await page.locator(".copies").textContent());
   },
