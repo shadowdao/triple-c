@@ -70,7 +70,10 @@ async function wakeBackend(path, { id, ...backend }, isWanted, sleeps, signal) {
 // answers or somebody does not want to wait: the system may not reach it, however awake it is.
 // Not if `signal` says so, or the tab is closed.
 async function wakeFirst(path, id, problem, tab, signal) {
-  const backend = usableBackends.find((one) => one.id === id);
+  const find = () => usableBackends.find((one) => one.id === id);
+  // They may not be read yet where nobody had to choose one.
+  if (id && id !== CLAUDE && !find()) await readBackends().catch(() => null);
+  const backend = find();
   if (!backend?.can_wake) return true;
   const mine = listing;
   const isWanted = () => !signal.aborted && (tab ? !tab.isClosed() : listing === mine);

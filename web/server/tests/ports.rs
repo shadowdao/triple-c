@@ -1590,6 +1590,14 @@ async fn the_way_back_keeps_the_rest() {
     // backup.
     let waking = command("ALTER TABLE backends DROP COLUMN mac_address;");
     waking.execute(&world.pool).await.unwrap();
+    command("ALTER TABLE moves DROP COLUMN plan_files")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    command("DROP TABLE moves;")
+        .execute(&world.pool)
+        .await
+        .unwrap();
     let systems = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_aws_systems()));
     systems.execute(&world.pool).await.unwrap();
     let emergencies = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()));

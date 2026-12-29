@@ -880,7 +880,7 @@ function addTerminals(place, system, latest, first = null) {
     again.hidden = text === "";
     if (!hadFocus || !again.hidden) return;
     // The button for a new one is not there while its form is.
-    const others = [list.querySelector("a"), ...place.querySelectorAll(":scope > button, .new-terminal [name=name]"), element("title")];
+    const others = [list.querySelector("a"), ...place.querySelectorAll(":scope > .actions > button, .new-terminal [name=name]"), element("title")];
     others.find((one) => one?.checkVisibility()).focus();
   };
   let asked = 0;
@@ -974,16 +974,138 @@ const noteMemorySaid = (system, why) => sessionStorage.setItem(memorySaid(system
 // comes back from the one that is shown here.
 const toSay = new Map();
 
-// A button, and the form it opens.
+// Asks which conversation of this system goes on in a new terminal. `create` makes one that
+// runs this, says what is wrong in the place it is given, and closes what has asked.
+// `stopWaiting` says whether it only waits for a backend that sleeps, and ends that.
+function askForConversation(system, create, stopWaiting) {
+  const path = `/api/systems/${encodeURIComponent(system.id)}/conversations`;
+  const mine = listing;
+  const dialog = added(document.body, "dialog", "", "confirm conversations");
+  const heading = added(dialog, "h2", `Continue a conversation on ${system.name}`);
+  dialog.ariaLabelledByElements = [heading];
+  added(dialog, "p", "A new terminal opens, and Claude goes on where the conversation has stopped.");
+  const note = added(dialog, "p", "", "none");
+  note.role = "status";
+  const list = added(dialog, "ul", "", "rows");
+  // Safari does not take one without its dots for a list.
+  list.role = "list";
+  const older = added(dialog, "p", "", "none");
+  // These stay in view, however long the list is.
+  const actions = added(dialog, "div", "", "actions");
+  const problem = addProblem(actions);
+  let isBusy = false;
+  let shownAt = 0;
+
+  // The terminal in which it is open, as a press on its row would.
+  const goThere = (terminal) => {
+    const part = partOf(system.id, terminal);
+    dialog.close();
+    if (hasTabs() && openTab(`/terminal#${part}`, TAB + part)) return openedElsewhere.add(system.id);
+    mayLeave(() => go(`#${part}`));
+  };
+  const goOn = async (row, { id, title }) => {
+    isBusy = true;
+    row.ariaDisabled = "true";
+    setText(note, "Creating the terminal.");
+    // A name for it, which can be shorter. By characters, or half of one would be left.
+    const name = [...(title ?? "Conversation")].slice(0, MAX_NAME).join("");
+    const wanted = { kind: "claude", name, conversation: id };
+    await create(wanted, problem, () => dialog.close(), async ({ status }) => {
+      // It is open or gone by now.
+      if (status === 409) look();
+    });
+    isBusy = false;
+    row.ariaDisabled = null;
+    if (note.textContent === "Creating the terminal.") setText(note, "");
+  };
+  const addRow = (one) => {
+    const { title, folder, folder_is, at, open } = one;
+    const item = added(list, "li", "");
+    const isElsewhere = open && !open.terminal;
+    const row = isElsewhere ? added(item, "div", "", "conversation") : addedButton(item, "", "conversation", () => {
+      if (isBusy || isTooSoon(row, shownAt)) return;
+      if (open) goThere(open.terminal);
+      else goOn(row, one);
+    });
+    added(row, "bdi", title ?? "Without a title", "name");
+    // The spaces are for those who hear it.
+    row.append(" ");
+    const where = added(row, "span", "", "where");
+    if (folder) added(where, "bdi", folder);
+    where.append(`${folder ? ", " : ""}${ageOf(at)}`);
+    const what = open
+      ? isElsewhere
+        ? "Open in another program of this system. End it there first."
+        : "Open in a terminal, which this leads to."
+      : { gone: "Its folder is not there, so it goes on in /workspace.", unusable: "Its folder cannot be used here, so it goes on in /workspace." }[folder_is];
+    if (!what) return;
+    row.append(" ");
+    added(row, "span", what, "why");
+  };
+  const look = async () => {
+    const said = problem.textContent;
+    again.hidden = true;
+    list.replaceChildren();
+    setText(older, "");
+    setText(note, "Looking for conversations.");
+    try {
+      const found = await ask(path);
+      if (listing !== mine || !dialog.open) return;
+      if (!found) {
+        setText(note, "");
+        again.hidden = false;
+        return askToSignIn(problem, `The conversations cannot be listed: ${whyNobody()}.`);
+      }
+      const { conversations, are_all } = found;
+      const none = "There are none yet. What you ask Claude Code in a terminal of this system is kept there, and you can go on with it here later. Those of scheduled tasks are not listed.";
+      setText(note, conversations.length === 0 && are_all ? none : "");
+      conversations.forEach(addRow);
+      setText(older, are_all ? "" : "There are older ones. In a terminal of Claude Code, /resume leads to them.");
+      shownAt = performance.now();
+      // What was refused is still to be read.
+      if (!said) problem.textContent = "";
+    } catch (error) {
+      if (listing !== mine || !dialog.open) return;
+      setText(note, "");
+      problem.textContent = `${said ? `${said} ` : ""}The conversations cannot be listed: ${error.message}.`;
+      again.hidden = false;
+    } finally {
+      // The row or the button that had it is gone.
+      if (dialog.open && document.activeElement === document.body) close.focus();
+    }
+  };
+  const again = addedButton(actions, "Try again", "", () => {
+    problem.textContent = "";
+    close.focus();
+    look();
+  });
+  // What is being created cannot be taken back.
+  const mayClose = () => !isBusy || stopWaiting();
+  const close = addedButton(actions, "Close", "", () => mayClose() && dialog.close());
+  dialog.addEventListener("cancel", (event) => mayClose() || event.preventDefault());
+  dialog.addEventListener("keydown", (event) => event.key === "Escape" && !mayClose() && event.preventDefault());
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    if (shown) shown.term.focus();
+    // The button that asked may be gone by now.
+    else if (document.activeElement === document.body) element("title").focus();
+  });
+  dialog.showModal();
+  close.focus();
+  look();
+}
+
+// The buttons for a new terminal, and the form that the first one opens.
 function addCreation(place, path, system, load, latest) {
   const ofSystem = path.replace(/\/terminals$/, "");
   const form = document.createElement("form");
   const show = (isShown) => {
     form.hidden = !isShown;
-    button.hidden = isShown;
+    both.hidden = isShown;
     (isShown ? input : button).focus();
   };
-  const button = addedButton(place, "New terminal", "", () => {
+  const both = added(place, "div", "", "actions");
+  const button = addedButton(both, "New terminal", "", () => {
     without.textContent = "";
     // The last choice was for one terminal only.
     backend.show(latest().backend?.id ?? null);
@@ -993,6 +1115,12 @@ function addCreation(place, path, system, load, latest) {
     offerBackends();
     mode.load(ofSystem);
   });
+  const goOn = addedButton(both, "Continue a conversation", "wraps", () => {
+    without.textContent = "";
+    // What the system has is taken for all that is not said.
+    askForConversation(system, (wanted, ...rest) => create(wanted, latest().backend?.name, ...rest), stopWaiting);
+  });
+  goOn.ariaLabel = `Continue a conversation on ${system.name}`;
   const unsaid = toSay.get(system.id);
   const without = added(place, "p", unsaid?.text ?? "", "problem");
   if (unsaid) noteMemorySaid(system.id, unsaid.why);
@@ -1039,27 +1167,25 @@ function addCreation(place, path, system, load, latest) {
   problem.role = "alert";
   const actions = added(form, "div", "", "actions");
   const submit = added(actions, "button", "Create terminal", "primary");
-  // Ends the waiting for a backend that sleeps.
+  // Ends the waiting for a backend that sleeps. Null once a terminal is being created.
   let waiting = null;
-  addedButton(actions, "Cancel", "", () => {
+  const stopWaiting = () => {
     waiting?.abort();
+    return waiting !== null;
+  };
+  addedButton(actions, "Cancel", "", () => {
+    stopWaiting();
     show(false);
   });
 
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
+  // Creates a terminal and shows it. `close` closes what has asked for it, and `refused` is
+  // told of an error once that is said.
+  const create = async (wanted, nameOfBackend, problem, close, refused) => {
     const mine = listing;
-    const { kind, name } = Object.fromEntries(new FormData(form));
-    const wanted = { kind, name };
-    // What is seen there, also if the system has got another one meanwhile.
-    if (kind === "claude" && backend.isOffered()) wanted.backend = backend.value() ?? CLAUDE;
-    if (kind === "claude" && mode.value()) wanted.permission_mode = mode.value();
-    const nameOfBackend = kind === "claude" ? backend.name() : latest().backend?.name;
+    const { kind, name } = wanted;
     problem.textContent = "";
-    submit.disabled = true;
-    submit.textContent = "Creating";
     let tab = openEmptyTab(name);
-    waiting = new AbortController();
+    const { signal } = (waiting = new AbortController());
     try {
       // It gets what is set when it is made.
       const why = await whyNotAllIsSaved();
@@ -1069,7 +1195,10 @@ function addCreation(place, path, system, load, latest) {
         return;
       }
       const chosen = wanted.backend ?? latest().backend?.id;
-      if (kind === "claude" && !(await wakeFirst(ofSystem, chosen, problem, tab, waiting.signal))) return;
+      if (kind === "claude" && !(await wakeFirst(ofSystem, chosen, problem, tab, signal))) return;
+      // Also if there was nothing to wake.
+      if (signal.aborted) return;
+      waiting = null;
       const created = await change("POST", path, wanted);
       const { git_problem, backend_problem, settings_problem, memory_problem } = created ?? {};
       const isFine = created && !git_problem && !backend_problem && !settings_problem;
@@ -1087,12 +1216,12 @@ function addCreation(place, path, system, load, latest) {
       if (isFine && !hasTab && !hasDraft()) {
         const part = partOf(system.id, created.id);
         if (forgets) toSay.set(system.id, { text: forgets, why: memory_problem });
+        close();
         history.pushState(null, "", `#${part}`);
         return openTerminal({ id: created.id, kind, name, backend: nameOfBackend, system });
       }
       await load();
-      form.reset();
-      show(false);
+      close();
       if (isNews) noteMemorySaid(system.id, memory_problem);
       // In the terminal nobody would read it.
       without.textContent = [
@@ -1111,15 +1240,33 @@ function addCreation(place, path, system, load, latest) {
         return;
       }
       problem.textContent = `The terminal was not created: ${error.message}.`;
-      if (error.code === "backend_unavailable") await offerBackends();
-      // An admin may allow less than before.
-      if ([403, 409].includes(error.status)) await mode.load(ofSystem);
+      await refused(error);
     } finally {
       // There is something to read here.
       tab?.close();
-      submit.disabled = false;
-      submit.textContent = "Create terminal";
     }
+  };
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const { kind, name } = Object.fromEntries(new FormData(form));
+    const wanted = { kind, name };
+    // What is seen there, also if the system has got another one meanwhile.
+    if (kind === "claude" && backend.isOffered()) wanted.backend = backend.value() ?? CLAUDE;
+    if (kind === "claude" && mode.value()) wanted.permission_mode = mode.value();
+    const nameOfBackend = kind === "claude" ? backend.name() : latest().backend?.name;
+    submit.disabled = true;
+    submit.textContent = "Creating";
+    const close = () => {
+      form.reset();
+      show(false);
+    };
+    await create(wanted, nameOfBackend, problem, close, async ({ code, status }) => {
+      if (code === "backend_unavailable") await offerBackends();
+      // An admin may allow less than before.
+      if ([403, 409].includes(status)) await mode.load(ofSystem);
+    });
+    submit.disabled = false;
+    submit.textContent = "Create terminal";
   });
   place.append(form);
 }

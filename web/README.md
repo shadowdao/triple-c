@@ -22,6 +22,7 @@ no TLS of its own and writes no files.
 - [Terminals](#terminals)
 - [Rebuild a system](#rebuild-a-system)
 - [Snapshots](#snapshots)
+- [Copies from the desktop app](#copies-from-the-desktop-app)
 - [Reverse proxy](#reverse-proxy)
 - [Set up web ports](#set-up-web-ports)
 - [Private certificate authority](#private-certificate-authority)
@@ -281,7 +282,7 @@ browser then never comes back here with an answer, so the service is not told, a
 - they keep the groups and admin rights of their last sign-in for that long, and the shared
   secrets count as theirs to use for 7 days after it.
 
-Ending the sessions stops the first at once, and is enough if the provider refuses the next
+Ending the sessions stops the first at once, with what the desktop app is copying into their systems, and is enough if the provider refuses the next
 sign-in, but for an admin who made [API tokens](#api-tokens-for-programs): those go on for up to
 `TCW_TOKEN_SIGN_IN_DAYS` after the last sign-in. Blocking stops all of it, whatever the provider says. See
 [below](#block-a-user) for how.
@@ -939,7 +940,8 @@ tcw() {    # The cookie goes through a pipe, so that other users of this machine
 tcw "$TCW_URL/api/users"
 ```
 
-End the user's sessions, or block them. Blocking also ends their sessions, disconnects their systems
+End the user's sessions, or block them. Both also end for good what the desktop app is copying into their systems, and
+codes for it that were not used yet. Blocking also ends their sessions, disconnects their systems
 and shuts down the VMs that this service made for them. Their agents get no more [notes](#shared-memory), at
 once, also on a system that runs on. Their own notes are kept, and nobody can read them in the meantime; what they published
 stays with the team. The VMs' disks are kept. **If updates are being installed in one, they are cut off**, and
@@ -957,7 +959,8 @@ tcw -X PUT -H 'Content-Type: application/json' -d '{"blocked": true}' \
     "$TCW_URL/api/users/$TCW_USER/blocked"
 ```
 
-The first answers `{"ended":1}`, with the number of sessions. The second answers nothing if it
+The first answers `{"ended":1}`, with the number of sessions. How many copies had begun and are ended is in the
+activity log, as `ended_moves`. The second answers nothing if it
 worked; `false` instead of `true` unblocks. The `Origin` header is necessary: without it, changes
 are refused as `forbidden`. At the end, `unset TCW_COOKIE` and sign out on the page.
 
@@ -1618,6 +1621,25 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
   terminal is shown in the same window. Going back leads to the list.
 - A terminal has an address, `/terminal#terminal=SYSTEM/TERMINAL`, which works only for its owner. Loading the
   tab again, or signing in again in it, leads to the same terminal.
+- **"Continue a conversation"**, beside "New terminal", lists the conversations with Claude that are on the system, the
+  newest first, with their title or first words, their folder and their age. Choose one, and Claude goes on with it in a
+  new terminal, in the folder where it was begun. If that folder is not there any more, cannot be used, or is neither in
+  `/workspace` nor in `/home/claude`, it goes on in `/workspace`. The terminal gets the backend of the system and the permission mode of
+  your settings.
+  - One that is open already leads to its terminal. Two terminals with the same conversation would not see what the
+    other one does, and only one of the two would be there later.
+  - Conversations of scheduled tasks and of other programs (`claude -p`) are not listed. There are at most 50; in a
+    terminal of Claude Code, `/resume` leads to the others.
+  - If you have signed in to another Claude account since, Claude Code asks first. Choose "Copy to … and continue": only
+    pressing Enter ends it. The copy is a conversation of its own, and the first one stays.
+  - Claude Code itself removes conversations that were not used for 30 days, unless `cleanupPeriodDays` in its settings
+    says otherwise.
+  - **The new terminal is called by the title**, or by the first words if there is none, cut to 80 characters. Like the
+    name of every terminal that is then in the memory of the service, in tmux on the system, and in
+    [notifications](#an-app-and-notifications), so it can be on a locked screen. **Settings** > **Names in
+    notifications** leaves it out there.
+  - The service reads the list on the system when you ask for it, and neither stores nor logs it. If one of your variables
+    sets `CLAUDE_CONFIG_DIR`, the conversations are in another place and are not listed.
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
@@ -2125,7 +2147,8 @@ or iPad they work only in the installed app.
   sees the address of this service's machine, when something is sent, how urgent it is, and a key that is the
   same for all from here.
 - **It says that an agent needs you or is done, and which one, but never why, nor what Claude said.** A name
-  can be too much for a locked screen as well. **Settings** > **Names in notifications** leaves out the names
+  can be too much for a locked screen as well, above all that of a terminal in which you
+  [continue a conversation](#terminals): it is the title that Claude or you gave it, or your first words. **Settings** > **Names in notifications** leaves out the names
   of terminals and systems, and an admin can enforce that for everybody. A terminal is called what it was
   named when it was opened, whatever renames it on the system. The service forgets that when it restarts:
   of terminals that were open then it says "A terminal on notebook". So it is after a system was away for more
@@ -2720,6 +2743,92 @@ Then the owner starts it. **This is wrong, and can destroy files at the next sta
 - if it is only believed that nothing was touched, or
 - if the VM is still locked.
 
+## Copies from the desktop app
+
+The desktop app can copy the conversations of a project, with Claude's memory, plans and own skills, agents and commands, into a
+system ("Copy to Triple-C Web"). The project on the computer stays as it is. The owner of the system gets a line on its page, which
+is good once and for 10 minutes, and pastes it into the app. With what the app gets for that it reaches this one copy and nothing
+else, until it is done: 24 hours after its last use, and 7 days at most.
+
+The app sends pieces of up to 512 KiB. The service checks each and passes it on into the system, where a program unpacks them and puts
+everything into its place. **The service keeps nothing of it**: neither on its disk nor in its database, where there are only numbers.
+**Nothing in the system is overwritten.** The program comes with each call from the service. Nothing has to be installed in the system,
+which only needs the Python that every workspace image has.
+
+**What is copied can run something in the system.** Skills, agents and commands can bring programs, commands and hooks, set up MCP
+servers, or allow Claude to use tools without asking. Claude in the system uses them as if they had been written there, with
+all that the system can reach. So whoever has the line can put something there that runs later: **paste it into your own app
+only, and give it to nobody**. The list of what came says of each skill, agent and command what it was seen to bring. That is no
+guarantee: somebody who hides something can do so. Conversations, notes and plans run nothing, but Claude reads them.
+
+### What one copy can have
+
+| | At most |
+|---|---|
+| Files | 200,000 |
+| All files together, before they are packed | 64 GiB |
+| A file | 8 GiB |
+| Pieces under way | one for each user, and four for everybody |
+| Requests of one copy | 600 a minute: that is 5 MiB a second |
+| Copies into one system | one at a time |
+
+The system needs room for all files and 10 % more, for one packed bundle (256 MiB), for 4 KiB for each file, and 256 MiB that stay free.
+Whoever sends too much at once is refused, and told when to try again. Pieces are in the memory that the service has for
+[bodies of requests](#terminals), so copies need no higher `mem_limit`.
+
+### If something gets in the way
+
+What has come stays in the system, and the app goes on from there after each break, also after days.
+
+| | What happens |
+|---|---|
+| The service restarts, or the connection breaks | The app sends the piece again that was under way. What the system was unpacking or placing goes on there |
+| The system is off, or its connection is lost | The app is told so. Nothing is lost, and it goes on when the system is back |
+| [Updates](#updates-of-systems) are installed, or nobody gets in because of an emergency | The same. If the system restarts while it unpacks or places, that is begun again, three times at most; after that the app says so, and can ask for it once more |
+| [Rebuild](#rebuild-a-system) | The same: the home folder is kept |
+| Going back to a [snapshot](#snapshots) | The system has what it had then. The app sends what is missing, or begins again |
+| The disk of the system is full | It is said, and the same can be tried again when there is room: by the app, and once placing has begun also by the owner |
+| The system is disconnected, or its owner is blocked or their sessions are ended | The copy ends for good. What came is removed when the system is connected again |
+| The system is deleted | The copy ends with it |
+
+A copy can be cancelled by the app and by the owner until it is being placed. Then what came is removed from the system. **Placing cannot be
+stopped**: it comes to its end, also if the copy ends meanwhile. After that the owner can have it taken back for 30 days, which removes
+what nobody has changed since. If placing fails, the owner can have it tried again, or have what is already in its place
+taken back in the same way, also without the app. A copy that has ended is tried again once an hour by itself. What is left of a copy that was cancelled is removed as soon as the system is
+there and lets people in, also if the service was restarted in between.
+
+**Taking back removes only what is certainly of this copy and unchanged.** A conversation, a skill or a memory stays as a whole if anything
+in it was changed or added since, and so does all of which it cannot be told any more.
+
+**In one case the service takes a copy back by itself:** when the next copy into the system begins, and an earlier one is there that
+stopped half way with a failure, but that the service does not know to be under way. That is so after an older [backup](#backups) of the
+database was put back, or if the system belonged to another service before. Nobody could ask for it then, and only one copy at a
+time can be open in a system. If the database still has that copy, its owner sees on the page what becomes of it. If it cannot be
+taken back, the app is told why (`other_copy_failed`), and it is tried again each time that a copy begins. An earlier copy that is all in its place is never
+touched, and one that was cut off without a failure is placed to its end.
+
+### What administrators see
+
+In the activity log are, with who and which system: `create_move_code`, `start_move`, `finish_move`, `cancel_move`, `retry_move` (the owner had placing tried again), `take_back_move` (with `"by": "service"`, once for each copy, if [the service did that by itself](#if-something-gets-in-the-way)), and
+`ended_moves` when an admin ended them. `place_move` says how many files and bytes there were, and how many things of each kind were
+placed, were there already or failed. If unpacking, placing or taking back fails, there is an entry `unpack_move`, `place_move`
+or `take_back_move` with the result `failed` and one word for the reason, but only the first time. **Neither the name of the project
+nor any name or text of what is copied is in there**, or in the log of the service. The pieces are not recorded one by one.
+
+### What a proxy has to let through
+
+The app uses `/api/move` and everything below it, with `GET`, `POST`, `PUT` and `DELETE`. It is no browser: it sends no cookie and no
+`Origin`, but an `Authorization` header, which must reach the service and be in no log. If something in front of the service asks people to
+sign in, leave `/api/move` out of it.
+
+- **Bodies of up to 512 KiB** have to pass, as `PUT /api/move/bundles/…`. nginx takes 1 MiB by itself; a `client_max_body_size` that
+  is smaller has to be raised for this path. A piece may take 30 seconds.
+- **A web application firewall has to leave the bodies of these alone.** They are packed files, in which its rules find by chance what
+  looks like an attack. At AWS, the rule `SizeRestrictions_BODY` of the *Core rule set* refuses every body over 8 KB. Put a rule with
+  the action *Allow* for paths that begin with `/api/move/bundles/` before the managed rules, or count that rule and those
+  that look into the body for this path only. A limit on requests for each address has to allow 600 a minute.
+- What a proxy itself refuses has no code of the service's, so the app can only say that something in between did not let it through.
+
 ## Reverse proxy
 
 The service expects a proxy that:
@@ -2746,6 +2855,8 @@ The service expects a proxy that:
 - lets every system reach **`/mcp`** in the same way, for the [shared memory](#shared-memory). No page uses it, and it
   opens only with the credential of a terminal. With a sign-in in front of it terminals still open, but Claude in them has
   no notes. A system that connects to another address than the public one asks there for `/mcp` too;
+- lets the desktop app reach **`/api/move`** in the same way, with bodies of up to 512 KiB, if people are to copy projects into their
+  systems: see [what a proxy has to let through](#what-a-proxy-has-to-let-through);
 - **limits `/auth/` for each client address.** Anybody can call it. The service has a limit of its
   own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
   progress; more are answered with status 429. Without a limit for each address, one client can
@@ -3446,8 +3557,21 @@ If the [helper](#waking-the-computer-of-a-backend) runs, end it with `docker com
 `COMPOSE_FILE`. Then get the older source and run `docker compose up -d --build`. The hardware addresses of backends are lost, and
 nothing else.
 
+**To go back to the version whose copies from the desktop app had only a code and a pass**, but could not send anything yet, no backup is
+needed, as long as no later version has changed the database, or what it changed is taken back: first the hardware addresses of
+backends, as above. Cancel or finish all copies first: what they left in a system is else
+removed only by the next copy into it. Stop the service (`docker compose stop web`), and in the database run
+`ALTER TABLE moves DROP COLUMN plan_files, DROP COLUMN plan_bytes, DROP COLUMN unpacked, DROP COLUMN sent, DROP COLUMN bundle_sha256, DROP COLUMN bundle_size, DROP COLUMN received, DROP COLUMN work, DROP COLUMN tries, DROP COLUMN begun_at, DROP COLUMN failed_at, DROP COLUMN look_at, DROP COLUMN is_placing, DROP COLUMN left_over, DROP COLUMN failure, DROP COLUMN failure_noted, DROP COLUMN placed, DROP COLUMN back; DELETE FROM _sqlx_migrations WHERE description = 'move progress';`.
+Then get the older source and run `docker compose up -d --build`.
+
+**To go back to the version from before copies from the desktop app** ("Copy to Triple-C Web"), no backup is needed, as long as
+no later version has changed the database, or what it changed is taken back: first the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
+`DROP TABLE moves; DELETE FROM _sqlx_migrations WHERE description = 'moves';`.
+Then get the older source and run `docker compose up -d --build`. Copies that were not finished cannot go on, and which there were is
+only in the activity log.
+
 **To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first the hardware addresses of backends, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+database, or what it changed is taken back: first the hardware addresses of backends and the two of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
 `triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
 service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
 
@@ -3487,7 +3611,7 @@ AWS first**, and look in the console: a restored database does not know them. Th
 so for every version before it: the ways below begin only once a database is restored that does not have the change. An update from a version
 before platforms at AWS brings both changes at once, and then only the backup leads back.
 
-**If you go back by more than one of the ways in this file**, take the newest first: waking the computer of a backend, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.

@@ -576,6 +576,20 @@ const placeOf = (page) =>
     const { x, y, width, height } = document.getElementById("terminal").getBoundingClientRect();
     return JSON.stringify([x, y, width, height, shown.term.cols, shown.term.rows]);
   });
+// Those that `browser.rs` puts on the system.
+const FIRST_CONVERSATION = "11111111-1111-4111-8111-111111111111";
+const continueButton = (page) => button(page, "Continue a conversation on box");
+const conversationRow = (page, title) => {
+  const found = dialog(page).getByRole("button").filter({ hasText: title });
+  const click = found.click.bind(found);
+  found.click = async ({ isAtOnce = false, ...options } = {}) => {
+    await found.waitFor();
+    if (!isAtOnce) await pause(600);
+    await click(options);
+  };
+  return found;
+};
+
 const uploads = (way) => way.asked.filter(({ path }) => path.endsWith("/pictures"));
 const pictureRows = (page) => page.locator("#writing .pictures li");
 // Pastes or drops pictures that are drawn for it, and says whether the page took them. One
@@ -11919,6 +11933,277 @@ const TESTS = {
     check((await api("GET", path)).filter(({ name }) => name === "third").length === 0, "it was created");
   },
 
+  async an_earlier_conversation_goes_on_in_a_new_terminal(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const [list, terminals] = [`/api/systems/${id}/conversations`, `/api/systems/${id}/terminals`];
+    const page = await world.open();
+    const ask = continueButton(page);
+    await ask.waitFor();
+    check(count(way, "GET", list) === 0, "they are looked for before anybody asks");
+    await isWithin(page, "the two buttons");
+    await shots(page, "new-or-continue");
+
+    // By keyboard, and back.
+    await button(page, "New terminal").focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    await dialog(page).getByRole("heading", { name: "Continue a conversation on box" }).waitFor();
+    await conversationRow(page, "<b>Fix</b> the login").waitFor();
+    await hasFocus(page, "Close");
+    await isWithin(page, "the list of conversations", "dialog");
+    await shots(page, "conversations");
+    await page.keyboard.press("Escape");
+    await dialog(page).waitFor({ state: "detached" });
+    check(await ask.evaluate((one) => one === document.activeElement), "the focus is lost");
+    await page.keyboard.press("Enter");
+    const row = conversationRow(page, "<b>Fix</b> the login");
+    await row.waitFor();
+    check(count(way, "GET", list) === 2, "it does not look again");
+    check((await row.textContent()) === "<b>Fix</b> the login /workspace/a <i>b</i>, 5 hours ago", await row.textContent());
+    const other = conversationRow(page, "😀");
+    check((await other.textContent()).endsWith("3 days ago Its folder is not there, so it goes on in /workspace."), await other.textContent());
+    await row.focus();
+    await pause(600);
+    await page.keyboard.press("Enter");
+    await isAt(page, "<b>Fix</b> the login");
+    await isAttached(page);
+    check((await page.locator("#place").textContent()) === "Claude Code on box", await page.locator("#place").textContent());
+    check((await dialog(page).count()) === 0, "the question is still there");
+    // The folder is for the system to say, and nothing here says it.
+    const wanted = { kind: "claude", name: "<b>Fix</b> the login", conversation: FIRST_CONVERSATION };
+    const sent = JSON.stringify(bodies(way, "POST", terminals));
+    check(sent === JSON.stringify([wanted]), sent);
+
+    // A name is cut between two characters.
+    await page.goBack();
+    await ask.click();
+    await other.click();
+    await isAt(page, "😀".repeat(80));
+    // One without a title has a name all the same.
+    await page.goBack();
+    await ask.click();
+    await conversationRow(page, "Without a title").click();
+    await isAt(page, "Conversation");
+    await page.close();
+
+    // The list can come under a click that was meant for something else.
+    const still = await openStill(world, "/terminal");
+    await continueButton(still).click({ isAtOnce: true });
+    const late = conversationRow(still, "Without a title");
+    await late.waitFor();
+    await countsLater(still, way, late, `POST ${terminals}`);
+  },
+
+  async a_conversation_that_is_open_leads_to_where_it_is(world) {
+    const { way, create, api } = world;
+    const id = await create("box");
+    const [list, terminals] = [`/api/systems/${id}/conversations`, `/api/systems/${id}/terminals`];
+    const { id: terminal } = await api("POST", terminals, { kind: "claude", name: "at work" });
+    const page = await world.open();
+    const posts = () => count(way, "POST", terminals);
+    let opens = [{ terminal }, { terminal: null }];
+    way.meddle = ({ path }) =>
+      path === list
+        ? (text) => {
+            const found = JSON.parse(text);
+            opens.forEach((open, n) => (found.conversations[n].open = open));
+            return JSON.stringify({ ...found, are_all: false });
+          }
+        : undefined;
+    await continueButton(page).click();
+    // In another program: there is nothing to press.
+    await sees(page, "Open in another program of this system. End it there first.");
+    check((await conversationRow(page, "😀").count()) === 0, "it can be opened a second time");
+    await sees(page, "There are older ones. In a terminal of Claude Code, /resume leads to them.");
+    await conversationRow(page, "<b>Fix</b> the login").click();
+    await isAt(page, "at work");
+    check(posts() === 0, "a second terminal was made");
+
+    // It was opened since the list was made: that is said, and the list is a new one.
+    opens = [];
+    await page.goBack();
+    await continueButton(page).click();
+    const row = conversationRow(page, "<b>Fix</b> the login");
+    await row.waitFor();
+    opens = [{ terminal }];
+    const meddle = way.meddle;
+    const refused = { status: 409, body: { error: "this conversation is open already on this system" } };
+    way.meddle = (asked) => (asked.method === "POST" && asked.path === terminals ? refused : meddle(asked));
+    await row.click();
+    await sees(page, "The terminal was not created: this conversation is open already on this system.");
+    await sees(page, "Open in a terminal, which this leads to.");
+    check(posts() === 1, `${posts()} were asked for`);
+    check(await dialog(page).evaluate((one) => one.contains(document.activeElement)), "the focus is lost");
+  },
+
+  async conversations_that_cannot_be_listed_or_are_not_there_are_said(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}/conversations`;
+    const page = await world.open();
+    const answers = (answer) => (way.meddle = (asked) => (asked.path === path ? answer : undefined));
+    answers({ status: 200, body: { conversations: [], are_all: true } });
+    await continueButton(page).click();
+    await sees(page, "There are none yet. What you ask Claude Code in a terminal of this system is kept there");
+    await shots(page, "no-conversations");
+    await button(dialog(page), "Close").click();
+
+    answers({ status: 503, body: { error: "the system is being updated", code: "shut" } });
+    await continueButton(page).click();
+    await sees(page, "The conversations cannot be listed: the system is being updated.");
+    answers({ status: 401 });
+    await button(dialog(page), "Try again").click();
+    await sees(page, "The conversations cannot be listed: you are not signed in any more.");
+    await dialog(page).getByRole("link", { name: "Sign in in a new tab" }).waitFor();
+    way.meddle = () => undefined;
+    await button(dialog(page), "Try again").click();
+    await conversationRow(page, "<b>Fix</b> the login").waitFor();
+    check((await dialog(page).locator(".problem").textContent()) === "", "the old problem is still said");
+    check(!(await button(dialog(page), "Try again").isVisible()), "there is nothing to try again");
+
+    // An answer that comes after it was closed changes nothing.
+    await button(dialog(page), "Close").click();
+    let answer = null;
+    way.meddle = (asked) => (asked.path === path ? (text) => new Promise((resolve) => (answer = () => resolve(text))) : undefined);
+    await continueButton(page).click();
+    await until("it is asked for", () => answer !== null);
+    await page.keyboard.press("Escape");
+    answer();
+    await isThrough(page).catch(() => null);
+    check((await dialog(page).count()) === 0, "it is back");
+  },
+
+  async a_long_list_of_conversations_can_always_be_closed(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const [list, terminals] = [`/api/systems/${id}/conversations`, `/api/systems/${id}/terminals`];
+    const page = await world.open();
+    way.meddle = ({ method, path }) => {
+      if (method === "POST" && path === terminals) return { status: 409, body: { error: "there are too many" } };
+      if (path !== list) return undefined;
+      return (text) => {
+        const [one] = JSON.parse(text).conversations;
+        const conversations = Array.from({ length: 50 }, (_, n) => ({
+          ...one,
+          id: `11111111-1111-4111-8111-${String(n).padStart(12, "0")}`,
+          title: `Conversation ${n + 1}.`,
+          folder_is: n === 1 ? "unusable" : "there",
+        }));
+        return JSON.stringify({ conversations, are_all: false });
+      };
+    };
+    // Seen as a whole, and nothing over it.
+    const isInView = (one) =>
+      one.evaluate((found) => {
+        const { left, right, top, bottom } = found.getBoundingClientRect();
+        const isOnTop = (y) => found.contains(document.elementFromPoint((left + right) / 2, y));
+        return top >= 0 && bottom <= innerHeight && isOnTop(top + 2) && isOnTop(bottom - 2);
+      });
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 640 });
+      await continueButton(page).click();
+      const rows = dialog(page).locator(".conversation");
+      await until("all are there", async () => (await rows.count()) === 50);
+      const close = button(dialog(page), "Close");
+      await hasFocus(page, "Close");
+      check(await isInView(close), `"Close" is out of view at ${width}`);
+      const second = await rows.nth(1).textContent();
+      check(second.endsWith("Its folder cannot be used here, so it goes on in /workspace."), second);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/many-conversations-${width}.png` });
+      // Whoever goes through them by keyboard sees where they are.
+      for (let n = 0; n < 20; n += 1) await page.keyboard.press("Shift+Tab");
+      for (let n = 0; n < 10; n += 1) {
+        await page.keyboard.press("Tab");
+        const focus = page.locator(":focus");
+        check(await isInView(focus), `the focus is out of view at ${width}: ${await focus.textContent()}`);
+      }
+      check(await isInView(close), `"Close" went out of view at ${width}`);
+      // What is wrong is said where somebody is.
+      await conversationRow(page, "Conversation 25.").click();
+      const problem = dialog(page).locator(".problem");
+      await until("it is said", async () => (await problem.textContent()) === "The terminal was not created: there are too many.");
+      check(await isInView(problem), `the problem is out of view at ${width}`);
+      await close.click();
+      await dialog(page).waitFor({ state: "detached" });
+    }
+  },
+
+  async a_conversation_gets_a_tab_of_its_own(world) {
+    const { way, context, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const page = await world.open();
+    const choose = async () => {
+      if ((await dialog(page).count()) === 0) await continueButton(page).click();
+      const row = conversationRow(page, "<b>Fix</b> the login");
+      await row.waitFor();
+      const [tab] = await Promise.all([context.waitForEvent("page"), row.click()]);
+      return tab;
+    };
+    way.meddle = (asked) => (asked.method === "POST" && asked.path === path ? { status: 409, body: { error: "there are too many" } } : undefined);
+    const closed = await choose();
+    await until("the tab is closed", () => closed.isClosed());
+    await sees(page, "The terminal was not created: there are too many.");
+    way.meddle = () => undefined;
+    const tab = await choose();
+    await isAt(tab, "<b>Fix</b> the login");
+    await isAttached(tab);
+    await dialog(page).waitFor({ state: "detached" });
+    await isAt(page, "Systems");
+    await page.getByRole("link", { name: "<b>Fix</b> the login Claude Code" }).waitFor();
+  },
+
+  // The same waiting as for a new terminal.
+  async a_sleeping_backend_is_woken_before_a_conversation_goes_on(world) {
+    const { way } = world;
+    const { box, sleeper, path, created, looks } = await withSleeper(world);
+    const title = "<b>Fix</b> the login";
+    const waits = "Waking up House, this can take a minute or two.";
+    way.meddle = saysOfSleeper(path, () => "silent");
+    const page = await world.open();
+    // Close and Escape end it, and nothing is opened.
+    const ends = [() => button(dialog(page), "Close").click(), () => page.keyboard.press("Escape")];
+    for (const end of ends) {
+      await continueButton(page).click();
+      await conversationRow(page, title).click();
+      await sees(page, waits);
+      await end();
+      await dialog(page).waitFor({ state: "detached" });
+      const before = looks().length;
+      // Longer than from one look to the next.
+      await pause(6000);
+      check(looks().length === before, "it went on");
+    }
+    check(created() === 0, "a terminal was created for nobody");
+    await isAt(page, "Systems");
+
+    const before = looks().length;
+    way.meddle = saysOfSleeper(path, () => (looks().length < before + 2 ? "silent" : "answers"));
+    await continueButton(page).click();
+    await conversationRow(page, title).click();
+    await sees(page, waits);
+    if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/waking-conversation.png` });
+    check(created() === 0, "Claude did not wait");
+    await isAt(page, title);
+    await isAttached(page);
+    check(looks().slice(before).length === 2 && looks().every(({ backend }) => backend === sleeper), JSON.stringify(looks()));
+    const [asked, ...others] = bodies(way, "POST", `/api/systems/${box}/terminals`);
+    check(others.length === 0 && asked.conversation, `it was asked for ${JSON.stringify([asked, ...others])}`);
+
+    // Nobody has to wait.
+    way.meddle = saysOfSleeper(path, () => "silent");
+    await page.goto(`${way.origin}/terminal`);
+    await continueButton(page).click();
+    await conversationRow(page, "Without a title").click();
+    await sees(page, waits);
+    // A press right after a button came is not meant for it.
+    await pause(1000);
+    await button(dialog(page), "Start anyway").click();
+    await isAt(page, "Conversation");
+    check(created() === 2, `${created()} were created`);
+  },
+
   async without_tabs_a_terminal_is_shown_in_the_page({ way, context, open, create, api }) {
     const id = await create("box");
     const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
@@ -15765,6 +16050,7 @@ const OPEN_TABS = new Set([
   "without_tabs_a_terminal_is_shown_in_the_page",
   "the_tab_of_a_new_terminal_says_that_its_backend_is_woken",
   "nobody_gets_a_terminal_that_they_did_not_wait_for",
+  "a_conversation_gets_a_tab_of_its_own",
   "an_address_that_is_brought_waits_for_a_click",
   "a_page_is_offered_and_opened_by_a_press", "a_sign_in_that_ends_on_the_system_is_finished_from_its_offer",
   "a_sign_in_that_the_extension_brings_is_handed_over_by_itself",

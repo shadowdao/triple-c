@@ -12,6 +12,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 
+use crate::auth::move_pass::CurrentMove;
 use crate::auth::{CurrentTerminal, CurrentToken, CurrentUser};
 use crate::error::ApiError;
 use crate::memory::{Bodies, FullLog, NoPlace};
@@ -46,16 +47,22 @@ pub async fn body(
     let user = user.or(token.map(|token: &CurrentToken| token.id));
     let terminal = request.extensions().get();
     let user = user.or(terminal.map(|terminal: &CurrentTerminal| terminal.owner));
-    let _room = limits
-        .room
-        .take(user, limits.most)
-        .map_err(|why| match why {
-            NoPlace::OfUser => ApiError::TooMany(Duration::from_secs(1)),
-            NoPlace::AtAll => {
-                limits.full.note("request bodies");
-                ApiError::Full
-            }
-        })?;
+    // So has the pass of a move: slow pieces take nothing from what its owner does.
+    let current: Option<&CurrentMove> = request.extensions().get();
+    let room = match current {
+        Some(current) => {
+            let owner = current.system.owner_id;
+            limits.room.take_of_move(owner, current.id.0, limits.most)
+        }
+        None => limits.room.take(user, limits.most),
+    };
+    let _room = room.map_err(|why| match why {
+        NoPlace::OfUser => ApiError::TooMany(Duration::from_secs(1)),
+        NoPlace::AtAll => {
+            limits.full.note("request bodies");
+            ApiError::Full
+        }
+    })?;
     let (parts, body) = request.into_parts();
     let bytes = tokio::time::timeout(limits.time, whole(body, limits.most))
         .await

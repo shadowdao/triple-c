@@ -17,6 +17,7 @@ use super::extract::{ApiJson, Id};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, session, token, Access, Principal};
 use crate::error::ApiError;
+use crate::moves;
 use crate::secrets::SHARED_FOR;
 use crate::users::{self, Account};
 use crate::AppState;
@@ -56,7 +57,13 @@ pub async fn end_sessions(
         .ok_or(ApiError::NotFound)?;
     may_act_on(&admin, &user)?;
     let ended = session::end_all(&mut tx, id).await?;
-    let entry = entry(admin, "end_sessions", &user, json!({ "ended": ended }));
+    let mut detail = json!({ "ended": ended });
+    // Whoever had a stolen one could have made a code with it.
+    let moves = moves::end_all_of(&mut tx, id).await?;
+    if moves > 0 {
+        detail["ended_moves"] = moves.into();
+    }
+    let entry = entry(admin, "end_sessions", &user, detail);
     activity::record(&mut tx, entry).await?;
     tx.commit().await.context("cannot end sessions")?;
     Ok(Json(json!({ "ended": ended })))
@@ -104,6 +111,10 @@ pub async fn set_blocked(
         let revoked = token::revoke_all(&mut tx, id).await?;
         if revoked > 0 {
             detail = json!({ "revoked_tokens": revoked });
+        }
+        let ended = moves::end_all_of(&mut tx, id).await?;
+        if ended > 0 {
+            detail["ended_moves"] = ended.into();
         }
         "block"
     } else {

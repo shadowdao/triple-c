@@ -22,7 +22,7 @@ use crate::dictation::{MOST_BYTES, PIECE};
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
 use crate::push::{MOST_SENT, SENT, WAITING};
 use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
-use crate::routes::AWS_LIMIT;
+use crate::routes::{AWS_LIMIT, MOVE_LIMIT};
 use crate::systems::SystemId;
 use crate::voice::services::MOST as MOST_VOICE_SERVICES;
 
@@ -96,6 +96,14 @@ pub const MOST_OF_BODIES_PER_USER: usize = MIB;
 /// How much there can be of bodies that come without a session, which no route
 /// needs. Apart from the others, so that they are in nobody's way.
 pub const MOST_OF_BODIES_OF_NOBODY: usize = 64 * KIB;
+/// The largest piece of a bundle from the desktop app. It is a request's body, and goes on
+/// from there without being copied: so its memory is in the room for bodies, and in that of
+/// the stream that carries it. The room is counted for the move: see [`Bodies::take_of_move`].
+pub const MOVE_PIECE: usize = 512 * KIB;
+const _: () = assert!(2 * MOVE_PIECE <= MOST_OF_BODIES_PER_USER);
+/// How many of the moves can talk to their systems at once, for what their apps ask. Each
+/// takes a [`REQUEST`] on a [`STREAM`] for that, as everything that is asked of a system.
+const MOST_MOVES: usize = 4;
 /// How many times its size a body takes at most, with what is made of it.
 pub const BODY: usize = 4;
 
@@ -179,6 +187,7 @@ const HEAP: usize = MOST_STREAMS * (STREAM + REQUEST)
     + (MOST_PLAIN + MORE_FROM_HERE) * PLAIN
     + MOST_KEPT * KEPT
     + OF_AWS
+    + MOVE_LIMIT
     + JUST_OPENED
     + MOST_LOOKS * LOOK
     + MOST_SENT * SENT
@@ -348,6 +357,21 @@ impl UserPlaces {
     }
 }
 
+/// The room for what the apps of moves ask of systems: one at a time for each user.
+pub struct Moves(Places);
+
+impl Default for Moves {
+    fn default() -> Moves {
+        Moves(Places::new(MOST_MOVES, 1))
+    }
+}
+
+impl Moves {
+    pub(crate) fn of(&self, user: Uuid) -> UserPlaces {
+        self.0.of(user)
+    }
+}
+
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// For what is logged at most once a minute.
@@ -383,6 +407,8 @@ impl FullLog {
 /// The room for request bodies.
 pub struct Bodies {
     of_users: Places,
+    /// Of the owner of moves, for all of them together.
+    of_movers: Each<Uuid>,
     of_nobody: Arc<Semaphore>,
 }
 
@@ -390,12 +416,30 @@ impl Default for Bodies {
     fn default() -> Bodies {
         Bodies {
             of_users: Places::new(MOST_OF_BODIES / KIB, MOST_OF_BODIES_PER_USER / KIB),
+            of_movers: Each::new(2 * MOST_OF_BODIES_PER_USER / KIB),
             of_nobody: Arc::new(Semaphore::new(MOST_OF_BODIES_OF_NOBODY / KIB)),
         }
     }
 }
 
 impl Bodies {
+    /// The same for a body that comes with the pass of a move. Each move has as much room as
+    /// a user, apart from its owner's, but all of one owner no more than twice as much: with
+    /// many systems they could else take all that there is.
+    pub(crate) fn take_of_move(
+        &self,
+        owner: Uuid,
+        of: Uuid,
+        most: usize,
+    ) -> Result<Vec<OwnedSemaphorePermit>, NoPlace> {
+        let count = u32::try_from(most.div_ceil(KIB)).unwrap_or(u32::MAX);
+        let of_owner = self.of_movers.of(owner).try_acquire_many_owned(count);
+        let of_owner = of_owner.map_err(|_| NoPlace::OfUser)?;
+        let mut taken = self.take(Some(of), most)?;
+        taken.push(of_owner);
+        Ok(taken)
+    }
+
     /// Room for a body of at most `most` bytes, until this is dropped.
     pub(crate) fn take(
         &self,
@@ -612,5 +656,25 @@ mod tests {
             .filter(|l| l.trim().starts_with("mem_limit:"))
             .collect();
         assert_eq!(limits, [format!("    mem_limit: {}m", LIMIT / MIB)]);
+    }
+
+    #[test]
+    fn the_moves_of_one_owner_take_no_more_than_twice_the_room_of_a_user() {
+        let bodies = Bodies::default();
+        let [ann, bob] = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let mut taken = Vec::new();
+        for of in [10, 10, 11, 11] {
+            let of = Uuid::from_u128(of);
+            taken.push(bodies.take_of_move(ann, of, MOVE_PIECE).unwrap());
+            assert!(bodies.take(Some(ann), MOST_OF_BODIES_PER_USER).is_ok());
+        }
+        let more = |owner, of| bodies.take_of_move(owner, Uuid::from_u128(of), MOVE_PIECE);
+        assert_eq!(more(ann, 12).unwrap_err(), NoPlace::OfUser);
+        assert!(more(bob, 13).is_ok());
+        taken.pop();
+        assert!(more(ann, 12).is_ok());
+        taken.truncate(2);
+        // One move has no more than a user, whatever else there is.
+        assert_eq!(more(ann, 10).unwrap_err(), NoPlace::OfUser);
     }
 }

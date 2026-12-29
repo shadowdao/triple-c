@@ -277,7 +277,7 @@ pub async fn end_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Re
     Ok(())
 }
 
-async fn is_being_deleted(
+pub(crate) async fn is_being_deleted(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
 ) -> Result<bool, ApiError> {

@@ -59,8 +59,10 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     .execute(&pool)
     .await
     .unwrap();
-    // Waking came later.
+    // Waking and copies from the desktop app came later.
     go_back(&pool, WAKING_BACK, &["waking"]).await;
+    go_back(&pool, PROGRESS_BACK, &["waking", "move progress"]).await;
+    go_back(&pool, MOVES_BACK, &["waking", "moves", "move progress"]).await;
     let error = run(common::before_aws_systems()).await.unwrap_err();
     let error = error.to_string();
     assert!(error.contains("delete all systems at AWS first"), "{error}");
@@ -131,6 +133,147 @@ async fn waking_comes_to_backends_in_use_and_can_be_taken_back() {
     ] {
         let error = set(name, wrong).await.unwrap_err();
         assert!(error.contains("backends_mac_address"), "{error}");
+    }
+    common::drop_test_db(pool).await;
+}
+
+/// The service that runs gets it on top of what it has, and can go back and forth again.
+#[tokio::test]
+async fn moves_come_to_a_database_in_use_and_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter().filter(|one| one.version < 35);
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    let system = common::enrol::add_system(&pool, user, "box").await;
+    let before = shape(&pool).await;
+    let rows = async || -> String {
+        let rows = "SELECT concat((SELECT string_agg(u::text, ';') FROM users u),
+            (SELECT string_agg(s::text, ';') FROM systems s))";
+        sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap()
+    };
+    let kept = rows().await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_ne!(shape(&pool).await, before);
+        sqlx::query(
+            "INSERT INTO moves (id, system_id, owner_id, state, code_hash, created_at)
+             VALUES (gen_random_uuid(), $1, $2, 'waiting', 'x', now())",
+        )
+        .bind(system)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        go_back(&pool, WAKING_BACK, &["waking"]).await;
+        go_back(&pool, PROGRESS_BACK, &["waking", "move progress"]).await;
+        go_back(&pool, MOVES_BACK, &["waking", "moves", "move progress"]).await;
+        assert_eq!(shape(&pool).await, before);
+        assert_eq!(rows().await, kept);
+    }
+    sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// A code that was made and a pass that was given out go on, in both directions.
+#[tokio::test]
+async fn how_far_moves_are_comes_to_those_there_are_and_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter().filter(|one| one.version < 36);
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    let system = common::enrol::add_system(&pool, user, "box").await;
+    sqlx::query(
+        "INSERT INTO moves (id, system_id, owner_id, state, pass_hash, created_at, started_at,
+             used_at)
+         VALUES (gen_random_uuid(), $1, $2, 'open', 'x', now(), now(), now())",
+    )
+    .bind(system)
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = shape(&pool).await;
+    let row = async || -> String {
+        let row = "SELECT m::text FROM moves m";
+        sqlx::query_scalar(row).fetch_one(&pool).await.unwrap()
+    };
+    let kept = row().await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_ne!(shape(&pool).await, before);
+        run(
+            &pool,
+            "UPDATE moves SET plan_files = 1, plan_bytes = 1, unpacked = 1, work = 'place'",
+        )
+        .await
+        .unwrap();
+        go_back(&pool, WAKING_BACK, &["waking"]).await;
+        go_back(&pool, PROGRESS_BACK, &["waking", "move progress"]).await;
+        assert_eq!(shape(&pool).await, before);
+        assert_eq!(row().await, kept);
+    }
+    sqlx::migrate!().run(&pool).await.unwrap();
+    for wrong in [
+        "work = 'format'",
+        "bundle_sha256 = repeat('A', 64), bundle_size = 1",
+        "bundle_size = 1",
+        "received = 1",
+        "bundle_sha256 = repeat('a', 64), bundle_size = 1, received = 2",
+        "plan_files = NULL, plan_bytes = 1",
+    ] {
+        let refused = run(&pool, &format!("UPDATE moves SET {wrong}")).await;
+        assert!(refused.is_err(), "{wrong}");
+    }
+    common::drop_test_db(pool).await;
+}
+
+/// Else a secret could be left that opens something, or two copies go into one system.
+#[tokio::test]
+async fn the_database_refuses_a_move_that_makes_no_sense() {
+    let pool = common::test_db().await;
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    let system = common::enrol::add_system(&pool, user, "box").await;
+    let add = async |state: &str, code: bool, pass: bool, started: bool, ended: bool| {
+        let or_null = |is_there, value| if is_there { value } else { "NULL" };
+        let row = format!(
+            "INSERT INTO moves (id, system_id, owner_id, state, code_hash, pass_hash, created_at,
+                 started_at, used_at, ended_at)
+             VALUES (gen_random_uuid(), '{}', '{user}', '{state}', {}, {}, now(), {started},
+                 {started}, {})",
+            system.0,
+            or_null(code, "gen_random_uuid()::text::bytea"),
+            or_null(pass, "gen_random_uuid()::text::bytea"),
+            or_null(ended, "now()"),
+            started = or_null(started, "now()"),
+        );
+        let done = run(&pool, &row).await;
+        done.map_err(|error| error.to_string())
+    };
+    for (state, code, pass, started, ended, broken) in [
+        ("finished", false, false, true, true, ""),
+        ("cancelled", false, false, true, true, ""),
+        ("ended", false, false, true, true, ""),
+        ("paused", false, false, true, true, "moves_state_check"),
+        ("waiting", false, false, false, false, "moves_code"),
+        ("finished", true, false, true, true, "moves_code"),
+        ("open", false, false, true, false, "moves_pass"),
+        ("cancelled", false, true, true, true, "moves_pass"),
+        ("open", false, true, false, false, "moves_started"),
+        ("open", false, true, true, true, "moves_ended"),
+        ("finished", false, false, true, false, "moves_ended"),
+        ("waiting", true, false, false, false, ""),
+        ("open", false, true, true, false, "moves_one_open"),
+    ] {
+        match add(state, code, pass, started, ended).await {
+            Ok(()) => assert_eq!(broken, "", "{state}"),
+            Err(error) => assert!(!broken.is_empty() && error.contains(broken), "{error}"),
+        }
     }
     common::drop_test_db(pool).await;
 }
@@ -873,6 +1016,8 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
 }
 
 const WAKING_BACK: &str = "ALTER TABLE backends DROP COLUMN mac_address;";
+const PROGRESS_BACK: &str = "ALTER TABLE moves DROP COLUMN plan_files";
+const MOVES_BACK: &str = "DROP TABLE moves;";
 const EDITOR_BACK: &str = "DROP TABLE editor_rules;";
 const OWN_BACK: &str = "ALTER TABLE voice_rules DROP COLUMN own_voice;";
 const POLLY_BACK: &str = "DELETE FROM voice_services WHERE kind = 'polly';";
@@ -1362,7 +1507,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let (_, order) = readme.split_once("take the newest first: ").unwrap();
     let (order, _) = order.split_once(". ").unwrap();
     let order: Vec<_> = order.split(',').map(|name| name.trim()).collect();
-    assert_eq!(order.len(), 15, "{order:?}");
+    assert_eq!(order.len(), 17, "{order:?}");
 
     let pool = common::test_db().await;
     empty(&pool).await;
@@ -1383,8 +1528,8 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     // From those after 32 only a backup leads back.
     up_to(&|version, _| version != 30 && version <= 32).await;
     up_to(&|version, _| version <= 32).await;
-    // This one does not mind that those between are not there.
-    let has_way_back = |version: i64| version <= 32 || version == 37;
+    // These do not mind that the two of AWS between are not there.
+    let has_way_back = |version: i64| version <= 32 || (35..=37).contains(&version);
     up_to(&|version, _| has_way_back(version)).await;
     // Something of each, as far as that does not have to be gone before.
     run(
@@ -1413,6 +1558,8 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     for name in order {
         let (migration, back) = match name {
             "waking the computer of a backend" => ("waking", command(WAKING_BACK)),
+            "how far copies from the desktop app are" => ("move progress", command(PROGRESS_BACK)),
+            "copies from the desktop app" => ("moves", command(MOVES_BACK)),
             "emergencies" => ("emergencies", common::before_emergencies()),
             "the editor" => ("editor", command(EDITOR_BACK)),
             "this server's own voice" => ("own voice", command(OWN_BACK)),

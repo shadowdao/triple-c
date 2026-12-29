@@ -7,6 +7,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::auth::{session, token};
+use crate::moves;
 
 /// What the provider says about someone.
 #[derive(Debug, Clone)]
@@ -188,7 +189,8 @@ pub async fn lock(
 }
 
 /// Takes away what a user had, after a sign-in that was refused: the admin
-/// flag, every session, every API token, and all groups but `groups`. Says how many
+/// flag, every session, every API token, what is being copied into their systems, and all
+/// groups but `groups`. Says how many
 /// tokens there were.
 pub async fn withdraw(
     tx: &mut Transaction<'_, Postgres>,
@@ -202,6 +204,7 @@ pub async fn withdraw(
         .await
         .context("cannot update a user")?;
     session::end_all(tx, id).await?;
+    moves::end_all_of(tx, id).await?;
     token::revoke_all(tx, id).await
 }
 

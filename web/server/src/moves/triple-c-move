@@ -1,0 +1,1794 @@
+#!/usr/bin/python3 -I
+"""Puts what "Copy to Triple-C Web" brought into a system: conversations, memory, plans,
+skills, agents and commands. It runs there as the user `claude`.
+
+  state                                 which moves there are, and what is there already
+  begin MOVE PLAN                       opens a move; PLAN is JSON
+  state MOVE                            how far it is
+  state MOVE BUNDLE SHA256              and how much of a bundle has come
+  state MOVE items FROM                 what became of each thing
+  unpack MOVE BUNDLE SIZE SHA256        checks a bundle and unpacks it beside its place
+  place MOVE BUNDLES                    puts all of them into their places
+  cancel MOVE                           ends it, before anything was placed
+  take-back MOVE                        removes what has not been changed since
+
+Each prints one line of JSON. What comes in, how and in which sizes is described in
+docs/superpowers/specs/2026-12-28-web-move-format.md.
+
+What must hold, whatever is sent, killed or cut off:
+- A name from a bundle is used only where it fits one of the patterns in `where`, and only
+  while placing. Until then each file has a number for a name.
+- Nothing that is there is overwritten. The only change to a file that is there is one line
+  at the end of a MEMORY.md.
+- Before `place`, nothing outside of our own folder has changed.
+- Every call can be made again and goes on where the last one ended.
+"""
+
+import collections
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import time
+import unicodedata
+import zlib
+
+VERSION = 1
+FORMATS = (1,)
+OLDEST_PYTHON = (3, 9)
+
+CLAUDE = "/home/claude/.claude"
+# Below the target: only within one mount can a file get its place in one step.
+MOVES = CLAUDE + "/.triple-c-moves"
+
+MOST_FILES = 200_000
+MOST_BUNDLE_FILES = 20_000
+MOST_BUNDLES = 4_096
+# The largest that a ustar header can say.
+MOST_FILE = (8 << 30) - 1
+MOST_PIECE = 1 << 20
+MOST_LINE = 4_096
+MOST_LIST = 64 << 20
+MOST_BYTES = 1 << 60
+MOST_PLAN = 4_096
+MOST_PATH = 1_000
+MOST_PADDING = 1 << 20
+MOST_INDEX = 4 << 20
+MOST_ANSWER = 40_000
+# How much of the beginning and of the end of a conversation is read for its title.
+ABOUT = 256 << 10
+# How much of a skill, an agent or a command is read for what it brings.
+BRINGS = 1 << 20
+CHUNK = 1 << 20
+
+# What always stays free, and what a file takes besides its content.
+LEAST_FREE = 256 << 20
+BLOCK = 4_096
+BUNDLE = 256 << 20
+# Lies there so that on a full disk something can still be said and taken back.
+SPARE = 64 << 10
+
+DAY = 24 * 3600
+# Claude Code removes conversations and plans by the time of their files, after 30 days if
+# nobody has set anything else, and soon after its start.
+OLD = 7 * DAY
+SILENT = 7 * DAY
+KEPT = 30 * DAY
+LOCK_SECONDS = 10
+
+# What has a folder of its own, whoever made that. Whatever else is in it is somebody's change.
+WITH_FOLDER = ("conversation", "memory", "skill")
+VERBS = ("begin", "state", "unpack", "place", "cancel", "take-back")
+ERRORS = (
+    "usage", "old-python", "wrong-user", "other-format", "no-move", "other-move", "wrong-state", "busy", "cancelled",
+    "no-room", "incomplete", "damaged", "refused", "too-much", "failed",
+)  # fmt: skip
+# These say something about the call, and nothing about the move.
+PASSING = ("usage", "wrong-user", "no-move", "wrong-state", "busy", "cancelled")
+FULL = (errno.ENOSPC, errno.EDQUOT)
+
+ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+NUMBER = re.compile(r"0|[1-9][0-9]{0,11}")
+PIECE = re.compile(r"([1-9][0-9]{0,3})\.([0-9a-f]{64})\.(0|[1-9][0-9]{0,11})\.([1-9][0-9]{0,6})")
+# Claude Code makes it from a path. Long ones are cut and get a suffix.
+FOLDER = re.compile(r"[A-Za-z0-9-]{1,208}")
+AGENT = re.compile(r"agent-[A-Za-z0-9_-]{1,100}(\.jsonl|\.meta\.json)")
+RESULT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}")
+MOMENT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
+# Keys at the head of an agent, a skill or a command, by which Claude Code runs or allows
+# something, however they are written. It may be more than there is, never surely all.
+KEYS = ("hooks", "mcpServers", "permissionMode", "initialPrompt", "allowed-tools")
+KEY = re.compile(r"(?<![\w-])(hooks|mcp[-_]?servers|permission[-_]?mode|initial[-_]?prompt|allowed[-_]?tools)[\"']?\s*:", re.I)
+# Whatever stands before it, and in the head too: where that ends is not the same for everybody.
+COMMAND = re.compile(r"!`|```!")
+# There are too many ways to write a key so that nobody finds it. So a head has to be written
+# in the few plain ways that nearly all are, or it is called unclear.
+HEAD_OF_TEXT = re.compile(r"---\n((?:.*\n)*?)---(?:\n|\Z)")
+# It looks like a head, and may be one for Claude Code or not.
+NEARLY = re.compile(r"\W*---")
+KNOWN = frozenset(
+    """name description when_to_use argument-hint arguments disable-model-invocation user-invocable allowed-tools
+    disallowed-tools model effort context agent background hooks paths shell metadata license compatibility
+    tools disallowedTools permissionMode maxTurns autoCompactWindow skills mcpServers memory omitClaudeMd
+    isolation color initialPrompt experimental
+    version author homepage repository title category tags""".split()
+)
+# What a reader may take for the end of a line, or nobody sees.
+ODD = re.compile("[\0-\x09\x0b-\x1f\x7f-\xa0\u2028-\u202e\u2060-\u206f\u200b\u200e\u200f\ufeff]")
+QUOTED = r"""(?:"(?:[^"\\]|\\["\\/nt]|\\u[0-9a-fA-F]{4})*"|'(?:[^']|\'\')*')"""
+ITEM = rf"""(?:{QUOTED}|(?!- )[^\s"'\[\]{{}},&*!|>%@`#?:][^"'\[\]{{}},#]*)"""
+# In one line: quoted, a list, or text that begins with nothing that has a meaning.
+VALUE = re.compile(
+    rf"""{QUOTED}|\{{\}}|\[ *(?:{ITEM}(?:, *{ITEM})*)?\](?: *[\[<(].*)?|(?![-?:](?: |$))[^\s"'\[\]{{}},&*!|>%@`#].*"""
+)
+LINE = re.compile(r"( *)((?:- +)?)(?:([A-Za-z0-9_][\w./-]*):(?: +|$))?(.*)", re.A)
+CHECKSUM = re.compile(rb"([0-7]{6})\0 |([0-7]{7})[\0 ]")
+
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+NEW = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+Entry = collections.namedtuple("Entry", "path size time run sha256 staged")
+
+ABSENT, OURS, SAME, OTHER = "absent", "ours", "same", "other"
+
+
+class Stop(Exception):
+    """One of ERRORS, and what else the answer has. Nothing from a bundle is in it."""
+
+    def __init__(self, word, **more):
+        super().__init__(word)
+        self.word, self.more = word, more
+
+
+class Blocked(Exception):
+    """A folder on the way is a link, or no folder."""
+
+
+def stop(word, **more):
+    raise Stop(word, **more)
+
+
+def refuse(why):
+    raise Stop("refused", why=why)
+
+
+# Files
+
+
+def write_all(descriptor, data):
+    data = memoryview(data)
+    while data:
+        data = data[os.write(descriptor, data) :]
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def save(path, value):
+    """After a cut at any point it is there as before or as a whole."""
+    new = path + ".new"
+    descriptor = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        write_all(descriptor, json.dumps(value).encode())
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.rename(new, path)
+    sync_directory(os.path.dirname(path))
+
+
+def load(path):
+    try:
+        with open(path, "rb") as file:
+            return json.loads(file.read())
+    except (FileNotFoundError, NotADirectoryError, ValueError, RecursionError):
+        return None
+
+
+def names_in(path):
+    """In one of our own folders. Behind a link is somebody else's."""
+    try:
+        return [] if os.path.islink(path) else os.listdir(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def remove(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+
+
+def drop(path):
+    """Whatever it is. Only for what is in our own folder."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        remove(path)
+
+
+def clear(folder, keep=()):
+    for name in names_in(folder):
+        if name not in keep:
+            drop(f"{folder}/{name}")
+
+
+def make_spare():
+    path = MOVES + "/spare"
+    if not os.path.lexists(path):
+        try:
+            with contextlib.closing(Copy(path)) as file:
+                # Nothing that a file system could keep in less room.
+                file.write(os.urandom(SPARE))
+        except OSError:
+            remove(path)
+
+
+def disk():
+    path = CLAUDE
+    # Without Claude Code ever having run there is no such folder.
+    while not os.path.exists(path):
+        path = os.path.dirname(path)
+    return os.statvfs(path)
+
+
+def free():
+    there = disk()
+    return there.f_bavail * there.f_frsize
+
+
+def fits(needed, files):
+    there, inodes = free(), disk()
+    # Some file systems have no number of files, and say 0.
+    if there < needed or (inodes.f_files and inodes.f_favail < files + 1000):
+        stop("no-room", needed=needed, free=there)
+
+
+# Places in ~/.claude. Each folder is opened from the one before, and never through a link.
+
+
+@contextlib.contextmanager
+def folder(path, make=None):
+    """The descriptor of a folder below CLAUDE. `make` is told of each one that is missing,
+    before it is made."""
+    descriptor = os.open(CLAUDE, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        so_far = ""
+        for part in path.split("/") if path else ():
+            # Paths come from our log too, and that is only a file.
+            if part in ("", ".", ".."):
+                raise Blocked
+            so_far = f"{so_far}/{part}" if so_far else part
+            try:
+                below = open_folder(part, descriptor)
+            except FileNotFoundError:
+                if not make:
+                    raise
+                make(so_far)
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=descriptor)
+                below = open_folder(part, descriptor)
+            os.close(descriptor)
+            descriptor = below
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def open_folder(name, above):
+    try:
+        return os.open(name, DIRECTORY, dir_fd=above)
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP, errno.EACCES):
+            raise Blocked from None
+        raise
+
+
+def is_there(path):
+    above, name = os.path.split(path)
+    try:
+        with folder(above) as descriptor:
+            os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            return True
+    except FileNotFoundError:
+        return False
+
+
+def is_empty(path):
+    """Also if it is not there, or has only folders: we may have made them before we were killed."""
+    try:
+        with folder(path) as descriptor:
+            for name in os.listdir(descriptor):
+                if not stat.S_ISDIR(os.stat(name, dir_fd=descriptor, follow_symlinks=False).st_mode):
+                    return False
+                if not is_empty(f"{path}/{name}"):
+                    return False
+            return True
+    except FileNotFoundError:
+        return True
+
+
+def sum_of(descriptor, size):
+    """The SHA-256 of an open file, or None if it does not have this size."""
+    found = hashlib.sha256()
+    # One more, since somebody may be writing to it.
+    left = size + 1
+    while left:
+        data = os.read(descriptor, min(left, CHUNK))
+        if not data:
+            break
+        found.update(data)
+        left -= len(data)
+    return found.hexdigest() if left == 1 else None
+
+
+def compare(path, size, sha256):
+    """What is at a place: None if there is nothing, its state if it is a file with this
+    content, False if it is anything else."""
+    above, name = os.path.split(path)
+    try:
+        with folder(above) as descriptor:
+            before = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISREG(before.st_mode) or before.st_size != size:
+                return False
+            file = os.open(name, READ, dir_fd=descriptor)
+            try:
+                is_same = stat.S_ISREG(os.fstat(file).st_mode) and sum_of(file, size) == sha256
+                return is_same and os.fstat(file)
+            finally:
+                os.close(file)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EACCES, errno.ENXIO):
+            return False
+        raise
+
+
+# What may come
+
+
+def is_name(name):
+    """A name that people gave: one part of a path, which looks like what it is. Characters
+    that this Python does not know yet are fine: they are other people's new emoji."""
+    return (
+        0 < len(name.encode("utf-8", "replace")) <= 200
+        and name[0] not in ".- "
+        and name[-1] != " "
+        and not any(one in "/\\" or unicodedata.category(one) in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp") for one in name)
+    )
+
+
+def where(path):
+    """The kind of a file, and the name of what it is a part of and is placed with. All that
+    fits nothing here is refused."""
+    parts = path.split("/")
+    if path == "CLAUDE.md":
+        return "instructions", path
+    if len(path.encode("utf-8", "replace")) <= MOST_PATH:
+        first, rest = parts[0], parts[1:]
+        if first == "projects" and len(rest) >= 2 and FOLDER.fullmatch(rest[0]):
+            kind = in_project(rest[1:])
+            if kind == "memory":
+                return kind, "/".join(parts[:3])
+            if kind:
+                return kind, "/".join(parts[:3])[: len("projects/") + len(rest[0]) + 1 + 36]
+        if first in ("plans", "agents", "commands") and path.endswith(".md") and all(map(is_name, rest)):
+            if 1 <= len(rest) <= (1 if first == "plans" else 6):
+                return first[:-1], path
+        if first == "skills" and 2 <= len(rest) <= 8 and all(map(is_name, rest)):
+            return "skill", "/".join(parts[:2])
+    return refuse("the name of a file is not one that may be copied")
+
+
+def in_project(rest):
+    if len(rest) == 1:
+        return rest[0].endswith(".jsonl") and ID.fullmatch(rest[0][:-6]) and "conversation"
+    if len(rest) == 2 and rest[0] == "memory":
+        return rest[1].endswith(".md") and is_name(rest[1]) and "memory"
+    if not ID.fullmatch(rest[0]):
+        return None
+    if len(rest) == 2:
+        return rest[1] == "custom-title.json" and "conversation"
+    pattern = {"subagents": AGENT, "tool-results": RESULT}.get(rest[1])
+    return len(rest) == 3 and pattern and pattern.fullmatch(rest[2]) and "conversation"
+
+
+def is_number(least, most):
+    # Neither True nor 1.0 is one.
+    return lambda value: type(value) is int and least <= value <= most
+
+
+def is_text(pattern):
+    return lambda value: isinstance(value, str) and pattern.fullmatch(value)
+
+
+PLAN = {
+    "format": is_number(0, 1 << 30),
+    # So that a copy could go the other way one day.
+    "from": lambda value: value in ("desktop", "web"),
+    "project": lambda value: isinstance(value, str) and len(value) <= 200,
+    "files": is_number(1, MOST_FILES),
+    "bytes": is_number(0, MOST_BYTES),
+    "memory": lambda value: value in ("beside", "leave"),
+}
+STATES = ("sending", "placing", "done", "cancelled", "taking-back", "taken-back")
+# What we wrote ourselves. It is read again after whatever may have happened to the disk.
+STATE = {
+    "state": lambda value: value in STATES,
+    "plan": lambda value: isinstance(value, dict),
+    "files": is_number(1, MOST_FILES),
+    "bytes": is_number(0, MOST_BYTES),
+    "memory": lambda value: value in ("beside", "leave"),
+    "project": is_text(re.compile(r"[a-z0-9-]{1,40}")),
+}
+PLACED_STATE = {"bundles": is_number(1, MOST_BUNDLES), "at": is_number(0, 1 << 40)}
+ITEM = {
+    "kind": lambda value: isinstance(value, str),
+    "status": lambda value: isinstance(value, str),
+    "files": is_number(0, MOST_FILES),
+    "bytes": is_number(0, MOST_BYTES),
+    "parts": lambda value: isinstance(value, list) and all(map(is_part, value)),
+}
+POINTER = {
+    "index": lambda value: isinstance(value, str),
+    "added": lambda value: isinstance(value, str),
+    "line": lambda value: isinstance(value, str),
+    "size": is_number(0, MOST_INDEX),
+    "is_new": lambda value: isinstance(value, bool),
+}
+NOTES = {
+    "items": lambda value: has_all(value, ITEM),
+    "making": lambda value: value is True,
+    "pointers": lambda value: has_all(value, POINTER),
+    "back": lambda value: value in ("removed", "stayed"),
+}
+HEAD = {
+    "format": lambda value: type(value) is int and value in FORMATS,
+    "move": is_text(ID),
+    "bundle": is_number(1, MOST_BUNDLES),
+    "files": is_number(1, MOST_FILES),
+    "bytes": is_number(0, MOST_BYTES),
+}
+FILE = {
+    "path": lambda value: isinstance(value, str),
+    "size": is_number(0, MOST_FILE),
+    "time": is_number(0, 1 << 40),
+    "run": lambda value: isinstance(value, bool),
+    "sha256": is_text(SHA256),
+}
+
+
+def is_part(value):
+    return isinstance(value, list) and [type(one) for one in value] == [str, str, int, str]
+
+
+def has_all(value, shape):
+    return isinstance(value, dict) and all(key in value and fits_in(value[key]) for key, fits_in in shape.items())
+
+
+def once(pairs):
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("a key is there twice")
+    return found
+
+
+def record(line, shape):
+    """An object with exactly these keys, or None."""
+    try:
+        found = json.loads(line.decode("utf-8"), object_pairs_hook=once)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(found, dict) or found.keys() != shape.keys():
+        return None
+    return found if all(fits_in(found[key]) for key, fits_in in shape.items()) else None
+
+
+def lines(read, size):
+    """Those of a list, without having more than a few of them at once."""
+    rest = b""
+    while size:
+        data = read(min(size, 64 << 10))
+        size -= len(data)
+        *whole, rest = (rest + data).split(b"\n")
+        if any(len(line) >= MOST_LINE for line in (*whole, rest)):
+            refuse("a line of the list is too long")
+        yield from whole
+    if rest:
+        refuse("the list has no end")
+
+
+def read_list(read, size, move, bundle, staged):
+    """The head and the files of a bundle."""
+    if size > MOST_LIST:
+        refuse("the list is too long")
+    all_lines = lines(read, size)
+    head = record(next(all_lines, b""), HEAD)
+    if not head or head["files"] > MOST_BUNDLE_FILES:
+        refuse("the list does not begin as it has to")
+    if (head["move"], head["bundle"]) != (move, bundle):
+        refuse("the list is of another bundle")
+    found, paths = [], set()
+    for line in all_lines:
+        entry = record(line, FILE)
+        if not entry:
+            refuse("a line of the list is not as it has to be")
+        kind, _ = where(entry["path"])
+        if entry["run"] and kind != "skill":
+            refuse("only a file of a skill can be run")
+        if entry["path"] in paths:
+            refuse("a file is there twice")
+        paths.add(entry["path"])
+        found.append(Entry(staged=f"{staged}/{len(found)}", **entry))
+        if len(found) > head["files"]:
+            break
+    if (len(found), sum(entry.size for entry in found)) != (head["files"], head["bytes"]):
+        refuse("the list is not what its head says")
+    return head, found
+
+
+class Unzipped:
+    """What is in a .tar.gz. It never unpacks more than it was asked for."""
+
+    def __init__(self, chunks):
+        self.chunks = iter(chunks)
+        self.zip = zlib.decompressobj(31)
+
+    def some(self, most):
+        """At least one byte, or none if this is the end."""
+        while not self.zip.eof:
+            data = self.zip.unconsumed_tail or next(self.chunks, b"")
+            try:
+                found = self.zip.decompress(data, most)
+            except zlib.error:
+                refuse("it is not packed as it has to be")
+            if found:
+                return found
+            if not data and not self.zip.eof:
+                refuse("it is cut off")
+        return b""
+
+    def read(self, size):
+        found = bytearray()
+        while len(found) < size:
+            data = self.some(size - len(found))
+            if not data:
+                refuse("it ends too early")
+            found += data
+        return bytes(found)
+
+    def close(self):
+        """Zeros until the end, and nothing behind it."""
+        if any(self.read(1024)):
+            refuse("there is more in it than in its list")
+        padding = 0
+        while True:
+            data = self.some(64 << 10)
+            if not data:
+                break
+            padding += len(data)
+            if any(data) or padding > MOST_PADDING:
+                refuse("there is more in it than in its list")
+        if self.zip.unused_data or next(self.chunks, b""):
+            refuse("there is something behind its end")
+
+
+def next_member(archive, name):
+    """The size of the next one, which has to be an ordinary file with this name. We read
+    these heads ourselves: a library would do as they say, with links, devices and names."""
+    head = archive.read(512)
+    parts = CHECKSUM.fullmatch(head[148:156])
+    if not parts or int(parts[1] or parts[2], 8) != sum(head) - sum(head[148:156]) + 8 * 32:
+        refuse("the head of a file is damaged")
+    if head[257:265] != b"ustar\x0000" or head[156:157] != b"0" or any(head[157:257]) or any(head[345:500]):
+        refuse("there is something else than files in it")
+    if head[:100] != name.encode().ljust(100, b"\0"):
+        refuse("a file has another name than its number")
+    if not re.fullmatch(rb"[0-7]{11}\0", head[124:136]):
+        refuse("the size of a file cannot be read")
+    return int(head[124:135], 8)
+
+
+def skip_padding(archive, size):
+    if any(archive.read(-size % 512)):
+        refuse("there is something between two files")
+
+
+# Moves
+
+
+class Move:
+    def __init__(self, name):
+        self.name = name
+        self.path = f"{MOVES}/{name}"
+        self.pieces = self.path + "/pieces"
+        self.bundles = self.path + "/bundles"
+        self.log = self.path + "/log"
+        self.failed = self.path + "/failed.json"
+        # Whoever is at work looks for it.
+        self.stop = self.path + "/stop"
+        self.state = None if os.path.islink(self.path) else load(self.path + "/state.json")
+        if not has_all(self.state, STATE) or (
+            self.state["state"] not in ("sending", "cancelled") and not has_all(self.state, PLACED_STATE)
+        ):
+            self.state = None
+
+    def found(self, *states):
+        if not self.state:
+            stop("no-move")
+        if states and self.state["state"] not in states:
+            stop("wrong-state", state=self.state["state"])
+        return self
+
+    def become(self, state, **more):
+        self.state = {**self.state, **more, "state": state}
+        save(self.path + "/state.json", self.state)
+
+    def is_ours(self):
+        if any(map(os.path.islink, (self.pieces, self.bundles))):
+            stop("failed", why="our own folder is a link")
+
+    def goes_on(self):
+        if os.path.lexists(self.stop):
+            stop("cancelled")
+
+    def unpacked(self):
+        """The heads of the bundles that are here."""
+        found = []
+        while not os.path.islink(self.bundles):
+            try:
+                with open(f"{self.bundles}/{len(found) + 1}/list", "rb") as file:
+                    head = record(file.readline(MOST_LINE), HEAD)
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            if not head:
+                break
+            found.append(head)
+        return found
+
+    def list_of(self, bundle):
+        staged = f"{self.bundles}/{bundle}"
+        with open(staged + "/list", "rb") as file:
+            return read_list(file.read, os.fstat(file.fileno()).st_size, self.name, bundle, staged)[1]
+
+    def pieces_of(self, bundle, sha256):
+        """How far a bundle is here without a gap, and from where to where in which files."""
+        found = []
+        for name in names_in(self.pieces):
+            parts = PIECE.fullmatch(name)
+            if parts and (parts[1], parts[2]) == (str(bundle), sha256):
+                path, start, size = f"{self.pieces}/{name}", int(parts[3]), int(parts[4])
+                with contextlib.suppress(FileNotFoundError):
+                    there = os.lstat(path)
+                    # One that was cut off is shorter than its name says.
+                    if stat.S_ISREG(there.st_mode) and there.st_size == size <= MOST_PIECE:
+                        found.append((start, -size, path))
+        end, chosen = 0, []
+        for start, size, path in sorted(found):
+            # They overlap where one was sent again in smaller ones.
+            if start <= end < start - size:
+                chosen.append((path, end - start))
+                end = start - size
+        return end, chosen
+
+    def drop_pieces(self, to):
+        """Those of this bundle and the ones before it. The next may be coming already."""
+        for name in names_in(self.pieces):
+            parts = PIECE.fullmatch(name)
+            if not parts or int(parts[1]) <= to:
+                drop(f"{self.pieces}/{name}")
+
+    def drop_other_pieces(self, start):
+        for name in names_in(self.pieces):
+            if not name.startswith(start):
+                drop(f"{self.pieces}/{name}")
+
+    def answer(self):
+        heads = self.unpacked()
+        return {
+            "move": self.name,
+            **{key: self.state[key] for key in ("state", "files", "bytes", "memory")},
+            **{key: self.state[key] for key in ("counts", "placed", "back") if key in self.state},
+            "unpacked": {
+                "bundles": len(heads),
+                "files": sum(head["files"] for head in heads),
+                "bytes": sum(head["bytes"] for head in heads),
+            },
+            "failed": load(self.failed),
+            "free": free(),
+        }
+
+
+@contextlib.contextmanager
+def locked(seconds=None):
+    """Held by whoever changes something, for as long as they do."""
+    descriptor = os.open(MOVES + "/lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        end = time.monotonic() + (LOCK_SECONDS if seconds is None else seconds)
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    stop("busy")
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def is_working():
+    try:
+        descriptor = os.open(MOVES + "/lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def all_moves():
+    return [Move(name) for name in sorted(names_in(MOVES)) if ID.fullmatch(name)]
+
+
+def clean_up():
+    """Removes what nobody comes back for. Only whoever has the lock may."""
+    now = time.time()
+    for move in all_moves():
+        signs = [move.path, move.pieces, move.bundles, move.path + "/state.json"]
+        silent = now - max(os.lstat(path).st_mtime for path in signs if os.path.lexists(path))
+        state = move.state and move.state["state"]
+        if state == "sending" and (silent > SILENT or os.path.lexists(move.stop)):
+            end(move)
+        elif state in ("done", "cancelled", "taken-back"):
+            tidy(move)
+            if now - os.lstat(move.path + "/state.json").st_mtime > KEPT:
+                drop(move.path)
+        elif not state and silent > DAY:
+            drop(move.path)
+    if not any(move.state for move in all_moves()):
+        remove(MOVES + "/spare")
+
+
+def tidy(move):
+    """What has ended needs no bundles any more. The log is for taking it back."""
+    clear(move.path, ("state.json",) if move.state["state"] == "cancelled" else ("state.json", "log"))
+
+
+def end(move):
+    # First of all the room: without any, the state could not be written.
+    clear(move.path, ("state.json", "stop"))
+    move.become("cancelled")
+    tidy(move)
+
+
+# Verbs
+
+
+def state(name=None, *more):
+    if name is None:
+        if os.path.isdir(MOVES):
+            with contextlib.suppress(Stop, OSError), locked(0):
+                clean_up()
+        moves = [{"move": move.name, "state": move.state["state"]} for move in all_moves() if move.state]
+        return {"version": VERSION, "formats": FORMATS, "free": free(), **already_there(), "moves": moves[-100:]}
+    move = Move(name).found()
+    if not more:
+        # Before the rest: if it ends in between, whoever asks sees what came of it.
+        return {"working": is_working(), **Move(name).found().answer()}
+    if more[0] == "items":
+        return items_from(move, int(more[1]))
+    bundle, sha256 = more
+    with contextlib.suppress(Stop), locked(0):
+        # A bundle that was made anew is another one. What came of the first is of no use.
+        move.drop_other_pieces(f"{bundle}.{sha256}.")
+    return {"working": is_working(), **move.answer(), "received": move.pieces_of(int(bundle), sha256)[0]}
+
+
+def already_there():
+    conversations, memory = 0, False
+    with contextlib.suppress(Blocked, FileNotFoundError), folder("projects") as projects:
+        for name in os.listdir(projects):
+            with contextlib.suppress(Blocked, FileNotFoundError), folder(f"projects/{name}") as one:
+                conversations += sum(1 for file in os.listdir(one) if file.endswith(".jsonl"))
+            with contextlib.suppress(Blocked, FileNotFoundError, PermissionError):
+                memory = memory or not is_empty(f"projects/{name}/memory")
+    return {"conversations": conversations, "memory": memory}
+
+
+def begin(name, plan):
+    for path in (CLAUDE, MOVES):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o700)
+    if os.path.islink(MOVES):
+        stop("failed", why="our own folder is a link")
+    with locked():
+        clean_up()
+        move = Move(name)
+        if move.state:
+            if move.state["state"] == "cancelled" or move.state["plan"] != plan:
+                stop("wrong-state", state=move.state["state"])
+            return move.answer()
+        for other in all_moves():
+            if other.state and other.state["state"] in ("sending", "placing", "taking-back"):
+                stop("other-move", move=other.name)
+        size = plan["bytes"]
+        fits(size + size // 10 + min(size, BUNDLE) + plan["files"] * BLOCK + LEAST_FREE, plan["files"])
+        if os.path.islink(move.path):
+            stop("failed", why="our own folder is a link")
+        # Of one that was not begun to its end, or whose state is damaged.
+        clear(move.path)
+        for path in (move.path, move.pieces, move.bundles):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(path, 0o700)
+        move.state = {
+            "plan": plan, "files": plan["files"], "bytes": size, "memory": plan["memory"],
+            "project": plain_name(plan["project"]),
+        }  # fmt: skip
+        move.become("sending")
+        make_spare()
+        return move.answer()
+
+
+def plain_name(project):
+    """Of a project's name, what can be a part of a path and of a line in a MEMORY.md."""
+    return re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")[:40].strip("-") or "desktop"
+
+
+def unpack(name, bundle, size, sha256):
+    bundle, size = int(bundle), int(size)
+    with locked():
+        move = Move(name).found("sending")
+        move.goes_on()
+        move.is_ours()
+        remove(move.failed)
+        make_spare()
+        heads = move.unpacked()
+        if bundle > len(heads):
+            if bundle > MOST_BUNDLES:
+                refuse("there are too many bundles")
+            if bundle != len(heads) + 1:
+                stop("incomplete", why="the bundle before it is missing")
+            try:
+                whole_bundle(move, bundle, size, sha256, heads)
+            except Stop as error:
+                if error.word in ("damaged", "refused", "too-much"):
+                    move.drop_pieces(bundle)
+                raise
+        move.drop_pieces(bundle)
+        return move.answer()
+
+
+def whole_bundle(move, bundle, size, sha256, heads):
+    received, pieces = move.pieces_of(bundle, sha256)
+    if received != size:
+        stop("incomplete", received=received)
+    found = hashlib.sha256()
+    for data in chunks(pieces):
+        move.goes_on()
+        found.update(data)
+    if found.hexdigest() != sha256:
+        stop("damaged")
+    part = f"{move.bundles}/part"
+    drop(part)
+    os.mkdir(part, 0o700)
+    try:
+        take_apart(move, bundle, Unzipped(chunks(pieces)), part, heads)
+    except (Stop, OSError):
+        shutil.rmtree(part)
+        raise
+    # Everything at once: one after another takes minutes with many small files.
+    os.sync()
+    os.rename(part, f"{move.bundles}/{bundle}")
+    sync_directory(move.bundles)
+
+
+def chunks(pieces):
+    for path, start in pieces:
+        descriptor = os.open(path, READ)
+        try:
+            os.lseek(descriptor, start, os.SEEK_SET)
+            while True:
+                data = os.read(descriptor, 64 << 10)
+                if not data:
+                    break
+                yield data
+        finally:
+            os.close(descriptor)
+
+
+def take_apart(move, bundle, archive, part, heads):
+    size = next_member(archive, "list")
+    with contextlib.closing(Copy(part + "/list")) as kept:
+        head, entries = read_list(lambda most: kept.write(archive.read(most)), size, move.name, bundle, part)
+    skip_padding(archive, size)
+    for what in ("files", "bytes"):
+        if sum(one[what] for one in heads) + head[what] > move.state[what]:
+            stop("too-much", why=f"there are more {what} than were announced")
+    fits(head["bytes"] + head["files"] * BLOCK + LEAST_FREE, head["files"])
+    for number, entry in enumerate(entries):
+        move.goes_on()
+        if next_member(archive, str(number)) != entry.size:
+            refuse("a file has another size than in the list")
+        found = hashlib.sha256()
+        with contextlib.closing(Copy(entry.staged, 0o700 if entry.run else 0o600)) as file:
+            left = entry.size
+            while left:
+                data = file.write(archive.read(min(left, CHUNK)))
+                found.update(data)
+                left -= len(data)
+                if left and (entry.size - left) % (64 * CHUNK) == 0:
+                    move.goes_on()
+                    fits(LEAST_FREE, 0)
+        if found.hexdigest() != entry.sha256:
+            refuse("a file has another content than in the list")
+        skip_padding(archive, entry.size)
+    archive.close()
+
+
+class Copy:
+    def __init__(self, path, mode=0o600):
+        self.descriptor = os.open(path, NEW, mode)
+
+    def write(self, data):
+        write_all(self.descriptor, data)
+        return data
+
+    def close(self):
+        os.close(self.descriptor)
+
+
+def place(name, bundles):
+    bundles = int(bundles)
+    with locked():
+        move = Move(name).found("sending", "placing", "done")
+        move.is_ours()
+        remove(move.failed)
+        make_spare()
+        if move.state["state"] != "done":
+            units = None
+            if move.state["state"] == "sending":
+                move.goes_on()
+                if len(move.unpacked()) != bundles:
+                    stop("incomplete", why="there is another number of bundles")
+                units = gather(move, bundles)
+                # From here on it can only go on.
+                move.become("placing", bundles=bundles, at=int(time.time()))
+            elif move.state["bundles"] != bundles:
+                stop("incomplete", why="there is another number of bundles")
+            place_all(move, units or gather(move, bundles))
+        tidy(move)
+        return move.answer()
+
+
+def gather(move, bundles):
+    """What is placed together, from all bundles."""
+    units, paths = {}, set()
+    for bundle in range(1, bundles + 1):
+        for entry in move.list_of(bundle):
+            if entry.path in paths:
+                refuse("a file is there twice")
+            paths.add(entry.path)
+            units.setdefault(where(entry.path), []).append(entry)
+    for path in paths:
+        while path:
+            path = path.rpartition("/")[0]
+            if path in paths:
+                refuse("a file has the name of a folder")
+    return units
+
+
+def times_of(units, now):
+    """The time that each file gets, by the one that it had. Those that are too old come right
+    before the others, in their order: in the list of conversations it means something."""
+    all_times = {entry.time for entries in units.values() for entry in entries}
+    old = sorted(one for one in all_times if one < now - OLD)
+    found = {one: min(one, now) for one in all_times}
+    for number, one in enumerate(old):
+        found[one] = now - OLD - 3600 + 3600 * number / len(old)
+    return found
+
+
+def place_all(move, units):
+    now = time.time()
+    # If it goes on days later, the times are still young.
+    at = now if now - move.state["at"] > DAY else move.state["at"]
+    counts, files, size = {}, 0, 0
+    with Placing(move, times_of(units, at)) as placing:
+        # There can be thousands of them, and it is known where they go.
+        placing.announce([
+            entry.path for (kind, name), entries in units.items()
+            if kind == "conversation" and name not in placing.items for entry in entries
+        ])  # fmt: skip
+        for (kind, name), entries in units.items():
+            item = placing.items.get(name) or placing.unit(kind, name, entries)
+            of_kind = counts.setdefault(kind, {})
+            of_kind[item["status"]] = of_kind.get(item["status"], 0) + 1
+            placed = [part for part in item["parts"] if part[1] == "placed"]
+            files += len(placed)
+            size += sum(part[2] for part in placed)
+    os.sync()
+    move.become("done", counts=counts, things=len(units), placed={"files": files, "bytes": size})
+
+
+def read_log(move):
+    """What was done, by kind of line, and how long the log is up to there. It ends at the
+    first line that is none of ours: one that was cut off, or what a power failure has made
+    of it."""
+    found, size = {"items": {}, "making": {}, "pointers": {}, "back": {}}, 0
+    with contextlib.suppress(FileNotFoundError), open(move.log, "rb") as file:
+        for line in file:
+            try:
+                key, name, value = json.loads(line)
+                is_ours = line.endswith(b"\n") and isinstance(name, str) and NOTES[key](value)
+            except (ValueError, TypeError, KeyError, RecursionError):
+                is_ours = False
+            if not is_ours:
+                break
+            found[key][name] = value
+            size += len(line)
+    return found, size
+
+
+class Log:
+    """Lines are only added. Those that say what is about to be made are on the disk before it
+    is, as after a power failure nothing else would tell whose it is. Without the others the
+    same is found out again."""
+
+    def __init__(self, move):
+        self.move = move
+        found, size = read_log(move)
+        self.items, self.making, self.pointers, self.back = found.values()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+        self.descriptor = os.open(move.log, flags, 0o600)
+        os.ftruncate(self.descriptor, size)
+        sync_directory(move.path)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        os.close(self.descriptor)
+
+    def note(self, key, name, value):
+        write_all(self.descriptor, json.dumps([key, name, value]).encode() + b"\n")
+        getattr(self, key)[name] = value
+
+    def sync(self):
+        os.fsync(self.descriptor)
+
+
+class Placing(Log):
+    def __init__(self, move, times):
+        super().__init__(move)
+        self.times = times
+        self.parts = []
+
+    def make(self, path):
+        """Asked for each folder that is missing. Most were announced."""
+        if path not in self.making:
+            self.note("making", path, True)
+            self.sync()
+
+    def announce(self, places):
+        """All folders that are needed for these, at once: each time the disk has to be waited
+        for."""
+        missing = set()
+        for path in {os.path.dirname(place) for place in places}:
+            # What is behind a link, or may not be entered, is not placed, which is found out later.
+            with contextlib.suppress(Blocked, PermissionError):
+                while path and path not in missing and not is_there(path):
+                    missing.add(path)
+                    path = os.path.dirname(path)
+        missing -= self.making.keys()
+        for path in missing:
+            self.note("making", path, True)
+        if missing:
+            self.sync()
+
+    def look(self, entries, places):
+        """What is at the place of each file."""
+        found = []
+        for entry, place in zip(entries, places):
+            above, name = os.path.split(place)
+            staged = os.lstat(entry.staged)
+            try:
+                with folder(above) as descriptor:
+                    there = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                found.append(ABSENT)
+                continue
+            # Linked before we were killed. It may have been changed since.
+            if (there.st_dev, there.st_ino) == (staged.st_dev, staged.st_ino):
+                found.append(OURS)
+            else:
+                found.append(SAME if compare(place, entry.size, entry.sha256) else OTHER)
+        return found
+
+    def unit(self, kind, name, entries):
+        """Places what belongs together, or nothing of it, and notes what became of it."""
+        entries = in_order(name, entries)
+        self.parts = []
+        item = {"kind": kind, "files": len(entries), "bytes": sum(entry.size for entry in entries)}
+        try:
+            item.update(self.put(kind, name, entries))
+        except Blocked:
+            item.update(status="kept", why="in-the-way")
+        except OSError as error:
+            if error.errno in (*FULL, errno.EIO, errno.EROFS):
+                raise
+            item.update(status="failed", why=errno.errorcode.get(error.errno, "?"))
+        item["parts"] = self.parts
+        self.note("items", name, item)
+        return item
+
+    def put(self, kind, name, entries):
+        if kind == "conversation" and entries[-1].path != name + ".jsonl":
+            return {"status": "failed", "why": "no-conversation"}
+        places, found, answer = self.choose(kind, name, entries)
+        if answer:
+            return answer
+        for entry, there in zip(entries, found):
+            if there == ABSENT and not is_whole(entry):
+                return {"status": "failed", "why": "damaged"}
+        result = {"status": "placed"}
+        own = os.path.dirname(places[-1]) if kind == "memory" else name
+        if kind in WITH_FOLDER:
+            result["own"] = own
+        if kind == "conversation" and found[-1] != SAME:
+            result["about"] = about(entries[-1].staged)
+        if places[-1] != entries[-1].path:
+            result["to"] = own if kind == "memory" else places[-1]
+        brought = brings(kind, entries)
+        if brought:
+            result["brings"] = brought
+        self.announce(places)
+        for entry, place, there in zip(entries, places, found):
+            how = {OURS: "placed", ABSENT: "placed"}.get(there, there)
+            if there == ABSENT and not self.link(entry, place):
+                how = OTHER
+            self.parts.append([place, how, entry.size, entry.sha256])
+        if self.parts[-1][1] == OTHER:
+            if kind == "memory":
+                # Claude has written its first one right now. The notes lie beside it.
+                return {**result, "pointer": False}
+            return {**result, "status": "kept", "why": "other"}
+        if kind == "memory" and own != name:
+            result["pointer"] = self.point(name, own, any(place == own + "/MEMORY.md" for place in places))
+        return result
+
+    def choose(self, kind, name, entries):
+        """Where the files go, and what is there. Or an answer, if they go nowhere."""
+        same, kept = {"status": "same"}, {"status": "kept", "why": "other"}
+        places = [entry.path for entry in entries]
+        found = self.look(entries, places) if kind != "instructions" else [OTHER]
+        project = self.move.state["project"]
+        if kind == "memory":
+            if OURS in found or is_empty(name):
+                return places, found, None
+            if set(found) == {SAME}:
+                return places, found, same
+            if self.move.state["memory"] == "leave":
+                return places, found, {"status": "kept", "why": "left-out"}
+            for number in range(1, 100):
+                own = f"{name}/from-{project}" + (f"-{number}" if number > 1 else "")
+                places = [f"{own}/{os.path.basename(entry.path)}" for entry in entries]
+                found = self.look(entries, places)
+                if OURS in found or is_empty(own):
+                    return places, found, None
+                if set(found) == {SAME}:
+                    return places, found, same
+            return places, found, kept
+        if kind == "instructions":
+            for number in range(1, 100):
+                places = [f"CLAUDE.from-{project}" + (f"-{number}" if number > 1 else "") + ".md"]
+                found = self.look(entries, places)
+                if found != [OTHER]:
+                    return places, found, same if found == [SAME] else None
+            return places, found, kept
+        if set(found) == {SAME}:
+            return places, found, same
+        # Half of one skill and half of another would be neither. That a folder was noted says
+        # nothing: somebody may have made it before us.
+        if OURS not in found and (OTHER in found or (kind == "skill" and not is_empty(name))):
+            return places, found, kept
+        return places, found, None
+
+    def link(self, entry, place):
+        """Gives a file its place in one step. False if somebody else was there first."""
+        above, name = os.path.split(place)
+        at = self.times[entry.time]
+        os.utime(entry.staged, (at, at))
+        with folder(above, self.make) as descriptor:
+            try:
+                os.link(entry.staged, name, dst_dir_fd=descriptor, follow_symlinks=False)
+            except FileExistsError:
+                return False
+        return True
+
+    def point(self, memory, own, has_index):
+        """Adds the one line to the MEMORY.md that is there. Says whether it is there now."""
+        index = memory + "/MEMORY.md"
+        name = os.path.basename(own)
+        line = f"- [Memory of {name[len('from-') :]}]({name}/{'MEMORY.md' if has_index else ''}): copied from Triple-C on a computer\n"
+        data = read_index(index)
+        if data is None:
+            return False
+        before = self.pointers.get(own)
+        note = {"index": index, "added": line, "line": line, "size": len(data), "is_new": False}
+        if line.encode() in data.splitlines(keepends=True):
+            if not before:
+                self.note("pointers", own, note)
+            return True
+        written = data[before["size"] :] if before else b""
+        if written and before["added"].encode().startswith(written):
+            # It was cut off in the middle of the line.
+            rest = before["added"].encode()[len(written) :]
+        else:
+            note["added"] = line if data[-1:] in (b"", b"\n") else "\n" + line
+            note["is_new"] = not data and (not is_there(index) or bool(before and before["is_new"]))
+            rest = note["added"].encode()
+            self.note("pointers", own, note)
+            self.sync()
+        try:
+            with folder(memory) as descriptor:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                file = os.open("MEMORY.md", flags, 0o600, dir_fd=descriptor)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EPERM, errno.ELOOP, errno.ENXIO, errno.EISDIR):
+                return False
+            raise
+        try:
+            write_all(file, rest)
+        finally:
+            os.close(file)
+        return True
+
+
+    def note_rest(self):
+        """Notes what has its place without being noted, as placing ended in the middle. Only
+        that is ours which is still the same file as the one that was unpacked. Says of how
+        much nobody can tell where it went."""
+        units, unread, lost = {}, [], 0
+        for bundle in range(1, self.move.state["bundles"] + 1):
+            try:
+                for entry in self.move.list_of(bundle):
+                    units.setdefault(where(entry.path), []).append(entry)
+            except (Stop, OSError):
+                unread.append(f"{self.move.bundles}/{bundle}")
+        for (kind, name), entries in units.items():
+            if name in self.items:
+                continue
+            entries = in_order(name, entries)
+            if not all(os.path.lexists(entry.staged) for entry in entries):
+                lost += 1
+                continue
+            try:
+                places, found, _ = self.choose(kind, name, entries)
+            except (Blocked, PermissionError):
+                lost += 1
+                continue
+            if OURS not in found:
+                continue
+            if kind == "conversation" and entries[-1].path != name + ".jsonl":
+                # That one was in a list that is gone. It lies beside the folder, so nobody would
+                # see whether the conversation goes on, and what is known here belongs to it.
+                lost += 1
+                continue
+            item = {"kind": kind, "status": "placed", "files": len(entries), "bytes": sum(entry.size for entry in entries)}
+            own = os.path.dirname(places[-1]) if kind == "memory" else name
+            if kind in WITH_FOLDER:
+                item["own"] = own
+            if places[-1] != entries[-1].path:
+                item["to"] = own if kind == "memory" else places[-1]
+            # What is another file by now was changed by somebody. That is seen when it is compared.
+            item["parts"] = [
+                [place, SAME if there == SAME else "placed", entry.size, entry.sha256]
+                for entry, place, there in zip(entries, places, found) if there != ABSENT
+            ]  # fmt: skip
+            self.note("items", name, item)
+        if unread:
+            known = set()
+            for item in self.items.values():
+                for path, *_ in item["parts"]:
+                    with contextlib.suppress(OSError):
+                        known.add(os.lstat(f"{CLAUDE}/{path}").st_ino)
+            for staged in unread:
+                for name in names_in(staged):
+                    there = os.lstat(f"{staged}/{name}")
+                    lost += there.st_nlink > 1 and there.st_ino not in known
+        return lost
+
+
+def in_order(name, entries):
+    """The one by which Claude Code finds the others comes last."""
+    return sorted(entries, key=lambda entry: entry.path in (name + ".jsonl", name + "/MEMORY.md", name + "/SKILL.md"))
+
+
+def is_whole(entry):
+    descriptor = os.open(entry.staged, READ)
+    try:
+        return sum_of(descriptor, entry.size) == entry.sha256
+    finally:
+        os.close(descriptor)
+
+
+def read_index(path):
+    """Nothing if it is not there, and None if it is not to be touched."""
+    above, name = os.path.split(path)
+    try:
+        with folder(above) as descriptor:
+            file = os.open(name, READ, dir_fd=descriptor)
+    except FileNotFoundError:
+        return b""
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EACCES, errno.ENXIO):
+            return None
+        raise
+    try:
+        there = os.fstat(file)
+        if not stat.S_ISREG(there.st_mode) or there.st_size > MOST_INDEX:
+            return None
+        return b"".join(iter(lambda: os.read(file, CHUNK), b""))
+    finally:
+        os.close(file)
+
+
+# What the page shows of a conversation
+
+
+def about(path):
+    """Where a conversation was, its title and its last time, as far as it says so. Claude Code
+    describes these files nowhere."""
+    with open(path, "rb") as file:
+        size = os.fstat(file.fileno()).st_size
+        text = file.read(ABOUT)
+        if size > ABOUT:
+            file.seek(max(ABOUT, size - ABOUT))
+            text += b"\n" + file.read(ABOUT)
+    found = {}
+    for line in text.split(b"\n"):
+        try:
+            said = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(said, dict):
+            continue
+        for key in ("cwd", "entrypoint", "first"):
+            value = first_words(said) if key == "first" else said.get(key)
+            if isinstance(value, str) and value:
+                found.setdefault(key, value)
+        for key in ("customTitle", "agentName", "aiTitle", "summary", "timestamp"):
+            if isinstance(said.get(key), str) and said[key]:
+                found[key] = said[key]
+    titles = (found.get(key) for key in ("customTitle", "agentName", "aiTitle", "summary", "first"))
+    cwd = found.get("cwd", "")
+    return {
+        # A shortened path would be another one.
+        "cwd": cwd if cwd.startswith("/") and len(cwd) <= MOST_PATH and shown(cwd, MOST_PATH) == cwd else None,
+        "title": next((title for title in (shown(one or "", 120) for one in titles) if title), None),
+        "last": found["timestamp"] if MOMENT.fullmatch(found.get("timestamp", "")) else None,
+        # Those of `claude -p`, such as scheduled tasks, which Claude Code does not list.
+        "scripted": found.get("entrypoint") == "sdk-cli",
+    }
+
+
+def first_words(said):
+    message = said.get("message")
+    if said.get("type") != "user" or said.get("isMeta") or not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if isinstance(content, list):
+        content = next((one.get("text") for one in content if isinstance(one, dict) and one.get("type") == "text"), None)
+    return content
+
+
+def shown(text, most):
+    """In one line, without what a terminal or a page would take for something else."""
+    text = "".join(" " if one in "\n\r\t" else one for one in text[: 4 * most])
+    text = "".join(one for one in text if unicodedata.category(one)[0] != "C")
+    return " ".join(text.split())[:most]
+
+
+def brings(kind, entries):
+    """What a skill, an agent or a command can run or allow, in fixed words, as far as it is
+    easily seen. It says rather too much than too little, but somebody who hides something
+    can do so: whoever trusts nobody has to read the files."""
+    if kind not in ("skill", "agent", "command"):
+        return []
+    found = {"programs"} if any(entry.run for entry in entries) else set()
+    for entry in entries:
+        if kind != "skill" or os.path.basename(entry.path).lower() == "skill.md":
+            found |= brought_by(kind, entry)
+    return sorted(found)
+
+
+def brought_by(kind, entry):
+    with open(entry.staged, "rb") as file:
+        data = file.read(BRINGS)
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+    # Read as far as it can be; the rest may be anything.
+    found = {"unclear"} if entry.size > BRINGS or "\ufffd" in text else set()
+    head = HEAD_OF_TEXT.match(text)
+    if head:
+        head = head[1]
+        if not is_plain(head):
+            found.add("unclear")
+    elif NEARLY.match(text):
+        found.add("unclear")
+        head = text
+    words = {re.sub("[-_]", "", key).lower(): key for key in KEYS}
+    found |= {words[re.sub("[-_]", "", key).lower()] for key in KEY.findall(head or "")}
+    # Claude Code runs them before Claude sees the text. In an agent they are only text.
+    if kind != "agent" and COMMAND.search(text):
+        found.add("commands")
+    return found
+
+
+def is_plain(head):
+    """Whether each line is of the few kinds by which nothing can be hidden. Whatever has to
+    be understood first is not."""
+    if ODD.search(head) or "---" in head:
+        return False
+    # Text goes on in all lines that are further to the right than this.
+    text = key = None
+    for line in head.splitlines():
+        indent, dash, name, value = LINE.fullmatch(line.rstrip(" ")).groups()
+        if not line.strip() or (text is not None and len(indent) > text):
+            continue
+        text = None
+        if not indent and not dash:
+            if name not in KNOWN:
+                return False
+            key = name
+        elif key is None or (name is None and re.search(r":( |$)", value)):
+            return False
+        if name and value in ("|", ">", "|-", ">-", "|+", ">+"):
+            text = len(indent + dash)
+        elif not VALUE.fullmatch(value) and not (name and not value):
+            return False
+    return True
+
+
+def items_from(move, start):
+    log, _ = read_log(move)
+    found, size, following = [], 0, None
+    for number, (name, item) in enumerate(log["items"].items()):
+        if number < start:
+            continue
+        one = {"name": name, **{key: value for key, value in item.items() if key not in ("parts", "own")}}
+        if name in log["back"]:
+            one["back"] = log["back"][name]
+        size += len(json.dumps(one))
+        if found and size > MOST_ANSWER:
+            following = number
+            break
+        found.append(one)
+    return {"move": move.name, "items": found, "next": following}
+
+
+# Back
+
+
+def cancel(name):
+    move = Move(name).found("sending", "cancelled")
+    if move.state["state"] == "sending":
+        with contextlib.suppress(FileExistsError, OSError):
+            os.close(os.open(move.stop, NEW, 0o600))
+    with locked():
+        move = Move(name).found("sending", "cancelled")
+        if move.state["state"] == "sending":
+            end(move)
+        tidy(move)
+        return move.answer()
+
+
+def take_back(name):
+    with locked():
+        move = Move(name).found("placing", "done", "taking-back", "taken-back")
+        move.is_ours()
+        # It makes room itself, but has to be able to begin.
+        if free() < 4 * SPARE:
+            remove(MOVES + "/spare")
+        if move.state["state"] in ("placing", "done"):
+            # Before anything is noted: `place` would take what is noted now for whole.
+            move.become("taking-back", is_half=move.state["state"] == "placing")
+        remove(move.failed)
+        if move.state["state"] != "taken-back":
+            if move.state.get("is_half"):
+                # As long as the unpacked files are here: they tell what is ours.
+                with Placing(move, {}) as log:
+                    lost = log.note_rest()
+                    log.sync()
+                move.become("taking-back", things=len(log.items) + lost)
+            with Log(move) as log:
+                removed, stayed = remove_unchanged(log, move.state["at"])
+                unknown = move.state.get("things", 0) - len(log.items)
+            os.sync()
+            back = {"removed": removed, "stayed": stayed}
+            # The log was damaged. What it does not tell stays where it is.
+            move.become("taken-back", back={**back, "unknown": unknown} if unknown > 0 else back)
+        tidy(move)
+        return move.answer()
+
+
+def remove_unchanged(log, since):
+    removed = stayed = 0
+    went_on = gone_on_elsewhere(log, since)
+    for name, item in log.items.items():
+        placed = [part for part in item["parts"] if part[1] == "placed"]
+        if not placed:
+            continue
+        if name not in log.back:
+            stays = name in went_on or has_changed(item, log.making)
+            if not stays:
+                # In the other direction, and no further than to the first one that is changed: a
+                # conversation is not listed without its parts, and one that goes on keeps them.
+                stays = not all(remove_same(part) for part in reversed(placed))
+            if not stays:
+                forget_line(log, item)
+            log.note("back", name, "stayed" if stays else "removed")
+        if log.back[name] == "stayed":
+            stayed += 1
+        else:
+            removed += len(placed)
+    # Only those that are empty, whoever made them in the end.
+    for path in sorted(log.making, key=len, reverse=True):
+        above, last = os.path.split(path)
+        with contextlib.suppress(OSError, Blocked), folder(above) as descriptor:
+            os.rmdir(last, dir_fd=descriptor)
+    return removed, stayed
+
+
+def has_changed(item, made):
+    """Whether somebody has worked with it. What they removed is no such change, nor is an
+    empty folder that we made."""
+    try:
+        if any(how != OTHER and compare(path, size, sha256) is False for path, how, size, sha256 in item["parts"]):
+            return True
+        return bool(item.get("own")) and has_more(item["own"], [part[0] for part in item["parts"]], made)
+    except Blocked:
+        return True
+
+
+def has_more(own, paths, made):
+    def cannot_look(_):
+        raise Blocked
+
+    known = set(paths)
+    for path in paths:
+        while len(path) > len(own):
+            path = os.path.dirname(path)
+            known.add(path)
+    try:
+        with folder(own) as descriptor:
+            for above, folders, files, _ in os.fwalk(".", onerror=cannot_look, dir_fd=descriptor, follow_symlinks=False):
+                more = {os.path.normpath(f"{own}/{above}/{name}") for name in (*folders, *files)} - known
+                if any(path not in made or os.path.basename(path) in files for path in more):
+                    return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def remove_same(part):
+    path, _, size, sha256 = part
+    try:
+        there = compare(path, size, sha256)
+        if there is None:
+            return True
+        above, name = os.path.split(path)
+        with folder(above) as descriptor:
+            now = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            if not there or (now.st_ino, now.st_size, now.st_mtime_ns) != (there.st_ino, there.st_size, there.st_mtime_ns):
+                return False
+            os.remove(name, dir_fd=descriptor)
+    except FileNotFoundError:
+        pass
+    except Blocked:
+        return False
+    return True
+
+
+def gone_on_elsewhere(log, since):
+    """The conversations that another one names. With another account Claude Code goes on in a
+    copy with a new ID, which still reads the long outputs of the first. So does one that
+    somebody has put into the folder of another project."""
+    ours, ids = {}, {}
+    for name, item in log.items.items():
+        if item["kind"] == "conversation":
+            # One can be in several projects. Then nobody can tell which of them is meant.
+            ids.setdefault(os.path.basename(name).encode(), set()).add(name)
+            ours[name + ".jsonl"] = item["parts"][-1:] or [None]
+    found = set()
+    if not ids:
+        return found
+    pattern = re.compile(ID.pattern.encode())
+    with contextlib.suppress(Blocked, FileNotFoundError), folder("projects") as projects:
+        for above in os.listdir(projects):
+            with contextlib.suppress(Blocked, FileNotFoundError), folder(f"projects/{above}") as descriptor:
+                for file in os.listdir(descriptor):
+                    if not file.endswith(".jsonl"):
+                        continue
+                    part = ours.get(f"projects/{above}/{file}", [None])[0]
+                    if part and compare(part[0], part[2], part[3]):
+                        continue
+                    own = file[:-6].encode()
+                    if own in ids:
+                        found |= ids[own]
+                    for one in ids_in(file, descriptor, since, pattern):
+                        if one in ids and one != own:
+                            found |= ids[one]
+    return found
+
+
+def ids_in(name, descriptor, since, pattern):
+    try:
+        file = os.open(name, READ, dir_fd=descriptor)
+    except OSError:
+        return
+    try:
+        there = os.fstat(file)
+        if not stat.S_ISREG(there.st_mode) or there.st_mtime < since - 60:
+            return
+        rest = b""
+        for data in iter(lambda: os.read(file, CHUNK), b""):
+            rest += data
+            for one in pattern.finditer(rest):
+                yield one[0]
+            # One may be in both halves. A read can also be a short one.
+            rest = rest[-35:]
+    finally:
+        os.close(file)
+
+
+def forget_line(log, item):
+    """Takes the line out of the MEMORY.md again, if it is there as it was added."""
+    pointer = log.pointers.get(item.get("to"))
+    if not pointer:
+        return
+    above, name = os.path.split(pointer["index"])
+    with contextlib.suppress(Blocked, FileNotFoundError), folder(above) as descriptor:
+        before = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        data = read_index(pointer["index"])
+        line, added = pointer["line"].encode(), pointer["added"].encode()
+        if not data:
+            return
+        if data.endswith(added):
+            rest = data[: -len(added)]
+        else:
+            all_lines = data.splitlines(keepends=True)
+            if line not in all_lines:
+                return
+            all_lines.remove(line)
+            rest = b"".join(all_lines)
+        new = log.move.path + "/index"
+        remove(new)
+        with contextlib.closing(Copy(new)) as file:
+            file.write(rest)
+            os.fchmod(file.descriptor, stat.S_IMODE(before.st_mode))
+        now = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+        if (now.st_ino, now.st_size, now.st_mtime_ns) != (before.st_ino, before.st_size, before.st_mtime_ns):
+            return
+        if rest or not pointer["is_new"]:
+            os.rename(new, name, dst_dir_fd=descriptor)
+        else:
+            os.remove(name, dir_fd=descriptor)
+
+
+# How it is called
+
+
+def is_count(text):
+    return NUMBER.fullmatch(text) and text != "0"
+
+
+def understood(arguments):
+    """The verb and what comes with it, or a stop."""
+    verb, *rest = arguments or [""]
+    shapes = {
+        "begin": [(ID.fullmatch, lambda text: len(text) <= MOST_PLAN)],
+        "state": [
+            (), (ID.fullmatch,), (ID.fullmatch, is_count, SHA256.fullmatch),
+            (ID.fullmatch, lambda text: text == "items", NUMBER.fullmatch),
+        ],
+        "unpack": [(ID.fullmatch, is_count, is_count, SHA256.fullmatch)],
+        "place": [(ID.fullmatch, is_count)],
+        "cancel": [(ID.fullmatch,)],
+        "take-back": [(ID.fullmatch,)],
+    }  # fmt: skip
+    if not any(len(shape) == len(rest) and all(one(text) for one, text in zip(shape, rest)) for shape in shapes.get(verb, ())):
+        stop("usage")
+    if verb == "begin":
+        plan = record(rest[1].encode("utf-8", "replace"), PLAN)
+        if not plan:
+            stop("usage", why="the plan is not as it has to be")
+        if plan["format"] not in FORMATS:
+            stop("other-format", formats=FORMATS)
+        rest[1] = plan
+    return verb, rest
+
+
+def check_user():
+    """As root everything would belong to root, and Claude Code could not read it."""
+    home = os.path.dirname(CLAUDE)
+    with contextlib.suppress(FileNotFoundError):
+        if os.stat(CLAUDE if os.path.exists(CLAUDE) else home).st_uid != os.geteuid():
+            stop("wrong-user")
+
+
+def call(arguments):
+    if sys.version_info < OLDEST_PYTHON:
+        stop("old-python")
+    verb, rest = understood(arguments)
+    os.umask(0o077)
+    check_user()
+    if verb not in ("begin", "state") and not os.path.isdir(MOVES):
+        stop("no-move")
+    does = {"begin": begin, "state": state, "unpack": unpack, "place": place, "cancel": cancel, "take-back": take_back}
+    if verb not in ("unpack", "place", "take-back"):
+        return does[verb](*rest)
+    # The terminals of the same system come first.
+    os.nice(10)
+    try:
+        return does[verb](*rest)
+    except Exception as error:
+        word, more = said_of(error)
+        # Nobody may be there to read the answer, so `state` has it too.
+        if word not in PASSING:
+            say_failed(Move(rest[0]), {
+                "verb": verb, "error": word, "at": time.time(), **({"bundle": int(rest[1])} if verb == "unpack" else {}), **more,
+            })  # fmt: skip
+        raise
+
+
+def say_failed(move, failure):
+    try:
+        save(move.failed, failure)
+    except OSError:
+        remove(MOVES + "/spare")
+        with contextlib.suppress(OSError):
+            save(move.failed, failure)
+
+
+def said_of(error):
+    if isinstance(error, Stop):
+        return error.word, error.more
+    if isinstance(error, OSError):
+        if error.errno in FULL:
+            return "no-room", {}
+        # Not the text of it: that has a name in it.
+        return "failed", {"why": errno.errorcode.get(error.errno, "?")}
+    return "failed", {"why": type(error).__name__}
+
+
+def main(arguments):
+    try:
+        answer, code = {"ok": True, **call(arguments)}, 0
+    except Exception as error:
+        word, more = said_of(error)
+        answer, code = {"ok": False, "error": word, **more}, 2 if word == "usage" else 1
+    print(json.dumps(answer), flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

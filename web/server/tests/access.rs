@@ -29,6 +29,7 @@ mod common;
 
 use common::enrol::{add_system, connect, enrol, with_credential, ADMITTED};
 use common::machine::{wire, AGENT_TOKEN};
+use common::moves::{new_code, App};
 use common::notes::{add_team, Agent};
 use common::ports::BASE;
 use common::provider::Provider;
@@ -96,6 +97,7 @@ async fn fixture_for(
     let pool = &state.pool;
     let (url, body) = match path {
         "/api/systems/{id}/terminals"
+        | "/api/systems/{id}/conversations"
         | "/api/systems/{id}/terminals/{terminal}"
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"
@@ -183,6 +185,43 @@ async fn fixture_for(
                 .replace("{name}", name.as_str());
             let asked = "not-a-real-token-00000000000000000000000000";
             (url, json!({ "asked": asked, "path": "/" }))
+        }
+        "/api/systems/{id}/moves"
+        | "/api/systems/{id}/moves/{move}"
+        | "/api/systems/{id}/moves/{move}/items"
+        | "/api/systems/{id}/moves/{move}/place"
+        | "/api/systems/{id}/moves/{move}/take-back" => {
+            let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
+            let id = Uuid::new_v4();
+            if path.contains("{move}/") {
+                // One that is in its place.
+                sqlx::query(
+                    "INSERT INTO moves (id, system_id, owner_id, state, created_at, started_at,
+                         used_at, ended_at, placed)
+                     VALUES ($1, $2, $3, 'finished', now(), now(), now(), now(), '{}')",
+                )
+                .bind(id)
+                .bind(system)
+                .bind(owner)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            if path.ends_with("{move}") {
+                sqlx::query(
+                    "INSERT INTO moves (id, system_id, owner_id, state, code_hash, created_at)
+                     VALUES ($1, $2, $3, 'waiting', $1::text::bytea, now())",
+                )
+                .bind(id)
+                .bind(system)
+                .bind(owner)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            let url = path.replace("{id}", &system.0.to_string());
+            let url = url.replace("{move}", &id.to_string());
+            (url, json!({}))
         }
         "/api/systems/{id}"
         | "/api/systems/{id}/disconnect"
@@ -394,7 +433,7 @@ async fn every_route_enforces_its_access() {
     let (credential, ..) = enrol(&pool, system).await;
     let (mut public, mut signed_in, mut admins, mut connectors) = (0, 0, 0, 0);
     let (_, program) = Client::program(&router, &pool, admin, &ALL_AREAS).await;
-    let (mut in_areas, mut terminals, mut on_aws) = (0, 0, 0);
+    let (mut in_areas, mut terminals, mut on_aws, mut of_moves) = (0, 0, 0, 0);
     let user_id = user;
 
     for route in routes() {
@@ -470,6 +509,29 @@ async fn every_route_enforces_its_access() {
                 assert_eq!((&route.method, &*url), (&Method::GET, "/aws-credentials"));
                 on_aws += 1;
             }
+            Access::MoveCode | Access::Move => {
+                // More of it in `tests/moves.rs`. A browser is refused as one.
+                assert_eq!(anonymous, StatusCode::FORBIDDEN, "{name}");
+                assert_eq!(user, StatusCode::FORBIDDEN, "{name}");
+                let admin = status(by_admin).await;
+                assert_eq!(admin, StatusCode::FORBIDDEN, "{name}");
+                // Each in a system of its own, since some end the move.
+                let system = add_system(&pool, user_id, &name).await;
+                let owner = Client::signed_in(&router, &pool, user_id).await;
+                let app = match route.access {
+                    Access::MoveCode => App::with(&router, &new_code(&owner, system).await),
+                    _ => App::started(&router, &owner, system).await,
+                };
+                let app = app.send(route.method.clone(), &url).await.status;
+                // The others need a system that answers: see `tests/moves_sending.rs`. That the
+                // pass is no use elsewhere is below.
+                let is_let_in = match route.path {
+                    "/api/move" => app.is_success(),
+                    _ => ![401, 403, 405].contains(&app.as_u16()),
+                };
+                assert!(is_let_in, "{name}: {app}");
+                of_moves += 1;
+            }
             Access::Token => {
                 assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
                 assert_eq!(user, StatusCode::UNAUTHORIZED, "{name}");
@@ -497,13 +559,113 @@ async fn every_route_enforces_its_access() {
                 || route.access == Access::Admin
                 || !route.path.contains('{')
                 // It is an admin's, for whoever has it by a rule: see `tests/speaking.rs`.
-                || route.path == "/api/voice/services/{id}/voices",
+                || route.path == "/api/voice/services/{id}/voices"
+                // Its numbers are those of the move that the pass is for.
+                || route.access == Access::Move,
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
-    assert_eq!((terminals, on_aws), (1, 1));
+    assert_eq!((terminals, on_aws, of_moves), (1, 1, 11));
     assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0 && in_areas > 30);
 
+    common::drop_test_db(pool).await;
+}
+
+/// Neither with a code nor with a pass, whatever way they are sent. And no other secret opens
+/// what they do.
+#[tokio::test]
+async fn what_the_desktop_app_has_opens_its_own_move_and_nothing_else() {
+    let pool = common::test_db().await;
+    let mut state = common::state_with(pool.clone(), &[BASE]);
+    // An admin's, who could do most with a session.
+    let root = add_user(&pool, "root", true, &[]).await;
+    let system = add_system(&pool, root, "box").await;
+    let other = add_system(&pool, root, "other").await;
+    let router = router_from(state.clone(), routes());
+    let client = Client::signed_in(&router, &pool, root).await;
+    let code = App::with(&router, &new_code(&client, other).await);
+    let pass = App::started(&router, &client, system).await;
+    let (_, program) = Client::program(&router, &pool, root, &ALL_AREAS).await;
+    let (credential, ..) = enrol(&pool, system).await;
+    let agent = Agent::on(&router, &pool, root, system, Utc::now()).await;
+    let count = async |table: &str| -> i64 {
+        let count = sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}"));
+        sqlx::query_scalar(count).fetch_one(&pool).await.unwrap()
+    };
+    let before = (count("activity").await, count("systems").await);
+    let refused = [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::METHOD_NOT_ALLOWED,
+    ];
+    let (mut walked, mut own) = (0, 0);
+    for route in routes() {
+        let name = format!("{} {}", route.method, route.path);
+        // Each refusal counts for whoever sent it.
+        state.token_limit = Default::default();
+        state.connect_limit = Default::default();
+        state.agent_limit = Default::default();
+        state.aws_limit = Default::default();
+        state.move_limit = Default::default();
+        let router = router_from(state.clone(), routes());
+        let url = any_url(route.path);
+        // Also in its own system.
+        let of_its_own = route.path.replace("{id}", &system.0.to_string());
+        if !matches!(route.access, Access::MoveCode | Access::Move) {
+            for app in [&code, &pass] {
+                for url in [&*url, &any_url(&of_its_own)] {
+                    let request = app.request(route.method.clone(), url);
+                    let status = send(&router, request).await.status;
+                    assert!(refused.contains(&status), "{name}: {status}");
+                    // As systems and their agents prove themselves.
+                    for scheme in ["Triple-C", "Triple-C-Enrol"] {
+                        let mut request = app.request(route.method.clone(), url);
+                        let value = format!("{scheme} {}", app.secret).parse().unwrap();
+                        let headers = request.headers_mut();
+                        headers.insert(header::AUTHORIZATION, value);
+                        let status = send(&router, request).await.status;
+                        assert!(refused.contains(&status), "{name}: {status}");
+                    }
+                }
+                if route.access != Access::Public {
+                    // As a session.
+                    let mut client = Client::anonymous(&router);
+                    client.token = Some(app.secret.clone());
+                    let status = client.send(route.method.clone(), &url, None).await.status;
+                    assert!(refused.contains(&status), "{name}: {status}");
+                }
+            }
+            walked += 1;
+            continue;
+        }
+        own += 1;
+        // The other of the two is refused as well.
+        let wrong = match route.access {
+            Access::MoveCode => &pass.secret,
+            _ => &code.secret,
+        };
+        let session = client.token.clone().unwrap();
+        for secret in [
+            wrong,
+            &session,
+            program.api_token.as_ref().unwrap(),
+            &credential,
+            &agent.credential,
+        ] {
+            let app = App::with(&router, secret);
+            let status = app.send(route.method.clone(), &url).await.status;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
+        }
+    }
+    assert!(walked > 150 && own == 11, "{walked} {own}");
+    assert_eq!(
+        (count("activity").await, count("systems").await),
+        before,
+        "something was done"
+    );
+    // Both are still good for what they are for.
+    assert!(pass.is_let_in().await);
+    assert_eq!(code.start().await.status, StatusCode::CREATED);
     common::drop_test_db(pool).await;
 }
 
@@ -622,6 +784,10 @@ async fn every_object_route_hides_other_peoples_objects() {
             // It is off, which is said only to whom it belongs.
             "/api/systems/{id}/update" => reply.text().contains("Start it first"),
             "/api/voice/readings/{reading}/{piece}" => reply.text().contains("gone"),
+            // The system has to be asked, and is not there.
+            "/api/systems/{id}/moves/{move}/items" => reply.text().contains("not_connected"),
+            // It is in its place already.
+            "/api/systems/{id}/moves/{move}/place" => reply.text().contains("\"placed\""),
             // It takes no JSON.
             "/api/systems/{id}/terminals/{terminal}/pictures" => {
                 reply.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
@@ -735,7 +901,7 @@ fn window() -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 12] = [
+const NOT_LIMITED: [&str; 20] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
     // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
@@ -754,6 +920,18 @@ const NOT_LIMITED: [&str; 12] = [
     // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
     // `tests/mcp.rs` and `tests/notes.rs`.
     "POST /mcp",
+    // The desktop app is no user. Each of these can be done once for each code, which spent
+    // the limit when it was made.
+    "POST /api/move",
+    "POST /api/move/finish",
+    "DELETE /api/move",
+    // And these are what it is for: they have the limit of a pass, and none of them can do
+    // more than one copy into one system.
+    "PUT /api/move/plan",
+    "POST /api/move/bundles/{bundle}",
+    "PUT /api/move/bundles/{bundle}/{offset}",
+    "POST /api/move/bundles/{bundle}/unpack",
+    "POST /api/move/place",
     // Every page sends it, and it changes when a device was seen. It adds to the log
     // only as it removes a device of somebody else, which spent the limit.
     "POST /api/me/devices/visit",
@@ -1006,6 +1184,7 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
         "GET /api/systems/{id}/ports",
+        "GET /api/systems/{id}/moves",
         "GET /api/systems/{id}/editor",
         "POST /api/ports/{name}/enter",
     ];

@@ -239,6 +239,60 @@ in_a_browser! {
     switching_it_off_for_everybody_makes_it_silent
 }
 
+/// The same with systems that have these conversations.
+async fn browse_with_conversations(name: &'static str) {
+    browse_with_conversations_and(name, &[]).await;
+}
+
+async fn browse_with_conversations_and(name: &'static str, settings: &[(&str, &str)]) {
+    let look = Duration::from_millis(20);
+    let site = Site::with_settings(|_| {}, |timing| timing.look = look, settings).await;
+    let of = |n: u32, title: Option<String>, folder: &str, is: &str, hours: u32| {
+        let id = n.to_string().repeat(32);
+        let mut id: Vec<char> = id.chars().collect();
+        // As Claude Code makes them.
+        (id[12], id[16]) = ('4', '8');
+        let id = Uuid::parse_str(&id.into_iter().collect::<String>()).unwrap();
+        json!({ "id": id, "title": title, "folder": folder, "folder_is": is,
+                "ago": hours * 3600 + 60 })
+    };
+    let fixes = Some("<b>Fix</b> the login".into());
+    site.setup.fake.tmux().conversations = vec![
+        of(1, fixes, "/workspace/a <i>b</i>", "there", 5),
+        of(2, Some("😀".repeat(150)), "/workspace/gone", "gone", 72),
+        of(3, None, "/workspace", "there", 200),
+    ];
+    browse_on(&site, name).await;
+    site.finish().await;
+}
+
+/// And with a backend that could be woken, as in [`browse_waking`].
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_sleeping_backend_is_woken_before_a_conversation_goes_on() {
+    let settings = [("TCW_WAKE_SOCKET", "/nowhere/wake.sock")];
+    let name = "a_sleeping_backend_is_woken_before_a_conversation_goes_on";
+    browse_with_conversations_and(name, &settings).await;
+}
+
+macro_rules! with_conversations {
+    ($($name:ident)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            browse_with_conversations(stringify!($name)).await;
+        }
+    )*};
+}
+
+with_conversations! {
+    an_earlier_conversation_goes_on_in_a_new_terminal
+    a_conversation_that_is_open_leads_to_where_it_is
+    conversations_that_cannot_be_listed_or_are_not_there_are_said
+    a_conversation_gets_a_tab_of_its_own
+    a_long_list_of_conversations_can_always_be_closed
+}
+
 /// The same with an AWS that is not real, where everything is that `web/aws` makes. This
 /// service has a role there, and somebody a key.
 async fn browse_at_aws(name: &'static str) {
