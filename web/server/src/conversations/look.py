@@ -101,12 +101,29 @@ def is_theirs(folder, name):
     return name == ours or (len(ours) > 200 and name.startswith(ours[:200]))
 
 
-def is_there(folder):
+def is_text(folder):
+    """Whether it arrives as it is. Otherwise the answer would have the name of another one."""
+    try:
+        return bool(folder.encode())
+    except UnicodeEncodeError:
+        return False
+
+
+def state(folder):
+    """Whether a terminal can begin there: "there", "gone" or "unusable"."""
+    if folder is None:
+        return "unusable"
     try:
         real = os.path.realpath(folder)
-        return os.path.isdir(real) and any(real == root or real.startswith(root + "/") for root in ROOTS)
+        is_folder = stat.S_ISDIR(os.stat(real).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return "gone"
     except (OSError, ValueError):
-        return False
+        return "unusable"
+    if not is_folder:
+        return "gone"
+    is_ours = any(real == root or real.startswith(root + "/") for root in ROOTS)
+    return "there" if is_ours and os.access(real, os.X_OK) else "unusable"
 
 
 def seconds(moment):
@@ -158,7 +175,7 @@ def read(path, changed, now):
     folders = [one["cwd"] for one in both if isinstance(one.get("cwd"), str)]
     kept_in = os.path.basename(os.path.dirname(path))
     folder = next((one for one in folders if is_theirs(one, kept_in)), folders[0] if folders else None)
-    if folder is None or not folder.startswith("/") or len(folder) > MOST_FOLDER:
+    if folder is None or not folder.startswith("/") or len(folder) > MOST_FOLDER or not is_text(folder):
         folder = None
     # The file may be a copy, which is younger, and is changed by only opening it.
     at = next((at for at in (seconds(one.get("timestamp")) for one in reversed(both)) if at), changed)
@@ -166,7 +183,7 @@ def read(path, changed, now):
         "id": identity,
         "title": title,
         "folder": folder,
-        "is_folder_there": folder is not None and is_there(folder),
+        "folder_is": state(folder),
         # No more than the service takes for a time.
         "ago": min(max(0, int(now - at)), 2**32 - 1),
     }

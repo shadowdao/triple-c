@@ -241,20 +241,20 @@ in_a_browser! {
 /// The same with systems that have these conversations.
 async fn browse_with_conversations(name: &'static str) {
     let site = Site::with(|_| {}, |timing| timing.look = Duration::from_millis(20)).await;
-    let of = |n: u32, title: Option<String>, folder: &str, is_there: bool, hours: u32| {
+    let of = |n: u32, title: Option<String>, folder: &str, is: &str, hours: u32| {
         let id = n.to_string().repeat(32);
         let mut id: Vec<char> = id.chars().collect();
         // As Claude Code makes them.
         (id[12], id[16]) = ('4', '8');
         let id = Uuid::parse_str(&id.into_iter().collect::<String>()).unwrap();
-        json!({ "id": id, "title": title, "folder": folder, "is_folder_there": is_there,
+        json!({ "id": id, "title": title, "folder": folder, "folder_is": is,
                 "ago": hours * 3600 + 60 })
     };
     let fixes = Some("<b>Fix</b> the login".into());
     site.setup.fake.tmux().conversations = vec![
-        of(1, fixes, "/workspace/a <i>b</i>", true, 5),
-        of(2, Some("😀".repeat(150)), "/workspace/gone", false, 72),
-        of(3, None, "/workspace", true, 200),
+        of(1, fixes, "/workspace/a <i>b</i>", "there", 5),
+        of(2, Some("😀".repeat(150)), "/workspace/gone", "gone", 72),
+        of(3, None, "/workspace", "there", 200),
     ];
     browse_on(&site, name).await;
     site.finish().await;
@@ -275,6 +275,7 @@ with_conversations! {
     a_conversation_that_is_open_leads_to_where_it_is
     conversations_that_cannot_be_listed_or_are_not_there_are_said
     a_conversation_gets_a_tab_of_its_own
+    a_long_list_of_conversations_can_always_be_closed
 }
 
 /// The same with an AWS that is not real, where everything is that `web/aws` makes. This

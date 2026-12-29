@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -217,6 +218,11 @@ fn the_folder_is_the_one_in_which_it_was_begun() {
     let long = format!("{}/{}", home.folder("workspace"), "x".repeat(230));
     fs::create_dir(&long).unwrap();
     let cut = format!("{}-uik8wr", &named(&long)[..200]);
+    let heart = home.folder("workspace/\u{2764}\u{fe0f} app");
+    fs::create_dir(&heart).unwrap();
+    // A byte that is no text: what is said of it would be the name of another folder.
+    let byte = std::ffi::OsString::from_vec(b"workspace/\xff".to_vec());
+    fs::create_dir(home.at("").join(byte)).unwrap();
     for (n, folder) in [&app, &gone, &elsewhere, &link, &up]
         .into_iter()
         .enumerate()
@@ -228,22 +234,28 @@ fn the_folder_is_the_one_in_which_it_was_begun() {
     let lines = ["/tmp", &long].map(|folder| format!("{}\n", says("x", folder)));
     home.write(5, &cut, lines.concat().as_bytes(), 5);
     home.add(6, "/nowhere", &[says("x", "relative")], 6);
+    home.add(7, &heart, &[says("x", &heart)], 7);
+    let odd = says("x", &home.folder("workspace/BYTE")).to_string();
+    let odd = odd.replace("BYTE", "\\udcff");
+    home.write(8, "odd", odd.as_bytes(), 8);
 
     let listed = home.list();
     let folders: Vec<_> = listed["conversations"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|one| (one["folder"].clone(), one["is_folder_there"].clone()))
+        .map(|one| (one["folder"].clone(), one["folder_is"].clone()))
         .collect();
     let expected = [
-        (json!(app), json!(true)),
-        (json!(gone), json!(false)),
-        (json!(elsewhere), json!(false)),
-        (json!(link), json!(false)),
-        (json!(up), json!(false)),
-        (json!(long), json!(true)),
-        (json!(null), json!(false)),
+        (json!(app), json!("there")),
+        (json!(gone), json!("gone")),
+        (json!(elsewhere), json!("unusable")),
+        (json!(link), json!("unusable")),
+        (json!(up), json!("unusable")),
+        (json!(long), json!("there")),
+        (json!(null), json!("unusable")),
+        (json!(heart), json!("there")),
+        (json!(null), json!("unusable")),
     ];
     assert_eq!(folders, expected);
 }
@@ -437,7 +449,7 @@ fn only_an_id_is_looked_for() {
 
 fn said(change: impl FnOnce(&mut Value)) -> Option<Conversation> {
     let mut one = json!({ "id": Uuid::from_u128(1), "title": "x", "folder": "/workspace/app",
-                          "is_folder_there": true, "ago": 60 });
+                          "folder_is": "there", "ago": 60 });
     change(&mut one);
     let said = json!({ "conversations": [one], "are_all": true });
     let read = read(said.to_string().as_bytes(), Utc::now())?;
@@ -472,7 +484,7 @@ fn what_a_system_says_is_checked() {
     let open = said(|one| one["open"] = json!({ "terminal": "$(id)" })).unwrap();
     assert!(open.open.unwrap().terminal.is_none());
 
-    let one = json!({ "id": Uuid::nil(), "is_folder_there": false, "ago": u32::MAX });
+    let one = json!({ "id": Uuid::nil(), "folder_is": "gone", "ago": u32::MAX });
     let many = json!({ "conversations": vec![one; 60], "are_all": true });
     let many = read(many.to_string().as_bytes(), Utc::now()).unwrap();
     assert!(many.conversations.len() == MOST && !many.are_all);
@@ -481,19 +493,13 @@ fn what_a_system_says_is_checked() {
 
 #[test]
 fn it_goes_on_in_its_folder_only_if_that_is_one_of_the_users() {
-    let goes_on = |folder: &str, is_there: bool| {
+    let goes_on = |folder: &str, is: &str| {
         let one = said(|one| {
             one["folder"] = folder.into();
-            one["is_folder_there"] = is_there.into();
+            one["folder_is"] = is.into();
         });
         let one = one.unwrap();
-        let there = one.to_continue().folder;
-        // What the page is told is what is done.
-        assert_eq!(
-            one.is_folder_there,
-            there != "/workspace" || folder == there
-        );
-        there
+        (one.to_continue().folder, one.folder_is, one.folder)
     };
     for good in [
         "/workspace",
@@ -501,21 +507,39 @@ fn it_goes_on_in_its_folder_only_if_that_is_one_of_the_users() {
         "/home/claude",
         "/home/claude/x",
     ] {
-        assert_eq!(goes_on(good, true), good);
+        let expected = (good.into(), Folder::There, Some(good.into()));
+        assert_eq!(goes_on(good, "there"), expected);
     }
-    for bad in [
-        "/etc",
-        "/",
-        "",
-        "workspace/app",
-        "/workspaces/app",
-        "/home/claude2",
-        "/workspace/../etc",
-        "/workspace/a\nb",
-        "/workspace/a\u{202e}b",
-        &format!("/workspace/{}", "x".repeat(1100)),
+    // It is shown without what nobody sees, and used as it is.
+    for (real, shown) in [
+        ("/workspace/\u{2764}\u{fe0f} app", "/workspace/\u{2764} app"),
+        ("/workspace/a\u{202e}b", "/workspace/ab"),
     ] {
-        assert_eq!(goes_on(bad, true), "/workspace", "{bad:?}");
+        let expected = (real.into(), Folder::There, Some(shown.into()));
+        assert_eq!(goes_on(real, "there"), expected);
     }
-    assert_eq!(goes_on("/workspace/gone", false), "/workspace");
+    let long = format!("/workspace/{}", "x".repeat(1100));
+    for (bad, shown) in [
+        ("/etc", Some("/etc")),
+        ("/", Some("/")),
+        ("", None),
+        ("workspace/app", Some("workspace/app")),
+        ("/workspaces/app", Some("/workspaces/app")),
+        ("/home/claude2", Some("/home/claude2")),
+        ("/workspace/../etc", Some("/workspace/../etc")),
+        ("/workspace/a\nb", Some("/workspace/ab")),
+        (&long, None),
+    ] {
+        // It is there, and nobody says that it is not.
+        let expected = (
+            "/workspace".into(),
+            Folder::Unusable,
+            shown.map(String::from),
+        );
+        assert_eq!(goes_on(bad, "there"), expected, "{bad:?}");
+    }
+    for (is, expected) in [("gone", Folder::Gone), ("unusable", Folder::Unusable)] {
+        let (folder, is, _) = goes_on("/workspace/x", is);
+        assert_eq!((&folder[..], is), ("/workspace", expected));
+    }
 }

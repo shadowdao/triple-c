@@ -35,13 +35,25 @@ pub struct Conversation {
     pub id: Uuid,
     /// Its name, or how it begins. `None` if neither was found.
     pub title: Option<String>,
-    /// Where it was begun.
+    /// Where it was begun, as a person can read it. It can differ from the real name.
     pub folder: Option<String>,
-    /// If not, it goes on in `/workspace`.
-    pub is_folder_there: bool,
+    pub folder_is: Folder,
+    /// The real name, if it goes on there.
+    #[serde(skip)]
+    real: Option<String>,
     pub at: DateTime<Utc>,
     /// Where it is open now, if it is.
     pub open: Option<Open>,
+}
+
+/// Unless it is there, the conversation goes on in `/workspace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Folder {
+    There,
+    Gone,
+    /// It may be there, but no terminal of ours begins in it, or it is not known.
+    Unusable,
 }
 
 #[derive(Serialize)]
@@ -66,10 +78,9 @@ pub struct Continued {
 
 impl Conversation {
     pub fn to_continue(&self) -> Continued {
-        let folder = self.folder.clone().filter(|_| self.is_folder_there);
         Continued {
             id: self.id,
-            folder: folder.unwrap_or_else(|| ROOTS[0].into()),
+            folder: self.real.clone().unwrap_or_else(|| ROOTS[0].into()),
         }
     }
 }
@@ -110,7 +121,7 @@ struct SaidOfOne {
     id: String,
     title: Option<String>,
     folder: Option<String>,
-    is_folder_there: bool,
+    folder_is: Folder,
     /// How many seconds ago: the clock there may be wrong.
     ago: u32,
     open: Option<SaidOfOpen>,
@@ -127,12 +138,18 @@ fn read(said: &[u8], now: DateTime<Utc>) -> Option<Conversations> {
     let is_long = said.conversations.len() > MOST;
     let all = said.conversations.into_iter().take(MOST);
     let conversations = all.map(|one| {
-        let folder = one.folder.filter(|folder| is_plain(folder));
+        let folder = one.folder.filter(|folder| folder.len() <= MAX_FOLDER);
+        let is_there = one.folder_is == Folder::There;
+        let real = folder.clone().filter(|real| is_there && is_allowed(real));
         Some(Conversation {
             id: id(&one.id)?,
-            title: one.title.and_then(|title| clean(&title)),
-            is_folder_there: one.is_folder_there && folder.as_deref().is_some_and(is_allowed),
-            folder,
+            title: one.title.and_then(|title| clean(&title, MAX_TITLE)),
+            folder: folder.and_then(|folder| clean(&folder, MAX_FOLDER)),
+            folder_is: match one.folder_is {
+                Folder::There if real.is_none() => Folder::Unusable,
+                is => is,
+            },
+            real,
             at: now - TimeDelta::seconds(one.ago.into()),
             open: one.open.map(|open| Open {
                 terminal: open.terminal.and_then(|text| id(&text)).map(TerminalId),
@@ -151,25 +168,22 @@ fn id(text: &str) -> Option<Uuid> {
     id.filter(|id| id.to_string() == text)
 }
 
-fn clean(title: &str) -> Option<String> {
+/// What a person can read of it.
+fn clean(text: &str, most: usize) -> Option<String> {
     let is_seen = |c: &char| !c.is_control() && !is_unseen(*c);
-    let title: String = title.chars().filter(is_seen).take(MAX_TITLE).collect();
-    Some(title.trim().to_owned()).filter(|title| !title.is_empty())
+    let text: String = text.chars().filter(is_seen).take(most).collect();
+    Some(text.trim().to_owned()).filter(|text| !text.is_empty())
 }
 
-/// Whether a folder can be shown, and is what it looks like.
-fn is_plain(folder: &str) -> bool {
-    let is_odd = |c: char| c.is_control() || is_unseen(c);
-    folder.starts_with('/') && folder.len() <= MAX_FOLDER && !folder.contains(is_odd)
-}
-
-/// Whether it is one of [`ROOTS`] or below, by its name alone.
+/// Whether it is one of [`ROOTS`] or below, by its name alone, and has nothing in it that
+/// a terminal could take for a key.
 fn is_allowed(folder: &str) -> bool {
     let is_below = |root: &str| {
         let rest = folder.strip_prefix(root);
         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    ROOTS.into_iter().any(is_below) && !folder.split('/').any(|part| part == "..")
+    let is_odd = folder.contains(char::is_control) || folder.split('/').any(|part| part == "..");
+    ROOTS.into_iter().any(is_below) && !is_odd
 }
 
 #[cfg(test)]

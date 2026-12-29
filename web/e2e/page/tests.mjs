@@ -12040,6 +12040,61 @@ const TESTS = {
     check((await dialog(page).count()) === 0, "it is back");
   },
 
+  async a_long_list_of_conversations_can_always_be_closed(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const [list, terminals] = [`/api/systems/${id}/conversations`, `/api/systems/${id}/terminals`];
+    const page = await world.open();
+    way.meddle = ({ method, path }) => {
+      if (method === "POST" && path === terminals) return { status: 409, body: { error: "there are too many" } };
+      if (path !== list) return undefined;
+      return (text) => {
+        const [one] = JSON.parse(text).conversations;
+        const conversations = Array.from({ length: 50 }, (_, n) => ({
+          ...one,
+          id: `11111111-1111-4111-8111-${String(n).padStart(12, "0")}`,
+          title: `Conversation ${n + 1}.`,
+          folder_is: n === 1 ? "unusable" : "there",
+        }));
+        return JSON.stringify({ conversations, are_all: false });
+      };
+    };
+    // Seen as a whole, and nothing over it.
+    const isInView = (one) =>
+      one.evaluate((found) => {
+        const { left, right, top, bottom } = found.getBoundingClientRect();
+        const isOnTop = (y) => found.contains(document.elementFromPoint((left + right) / 2, y));
+        return top >= 0 && bottom <= innerHeight && isOnTop(top + 2) && isOnTop(bottom - 2);
+      });
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 640 });
+      await continueButton(page).click();
+      const rows = dialog(page).locator(".conversation");
+      await until("all are there", async () => (await rows.count()) === 50);
+      const close = button(dialog(page), "Close");
+      await hasFocus(page, "Close");
+      check(await isInView(close), `"Close" is out of view at ${width}`);
+      const second = await rows.nth(1).textContent();
+      check(second.endsWith("Its folder cannot be used here, so it goes on in /workspace."), second);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/many-conversations-${width}.png` });
+      // Whoever goes through them by keyboard sees where they are.
+      for (let n = 0; n < 20; n += 1) await page.keyboard.press("Shift+Tab");
+      for (let n = 0; n < 10; n += 1) {
+        await page.keyboard.press("Tab");
+        const focus = page.locator(":focus");
+        check(await isInView(focus), `the focus is out of view at ${width}: ${await focus.textContent()}`);
+      }
+      check(await isInView(close), `"Close" went out of view at ${width}`);
+      // What is wrong is said where somebody is.
+      await conversationRow(page, "Conversation 25.").click();
+      const problem = dialog(page).locator(".problem");
+      await until("it is said", async () => (await problem.textContent()) === "The terminal was not created: there are too many.");
+      check(await isInView(problem), `the problem is out of view at ${width}`);
+      await close.click();
+      await dialog(page).waitFor({ state: "detached" });
+    }
+  },
+
   async a_conversation_gets_a_tab_of_its_own(world) {
     const { way, context, create } = world;
     const id = await create("box");

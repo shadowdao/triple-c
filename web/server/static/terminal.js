@@ -977,8 +977,9 @@ function askForConversation(system, create) {
   // Safari does not take one without its dots for a list.
   list.role = "list";
   const older = added(dialog, "p", "", "none");
-  const problem = addProblem(dialog);
+  // These stay in view, however long the list is.
   const actions = added(dialog, "div", "", "actions");
+  const problem = addProblem(actions);
   let isBusy = false;
   let shownAt = 0;
 
@@ -1005,7 +1006,7 @@ function askForConversation(system, create) {
     if (note.textContent === "Creating the terminal.") setText(note, "");
   };
   const addRow = (one) => {
-    const { title, folder, is_folder_there, at, open } = one;
+    const { title, folder, folder_is, at, open } = one;
     const item = added(list, "li", "");
     const isElsewhere = open && !open.terminal;
     const row = isElsewhere ? added(item, "div", "", "conversation") : addedButton(item, "", "conversation", () => {
@@ -1023,7 +1024,7 @@ function askForConversation(system, create) {
       ? isElsewhere
         ? "Open in another program of this system. End it there first."
         : "Open in a terminal, which this leads to."
-      : !is_folder_there && "Its folder is not there, so it goes on in /workspace.";
+      : { gone: "Its folder is not there, so it goes on in /workspace.", unusable: "Its folder cannot be used here, so it goes on in /workspace." }[folder_is];
     if (!what) return;
     row.append(" ");
     added(row, "span", what, "why");

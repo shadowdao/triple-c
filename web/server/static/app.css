@@ -1974,6 +1974,24 @@ ul.rows {
   margin: 0;
 }
 
+/* The list can be much longer than the screen. Whoever goes through it by keyboard has to
+   see the row they are on, and not have it behind these. */
+.conversations {
+  scroll-padding-block: var(--space-4) 5rem;
+}
+
+.conversations > .actions {
+  position: sticky;
+  bottom: calc(-1 * var(--space-6));
+  margin-inline: calc(-1 * var(--space-6));
+  padding: var(--space-3) var(--space-6);
+  background: var(--bg-overlay);
+}
+
+.conversations > .actions > .problem {
+  flex-basis: 100%;
+}
+
 .conversations .rows {
   gap: var(--space-1);
   padding: 0;

@@ -63,7 +63,7 @@ const GO_TO_FOLDER: &str = r#"cd -P -- "$1" 2>/dev/null && case $PWD/ in
 *) false ;;
 esac || {
   cd /workspace
-  echo "Triple-C: the folder of this conversation is not there, so it goes on in /workspace"
+  echo "Triple-C: the folder of this conversation is not there or cannot be used, so it goes on in /workspace"
 }
 shift"#;
 

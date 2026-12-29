@@ -18,7 +18,7 @@ fn path(setup: &Setup) -> String {
 }
 
 fn conversation(id: Uuid, folder: &str) -> Value {
-    json!({ "id": id, "title": "Fix the login", "folder": folder, "is_folder_there": true,
+    json!({ "id": id, "title": "Fix the login", "folder": folder, "folder_is": "there",
             "ago": 3600 })
 }
 
@@ -49,10 +49,10 @@ async fn a_conversation_is_listed_and_goes_on_in_its_folder() {
         assert!((3600..3660).contains(&ago), "{ago}");
     }
     let expected = json!([
-        { "id": id, "title": "Fix the login", "folder": folder, "is_folder_there": true,
+        { "id": id, "title": "Fix the login", "folder": folder, "folder_is": "there",
           "open": null },
         // It is there, and nobody goes there from here.
-        { "id": other, "title": null, "folder": "/etc", "is_folder_there": false,
+        { "id": other, "title": null, "folder": "/etc", "folder_is": "unusable",
           "open": { "terminal": terminal } },
     ]);
     assert_eq!(listed["conversations"], expected);
@@ -102,7 +102,7 @@ async fn one_whose_folder_is_gone_goes_on_in_the_workspace() {
     let ann = setup.ann().await;
     let (gone, outside) = (Uuid::new_v4(), Uuid::new_v4());
     let mut first = conversation(gone, "/workspace/gone");
-    first["is_folder_there"] = false.into();
+    first["folder_is"] = "gone".into();
     setup.fake.tmux().conversations = vec![first, conversation(outside, "/workspace/../etc")];
 
     for id in [gone, outside] {
@@ -111,6 +111,28 @@ async fn one_whose_folder_is_gone_goes_on_in_the_workspace() {
         let made = reply.json()["id"].as_str().unwrap().to_owned();
         assert_eq!(setup.fake.tmux().sessions[&made].inner[4], "/workspace/");
     }
+    setup.finish().await;
+}
+
+/// What is taken out of what the page shows is part of the name on the system.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_an_emoji_is_the_one_on_the_system() {
+    let setup = Setup::new().await;
+    let ann = setup.ann().await;
+    let (id, folder) = (Uuid::new_v4(), "/workspace/\u{2764}\u{fe0f} app");
+    setup.fake.tmux().conversations = vec![conversation(id, folder)];
+    let path = format!("/api/systems/{}/conversations", setup.system.0);
+    let listed = ann.get(&path).await.json();
+    let one = &listed["conversations"][0];
+    assert_eq!(one["folder"], "/workspace/\u{2764} app");
+    assert_eq!(one["folder_is"], "there");
+    // And nobody is told of the other one.
+    assert_eq!(one.as_object().unwrap().len(), 6, "{one}");
+    let reply = continues(&setup, &ann, json!(id)).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    let made = reply.json()["id"].as_str().unwrap().to_owned();
+    let used = setup.fake.tmux().sessions[&made].inner[4].clone();
+    assert_eq!(used, format!("{folder}/"));
     setup.finish().await;
 }
 

@@ -66,11 +66,11 @@ async fn nothing_of_a_terminal_is_in_the_log() {
     }
     // Nor what is known of a conversation.
     let id = Uuid::new_v4();
-    let of = |id: Uuid, is_there: bool| {
+    let of = |id: Uuid, is: &str| {
         json!({ "id": id, "title": "s3cret-title", "folder": "/workspace/s3cret-folder",
-                "is_folder_there": is_there, "ago": 5 })
+                "folder_is": is, "ago": 5 })
     };
-    setup.fake.tmux().conversations = vec![of(id, true), of(Uuid::new_v4(), false)];
+    setup.fake.tmux().conversations = vec![of(id, "there"), of(Uuid::new_v4(), "gone")];
     let conversations = format!("/api/systems/{}/conversations", setup.system.0);
     let listed = ann.get(&conversations).await.text().to_owned();
     assert!(listed.contains("s3cret-title") && listed.contains("s3cret-folder"));
