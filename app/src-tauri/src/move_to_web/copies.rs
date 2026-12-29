@@ -939,6 +939,19 @@ impl Copies {
                 Err(refusal) if refusal.code() == Some("not_placed") => {
                     self.placed(project_id, None);
                 }
+                // As in `run::finish`: nobody here can know.
+                Err(Refusal::NotLetIn) => {
+                    self.put_away(project_id);
+                    let view = View::Stopped {
+                        to,
+                        problem: Problem::end_unseen(),
+                        can_continue: false,
+                        can_cancel: false,
+                        can_forget: true,
+                        missing: None,
+                    };
+                    return Ok(self.show(project_id, view));
+                }
                 _ => return Ok(self.complete(project_id, done)),
             }
         }

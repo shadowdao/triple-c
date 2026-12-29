@@ -158,6 +158,15 @@ impl Problem {
         )
     }
 
+    /// The pass has ended, and no answer has said why.
+    pub fn end_unseen() -> Problem {
+        Problem::new(
+            "end-unseen",
+            "The copy has ended, but the last answer of the service did not get here. The page of the system shows whether the \
+             copy arrived.",
+        )
+    }
+
     pub fn too_late() -> Problem {
         Problem::new(
             "too-late",

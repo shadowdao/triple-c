@@ -558,8 +558,10 @@ impl<S: Source> Run<S> {
         // what came of it if this was ended before the answer is here.
         (self.job.placed)(Some(&outcome));
         match self.patiently(TRIES, || client.finish()).await {
-            // The answer to an earlier one was lost.
-            Ok(()) | Err(Refusal::NotLetIn) => {}
+            Ok(()) => {}
+            // The answer to an earlier one was lost, or it was taken back or cancelled
+            // meanwhile. The pass says the same in both cases.
+            Err(Refusal::NotLetIn) => return Err(Halt::Over(Problem::end_unseen())),
             Err(refusal) if refusal.code() == Some("not_placed") => {
                 (self.job.placed)(None);
                 return Ok(Next::Turn);

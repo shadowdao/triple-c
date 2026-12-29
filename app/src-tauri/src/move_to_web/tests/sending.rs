@@ -505,7 +505,6 @@ async fn an_answer_that_is_lost_does_no_harm() {
         "POST /bundles/1/unpack",
         "PUT /bundles/2",
         "POST /place",
-        "POST /finish",
     ] {
         service.inner().instead.push(Instead {
             at,

@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::sending::{code_of, memory, open, App};
-use super::service::{Service, CODE};
+use super::service::{Instead, Service, CODE};
 use super::{unit, FIRST};
 use crate::move_to_web::copies::{Keep, View};
 use crate::move_to_web::run::{Notes, Stage};
@@ -398,7 +398,41 @@ async fn at_the_end(status: u16) -> (Service, App) {
 }
 
 #[tokio::test]
-async fn cancel_while_the_end_is_told_says_that_it_is_done() {
+async fn a_copy_that_has_ended_before_the_service_said_so_is_not_done() {
+    // The answer is lost, or the copy was taken back meanwhile: the pass says the same.
+    for is_lost in [true, false] {
+        let service = Service::start().await;
+        let app = App::new();
+        service.inner().instead.push(Instead {
+            at: "POST /finish",
+            times: 1,
+            status: 502,
+            body: String::new(),
+            headers: Vec::new(),
+            is_done: is_lost,
+        });
+        if !is_lost {
+            let ended = json!({"error": "not signed in", "code": "copy_pass_ended"});
+            service.instead("POST /finish", 1, 401, ended);
+        }
+        app.begun(&service).await;
+        assert_eq!(
+            app.stopped().await,
+            ("end-unseen".to_string(), [false, false, true])
+        );
+        let View::Stopped { problem, .. } = app.view() else {
+            unreachable!();
+        };
+        assert!(problem.text.contains("page of the system"));
+        assert!(app.copies.kept_text(&app.project).is_none());
+        assert!(app.folder_is_empty());
+        // Nor after a restart.
+        assert_eq!(app.again().view(), View::None);
+    }
+}
+
+#[tokio::test]
+async fn cancel_while_the_end_is_told_does_not_say_that_it_is_done() {
     let service = Service::start().await;
     let app = App::new();
     // It is done there at once, and nobody here knows yet.
@@ -407,12 +441,10 @@ async fn cancel_while_the_end_is_told_says_that_it_is_done() {
     service.until("POST /finish").await;
     service.inner().hold = None;
     assert!(service.inner().is_finished);
-    let View::Done { outcome, .. } = app.cancel().await else {
-        panic!("{:?}", app.view());
-    };
-    assert!(outcome.placed.files > 0);
+    assert_eq!(code_of(&app.cancel().await), "end-unseen");
+    assert_eq!(app.stopped().await.1, [false, false, true]);
     assert!(app.copies.kept_text(&app.project).is_none());
-    assert_eq!(app.files(), ["done.json", "lock"]);
+    assert!(app.folder_is_empty());
 }
 
 #[tokio::test]
