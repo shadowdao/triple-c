@@ -1066,6 +1066,24 @@ async fn a_shared_key_for_more_servers_has_to_be_chosen_again() {
         );
     }
 
+    // Each sees only what they have chosen themselves.
+    let of_lea = "WITH made AS (INSERT INTO systems (id, owner_id, name)
+                      SELECT gen_random_uuid(), id, 'hers' FROM users
+                      WHERE email = 'lea@example.com' RETURNING id)
+                  INSERT INTO system_secrets SELECT id, $1, '{\"hosts\": [\"x\"]}' FROM made";
+    let id: Uuid = serde_json::from_value(deploy["id"].clone()).unwrap();
+    let of_lea = sqlx::query(of_lea).bind(id);
+    let made = of_lea.execute(&world.setup.pool).await.unwrap();
+    assert_eq!(made.rows_affected(), 1);
+    for (who, hosts) in [
+        (&world.ann, json!([HOST, "*.lan"])),
+        (&world.lea, json!(["x"])),
+    ] {
+        let listed = world.listed(who, &deploy).await;
+        assert_eq!(listed["chosen_for"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["chosen_for"][0]["hosts"], hosts);
+    }
+
     // Whoever changes something else has not looked at it.
     assert_eq!(world.choose(&both).await.status, StatusCode::NO_CONTENT);
     assert!(!is_given().await);

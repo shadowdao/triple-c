@@ -180,6 +180,11 @@ async fn it_is_given_what_a_shell_is_and_only_when_it_is_opened() {
         let expected = command(Do::Open(How::default()), &RELEASES[0], &from, 27901);
         assert_eq!(opens, expected);
     }
+    // It opens without them too, and says so.
+    editor.fake.tmux().ssh_keys_exit = Some(6);
+    let opened = editor.does(OPEN, Some(json!({}))).await.json();
+    let problem = opened["ssh_key_problem"].as_str().unwrap();
+    assert!(problem.contains("another account"), "{problem}");
     editor.world.finish().await;
 }
 

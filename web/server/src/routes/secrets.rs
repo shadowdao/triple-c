@@ -123,7 +123,7 @@ impl Listing {
     /// servers it was chosen for. Its metadata has those of now.
     async fn outgrown(&self, listed: &Listed) -> anyhow::Result<Value> {
         let secret = &listed.secret;
-        let user = self.user.user_id().filter(|_| listed.can_use);
+        let user = self.user.user_id();
         let Some(user) = user.filter(|_| !listed.systems.is_empty()) else {
             return Ok(json!([]));
         };
