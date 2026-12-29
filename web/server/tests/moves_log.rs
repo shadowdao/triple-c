@@ -25,6 +25,10 @@ async fn the_log_holds_neither_code_nor_pass() {
     let pass = App::with(&router, started["pass"].as_str().unwrap());
     assert!(pass.is_let_in().await);
     assert_eq!(code.start().await.status, StatusCode::UNAUTHORIZED);
+    sqlx::query("UPDATE moves SET placed = '{}', is_placing = true")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(pass.finish().await, StatusCode::NO_CONTENT);
     assert!(!pass.is_let_in().await);
     // A failure of the service's own is logged with its cause.

@@ -22,6 +22,7 @@ no TLS of its own and writes no files.
 - [Terminals](#terminals)
 - [Rebuild a system](#rebuild-a-system)
 - [Snapshots](#snapshots)
+- [Copies from the desktop app](#copies-from-the-desktop-app)
 - [Reverse proxy](#reverse-proxy)
 - [Set up web ports](#set-up-web-ports)
 - [Private certificate authority](#private-certificate-authority)
@@ -2637,6 +2638,75 @@ Then the owner starts it. **This is wrong, and can destroy files at the next sta
 - if it is only believed that nothing was touched, or
 - if the VM is still locked.
 
+## Copies from the desktop app
+
+The desktop app can copy the conversations of a project, with Claude's memory, plans and own skills, agents and commands, into a
+system ("Copy to Triple-C Web"). The project on the computer stays as it is. The owner of the system gets a line on its page, which
+is good once and for 10 minutes, and pastes it into the app. With what the app gets for that it reaches this one copy and nothing
+else, until it is done: 24 hours after its last use, and 7 days at most.
+
+The app sends pieces of up to 512 KiB. The service checks each and passes it on into the system, where a program unpacks them and puts
+everything into its place. **The service keeps nothing of it**: neither on its disk nor in its database, where there are only numbers.
+**Nothing in the system is overwritten.** The program comes with each call from the service. Nothing has to be installed in the system,
+which only needs the Python that every workspace image has.
+
+### What one copy can have
+
+| | At most |
+|---|---|
+| Files | 200,000 |
+| All files together, before they are packed | 64 GiB |
+| A file | 8 GiB |
+| Pieces under way | one for each user, and four for everybody |
+| Requests of one copy | 600 a minute: that is 5 MiB a second |
+| Copies into one system | one at a time |
+
+The system needs room for all files and 10 % more, for one packed bundle (256 MiB), for 4 KiB for each file, and 256 MiB that stay free.
+Whoever sends too much at once is refused, and told when to try again. Pieces are in the memory that the service has for
+[bodies of requests](#terminals), so copies need no higher `mem_limit`.
+
+### If something gets in the way
+
+What has come stays in the system, and the app goes on from there after each break, also after days.
+
+| | What happens |
+|---|---|
+| The service restarts, or the connection breaks | The app sends the piece again that was under way. What the system was unpacking or placing goes on there |
+| The system is off, or its connection is lost | The app is told so. Nothing is lost, and it goes on when the system is back |
+| [Updates](#updates-of-systems) are installed, or nobody gets in because of an emergency | The same. If the system restarts while it unpacks or places, that is begun again, three times at most; after that the app says so, and can ask for it once more |
+| [Rebuild](#rebuild-a-system) | The same: the home folder is kept |
+| Going back to a [snapshot](#snapshots) | The system has what it had then. The app sends what is missing, or begins again |
+| The disk of the system is full | It is said, and the same can be tried again when there is room |
+| The system is disconnected, or its owner is blocked or their sessions are ended | The copy ends for good. What came is removed when the system is connected again |
+| The system is deleted | The copy ends with it |
+
+A copy can be cancelled by the app and by the owner until it is being placed. Then what came is removed from the system. **Placing cannot be
+stopped**: it comes to its end, also if the copy ends meanwhile. After that the owner can have it taken back for 30 days, which removes
+what nobody has changed since. What is left of a copy that was cancelled is removed as soon as the system is
+there and lets people in, also if the service was restarted in between.
+
+### What administrators see
+
+In the activity log are, with who and which system: `create_move_code`, `start_move`, `finish_move`, `cancel_move`, `take_back_move`, and
+`ended_moves` when an admin ended them. `place_move` says how many files and bytes there were, and how many things of each kind were
+placed, were there already or failed. If unpacking, placing or taking back fails, there is an entry `unpack_move`, `place_move`
+or `take_back_move` with the result `failed` and one word for the reason, but only the first time. **Neither the name of the project
+nor any name or text of what is copied is in there**, or in the log of the service. The pieces are not recorded one by one.
+
+### What a proxy has to let through
+
+The app uses `/api/move` and everything below it, with `GET`, `POST`, `PUT` and `DELETE`. It is no browser: it sends no cookie and no
+`Origin`, but an `Authorization` header, which must reach the service and be in no log. If something in front of the service asks people to
+sign in, leave `/api/move` out of it.
+
+- **Bodies of up to 512 KiB** have to pass, as `PUT /api/move/bundles/…`. nginx takes 1 MiB by itself; a `client_max_body_size` that
+  is smaller has to be raised for this path. A piece may take 30 seconds.
+- **A web application firewall has to leave the bodies of these alone.** They are packed files, in which its rules find by chance what
+  looks like an attack. At AWS, the rule `SizeRestrictions_BODY` of the *Core rule set* refuses every body over 8 KB. Put a rule with
+  the action *Allow* for paths that begin with `/api/move/bundles/` before the managed rules, or count that rule and those
+  that look into the body for this path only. A limit on requests for each address has to allow 600 a minute.
+- What a proxy itself refuses has no code of the service's, so the app can only say that something in between did not let it through.
+
 ## Reverse proxy
 
 The service expects a proxy that:
@@ -2663,6 +2733,8 @@ The service expects a proxy that:
 - lets every system reach **`/mcp`** in the same way, for the [shared memory](#shared-memory). No page uses it, and it
   opens only with the credential of a terminal. With a sign-in in front of it terminals still open, but Claude in them has
   no notes. A system that connects to another address than the public one asks there for `/mcp` too;
+- lets the desktop app reach **`/api/move`** in the same way, with bodies of up to 512 KiB, if people are to copy projects into their
+  systems: see [what a proxy has to let through](#what-a-proxy-has-to-let-through);
 - **limits `/auth/` for each client address.** Anybody can call it. The service has a limit of its
   own, but one for everybody together: 20 requests a second after a burst of 60, and 16 in
   progress; more are answered with status 429. Without a limit for each address, one client can
@@ -3356,14 +3428,20 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**To go back to the version whose copies from the desktop app had only a code and a pass**, but could not send anything yet, no backup is
+needed, as long as no later version has changed the database. Cancel or finish all copies first: what they left in a system is else
+removed only by the next copy into it. Stop the service (`docker compose stop web`), and in the database run
+`ALTER TABLE moves DROP COLUMN plan_files, DROP COLUMN plan_bytes, DROP COLUMN unpacked, DROP COLUMN sent, DROP COLUMN bundle_sha256, DROP COLUMN bundle_size, DROP COLUMN received, DROP COLUMN work, DROP COLUMN tries, DROP COLUMN begun_at, DROP COLUMN failed_at, DROP COLUMN look_at, DROP COLUMN is_placing, DROP COLUMN left_over, DROP COLUMN failure, DROP COLUMN failure_noted, DROP COLUMN placed, DROP COLUMN back; DELETE FROM _sqlx_migrations WHERE description = 'move progress';`.
+Then get the older source and run `docker compose up -d --build`.
+
 **To go back to the version from before copies from the desktop app** ("Copy to Triple-C Web"), no backup is needed, as long as
-no later version has changed the database. Stop the service (`docker compose stop web`), and in the database run
+no later version has changed the database, or what it changed is taken back: first how far they are, as above. Stop the service (`docker compose stop web`), and in the database run
 `DROP TABLE moves; DELETE FROM _sqlx_migrations WHERE description = 'moves';`.
 Then get the older source and run `docker compose up -d --build`. Copies that were not finished cannot go on, and which there were is
 only in the activity log.
 
 **To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+database, or what it changed is taken back: first the two of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
 `triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
 service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
 

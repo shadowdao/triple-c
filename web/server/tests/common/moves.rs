@@ -103,3 +103,84 @@ impl App {
         }
     }
 }
+
+/// The SHA-256 of something, in small hexadecimal digits.
+pub fn sum(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digits = sha2::Sha256::digest(bytes);
+    digits.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// What the app does with its pass.
+impl App {
+    pub async fn send_json(&self, method: Method, path: &str, body: Value) -> Reply {
+        let mut request = self.request(method, path);
+        let kind = "application/json".parse().unwrap();
+        request.headers_mut().insert(header::CONTENT_TYPE, kind);
+        *request.body_mut() = Body::from(body.to_string());
+        send(&self.router, request).await
+    }
+
+    pub async fn plan(&self) -> Reply {
+        let plan = serde_json::json!({
+            "format": 1, "project": "Mein Gärtchen", "files": 1000, "bytes": 1 << 20,
+            "memory": "beside",
+        });
+        self.send_json(Method::PUT, "/api/move/plan", plan).await
+    }
+
+    pub async fn announce(&self, number: u32, bundle: &[u8]) -> Reply {
+        let about = serde_json::json!({ "size": bundle.len(), "sha256": sum(bundle) });
+        let path = format!("/api/move/bundles/{number}");
+        self.send_json(Method::POST, &path, about).await
+    }
+
+    /// `piece` of `bundle`, from this offset on.
+    pub async fn piece(&self, number: u32, bundle: &[u8], offset: usize, piece: &[u8]) -> Reply {
+        let (whole, own) = (sum(bundle), sum(piece));
+        let path = format!("/api/move/bundles/{number}/{offset}?bundle={whole}&sha256={own}");
+        let mut request = self.request(Method::PUT, &path);
+        *request.body_mut() = Body::from(piece.to_vec());
+        send(&self.router, request).await
+    }
+
+    /// Announces a bundle and sends what is missing, in pieces of `size`.
+    pub async fn send_bundle(&self, number: u32, bundle: &[u8], size: usize) {
+        let reply = self.announce(number, bundle).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        let mut there = reply.json()["received"].as_u64().unwrap() as usize;
+        while there < bundle.len() {
+            let end = bundle.len().min(there + size);
+            let reply = self.piece(number, bundle, there, &bundle[there..end]).await;
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+            assert_eq!(reply.json()["received"], end);
+            there = end;
+        }
+    }
+
+    pub async fn unpack(&self, number: u32) -> Reply {
+        let path = format!("/api/move/bundles/{number}/unpack");
+        self.send(Method::POST, &path).await
+    }
+
+    pub async fn place(&self, bundles: u32) -> Reply {
+        let whole = serde_json::json!({ "bundles": bundles });
+        self.send_json(Method::POST, "/api/move/place", whole).await
+    }
+
+    /// Asks how far it is until nothing is to be done any more.
+    pub async fn rest(&self) -> Value {
+        super::machine::soon(async {
+            loop {
+                let shown = self.show().await;
+                assert_eq!(shown.status, StatusCode::OK, "{}", shown.text());
+                let shown = shown.json();
+                if shown["work"].is_null() {
+                    return shown;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    }
+}

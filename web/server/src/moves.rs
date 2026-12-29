@@ -4,14 +4,20 @@
 //! itself: see [`crate::auth::move_pass`].
 //!
 //! Whoever changes a move locks first its owner, then its system, and then the move. What
-//! ends all moves of a system or a user has the lock of that one.
+//! ends all moves of a system or a user has the lock of that one. **Nobody holds a lock while
+//! a system is asked**, which can take as long as it likes.
+//!
+//! In the system a program does the work: see [`program`]. What the app sends at once, and
+//! what it asks for, is in [`sending`]. What takes longer is written into the database and
+//! done by [`work`], which also removes what is left of a move that has ended.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -22,12 +28,46 @@ use crate::error::ApiError;
 use crate::ports;
 use crate::systems::{self, System, SystemId};
 
+mod program;
+pub mod sending;
+mod work;
+
+pub use program::{Digest, Items, Work};
+pub use work::run;
+
 /// How long a code is good for.
 const CODE_LASTS: TimeDelta = TimeDelta::minutes(10);
 /// How long an ended move is kept for its owner to see.
 const KEPT: TimeDelta = TimeDelta::days(30);
 /// How many of a system are listed at most.
 const MOST_LISTED: i64 = 20;
+
+/// How long what is done for moves takes and waits.
+#[derive(Debug, Clone, Copy)]
+pub struct MoveTiming {
+    /// How often a system that works is asked how far it is, at first.
+    pub look: Duration,
+    /// The same once it has worked for long: then nobody waits for the second.
+    pub look_later: Duration,
+    /// How long after its start something may not be seen to work yet.
+    pub grace: Duration,
+    /// How long a system may take to say how far it is.
+    pub answer: Duration,
+    /// When a system that did not answer is asked again, at first.
+    pub again: Duration,
+}
+
+impl Default for MoveTiming {
+    fn default() -> MoveTiming {
+        MoveTiming {
+            look: Duration::from_secs(1),
+            look_later: Duration::from_secs(20),
+            grace: Duration::from_secs(5),
+            answer: Duration::from_secs(20),
+            again: Duration::from_secs(10),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, sqlx::Type)]
 #[serde(transparent)]
@@ -48,6 +88,22 @@ pub enum State {
     Cancelled,
     /// The pass was not used in time, or the user or the system was shut out.
     Ended,
+}
+
+/// What becomes of a move in the database that ends, whoever ends it: its pass is good for
+/// nothing, and a bundle that has not come whole is given up. What has begun to be placed is
+/// brought to its end all the same, as the program can do nothing else with it then.
+/// Everything else of it is removed from the system: see [`work`].
+const ENDS: &str = "pass_hash = NULL, bundle_sha256 = NULL, bundle_size = NULL, received = 0,
+    look_at = NULL, tries = 0,
+    work = CASE WHEN is_placing AND placed IS NULL THEN 'place'
+                WHEN work = 'take-back' THEN work END";
+/// The state of one that ends by itself. All that the app had left to do then was to say so.
+const ENDED: &str = "CASE WHEN placed IS NULL THEN 'ended' ELSE 'finished' END";
+
+fn sql(text: String) -> sqlx::AssertSqlSafe<String> {
+    // Made of the texts above only.
+    sqlx::AssertSqlSafe(text)
 }
 
 /// What the page shows once.
@@ -169,7 +225,9 @@ pub(crate) async fn start(
 /// How the app can end its move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
+    /// Only once everything is in its place.
     Finish,
+    /// Only before that begins.
     Cancel,
 }
 
@@ -181,11 +239,20 @@ pub async fn end(
     now: DateTime<Utc>,
 ) -> Result<(), ApiError> {
     let current = current.again(tx, now).await?;
+    let (is_placing, is_placed): (bool, bool) =
+        sqlx::query_as("SELECT is_placing, placed IS NOT NULL FROM moves WHERE id = $1 FOR UPDATE")
+            .bind(current.id)
+            .fetch_one(&mut **tx)
+            .await
+            .context("cannot look how far a move is")?;
     let (state, action) = match how {
+        End::Finish if !is_placed => return Err(sending::not_placed()),
+        End::Cancel if is_placing => return Err(sending::is_placing(is_placed)),
         End::Finish => (State::Finished, "finish_move"),
         End::Cancel => (State::Cancelled, "cancel_move"),
     };
-    sqlx::query("UPDATE moves SET state = $2, pass_hash = NULL, ended_at = $3 WHERE id = $1")
+    let query = format!("UPDATE moves SET state = $2, ended_at = $3, {ENDS} WHERE id = $1");
+    sqlx::query(sql(query))
         .bind(current.id)
         .bind(state)
         .bind(now)
@@ -227,26 +294,114 @@ pub async fn cancel(
     .execute(&mut **tx)
     .await
     .context("cannot withdraw the code of a move")?;
-    let ended = sqlx::query(
-        "UPDATE moves SET state = 'cancelled', pass_hash = NULL, ended_at = $4
-         WHERE id = $1 AND system_id = $2 AND owner_id = $3 AND state = 'open'",
+    let query = format!(
+        "UPDATE moves SET state = CASE WHEN placed IS NULL THEN 'cancelled' ELSE 'finished' END,
+             ended_at = $4, {ENDS}
+         WHERE id = $1 AND system_id = $2 AND owner_id = $3 AND state = 'open'
+             AND (placed IS NOT NULL OR NOT is_placing)
+         RETURNING state"
+    );
+    let ended: Option<State> = sqlx::query_scalar(sql(query))
+        .bind(id)
+        .bind(system.id)
+        .bind(user.id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("cannot cancel a move")?;
+    if withdrawn.rows_affected() == 0 && ended.is_none() {
+        let is_open: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM moves WHERE id = $1 AND system_id = $2 AND owner_id = $3
+                                AND state = 'open')",
+        )
+        .bind(id)
+        .bind(system.id)
+        .bind(user.id)
+        .fetch_one(&mut **tx)
+        .await
+        .context("cannot look up a move")?;
+        return Err(match is_open {
+            true => sending::is_placing(false),
+            false => ApiError::NotFound,
+        });
+    }
+    let (action, detail) = match ended {
+        // Everything is in its place, and the app never said that it knows.
+        Some(State::Finished) => ("finish_move", json!({})),
+        _ => ("cancel_move", json!({ "had_started": ended.is_some() })),
+    };
+    let entry = Entry {
+        actor: Actor::from(user),
+        action,
+        target: Some(system.target()),
+        result: Outcome::Ok,
+        detail,
+    };
+    activity::record(tx, entry).await?;
+    Ok(())
+}
+
+/// Has the system remove again what a move has placed and nobody has changed since, for
+/// `user`, whose system it is and who was authorized in `tx`. If the app did not say yet
+/// that it is done, the move ends.
+pub async fn take_back(
+    tx: &mut Transaction<'_, Postgres>,
+    user: CurrentUser,
+    system: &System,
+    id: MoveId,
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    systems::lock(tx, system.id).await?;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        is_placed: bool,
+        is_back: bool,
+        is_under_way: bool,
+    }
+    let found: Option<Row> = sqlx::query_as(
+        "SELECT placed IS NOT NULL AS is_placed, back IS NOT NULL AS is_back,
+             work IS NOT NULL AS is_under_way
+         FROM moves WHERE id = $1 AND system_id = $2 AND owner_id = $3 AND state <> 'waiting'
+         FOR UPDATE",
     )
     .bind(id)
     .bind(system.id)
     .bind(user.id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("cannot look up a move")?;
+    match found {
+        None => return Err(ApiError::NotFound),
+        Some(Row {
+            is_placed: false, ..
+        }) => return Err(sending::not_placed()),
+        Some(Row { is_back: true, .. }) => {
+            return Err(ApiError::Conflict("this was taken back already".into()))
+        }
+        // Twice is once.
+        Some(Row {
+            is_under_way: true, ..
+        }) => return Ok(()),
+        Some(_) => {}
+    }
+    sqlx::query(
+        "UPDATE moves SET work = 'take-back', tries = 0, begun_at = NULL, look_at = NULL,
+             failure = NULL, failure_noted = false, pass_hash = NULL,
+             state = CASE state WHEN 'open' THEN 'finished' ELSE state END,
+             ended_at = coalesce(ended_at, $2)
+         WHERE id = $1",
+    )
+    .bind(id)
     .bind(now)
     .execute(&mut **tx)
     .await
-    .context("cannot cancel a move")?;
-    if withdrawn.rows_affected() + ended.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
+    .context("cannot have a move taken back")?;
     let entry = Entry {
         actor: Actor::from(user),
-        action: "cancel_move",
+        action: "take_back_move",
         target: Some(system.target()),
         result: Outcome::Ok,
-        detail: json!({ "had_started": ended.rows_affected() > 0 }),
+        detail: json!({}),
     };
     activity::record(tx, entry).await?;
     Ok(())
@@ -264,6 +419,32 @@ pub struct Listed {
     /// When its code or its pass ends, if neither is used until then.
     #[sqlx(skip)]
     pub until: Option<DateTime<Utc>>,
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub progress: Progress,
+}
+
+/// How far a move is, for its app and for its owner. Whatever is a word in it is one that
+/// the service knows, but for `why` in the failure, which is a text of the system.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Progress {
+    /// The most files and bytes that come, once the system has made room for them.
+    #[sqlx(rename = "plan_files")]
+    pub files: Option<i64>,
+    #[sqlx(rename = "plan_bytes")]
+    pub bytes: Option<i64>,
+    /// How many bundles the system has checked and unpacked.
+    pub unpacked: i32,
+    /// What it does, or is to do as soon as it can.
+    pub work: Option<Work>,
+    /// What went wrong last, until it is tried again.
+    pub failure: Option<Value>,
+    /// Whether it is too late to cancel.
+    pub is_placing: bool,
+    /// How much of what is where it belongs.
+    pub placed: Option<Value>,
+    /// What came of taking it back.
+    pub back: Option<Value>,
 }
 
 /// The moves into a system of `user`, the newest first, without codes that were not used in
@@ -275,7 +456,9 @@ pub async fn list(
     now: DateTime<Utc>,
 ) -> Result<Vec<Listed>> {
     let mut found: Vec<Listed> = sqlx::query_as(
-        "SELECT id, state, created_at, started_at, used_at, ended_at FROM moves
+        "SELECT id, state, created_at, started_at, used_at, ended_at, plan_files, plan_bytes,
+             unpacked, work, failure, is_placing, placed, back
+         FROM moves
          WHERE system_id = $1 AND owner_id = $2 AND (state <> 'waiting' OR created_at > $3)
          ORDER BY created_at DESC, id LIMIT $4",
     )
@@ -294,20 +477,42 @@ pub async fn list(
         };
         // Nobody has written that down yet.
         if one.state == State::Open && one.until.is_some_and(|until| until <= now) {
-            (one.state, one.ended_at) = (State::Ended, one.until.take());
+            let is_placed = one.progress.placed.is_some();
+            one.state = if is_placed {
+                State::Finished
+            } else {
+                State::Ended
+            };
+            one.ended_at = one.until.take();
         }
     }
     Ok(found)
 }
 
+/// Whether it is a move into this system, asked for by its owner, that has started.
+pub async fn is_of(db: impl PgExecutor<'_>, id: MoveId, system: &System) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM moves WHERE id = $1 AND system_id = $2 AND owner_id = $3
+                            AND state <> 'waiting')",
+    )
+    .bind(id)
+    .bind(system.id)
+    .bind(system.owner_id)
+    .fetch_one(db)
+    .await
+    .context("cannot look up a move")
+}
+
 /// Ends all moves of a system that is shut out or deleted.
 pub(crate) async fn end_all(tx: &mut Transaction<'_, Postgres>, system: SystemId) -> Result<()> {
     for query in [
-        "DELETE FROM moves WHERE system_id = $1 AND state = 'waiting'",
-        "UPDATE moves SET state = 'ended', pass_hash = NULL, ended_at = now()
-         WHERE system_id = $1 AND state = 'open'",
+        "DELETE FROM moves WHERE system_id = $1 AND state = 'waiting'".into(),
+        format!(
+            "UPDATE moves SET state = {ENDED}, ended_at = now(), {ENDS}
+             WHERE system_id = $1 AND state = 'open'"
+        ),
     ] {
-        sqlx::query(query)
+        sqlx::query(sql(query))
             .bind(system)
             .execute(&mut **tx)
             .await
@@ -321,11 +526,13 @@ pub(crate) async fn end_all(tx: &mut Transaction<'_, Postgres>, system: SystemId
 pub(crate) async fn end_all_of(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<u64> {
     let mut ended = 0;
     for query in [
-        "DELETE FROM moves WHERE owner_id = $1 AND state = 'waiting'",
-        "UPDATE moves SET state = 'ended', pass_hash = NULL, ended_at = now()
-         WHERE owner_id = $1 AND state = 'open'",
+        "DELETE FROM moves WHERE owner_id = $1 AND state = 'waiting'".into(),
+        format!(
+            "UPDATE moves SET state = {ENDED}, ended_at = now(), {ENDS}
+             WHERE owner_id = $1 AND state = 'open'"
+        ),
     ] {
-        let done = sqlx::query(query)
+        let done = sqlx::query(sql(query))
             .bind(owner)
             .execute(&mut **tx)
             .await
@@ -341,19 +548,19 @@ async fn end_old(
     only: Option<SystemId>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sqlx::query(
-        "UPDATE moves SET state = 'ended', pass_hash = NULL,
-             ended_at = least(started_at + $3, used_at + $4)
+    let query = format!(
+        "UPDATE moves SET state = {ENDED}, ended_at = least(started_at + $3, used_at + $4), {ENDS}
          WHERE state = 'open' AND ($1::uuid IS NULL OR system_id = $1)
-             AND least(started_at + $3, used_at + $4) <= $2",
-    )
-    .bind(only)
-    .bind(now)
-    .bind(move_pass::LASTS)
-    .bind(move_pass::IDLE)
-    .execute(db)
-    .await
-    .context("cannot end old moves")?;
+             AND least(started_at + $3, used_at + $4) <= $2"
+    );
+    sqlx::query(sql(query))
+        .bind(only)
+        .bind(now)
+        .bind(move_pass::LASTS)
+        .bind(move_pass::IDLE)
+        .execute(db)
+        .await
+        .context("cannot end old moves")?;
     Ok(())
 }
 

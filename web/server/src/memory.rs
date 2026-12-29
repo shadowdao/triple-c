@@ -96,6 +96,14 @@ pub const MOST_OF_BODIES_PER_USER: usize = MIB;
 /// How much there can be of bodies that come without a session, which no route
 /// needs. Apart from the others, so that they are in nobody's way.
 pub const MOST_OF_BODIES_OF_NOBODY: usize = 64 * KIB;
+/// The largest piece of a bundle from the desktop app. It is a request's body, and goes on
+/// from there without being copied: so its memory is in the room for bodies, and in that of
+/// the stream that carries it. Beside it, a user can still send something else.
+pub const MOVE_PIECE: usize = 512 * KIB;
+const _: () = assert!(2 * MOVE_PIECE <= MOST_OF_BODIES_PER_USER);
+/// How many of the moves can talk to their systems at once, for what their apps ask. Each
+/// takes a [`REQUEST`] on a [`STREAM`] for that, as everything that is asked of a system.
+const MOST_MOVES: usize = 4;
 /// How many times its size a body takes at most, with what is made of it.
 pub const BODY: usize = 4;
 
@@ -346,6 +354,21 @@ impl UserPlaces {
 
     pub(crate) fn is_any_left(&self) -> bool {
         self.of_user.available_permits() > 0 && self.of_all.available_permits() > 0
+    }
+}
+
+/// The room for what the apps of moves ask of systems: one at a time for each user.
+pub struct Moves(Places);
+
+impl Default for Moves {
+    fn default() -> Moves {
+        Moves(Places::new(MOST_MOVES, 1))
+    }
+}
+
+impl Moves {
+    pub(crate) fn of(&self, user: Uuid) -> UserPlaces {
+        self.0.of(user)
     }
 }
 

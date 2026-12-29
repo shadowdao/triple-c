@@ -143,7 +143,26 @@ async fn a_code_is_shown_once_and_gives_the_app_a_pass() {
         "account": ANN,
         "until": shown["until"],
     });
-    assert_eq!(shown, expected);
+    let mut all = expected.clone();
+    // And how far it is: see `tests/moves_sending.rs`.
+    for (name, value) in [
+        ("files", Value::Null),
+        ("bytes", Value::Null),
+        ("unpacked", json!(0)),
+        ("bundle", Value::Null),
+        ("work", Value::Null),
+        ("failure", Value::Null),
+        ("is_placing", json!(false)),
+        ("placed", Value::Null),
+        ("back", Value::Null),
+        (
+            "trouble",
+            json!({ "code": "not_connected", "error": "the system is not connected" }),
+        ),
+    ] {
+        all[name] = value;
+    }
+    assert_eq!(shown, all);
     let mut without = started.clone();
     without.as_object_mut().unwrap().remove("pass");
     without["until"] = shown["until"].clone();
@@ -248,10 +267,11 @@ async fn of_two_uses_at_once_one_counts() {
     let app = world.app().await;
     let before = world.log().await.len();
     let these = vec![
-        (app.clone(), Method::POST, "/api/move/finish"),
+        (app.clone(), Method::DELETE, "/api/move"),
         (app.clone(), Method::DELETE, "/api/move"),
         (app.clone(), Method::POST, "/api/move/finish"),
     ];
+    world.run("UPDATE moves SET placed = '{}'").await;
     let statuses = all_at_once(&world, &lock(&world), these).await;
     assert_eq!(statuses, [204, 401, 401]);
     assert_eq!(world.log().await.len(), before + 1);
@@ -399,6 +419,11 @@ async fn the_app_ends_its_move_and_the_pass_with_it() {
     ] {
         world.run("DELETE FROM moves; DELETE FROM activity").await;
         let app = world.app().await;
+        if is_finished {
+            world
+                .run("UPDATE moves SET placed = '{}', is_placing = true")
+                .await;
+        }
         let end = async || match is_finished {
             true => app.finish().await,
             false => app.give_up().await,
@@ -636,7 +661,7 @@ async fn whoever_has_the_system_no_more_copies_nothing_into_it() {
     assert!(!app.is_let_in().await);
     let bob = Client::signed_in(&world.router, &world.pool, bob).await;
     let list = bob.get(&world.path()).await.json();
-    assert_eq!(list, json!({ "moves": [] }), "it is Ann's");
+    assert_eq!(list["moves"], json!([]), "it is Ann's");
     world.finish().await;
 }
 

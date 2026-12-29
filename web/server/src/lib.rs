@@ -114,6 +114,8 @@ pub struct AppState {
     pub large: Arc<memory::Large>,
     /// The room for sign-ins that are being finished.
     pub finishing: Arc<memory::Finishing>,
+    /// The room for what the apps of moves ask of systems.
+    pub move_room: Arc<memory::Moves>,
     pub hub: hub::Hub,
     pub terminals: Arc<terminals::Places>,
     /// The defaults, except in tests.
@@ -130,6 +132,8 @@ pub struct AppState {
     pub report_timing: reports::ReportTiming,
     /// The defaults, except in tests.
     pub update_timing: updates::UpdateTiming,
+    /// The defaults, except in tests.
+    pub move_timing: moves::MoveTiming,
     /// When systems were asked about their updates in vain.
     pub looks: Arc<updates::look::Looks>,
     /// Who worked when a system was to be updated.
@@ -146,6 +150,8 @@ pub struct AppState {
     /// The same for the doors of systems, once something has changed for them: see
     /// [`updates::door`].
     pub wake_doors: Arc<Notify>,
+    /// The same for what moves have to do in systems.
+    pub wake_moves: Arc<Notify>,
     /// What [`reconcile`] saw last.
     pub seen: Arc<reconcile::Results>,
     /// How the agents in the terminals are doing. Never in the database.
@@ -216,6 +222,7 @@ impl AppState {
             bodies: Arc::default(),
             large: Arc::default(),
             finishing: Arc::default(),
+            move_room: Arc::default(),
             hub: hub::Hub::default(),
             terminals: Arc::default(),
             connect_timing: routes::ConnectTiming::default(),
@@ -225,6 +232,7 @@ impl AppState {
             machine_timing: machines::MachineTiming::default(),
             report_timing: reports::ReportTiming::default(),
             update_timing: updates::UpdateTiming::default(),
+            move_timing: moves::MoveTiming::default(),
             looks: Arc::default(),
             at_work: Arc::default(),
             wake_jobs: Arc::default(),
@@ -232,6 +240,7 @@ impl AppState {
             wake_stops: Arc::default(),
             wake_leftovers: Arc::default(),
             wake_doors: Arc::default(),
+            wake_moves: Arc::default(),
             seen: Arc::default(),
             reports: Arc::default(),
             sts,

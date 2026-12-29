@@ -60,7 +60,8 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     .await
     .unwrap();
     // Copies from the desktop app came later.
-    go_back(&pool, MOVES_BACK, &["moves"]).await;
+    go_back(&pool, PROGRESS_BACK, &["move progress"]).await;
+    go_back(&pool, MOVES_BACK, &["moves", "move progress"]).await;
     let error = run(common::before_aws_systems()).await.unwrap_err();
     let error = error.to_string();
     assert!(error.contains("delete all systems at AWS first"), "{error}");
@@ -108,11 +109,67 @@ async fn moves_come_to_a_database_in_use_and_can_be_taken_back() {
         .execute(&pool)
         .await
         .unwrap();
-        go_back(&pool, MOVES_BACK, &["moves"]).await;
+        go_back(&pool, PROGRESS_BACK, &["move progress"]).await;
+        go_back(&pool, MOVES_BACK, &["moves", "move progress"]).await;
         assert_eq!(shape(&pool).await, before);
         assert_eq!(rows().await, kept);
     }
     sqlx::migrate!().run(&pool).await.unwrap();
+    common::drop_test_db(pool).await;
+}
+
+/// A code that was made and a pass that was given out go on, in both directions.
+#[tokio::test]
+async fn how_far_moves_are_comes_to_those_there_are_and_can_be_taken_back() {
+    let pool = common::test_db().await;
+    empty(&pool).await;
+    let mut older = sqlx::migrate!();
+    let others = older.migrations.iter().filter(|one| one.version < 36);
+    older.migrations = others.cloned().collect::<Vec<_>>().into();
+    older.run(&pool).await.unwrap();
+    let user = common::add_user(&pool, "ann", false, &[]).await;
+    let system = common::enrol::add_system(&pool, user, "box").await;
+    sqlx::query(
+        "INSERT INTO moves (id, system_id, owner_id, state, pass_hash, created_at, started_at,
+             used_at)
+         VALUES (gen_random_uuid(), $1, $2, 'open', 'x', now(), now(), now())",
+    )
+    .bind(system)
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = shape(&pool).await;
+    let row = async || -> String {
+        let row = "SELECT m::text FROM moves m";
+        sqlx::query_scalar(row).fetch_one(&pool).await.unwrap()
+    };
+    let kept = row().await;
+    for _ in 0..2 {
+        sqlx::migrate!().run(&pool).await.unwrap();
+        assert_ne!(shape(&pool).await, before);
+        run(
+            &pool,
+            "UPDATE moves SET plan_files = 1, plan_bytes = 1, unpacked = 1, work = 'place'",
+        )
+        .await
+        .unwrap();
+        go_back(&pool, PROGRESS_BACK, &["move progress"]).await;
+        assert_eq!(shape(&pool).await, before);
+        assert_eq!(row().await, kept);
+    }
+    sqlx::migrate!().run(&pool).await.unwrap();
+    for wrong in [
+        "work = 'format'",
+        "bundle_sha256 = repeat('A', 64), bundle_size = 1",
+        "bundle_size = 1",
+        "received = 1",
+        "bundle_sha256 = repeat('a', 64), bundle_size = 1, received = 2",
+        "plan_files = NULL, plan_bytes = 1",
+    ] {
+        let refused = run(&pool, &format!("UPDATE moves SET {wrong}")).await;
+        assert!(refused.is_err(), "{wrong}");
+    }
     common::drop_test_db(pool).await;
 }
 
@@ -898,6 +955,7 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
+const PROGRESS_BACK: &str = "ALTER TABLE moves DROP COLUMN plan_files";
 const MOVES_BACK: &str = "DROP TABLE moves;";
 const EDITOR_BACK: &str = "DROP TABLE editor_rules;";
 const OWN_BACK: &str = "ALTER TABLE voice_rules DROP COLUMN own_voice;";

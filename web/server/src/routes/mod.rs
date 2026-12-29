@@ -19,6 +19,7 @@ use crate::client_address;
 use crate::dictation::MOST_BYTES;
 use crate::error::ApiError;
 use crate::hosts;
+use crate::memory::MOVE_PIECE;
 use crate::serve::Peer;
 use crate::AppState;
 
@@ -1487,6 +1488,24 @@ pub fn table() -> Vec<Route> {
                 delete(moves::cancel),
             )
         },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/moves/{move}/items",
+                Access::SignedIn,
+                get(moves::items_of),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/moves/{move}/take-back",
+                Access::SignedIn,
+                post(moves::take_back),
+            )
+        },
         // The page asks this again and again while the editor is installed.
         Route {
             object: true,
@@ -1772,6 +1791,60 @@ pub fn table() -> Vec<Route> {
             "/api/move/finish",
             Access::Move,
             post(moves::finish),
+        ),
+        route(
+            Method::GET,
+            "/api/move/system",
+            Access::Move,
+            get(moves::system),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/move/plan",
+                Access::Move,
+                put(moves::plan),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/move/bundles/{bundle}",
+                Access::Move,
+                post(moves::announce),
+            )
+        },
+        Route {
+            body_limit: MOVE_PIECE,
+            ..route(
+                Method::PUT,
+                "/api/move/bundles/{bundle}/{offset}",
+                Access::Move,
+                put(moves::piece),
+            )
+        },
+        route(
+            Method::POST,
+            "/api/move/bundles/{bundle}/unpack",
+            Access::Move,
+            post(moves::unpack),
+        ),
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/move/place",
+                Access::Move,
+                post(moves::place),
+            )
+        },
+        route(
+            Method::GET,
+            "/api/move/items",
+            Access::Move,
+            get(moves::items),
         ),
         Route {
             area: Some(Area::Activity),

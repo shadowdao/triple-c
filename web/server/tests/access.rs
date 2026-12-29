@@ -184,9 +184,26 @@ async fn fixture_for(
             let asked = "not-a-real-token-00000000000000000000000000";
             (url, json!({ "asked": asked, "path": "/" }))
         }
-        "/api/systems/{id}/moves" | "/api/systems/{id}/moves/{move}" => {
+        "/api/systems/{id}/moves"
+        | "/api/systems/{id}/moves/{move}"
+        | "/api/systems/{id}/moves/{move}/items"
+        | "/api/systems/{id}/moves/{move}/take-back" => {
             let system = add_system(pool, owner, &Uuid::new_v4().to_string()).await;
             let id = Uuid::new_v4();
+            if path.contains("{move}/") {
+                // One that is in its place.
+                sqlx::query(
+                    "INSERT INTO moves (id, system_id, owner_id, state, created_at, started_at,
+                         used_at, ended_at, placed)
+                     VALUES ($1, $2, $3, 'finished', now(), now(), now(), now(), '{}')",
+                )
+                .bind(id)
+                .bind(system)
+                .bind(owner)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
             if path.ends_with("{move}") {
                 sqlx::query(
                     "INSERT INTO moves (id, system_id, owner_id, state, code_hash, created_at)
@@ -503,7 +520,13 @@ async fn every_route_enforces_its_access() {
                     _ => App::started(&router, &owner, system).await,
                 };
                 let app = app.send(route.method.clone(), &url).await.status;
-                assert!(app.is_success(), "{name}: {app}");
+                // The others need a system that answers: see `tests/moves_sending.rs`. That the
+                // pass is no use elsewhere is below.
+                let is_let_in = match route.path {
+                    "/api/move" => app.is_success(),
+                    _ => ![401, 403, 405].contains(&app.as_u16()),
+                };
+                assert!(is_let_in, "{name}: {app}");
                 of_moves += 1;
             }
             Access::Token => {
@@ -533,11 +556,13 @@ async fn every_route_enforces_its_access() {
                 || route.access == Access::Admin
                 || !route.path.contains('{')
                 // It is an admin's, for whoever has it by a rule: see `tests/speaking.rs`.
-                || route.path == "/api/voice/services/{id}/voices",
+                || route.path == "/api/voice/services/{id}/voices"
+                // Its numbers are those of the move that the pass is for.
+                || route.access == Access::Move,
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
-    assert_eq!((terminals, on_aws, of_moves), (1, 1, 4));
+    assert_eq!((terminals, on_aws, of_moves), (1, 1, 11));
     assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0 && in_areas > 30);
 
     common::drop_test_db(pool).await;
@@ -629,7 +654,7 @@ async fn what_the_desktop_app_has_opens_its_own_move_and_nothing_else() {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
         }
     }
-    assert!(walked > 150 && own == 4, "{walked} {own}");
+    assert!(walked > 150 && own == 11, "{walked} {own}");
     assert_eq!(
         (count("activity").await, count("systems").await),
         before,
@@ -756,6 +781,8 @@ async fn every_object_route_hides_other_peoples_objects() {
             // It is off, which is said only to whom it belongs.
             "/api/systems/{id}/update" => reply.text().contains("Start it first"),
             "/api/voice/readings/{reading}/{piece}" => reply.text().contains("gone"),
+            // The system has to be asked, and is not there.
+            "/api/systems/{id}/moves/{move}/items" => reply.text().contains("not_connected"),
             // It takes no JSON.
             "/api/systems/{id}/terminals/{terminal}/pictures" => {
                 reply.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
@@ -869,7 +896,7 @@ fn window() -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 14] = [
+const NOT_LIMITED: [&str; 19] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
     // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
@@ -891,6 +918,13 @@ const NOT_LIMITED: [&str; 14] = [
     "POST /api/move",
     "POST /api/move/finish",
     "DELETE /api/move",
+    // And these are what it is for: they have the limit of a pass, and none of them can do
+    // more than one copy into one system.
+    "PUT /api/move/plan",
+    "POST /api/move/bundles/{bundle}",
+    "PUT /api/move/bundles/{bundle}/{offset}",
+    "POST /api/move/bundles/{bundle}/unpack",
+    "POST /api/move/place",
     // Every page sends it, and it changes when a device was seen. It adds to the log
     // only as it removes a device of somebody else, which spent the limit.
     "POST /api/me/devices/visit",

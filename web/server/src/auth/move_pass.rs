@@ -293,6 +293,17 @@ impl CurrentMove {
         }))
     }
 
+    /// Whether the pass still counts, without holding anything: for before and after a system
+    /// is asked.
+    pub(crate) async fn is_good(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let found = CurrentMove::find(tx, &self.hash, self.address, now).await?;
+        Ok(found.is_some())
+    }
+
     /// The same move as it is now, in the transaction of a change that it makes: a request's
     /// body takes its time. Until `tx` ends, nobody can end the move or block its owner.
     pub async fn again(

@@ -15,6 +15,7 @@ use serde_json::json;
 use tokio::task::JoinSet;
 use triple_c_web::auth::{terminal, Access};
 use triple_c_web::dictation::MOST_BYTES;
+use triple_c_web::memory::MOVE_PIECE;
 use triple_c_web::routes::{
     router, table, JSON_BODY, NO_BODY, PICTURE_BODY, SECRET_BODY, SET_UP_BODY,
 };
@@ -29,7 +30,11 @@ use common::moves::App;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 77] = [
+const WITH_A_BODY: [(Method, &str); 81] = [
+    (Method::PUT, "/api/move/plan"),
+    (Method::POST, "/api/move/bundles/{bundle}"),
+    (Method::PUT, "/api/move/bundles/{bundle}/{offset}"),
+    (Method::POST, "/api/move/place"),
     (Method::POST, "/api/me/devices"),
     (Method::POST, "/api/me/devices/visit"),
     (Method::PUT, "/api/me/devices/{id}"),
@@ -137,6 +142,7 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
             true if route.path.ends_with("/settings") => SET_UP_BODY,
             true if route.path.ends_with("/message") => SET_UP_BODY,
             true if route.path.ends_with("/pictures") => PICTURE_BODY,
+            true if route.path.ends_with("/{offset}") => MOVE_PIECE,
             true if route.path.ends_with("/transcriptions") => MOST_BYTES as usize,
             // Those with a text.
             true if [
