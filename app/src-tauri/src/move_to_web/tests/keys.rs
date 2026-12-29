@@ -120,7 +120,7 @@ fn files_of_keys_and_their_copies_are_known_by_name() {
         "SKILL.md", "LICENSE.txt", "scripts/peel.sh", "scripts/tokenizer.py", "token_counter.py", "tokens.css", "token.py", "tokenizer.json", "reset-password.md",
         "authentication.md", "secrets-management.md", "api-key-rotation.md", "environment.md", "env.py", "keyboard.json", "monkey.png", "keynote.pdf",
         "package.json", "config.json", "config.yaml", "requirements.txt", "data.csv", "turkey.txt", "aws/setup.md", "docker/build.sh", "docs/aws.md", "images/a.png",
-        "template.docx", "schema.xsd", "newsletter.txt", "old", "copy.txt", "v1.2/notes.txt", "wgpu.conf", "id.txt", "a.b.c",
+        "template.docx", "compose.md", "schema.xsd", "newsletter.txt", "old", "copy.txt", "v1.2/notes.txt", "wgpu.conf", "id.txt", "a.b.c",
     ];
     for name in others {
         let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
@@ -135,6 +135,18 @@ fn files_of_keys_and_their_copies_are_known_by_name() {
     ] {
         let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
         assert!(in_path(&parts).is_none() && is_doubtful(&parts), "{name}");
+    }
+    // Nothing in their name is one of keys, but people write passwords into them.
+    for name in [
+        "compose.yml", "docker-compose.yaml", "a/compose.override.yml", "Dockerfile", "a/Dockerfile.dev", "compose.auth.yml", "deploy/docker-compose.prod.yml",
+    ] {
+        let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
+        assert!(in_path(&parts).is_none() && is_doubtful(&parts), "{name}");
+    }
+    // Beside keys, or if it says that it has some, it stays in any case.
+    for name in ["secrets/compose.yml", "aws/compose.yml", "compose.secrets.yml", "Dockerfile.env"] {
+        let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
+        assert!(in_path(&parts).is_some() && !is_doubtful(&parts), "{name}");
     }
     // A name that is a token itself.
     let name = format!("{}.txt", tokens()[0]);
@@ -257,6 +269,82 @@ fn a_file_with_a_doubtful_name_is_only_clear_without_any_value() {
     // Each of the words by which a value is known as a token elsewhere.
     for token in tokens() {
         assert!(!is_clear(token.as_bytes()), "{token}");
+    }
+}
+
+/// Not everybody writes a password right behind its name.
+#[test]
+fn a_value_is_found_wherever_it_stands_to_its_name() {
+    for text in [
+        // Arguments one by one.
+        "command: [\"x\", \"--password\", \"Sommer2024\"]",
+        "command: ['redis-server', '--requirepass', 'Sommer2024']",
+        "CMD [\"x\",\"--api-key\",\"abc\"]",
+        "command: [x, --password, Sommer2024]",
+        "command: [\"x\", \"-password\", \"Sommer2024\"]",
+        "command:\n  - x\n  - --password\n  - Sommer2024\n",
+        "command:\n  - \"--password\"\n  # the old one\n  - \"Sommer2024\"\n",
+        "[\n  \"--password\",\n  \"Sommer2024\"\n]",
+        "command: [\n  --password,\n  Sommer2024\n]",
+        "RUN x --password \\\n  Sommer2024",
+        "RUN x --password changeme --token Sommer2024",
+        // On a line further down.
+        "passwords:\n  - your-key\n  - Sommer2024\n",
+        "passwords:\n- your-key\n\n# another\n- Sommer2024\n",
+        "password:\n  # the one of the house\n  Sommer2024\n",
+        "password: # the one of the house\n  Sommer2024\n",
+        "PASSWORD=\\\nSommer2024",
+        "ENV PASSWORD= \\\r\n  Sommer2024",
+        "PASSWORD=\"\"\"\nSommer2024\n\"\"\"",
+        // The name is a value itself.
+        "- name: SMTP_PASS\n  value: Sommer2024",
+        "- name: SMTP_PASS\n  # of the house\n  value: \"Sommer2024\"",
+        "- value: Sommer2024\n  name: SMTP_PASS",
+        "- {name: SMTP_PASS, value: Sommer2024}",
+        "{\"name\": \"SMTP_PASS\", \"value\": \"Sommer2024\"}",
+        "\"Key\": \"SMTP_PASS\",\n\"Value\": \"Sommer2024\"",
+        // Other names.
+        "PASSCODE=Sommer2024",
+        "WIFI_PSK=Sommer2024",
+        "CREDS=Sommer2024",
+        "SECRET_VALUE=Sommer2024",
+        "TOKEN_GITHUB=Sommer2024",
+        "tokenGithub: Sommer2024",
+        "API_KEY_GITHUB=Sommer2024",
+        "PASSWORD_EU=Sommer2024",
+        "DB_PASSWORD_1A=Sommer2024",
+        "DB_PASS_EU=Sommer2024",
+        "- name: PASSWORD_EU\n  value: Sommer2024",
+    ] {
+        assert!(!is_clear(text.as_bytes()), "{text}");
+    }
+    for text in [
+        "command: [\"x\", \"--password\", \"$PASSWORD\", \"--port\", \"80\"]",
+        "command: [\"x\", \"--password\", \"${PASSWORD:?is missing}\"]",
+        "command: [\"x\", \"--no-password\", \"--port\", \"80\"]",
+        "command: [\"x\", \"--no-password\"]\nports:\n  - \"80:80\"",
+        "command:\n  - --password\n  - ${PASSWORD:?is missing}\n  - --port\n  - \"80\"",
+        "command:\n  - --no-password\n  - --port\n",
+        "passwords:\n  - your-key\n  # another\n  - changeme\nports:\n  - 80:80\n",
+        "secrets:\n  - source: db\n    target: /run/db\n  - db_password\nports:\n  - 80:80\n",
+        "secrets:\n  db:\n    file: ./db.txt\n  other:\n    external: true\n",
+        "ENV PASSWORD=changeme \\\n  PORT=80",
+        "ENV PASSWORD= \\\n  PORT=80",
+        "- name: SMTP_PASS\n  value: changeme\n- name: PORT\n  value: 80",
+        "- name: SMTP_PASS\n  valueFrom: x\n- name: PORT\n  value: 80",
+        "- {name: SMTP_PASS, value: \"${SMTP_PASS}\"}",
+        "- {name: SMTP_PASS, value: ${SMTP_PASS}}",
+        "- name: PORT\n  value: 80\n- name: SMTP_PASS\n  value: ${SMTP_PASS}",
+        "POSTGRES_PASSWORD_FILE=/run/secrets/db",
+        "TOKEN_URL=https://example.com/token",
+        "PASSWORD_MIN_LENGTH=12",
+        "TOKEN_GITHUB=your-token\nPASSWORD_EU=",
+        "image: example/secrets-init:1.2",
+        "image: example/token-refresher:1.2",
+        "RUN x --password \\\n  $PASSWORD",
+        "secrets:\n  db:\n    - anything\n",
+    ] {
+        assert!(is_clear(text.as_bytes()), "{text}");
     }
 }
 
@@ -574,6 +662,8 @@ async fn what_has_the_name_of_a_key_goes_if_there_is_none_in_it() {
             "docker/compose.yml",
             b"db_pwd: Sommer2024 tcw-mark\n".to_vec(),
         ),
+        // Outside of `docker` too.
+        ("compose.yml", b"db_pwd: Sommer2024 tcw-mark\n".to_vec()),
         (
             "tokens/dark.json",
             format!("{{\"t\":\"{}\"}}", chance(16)).into_bytes(),
@@ -616,7 +706,7 @@ async fn what_has_the_name_of_a_key_goes_if_there_is_none_in_it() {
         stays,
         [
             (".env.example.local", Why::Hidden), ("a/.env.sample", Why::HasKey), ("b/.env.example/", Why::Hidden),
-            ("c/env.template", Why::Key), ("docker/compose.env", Why::Key), ("docker/compose.yml", Why::HasKey),
+            ("c/env.template", Why::Key), ("compose.yml", Why::HasKey), ("docker/compose.env", Why::Key), ("docker/compose.yml", Why::HasKey),
             ("env.example", Why::Key), ("env.sample", Why::HasKey), ("env.template", Why::Key), ("example.p12", Why::Key),
             ("tokens/alice.json", Why::Key), ("tokens/dark.json", Why::HasKey),
         ]
