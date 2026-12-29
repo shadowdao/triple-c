@@ -6,6 +6,7 @@ import { useProjectActions } from "../../../hooks/useProjectActions";
 import { useProjects } from "../../../hooks/useProjects";
 import { useProjectSave } from "../../../hooks/useSaveState";
 import { useContainerMigration } from "../../../hooks/useContainerMigration";
+import { useWebCopy } from "../../../hooks/useWebCopy";
 import { ProjectStatusIndicator } from "../../ui/StatusIndicator";
 import Button from "../../ui/Button";
 import OverflowMenu from "../../ui/OverflowMenu";
@@ -15,7 +16,9 @@ import { hasSavedFiles, hasWorkspaceFiles, isAwsProject } from "../../../lib/aws
 import { AWS_CONNECTION_MISSING, type RemoveProjectOptions } from "../../../lib/types";
 import ConfirmResetModal from "../ConfirmResetModal";
 import MigrateContainerModal from "../MigrateContainerModal";
+import WebCopyModal from "../WebCopyModal";
 import OverviewTab from "./OverviewTab";
+import WebCopyBanner from "./WebCopyBanner";
 import SessionsTab from "./SessionsTab";
 import AutomationTab from "./AutomationTab";
 import ConfigTab from "./ConfigTab";
@@ -64,6 +67,7 @@ export default function ProjectHome({ projectId, active }: Props) {
   const [forgetAws, setForgetAws] = useState<{ reason: string; discardData: boolean } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [showMigration, setShowMigration] = useState(false);
+  const [showWebCopy, setShowWebCopy] = useState(false);
   const { runningSince, progress } = useAppState(
     useShallow((s) => ({
       runningSince: s.runningSince[projectId],
@@ -90,6 +94,8 @@ export default function ProjectHome({ projectId, active }: Props) {
   const migration = useContainerMigration(
     project ?? ({ id: projectId, name: "", container_id: null } as never),
   );
+
+  const webCopy = useWebCopy(projectId);
 
   const uptime = useMemo(() => formatUptime(runningSince), [runningSince]);
 
@@ -229,6 +235,12 @@ export default function ProjectHome({ projectId, active }: Props) {
                   disabled: actions.backingUp || !project.container_id,
                 },
                 {
+                  // Offered while the project is stopped, too: the dialog says
+                  // why it has to run.
+                  label: "Copy to Triple-C Web…",
+                  onSelect: () => setShowWebCopy(true),
+                },
+                {
                   label: "Update container base…",
                   onSelect: () => setShowMigration(true),
                   // Docker-only: the backend refuses both for an AWS project.
@@ -273,6 +285,8 @@ export default function ProjectHome({ projectId, active }: Props) {
         </div>
       </header>
 
+      {!showWebCopy && <WebCopyBanner view={webCopy.view} onShow={() => setShowWebCopy(true)} />}
+
       {/* Panel */}
       <div
         role="tabpanel"
@@ -312,6 +326,14 @@ export default function ProjectHome({ projectId, active }: Props) {
           // Closing is not cancelling — the run keeps going and the Overview
           // banner keeps reporting it.
           onClose={() => setShowMigration(false)}
+        />
+      )}
+      {showWebCopy && (
+        <WebCopyModal
+          project={project}
+          isRunning={isRunning}
+          copy={webCopy}
+          onClose={() => setShowWebCopy(false)}
         />
       )}
       {confirmReset && (
