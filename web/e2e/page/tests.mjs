@@ -12455,20 +12455,36 @@ const TESTS = {
     const { way, create } = world;
     const id = await create("box");
     const path = `/api/systems/${id}/moves`;
-    const page = await openSettled(world);
-    await copyHere(page).click();
-    const code = (await lineIn(page)).split("#")[1];
-    // It is over, and no other tab says so.
-    way.meddle = (asked) => (asked.path === path ? { status: 401 } : undefined);
-    await until("the line is gone", async () => !(await page.content()).includes(code));
-    await isNowhere(page, code);
+    // It is over, and no other tab says so: this look finds that, or another one before it.
+    for (const over of [path, "/api/systems"]) {
+      const page = await openStill(world, "/terminal");
+      way.meddle = () => undefined;
+      await copyHere(page).click({ isAtOnce: true });
+      const code = (await lineIn(page)).split("#")[1];
+      const before = count(way, "GET", over);
+      way.meddle = (asked) => (asked.path === over ? { status: 401 } : undefined);
+      // An answer that was on its way may still say that somebody is signed in.
+      const isOver = async () => count(way, "GET", over) > before && (over === path || (await page.locator("#sign-in").isVisible()));
+      for (let at = 0; at < 300 && !(await isOver()); at += 1) {
+        await page.clock.runFor(1000);
+        await page.evaluate(() => fetch("/api/me").then((one) => one.text()));
+      }
+      // The time stands still now, and a look at the copies is enough by itself.
+      if (over !== path) {
+        await page.clock.runFor(4000);
+      }
+      await sees(page, "The line is not shown any more.");
+      await isNowhere(page, code);
+      await page.close();
+    }
   },
 
   async copies_of_a_system_that_is_away_are_still_looked_at(world) {
     const { way, create } = world;
     const id = await create("box");
     const path = `/api/systems/${id}/moves`;
-    let [now, trouble, isAway] = [[copyOf("open", { arrived: 40e6 })], null, false];
+    // It has stopped, so there is no hurry to look at it.
+    let [now, trouble, isAway] = [[copyOf("open", { arrived: 40e6, used_at: ago(20) })], null, false];
     way.meddle = (asked) => {
       if (asked.path === path) return copiesAre(now, trouble);
       if (asked.path === `${path}/${COPY}` && asked.method === "DELETE") return { status: 404, body: { error: "not found" } };
