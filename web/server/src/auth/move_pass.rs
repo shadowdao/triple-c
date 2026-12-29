@@ -224,7 +224,7 @@ async fn judge<T: Send + 'static>(
         found
     });
     let found = judged.await.context("looking for a move broke off")??;
-    found.ok_or(ApiError::Unauthenticated)
+    found.ok_or(ApiError::CopyPassEnded)
 }
 
 /// Not in the activity log: the app comes many times a minute.
@@ -313,7 +313,7 @@ impl CurrentMove {
     ) -> Result<CurrentMove, ApiError> {
         moves::hold(tx, self.system.owner_id, self.system.id).await?;
         let found = CurrentMove::find(tx, &self.hash, self.address, now).await?;
-        found.ok_or(ApiError::Unauthenticated)
+        found.ok_or(ApiError::CopyPassEnded)
     }
 
     /// The owner of the system, who gave the app the code. An entry says beside it that the

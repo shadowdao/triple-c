@@ -2871,6 +2871,8 @@ page without a sign-in.
   looks like an attack. At AWS, the rule `SizeRestrictions_BODY` of the *Core rule set* refuses every body over 8 KB. Put a rule with
   the action *Allow* for paths that begin with `/api/move/bundles/` before the managed rules, or count that rule and those
   that look into the body for this path only. A limit on requests for each address has to allow 600 a minute.
+- **A 401 with `"code": "copy_pass_ended"`** comes only from these routes: the pass or the code that the app sent is good for nothing.
+  Whether it is unknown, used up or ended is not said. A 401 without it means that neither arrived as the app sends it.
 - What a proxy itself refuses has no code of the service's, so the app can only say that something in between did not let it through.
 
 ## Reverse proxy

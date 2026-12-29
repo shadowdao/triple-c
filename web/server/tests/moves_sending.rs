@@ -870,7 +870,7 @@ async fn one_that_ends_while_it_is_begun_is_removed_all_the_same() {
     // Nothing is there yet, and that is what is seen.
     world.until("NOT left_over").await;
     go_on.send(()).unwrap();
-    assert_eq!(plan.await.unwrap().status, StatusCode::UNAUTHORIZED);
+    common::moves::is_over(&plan.await.unwrap());
     let state = world
         .mover
         .claude()
@@ -1415,7 +1415,7 @@ async fn who_waited_while_the_pass_ended_hears_nothing_of_the_system() {
         go_on.send(()).unwrap();
         soon(first).await.unwrap();
         let late = soon(second).await.unwrap();
-        assert_eq!(late.status, StatusCode::UNAUTHORIZED, "{}", late.text());
+        common::moves::is_over(&late);
         let asked_since = world.mover.knobs().asked[asked..].to_vec();
         assert!(
             asked_since.iter().filter(|one| one[0] == "state").count() <= 1,

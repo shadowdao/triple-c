@@ -16,7 +16,7 @@ use uuid::Uuid;
 mod common;
 
 use common::enrol::add_system;
-use common::moves::{code_in, new_code, App, NO_CODE, NO_PASS};
+use common::moves::{code_in, is_over, new_code, App, NO_CODE, NO_PASS};
 use common::{add_user, process_id, send, wait_for_blocked, Client};
 
 struct World {
@@ -211,8 +211,10 @@ async fn a_code_is_good_once() {
     let first = code.start().await;
     assert_eq!(first.status, StatusCode::CREATED);
     let again = code.start().await;
-    assert_eq!(again.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(again.json(), json!({ "error": "not signed in" }));
+    is_over(&again);
+    // One that never was looks the same, and so does such a pass.
+    is_over(&App::with(&world.router, NO_CODE).start().await);
+    is_over(&App::with(&world.router, NO_PASS).show().await);
     // The first is not harmed.
     let pass = first.json()["pass"].as_str().unwrap().to_owned();
     assert!(App::with(&world.router, &pass).is_let_in().await);
@@ -232,7 +234,12 @@ async fn all_at_once(world: &World, first: &str, these: Vec<(App, Method, &str)>
     for (app, method, path) in these {
         let path = path.to_owned();
         waiting.push(tokio::spawn(async move {
-            app.send(method, &path).await.status.as_u16()
+            let reply = app.send(method, &path).await;
+            // Also of what ended after it was let in.
+            if reply.status == StatusCode::UNAUTHORIZED {
+                is_over(&reply);
+            }
+            reply.status.as_u16()
         }));
     }
     wait_for_blocked(&world.pool, pid, count).await;
@@ -813,6 +820,8 @@ async fn a_browser_is_refused_and_so_is_what_is_not_exactly_one_secret() {
             }
             let reply = send(&world.router, request).await;
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+            // Something in between may have taken it away: the pass is as good as before.
+            assert_eq!(reply.json(), json!({ "error": "not signed in" }));
         }
     }
     // No body is read on any of these.

@@ -18,6 +18,10 @@ pub enum ApiError {
     /// program can tell it from other refusals.
     NotInArea,
     Unauthenticated,
+    /// The code or the pass of a desktop app is good for nothing: unknown, used up or ended,
+    /// which it does not say. With a code, so that the app can tell it from what something in
+    /// between refuses.
+    CopyPassEnded,
     /// The page that asks was opened by somebody else than who is signed in now. With a
     /// code, so that it can say so.
     OtherAccount,
@@ -79,6 +83,7 @@ impl ApiError {
         match self {
             ApiError::BackendUnavailable(_) => Some("backend_unavailable"),
             ApiError::NotInArea => Some("not_in_area"),
+            ApiError::CopyPassEnded => Some("copy_pass_ended"),
             ApiError::OtherAccount => Some("other_account"),
             ApiError::Voice(_, code) => Some(code),
             ApiError::Starting(_) => Some("starting"),
@@ -137,7 +142,9 @@ impl IntoResponse for ApiError {
                 StatusCode::FORBIDDEN,
                 "this is in no area that the API token was given".into(),
             ),
-            ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "not signed in".into()),
+            ApiError::Unauthenticated | ApiError::CopyPassEnded => {
+                (StatusCode::UNAUTHORIZED, "not signed in".into())
+            }
             ApiError::OtherAccount => (
                 StatusCode::UNAUTHORIZED,
                 "somebody else is signed in now".into(),

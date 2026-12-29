@@ -42,6 +42,12 @@ const ATTACH: &str = "/api/systems/{id}/terminals/{terminal}/attach";
 
 /// The real table, and a route of each class it may not have yet: without
 /// them a walk over the table could pass by testing nothing.
+/// The desktop app acts on this by itself, so nothing else may say it.
+fn not_of_a_copy(reply: &common::Reply) {
+    let body = String::from_utf8_lossy(&reply.body);
+    assert!(!body.contains("copy_pass_ended"), "{body}");
+}
+
 fn routes() -> Vec<Route> {
     async fn object(
         State(state): State<AppState>,
@@ -449,6 +455,7 @@ async fn every_route_enforces_its_access() {
             let reply = client
                 .send(route.method.clone(), &url, Some(body.clone()))
                 .await;
+            not_of_a_copy(&reply);
             reply.status
         };
         // Reached its handler, and that worked: a broken route proves nothing.
@@ -615,7 +622,9 @@ async fn what_the_desktop_app_has_opens_its_own_move_and_nothing_else() {
             for app in [&code, &pass] {
                 for url in [&*url, &any_url(&of_its_own)] {
                     let request = app.request(route.method.clone(), url);
-                    let status = send(&router, request).await.status;
+                    let reply = send(&router, request).await;
+                    not_of_a_copy(&reply);
+                    let status = reply.status;
                     assert!(refused.contains(&status), "{name}: {status}");
                     // As systems and their agents prove themselves.
                     for scheme in ["Triple-C", "Triple-C-Enrol"] {

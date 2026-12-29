@@ -320,7 +320,7 @@ impl Row {
         let context = "cannot look how far a move is";
         let mut tx = pool.begin().await.context(context)?;
         if !current.is_good(&mut tx, Utc::now()).await? {
-            return Err(ApiError::Unauthenticated);
+            return Err(ApiError::CopyPassEnded);
         }
         let row = Row::of(&mut tx, current.id).await?;
         tx.commit().await.context(context)?;
@@ -453,7 +453,7 @@ async fn note_left_over(pool: &PgPool, id: MoveId, is_open: bool) -> Result<(), 
     .await
     .context("cannot note that a move is in a system")?;
     if is_open && done.rows_affected() == 0 {
-        return Err(ApiError::Unauthenticated);
+        return Err(ApiError::CopyPassEnded);
     }
     Ok(())
 }
@@ -902,7 +902,7 @@ pub async fn shown(state: &AppState, current: &CurrentMove) -> Result<Value, Api
     .fetch_optional(&state.pool)
     .await
     .context("cannot look how far a move is")?
-    .ok_or(ApiError::Unauthenticated)?;
+    .ok_or(ApiError::CopyPassEnded)?;
     let bundle = shown.bundle_sha256.map(|sha256| {
         json!({
             "number": shown.progress.unpacked + 1,
