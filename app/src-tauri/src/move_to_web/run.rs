@@ -187,6 +187,8 @@ enum Next {
     Done(Outcome),
 }
 
+type Note = Arc<dyn Fn(Option<&Outcome>) + Send + Sync>;
+
 pub struct Job<S> {
     pub client: Arc<Client>,
     pub source: S,
@@ -202,7 +204,7 @@ pub struct Job<S> {
     pub tell: Arc<dyn Fn(Progress) + Send + Sync>,
     /// Everything is in its place, and the service is about to hear that it can
     /// end the copy. None: it is not in its place any more.
-    pub placed: Arc<dyn Fn(Option<&Outcome>) + Send + Sync>,
+    pub placed: Note,
 }
 
 pub struct Run<S> {
