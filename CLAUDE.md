@@ -1174,9 +1174,14 @@ never a "move".
   The yes is checked at the choice and again by the exact bytes that are packed.
 - **The container is only read**, by `sh`, GNU `find`, `tar` and `gzip` through `ContainerTarget`: no Python, no file
   of ours in it, no new image. `jq` and `git` only add names to what is shown. Scripts run under `env -i`.
-- No text from the container gets into an error or the log (`error.rs` has our own words only); the test home in
+- No text from the container gets into an error or the log, nor an error of the agent (`error.rs` has our own words only); the test home in
   `tests/secrets.rs` has a mark in every kind of secret. Add new kinds there.
-- What is packed lies in `<data_dir>/triple-c/moves/<project-id>/` (0700) until the system has it. Remove clears it,
+- **`keys.rs` says what looks like a key in a skill, an agent or a command**, by name (also of folders, and of copies such
+  as `credentials.json.bak`) and by content (private keys, tokens with known beginnings). When in doubt it stays, and the
+  inventory names it with its skill. A skill whose set of files is another one than at the choice stays as a whole.
+- **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:
+  the container can lie about both. What is over a limit is an error or a number that is shown, never cut in silence.
+- What is packed lies in `<data_local_dir>/triple-c/moves/<project-id>/` (0700; not the roaming profile of Windows) until the system has it. Remove clears it,
   and the start of the app sweeps what is older than 8 days. The division into bundles is saved before the first one,
   because the system refuses a file that comes twice.
 - It has its own `claim`, not `project_lock`: Stop, Reset and Remove stay possible and only interrupt it. A project

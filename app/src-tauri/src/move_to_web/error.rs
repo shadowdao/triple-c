@@ -19,6 +19,8 @@ pub enum MoveError {
     Unexpected,
     /// More than a copy can have.
     TooMuch,
+    /// There are more files, or longer names, than the app takes in.
+    TooManyFiles,
     NothingChosen,
     /// The person has not said yes to what conversations can contain.
     NotAgreed,
@@ -50,6 +52,9 @@ impl std::fmt::Display for MoveError {
             MoveError::Unexpected => "The project's container gave an unexpected answer.",
             MoveError::TooMuch => {
                 "This is more than one copy can hold. Choose fewer conversations, or leave out the work of subagents."
+            }
+            MoveError::TooManyFiles => {
+                "Claude's folder in this project has more files than can be looked through. Nothing was copied."
             }
             MoveError::NothingChosen => "Nothing is chosen that could be copied.",
             MoveError::NotAgreed => "Conversations can contain passwords and keys. Confirm that first.",

@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::error::MoveError;
 use super::inside::{read_all, Inside};
+use super::keys::is_opaque;
 use super::rules::shown;
 
 /// For each repository up to three folders deep: its folder, how many commits
@@ -52,19 +53,21 @@ pub struct Remote {
     pub address: Option<String>,
 }
 
-pub async fn repositories(inside: &Inside) -> Result<Vec<Repository>, MoveError> {
+/// And how many more there are than are told of.
+pub async fn repositories(inside: &Inside) -> Result<(Vec<Repository>, u64), MoveError> {
     Ok(inside.run(LOOK, &[], Vec::new(), parse).await?.0)
 }
 
-fn parse(from: &mut dyn Read) -> Result<Vec<Repository>, MoveError> {
+fn parse(from: &mut dyn Read) -> Result<(Vec<Repository>, u64), MoveError> {
     let text = read_all(from, MOST_TEXT)?;
     let text = String::from_utf8_lossy(&text);
     let mut parts = text.split('\0');
     let mut found = Vec::new();
+    let mut more = 0;
     loop {
         let folder = parts.next().ok_or(MoveError::Interrupted)?;
         if folder == "all" {
-            return Ok(found);
+            return Ok((found, more));
         }
         let mut number = || {
             Ok::<_, MoveError>(
@@ -89,7 +92,7 @@ fn parse(from: &mut dyn Read) -> Result<Vec<Repository>, MoveError> {
                     .and_then(|key| key.strip_suffix(".url"))
                     .unwrap_or("");
                 // A name can be an address too, with everything that is in it.
-                let name = if name.contains(['/', '@', ':']) {
+                let name = if name.contains(['/', '@', ':']) || is_opaque(name) {
                     ""
                 } else {
                     name
@@ -108,6 +111,8 @@ fn parse(from: &mut dyn Read) -> Result<Vec<Repository>, MoveError> {
                 changed,
                 stashes,
             });
+        } else {
+            more += 1;
         }
     }
 }
@@ -118,6 +123,8 @@ pub fn without_secrets(address: &str) -> Option<String> {
     let is_path = |path: &str| {
         path.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '~' | '+' | '-'))
+            // Some services take a token as a folder.
+            && !path.split('/').any(is_opaque)
     };
     let is_host = |host: &str| {
         !host.is_empty()

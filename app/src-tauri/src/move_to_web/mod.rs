@@ -33,6 +33,7 @@ pub mod error;
 pub mod git;
 mod inside;
 pub mod inventory;
+mod keys;
 mod listing;
 mod pack;
 pub mod plan;
