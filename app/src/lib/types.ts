@@ -1717,6 +1717,17 @@ export interface WebCopyInventory {
   instructions: number | null;
   /** There seems to be a key or a token in them: they need `knows` too. */
   instructions_have_key: boolean;
+  /** How many more there are than are listed. They cannot be chosen, and stay; the memory goes. */
+  unlisted: {
+    conversations: number;
+    skills: number;
+    agents: number;
+    commands: number;
+    memory: WebCopyAmount;
+    from_triple_c: number;
+    from_marketplace: number;
+    other_plans: number;
+  };
   not_copied: WebCopyNotCopied;
 }
 

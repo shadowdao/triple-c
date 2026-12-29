@@ -29,21 +29,21 @@ const day = (seconds: number) =>
 /** What to copy, and what is not copied. */
 export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
   const [rows, setRows] = useState(ROWS);
-  const { conversations } = there;
+  const { conversations, unlisted } = there;
   const chosen = conversations.filter((one) => picked.conversations.has(one.name));
   const sum = (sizes: number[]) => sizes.reduce((all, one) => all + one, 0);
   const work = sum(chosen.map((one) => one.work.bytes));
   const plans = new Set(chosen.flatMap((one) => one.plans)).size;
   const withMorePlans = chosen.filter((one) => one.has_more_plans).length;
-  const notes = sum(there.memory.map((one) => one.amount.files));
+  const notes = sum(there.memory.map((one) => one.amount.files)) + unlisted.memory.files;
   const choice = choiceOf(there, picked);
   const mayHaveKeys = hasWhatClaudeSaw(choice);
   const hasKey = hasKeyInInstructions(there, choice);
   const own = [
-    { title: "Skills", all: there.skills },
-    { title: "Agents", all: there.agents },
-    { title: "Commands", all: there.commands },
-  ].filter(({ all }) => all.length > 0);
+    { title: "Skills", all: there.skills, others: unlisted.skills },
+    { title: "Agents", all: there.agents, others: unlisted.agents },
+    { title: "Commands", all: there.commands, others: unlisted.commands },
+  ].filter(({ all, others }) => all.length + others > 0);
 
   const pick = (names: string[], isChosen: boolean) => {
     const next = new Set(picked.conversations);
@@ -133,6 +133,7 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
                   </Button>
                 )}
               </More>
+              <Unlisted count={unlisted.conversations} what="older ones" />
             </div>
           </div>
         )}
@@ -177,7 +178,7 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
             The project&rsquo;s instructions for Claude
           </Tick>
         )}
-        {own.map(({ title, all }) => (
+        {own.map(({ title, all, others }) => (
           <fieldset key={title} className="space-y-1.5 min-w-0">
             <legend className="text-[13px] font-medium text-[var(--text-primary)]">{title}</legend>
             {title === "Skills" && (
@@ -195,6 +196,7 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
                 onChange={(isChosen) => pickOwn(one, isChosen)}
               />
             ))}
+            <Unlisted count={others} />
           </fieldset>
         ))}
       </section>
@@ -217,6 +219,17 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
         </Note>
       )}
     </div>
+  );
+}
+
+/** There are too many for the dialog. Whoever wants them has to know. */
+function Unlisted({ count, what = "more" }: { count: number; what?: string }) {
+  if (count === 0) return null;
+  return (
+    <p className="text-xs text-[var(--warning)]">
+      {count.toLocaleString("en")} {what} {count === 1 ? "is" : "are"} not listed here, and not
+      copied.
+    </p>
   );
 }
 
@@ -298,7 +311,9 @@ function amountText({ files, folders, bytes }: WebCopyLeft): string {
 }
 
 function NotCopied({ there }: { there: WebCopyInventory }) {
-  const not = there.not_copied;
+  const { not_copied: not, unlisted } = there;
+  const fromTripleC = not.from_triple_c.length + unlisted.from_triple_c;
+  const fromMarketplace = not.from_marketplace.length + unlisted.from_marketplace;
   const list = (names: string[] | null, others: number, one: string, more: string) =>
     names === null
       ? `The ${more} could not be read.`
@@ -394,15 +409,15 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
           )}
         </div>
       )}
-      {not.from_triple_c.length > 0 && (
+      {fromTripleC > 0 && (
         <p>
-          {several(not.from_triple_c.length, "thing", "things")} that Triple-C installs by itself. It
+          {several(fromTripleC, "thing", "things")} that Triple-C installs by itself. It
           does so there, too.
         </p>
       )}
-      {not.from_marketplace.length > 0 && (
+      {fromMarketplace > 0 && (
         <p>
-          {several(not.from_marketplace.length, "thing", "things")} from the marketplace. Install them
+          {several(fromMarketplace, "thing", "things")} from the marketplace. Install them
           again there.
         </p>
       )}
@@ -418,7 +433,7 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
             {not.other_plans.length > 0 && (
               <li>
                 Plans that belong to no conversation
-                <Names names={not.other_plans.map(ownName)} />
+                <Names names={[...not.other_plans.map(ownName), ...unnamed(unlisted.other_plans)]} />
               </li>
             )}
           </ul>

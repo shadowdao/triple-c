@@ -53,6 +53,16 @@ const inventory = (more: Partial<WebCopyInventory> = {}): WebCopyInventory => ({
   commands: [],
   instructions: 12,
   instructions_have_key: false,
+  unlisted: {
+    conversations: 0,
+    skills: 0,
+    agents: 0,
+    commands: 0,
+    memory: { files: 0, bytes: 0 },
+    from_triple_c: 0,
+    from_marketplace: 0,
+    other_plans: 0,
+  },
   not_copied: {
     environment: ["GARDEN_KEY"],
     mcp_servers: ["water"],
@@ -361,6 +371,30 @@ describe("what to copy", () => {
       "and 3 more, not named here",
     ])
       expect(text).toContain(part);
+  });
+
+  it("says what there is too much of to be listed", async () => {
+    const there = inventory();
+    there.unlisted = {
+      ...there.unlisted,
+      conversations: 1200,
+      agents: 1,
+      memory: { files: 5, bytes: 10 },
+      from_triple_c: 2,
+      other_plans: 9,
+    };
+    there.not_copied.other_plans = ["plans/peas.md"];
+    webCopyLook.mockResolvedValue(there);
+    show(copyWith({ state: "none" }));
+    await screen.findByText(/3 conversations/);
+    for (const text of [
+      /1,200 older ones are not listed here, and not copied/,
+      /^1 more is not listed here, and not copied/,
+      /memory \(7 notes\)/,
+      /3 things that Triple-C installs/,
+      /and 9 more, not named here/,
+    ])
+      expect(screen.getAllByText((_, node) => text.test(node?.textContent ?? "")).length).toBeGreaterThan(0);
   });
 
   it("lists thousands of conversations bit by bit", async () => {

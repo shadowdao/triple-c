@@ -49,6 +49,74 @@ async fn what_is_there_is_shown() {
 }
 
 #[tokio::test]
+async fn the_page_gets_no_more_than_it_can_show_and_hears_of_the_rest() {
+    let world = World::new();
+    let long = "x".repeat(150);
+    for n in 0..10_020 {
+        let id = format!("{n:08}-1111-4111-8111-111111111111");
+        let path = world.write(&format!("{FOLDER}/{id}.jsonl"), conversation("Peas?", None));
+        if n < 20 {
+            let old = SystemTime::now() - Duration::from_secs(9000);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+    for n in 0..1_030 {
+        world.write(&format!("agents/{n:04}.md"), "An agent.");
+        world.write(&format!("plans/{n:04}.md"), "A plan.");
+        world.write(&format!("projects/-{n:04}/memory/one.md"), "A note.");
+    }
+    // Together more names than a page should have.
+    for skill in 0..20 {
+        world.write(&format!("skills/{skill:02}/SKILL.md"), "A skill.");
+        for n in 0..900 {
+            world.write(&format!("skills/{skill:02}/{long}{n:04}.md"), "");
+        }
+    }
+    let there = world.look().await;
+    assert_eq!(there.conversations.len(), 10_000);
+    assert_eq!(there.unlisted.conversations, 20);
+    assert_eq!(there.without_titles, 7_000);
+    // The oldest are left out.
+    assert!(there
+        .conversations
+        .iter()
+        .all(|one| !one.name.contains("/0000000") && !one.name.contains("/0000001")));
+    assert_eq!((there.agents.len(), there.unlisted.agents), (1_000, 30));
+    assert_eq!(there.memory.len(), 500);
+    assert_eq!(there.unlisted.memory.files, 530);
+    assert_eq!(
+        (
+            there.not_copied.other_plans.len(),
+            there.unlisted.other_plans
+        ),
+        (500, 530)
+    );
+    assert_eq!((there.skills.len(), there.unlisted.skills), (20, 0));
+    assert!(there.skills.iter().all(|one| one.amount.files == 901));
+    assert!(there.skills[19].files.is_empty());
+    let size = serde_json::to_string(&there).unwrap().len();
+    assert!(size < 8 << 20, "{size}");
+}
+
+#[test]
+fn a_list_ends_at_a_number_or_at_a_size() {
+    let cut = |most| {
+        let mut list = vec!["12345678"; 10];
+        let others = inventory::cut(&mut list, most);
+        (list.len(), others.len())
+    };
+    // Eleven bytes each, with quotes and comma.
+    assert_eq!(cut((4, 1000)), (4, 6));
+    assert_eq!(cut((100, 43)), (3, 7));
+    assert_eq!(cut((100, 1000)), (10, 0));
+}
+
+#[tokio::test]
 async fn a_home_without_claude_code_has_nothing() {
     let mut world = World::new();
     world.home = world.home.join("nobody");

@@ -18,6 +18,15 @@ const MOST_READ: usize = 3_000;
 /// Of one skill.
 const MOST_FILES: usize = 1_000;
 
+/// What goes to the page at most, of each list: so many things and bytes. A
+/// container can have a million files. What is not listed cannot be chosen, so
+/// it stays, and `unlisted` says how much that is.
+const MOST_CONVERSATIONS: (usize, usize) = (10_000, 8 << 20);
+const MOST_OWN: (usize, usize) = (1_000, 4 << 20);
+const MOST_OTHERS: (usize, usize) = (500, 256 << 10);
+/// Names of files, of all skills together.
+const MOST_FILES_TEXT: usize = 2 << 20;
+
 /// All names and texts in it but those of the environment come from the
 /// container: they are cut and cleaned, and have to be shown as text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -34,7 +43,23 @@ pub struct Inventory {
     pub instructions: Option<u64>,
     /// There is a key or a token in them: they need `knows` too.
     pub instructions_have_key: bool,
+    pub unlisted: Unlisted,
     pub not_copied: NotCopied,
+}
+
+/// How many more there are than are in the lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Unlisted {
+    /// The oldest.
+    pub conversations: u64,
+    pub skills: u64,
+    pub agents: u64,
+    pub commands: u64,
+    /// These go all the same, with the others.
+    pub memory: Amount,
+    pub from_triple_c: u64,
+    pub from_marketplace: u64,
+    pub other_plans: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -86,7 +111,7 @@ pub struct Own {
     /// before anything is sent; the yes comes back as [`super::plan::Yes`].
     pub brings: Words,
     /// All of its files that go, below its name, if it is a skill: the first
-    /// thousand. `amount` says how many there are.
+    /// thousand, or fewer if there are many skills. `amount` says how many there are.
     pub files: Vec<String>,
     /// What is in its folder and stays, with the reason: **has to be shown**,
     /// because the skill may not work without it. A folder has a `/` behind it.
@@ -182,7 +207,7 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             .map(|(_, unit)| unit.to_string())
             .collect()
     };
-    let without_titles = main_files(&listing).count() - newest.len();
+    let with_titles = newest.len();
     let mut told = about::conversations(inside, newest).await?;
 
     let mut all: Vec<Conversation> = Vec::new();
@@ -193,7 +218,6 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             .or_default()
             .add(file.size);
     }
-    let mut used = HashSet::new();
     for (unit, _, time) in main_files(&listing) {
         let Told {
             title,
@@ -204,7 +228,6 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             has_more_plans,
         } = told.remove(unit).unwrap_or_default();
         let plans: Vec<String> = plans_of(&listing, &plans).map(String::from).collect();
-        used.extend(plans.iter().cloned());
         all.push(Conversation {
             name: unit.to_string(),
             title,
@@ -227,13 +250,24 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             .cmp(&one.time)
             .then_with(|| one.name.cmp(&other.name))
     });
+    let mut unlisted = Unlisted {
+        conversations: cut(&mut all, MOST_CONVERSATIONS).len() as u64,
+        ..Unlisted::default()
+    };
+    let without_titles = all.len().saturating_sub(with_titles);
+    let used: HashSet<&str> = all
+        .iter()
+        .flat_map(|one| one.plans.iter().map(String::as_str))
+        .collect();
 
     let mut files: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut text = 0;
     for (path, file) in &listing.files {
         let unit = file.place.unit.as_str();
         if let (Kind::Skill, Some(name)) = (file.place.kind, path.get(unit.len() + 1..)) {
             let files = files.entry(unit).or_default();
-            if files.len() < MOST_FILES {
+            if files.len() < MOST_FILES && text < MOST_FILES_TEXT {
+                text += name.len();
                 files.push(name.to_string());
             }
         }
@@ -259,7 +293,37 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             })
             .collect::<Vec<_>>()
     };
-    let (skills, agents, commands) = (own(Kind::Skill), own(Kind::Agent), own(Kind::Command));
+    let (mut skills, mut agents, mut commands) =
+        (own(Kind::Skill), own(Kind::Agent), own(Kind::Command));
+    unlisted.skills = cut(&mut skills, MOST_OWN).len() as u64;
+    unlisted.agents = cut(&mut agents, MOST_OWN).len() as u64;
+    unlisted.commands = cut(&mut commands, MOST_OWN).len() as u64;
+    let mut memory: Vec<Memory> = amounts
+        .iter()
+        .filter(|((_, kind), _)| *kind == Kind::Memory)
+        .map(|((unit, _), amount)| Memory {
+            folder: unit.split('/').nth(1).unwrap_or("").to_string(),
+            amount: *amount,
+        })
+        .collect();
+    for Memory { amount, .. } in cut(&mut memory, MOST_OTHERS) {
+        unlisted.memory.files += amount.files;
+        unlisted.memory.bytes += amount.bytes;
+    }
+    let mut other_plans: Vec<String> = listing
+        .files
+        .iter()
+        .filter(|(path, file)| file.place.kind == Kind::Plan && !used.contains(path.as_str()))
+        .map(|(path, _)| shown(path, 300))
+        .collect();
+    unlisted.other_plans = cut(&mut other_plans, MOST_OTHERS).len() as u64;
+    for left in listing.left.values_mut() {
+        left.unnamed += cut(&mut left.names, MOST_OTHERS).len() as u64;
+    }
+    let mut from_triple_c: Vec<String> = from_triple_c.into_iter().collect();
+    let mut from_marketplace: Vec<String> = from_marketplace.into_iter().collect();
+    unlisted.from_triple_c = cut(&mut from_triple_c, MOST_OTHERS).len() as u64;
+    unlisted.from_marketplace = cut(&mut from_marketplace, MOST_OTHERS).len() as u64;
     let (repositories, more_repositories) = match repositories {
         Ok((found, more)) => (Some(found), more),
         Err(_) => (None, 0),
@@ -267,41 +331,42 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
     let list = |names: BTreeSet<String>| names.into_iter().collect::<Vec<_>>();
     Ok(Inventory {
         conversations: all,
-        memory: amounts
-            .iter()
-            .filter(|((_, kind), _)| *kind == Kind::Memory)
-            .map(|((unit, _), amount)| Memory {
-                folder: unit.split('/').nth(1).unwrap_or("").to_string(),
-                amount: *amount,
-            })
-            .collect(),
+        memory,
         without_titles: without_titles as u64,
         skills,
         agents,
         commands,
         instructions: known.instructions.as_ref().map(|text| text.len() as u64),
         instructions_have_key: known.has_key(),
+        unlisted,
         not_copied: NotCopied {
             environment: known.environment.clone(),
             mcp_servers: names.mcp_servers.map(list),
             plugins: names.plugins.map(list),
-            from_triple_c: list(from_triple_c),
-            from_marketplace: list(from_marketplace),
+            from_triple_c,
+            from_marketplace,
             more_mcp_servers: names.more[0],
             more_plugins: names.more[1],
             more_repositories,
             repositories,
-            other_plans: listing
-                .files
-                .iter()
-                .filter(|(path, file)| file.place.kind == Kind::Plan && !used.contains(*path))
-                .map(|(path, _)| shown(path, 300))
-                .collect(),
+            other_plans,
             is_incomplete: listing.is_incomplete
                 || known.environment.iter().any(|name| name == ELSEWHERE),
             left: listing.left,
         },
     })
+}
+
+/// Leaves so many of the first, and not more bytes of JSON. Gives the others.
+pub(super) fn cut<T: Serialize>(list: &mut Vec<T>, (most, bytes): (usize, usize)) -> Vec<T> {
+    let mut size = 0;
+    let fits = list.iter().take(most).take_while(|one| {
+        // A comma is between two.
+        size += serde_json::to_string(one).map_or(usize::MAX / 2, |text| text.len() + 1);
+        size <= bytes
+    });
+    let fits = fits.count();
+    list.split_off(fits)
 }
 
 fn unusual(name: &str) -> Vec<String> {

@@ -1183,6 +1183,7 @@ never a "move".
   rule only with tests in both directions, and try it with many real skills. A skill whose set of files is another one than at the choice stays as a whole.
 - **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:
   the container can lie about both. What is over a limit is an error or a number that is shown, never cut in silence.
+  The same for what goes to the page: `Inventory.unlisted` says how much is not in its lists.
 - What is packed lies in `<data_local_dir>/triple-c/moves/<project-id>/` (0700; not the roaming profile of Windows) until the system has it. Remove clears it,
   and the start of the app sweeps what is older than 8 days. The division into bundles is saved before the first one,
   because the system refuses a file that comes twice.
