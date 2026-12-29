@@ -178,6 +178,26 @@ const isNowhere = async (page, secret) => {
 
 // Nobody reads on the screen what is in it, and the browser keeps none of it and
 // tells no other service. It offers to keep what is in a field for passwords.
+// Enters it, takes it out and enters it again: only then has a browser something to undo.
+const enterTwice = async (page, input, text) => {
+  await input.focus();
+  for (let at = 0; at < 2; at += 1) {
+    for (const press of ["Control+A", "Delete"]) await page.keyboard.press(press);
+    await page.keyboard.insertText(text);
+  }
+  check((await input.inputValue()) === text, "it was not entered");
+};
+const staysEmpty = async (page, input, when) => {
+  check((await input.inputValue()) === "", `it is still there ${when}`);
+  await input.focus();
+  for (const press of ["Control+Z", "Control+Shift+Z"]) {
+    for (let at = 0; at < 5; at += 1) {
+      await page.keyboard.press(press);
+      check((await input.inputValue()) === "", `${press} brings it back ${when}`);
+    }
+  }
+};
+
 const isSecret = async (page, input, type = "text") => {
   await input.fill("fake-secret");
   const found = await input.evaluate((one) => {
@@ -212,8 +232,9 @@ const isSecret = async (page, input, type = "text") => {
   check((await page.evaluate(() => globalThis.taken)) === "", "it can be copied");
   check((await input.inputValue()) === "fake-secret", "it can be cut");
   // A browser may keep the page as it is when it is left.
+  await enterTwice(page, input, "fake-secret");
   await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
-  check((await input.inputValue()) === "", "it stays in a page that is left");
+  await staysEmpty(page, input, "in a page that is left");
 };
 
 // The version of some limits is no other's.
@@ -6255,10 +6276,12 @@ const TESTS = {
     check(!(await keep.isVisible()), "there is something to choose before it is needed");
 
     // Refused for something else.
-    await token.fill(PLATFORM.token);
+    await enterTwice(page, token, PLATFORM.token);
     await field(form, "Last VMID").fill("100");
     await save.click();
     await sees(page, "The API token is not kept here: enter it again, or choose to keep the present one.");
+    await staysEmpty(page, token, "after a refusal");
+    await field(form, "Last VMID").fill("100");
     await field(form, "Last VMID").fill(String(PLATFORM.vmid_last));
     await isNotSent("after a refusal");
     await keep.check();
@@ -10812,6 +10835,169 @@ const TESTS = {
     await sees(page, "The key was replaced.");
     for (const mark of other.marks) await isNowhere(page, mark);
     check((await secretCalled(api, "work")).meta.public_key.startsWith(other.public), "it was not replaced");
+  },
+
+  async a_private_key_that_was_taken_out_does_not_come_back({ way, open }) {
+    const { file, marks } = newSshKey();
+    const words = "fake-passphrase";
+    const page = await open("#new-variable=own");
+    const kind = (name) => radio(page, name).check();
+    const [ofSsh, ofGit, have, make] = [/^SSH key/, /^Git access/, /^Use one that I have/, /^Make a new key/];
+    await kind(ofSsh);
+    await kind(have);
+    const [key, passphrase] = [field(page, "Private key"), field(page, "Passphrase, if it has one")];
+    const others = { Name: "work", "For these hosts": "git.example.com" };
+    const refusal = { status: 400, body: { error: "the passphrase of the private key is wrong" } };
+    way.meddle = ({ path, method }) => (path === "/api/secrets" && method === "POST" ? refusal : undefined);
+    const sent = () => bodies(way, "POST", "/api/secrets");
+    const happens = (event) => page.evaluate((name) => void window.dispatchEvent(new Event(name)), event);
+    const isFocused = (input) => input.evaluate((one) => one === document.activeElement);
+    for (const [when, empty] of [
+      [
+        "after a refusal",
+        async () => {
+          const before = sent().length;
+          await isRead(page);
+          await page.keyboard.press("Enter");
+          await sees(page, "It was not saved: the passphrase of the private key is wrong.");
+          await sees(page, "To try again, choose the file or paste it once more.");
+          const { private_key, passphrase: other } = sent().at(-1).ssh_key;
+          check(sent().length === before + 1 && private_key === file && other === words, "something else was sent");
+        },
+      ],
+      ["after signing out in another tab", () => happens("signedout")],
+      ["in a page that is left", () => happens("pagehide")],
+      ["after another choice", async () => (await kind(make), await kind(have))],
+      ["after another type", async () => (await kind(ofGit), await kind(ofSsh), await kind(have))],
+    ]) {
+      await fill(page, others);
+      await enterTwice(page, key, file);
+      await enterTwice(page, passphrase, words);
+      const isHere = !/choice|type/.test(when);
+      await empty();
+      if (isHere) check(await isFocused(passphrase), `the focus is lost ${when}`);
+      // Not Ctrl+Z in one of the others: that takes back what is entered there.
+      await staysEmpty(page, key, when);
+      await staysEmpty(page, passphrase, when);
+      for (const one of [...marks, words]) await isNowhere(page, one);
+    }
+
+    // The new fields are as the old ones were.
+    await isSecret(page, key, null);
+    await isSecret(page, passphrase);
+    check((await key.getAttribute("aria-description")).startsWith("It begins with"), "the key has lost its hint");
+    check((await passphrase.getAttribute("aria-description")) === "It is used once, now, and not kept.", "the passphrase has lost its hint");
+    await fill(page, others);
+    const before = sent().length;
+    await button(page, "Add").click();
+    await mustFill(key);
+    check(sent().length === before, "it was sent without a key");
+    await enterTwice(page, key, file);
+    await happens("signedout");
+    const why = "This was emptied because you signed out in another tab.";
+    await sees(page, why);
+    await key.fill("x");
+    await isNowhere(page, why);
+    await page.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from(file) });
+    await sees(page, "The file was read.");
+    check((await key.inputValue()) === file, "something else was read");
+    await fill(page, others);
+    way.meddle = () => undefined;
+    await button(page, "Add").click();
+    await sees(page, "The key was saved.");
+  },
+
+  async a_file_that_nobody_wants_any_more_lands_in_no_field({ way, open }) {
+    const [mine, other] = [newSshKey(), newSshKey()];
+    const page = await open("#new-variable=own");
+    // Reading takes as long as the test wants, as from a slow drive.
+    await page.evaluate(() => {
+      const { text } = Blob.prototype;
+      globalThis.held = [];
+      Blob.prototype.text = function () {
+        return new Promise((resolve, reject) => {
+          globalThis.held.push(async (isGood) => (isGood ? resolve(await text.call(this)) : reject(new Error("gone"))));
+        });
+      };
+    });
+    const letRead = async (at, isGood = true) => {
+      await page.evaluate(async ([at, isGood]) => {
+        await globalThis.held[at](isGood);
+        // What waits for it goes on first.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }, [at, isGood]);
+    };
+    const reads = () => page.evaluate(() => globalThis.held.length);
+    const choose = async ({ file }) => {
+      const before = await reads();
+      await page.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from(file) });
+      await until("it is being read", async () => (await reads()) === before + 1);
+      return before;
+    };
+    const kind = (name) => radio(page, name).check();
+    const [ofSsh, ofGit, have, make] = [/^SSH key/, /^Git access/, /^Use one that I have/, /^Make a new key/];
+    await kind(ofSsh);
+    await kind(have);
+    const key = field(page, "Private key");
+    const refusal = { status: 400, body: { error: "this is not a private key" } };
+    way.meddle = ({ path, method }) => (path === "/api/secrets" && method === "POST" ? refusal : undefined);
+    const happens = (event) => page.evaluate((name) => void window.dispatchEvent(new Event(name)), event);
+    for (const [when, empty] of [
+      [
+        "a refusal",
+        async () => {
+          await fill(page, { Name: "work", "For these hosts": "git.example.com" });
+          await button(page, "Add").click();
+          await sees(page, "It was not saved: this is not a private key.");
+        },
+        "typed",
+      ],
+      ["signing out in another tab", () => happens("signedout")],
+      ["the page was left", () => happens("pagehide")],
+      ["another choice", async () => (await kind(make), await kind(have))],
+      ["another type", async () => (await kind(ofGit), await kind(ofSsh), await kind(have))],
+    ]) {
+      for (const isGood of [true, false]) {
+        // One that is typed before the file is chosen can be sent while that is read.
+        if (when === "a refusal") await key.fill("typed");
+        const at = await choose(mine);
+        await empty();
+        await letRead(at, isGood);
+        check((await key.inputValue()) === "", `the file is in the field after ${when}`);
+        for (const mark of mine.marks) await isNowhere(page, mark);
+        for (const words of ["The file was read.", "This file could not be read."]) await isNowhere(page, words);
+      }
+    }
+
+    // What was entered or chosen last counts, whatever is read last.
+    const typed = await choose(mine);
+    await key.fill("typed");
+    await letRead(typed);
+    check((await key.inputValue()) === "typed", "the file took the place of what was typed after it");
+    const [first, second] = [await choose(mine), await choose(other)];
+    await letRead(second);
+    await sees(page, "The file was read.");
+    await letRead(first);
+    check((await key.inputValue()) === other.file, "the first file took the place of the second");
+    // One that is too long is a choice too.
+    const third = await choose(mine);
+    await page.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from("x".repeat(16 * 1024 + 1)) });
+    await sees(page, "This file is too long for a key. Nothing was read.");
+    await letRead(third);
+    check((await key.inputValue()) === other.file, "the file before one that is too long was taken");
+
+    // Nor in the field of a form that was left.
+    const last = await choose(mine);
+    const old = await key.elementHandle();
+    await linkTo(page, "Cancel").click();
+    await button(dialog(page), "Leave").click();
+    await isAt(page, "Variables and secrets");
+    await letRead(last);
+    check(!(await old.evaluate((one) => one.value)).includes(mine.marks[0]), "it is in a form that was left");
+    await page.goBack();
+    await kind(ofSsh);
+    await kind(have);
+    check((await key.inputValue()) === "", "it is there after going back");
   },
 
   async a_shared_key_is_chosen_for_the_servers_that_somebody_sees(world) {
@@ -16939,6 +17125,7 @@ const TESTS = {
     await add.click();
     await mustFill(field(page, "Name"));
     await field(page, "Name").fill("Home");
+    await isSecret(page, field(page, "Key of ElevenLabs"));
     await field(page, "Key of ElevenLabs").fill("not-a-real-key-either");
     await part.getByText("Region, model and what it keeps").click();
     await listOf(page, "Region").selectOption("in the EU");

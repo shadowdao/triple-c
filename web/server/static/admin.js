@@ -666,6 +666,7 @@ function addPlatformFields(form, platform) {
   const url = addInput(proxmox, "URL of Proxmox", old.url, "Begins with https, and has the port, usually 8006. No path.", {
     inputMode: "url",
   });
+  const tokens = [];
   const token = addInput(
     proxmox,
     "API token",
@@ -675,7 +676,7 @@ function addPlatformFields(form, platform) {
       : "Leave it empty to keep the one there is. With another URL or certificate it has to be entered again.",
     { required: isNew },
   );
-  hideWhatIsIn(token);
+  hideWhatIsIn(token, (now) => (tokens[0] = now));
   const keep = addChoice(proxmox, "checkbox", "Keep the present token", "The one that you entered last was not taken, or nobody knows whether it was.");
   const ca = addLines(
     proxmox,
@@ -842,13 +843,13 @@ function addPlatformFields(form, platform) {
   // Whether a list that has something would be empty then.
   const isUnblocking = () => (network.blocked ?? BLOCKED).length > 0 && wordsOf(blocked.value).length === 0;
   const secret = {
-    inputs: [token],
+    inputs: tokens,
     keep,
     word: "API token",
     kept: "one",
     hasNone: !platform,
     isUnused: () => false,
-    put: (whole) => (whole.token = token.value.trim()),
+    put: (whole) => (whole.token = tokens[0].value.trim()),
   };
   return { settings, secret, name, enabled, isUnblocking };
 }
@@ -882,18 +883,19 @@ function addPlatformForm(place, platform, send, onSaved, onOther, isTokenLost = 
   keep.addEventListener("change", showNeed);
   secret.choice?.addEventListener("chosen", showNeed);
   for (const input of inputs) {
-    input.addEventListener("input", () => {
+    const label = input.closest("label");
+    label.addEventListener("input", () => {
       keep.checked = false;
       showNeed();
     });
-    input.addEventListener("emptied", loseToken);
+    label.addEventListener("emptied", loseToken);
   }
   // The token goes out once, whatever comes of it, and is nowhere here then.
   const withToken = () => {
     const whole = settings();
     hadToken = isTyped();
     if (hadToken) secret.put(whole);
-    for (const input of inputs) input.value = "";
+    for (const input of inputs) emptySecret(input);
     return whole;
   };
   const save = () => {
@@ -2028,9 +2030,9 @@ window.addEventListener("beforeunload", (event) => {
 function forgetSecrets() {
   dropToken();
   for (const field of secretFields()) {
-    if (field.value === "") continue;
-    field.value = "";
-    field.dispatchEvent(new Event("emptied"));
+    const hadOne = field.value !== "";
+    const now = emptySecret(field);
+    if (hadOne) now.dispatchEvent(new Event("emptied", { bubbles: true }));
   }
 }
 window.addEventListener("pagehide", forgetSecrets);

@@ -185,7 +185,7 @@ function addServices(place) {
   const ofElevenLabs = added(form, "div", "", "fields");
   const polly = addPollyFields(added(form, "div", "", "fields polly"));
   fields.key = addInput(ofElevenLabs, "Key of ElevenLabs", "", about);
-  hideWhatIsIn(fields.key);
+  hideWhatIsIn(fields.key, (now) => (fields.key = now));
   const more = addMore(ofElevenLabs, "Region, model and what it keeps");
   fields.region = addField(more, "Region", "select", "All but the first are for its Enterprise customers. A key is good in its own region only.");
   for (const [region, words] of REGIONS_OF_VOICES) added(fields.region, "option", words || "Anywhere").value = region;
@@ -219,7 +219,8 @@ function addServices(place) {
     changed = service;
     const isOfPolly = service?.kind === "polly";
     const { region, model, no_logging } = isOfPolly || !service ? { region: "global", model: FLASH, no_logging: false } : service;
-    [fields.kind.value, fields.name.value, fields.key.value] = [service?.kind ?? "elevenlabs", service?.name ?? "", ""];
+    [fields.kind.value, fields.name.value] = [service?.kind ?? "elevenlabs", service?.name ?? ""];
+    emptySecret(fields.key);
     [fields.region.value, fields.model.value, fields.keeps.checked] = [region, model, no_logging];
     polly.fill(isOfPolly ? service : null);
     showKind();
@@ -267,11 +268,11 @@ function addPollyFields(place) {
     return [value, input];
   });
   const ofKey = added(place, "div", "", "fields");
-  const parts = ["Access key ID", "Secret access key"].map((title) => {
+  const parts = [];
+  for (const [at, title] of ["Access key ID", "Secret access key"].entries()) {
     const input = addInput(ofKey, title, "", "");
-    hideWhatIsIn(input);
-    return input;
-  });
+    hideWhatIsIn(input, (now) => (parts[at] = now));
+  }
   const hint = added(ofKey, "p", "", "hint");
   hint.role = "status";
   const role = addInput(place, "Role", "", " ");
@@ -305,7 +306,7 @@ function addPollyFields(place) {
     const canKeep = Boolean(saved?.has_key) && !isElsewhere;
     for (const input of parts) {
       input.disabled = !isShown || hasOwnRole;
-      if (input.disabled) input.value = "";
+      if (input.disabled) emptySecret(input);
     }
     const isTyped = parts.some((input) => input.value !== "");
     for (const input of parts) input.required = isTyped || !canKeep;
@@ -331,7 +332,7 @@ function addPollyFields(place) {
     saved = service;
     hasOwnRole = Boolean(service && !service.has_key);
     [engine.value, region.value, role.value] = [service?.model ?? "neural", service?.region ?? REGION_FIRST, service?.role_arn ?? ""];
-    for (const input of parts) input.value = "";
+    for (const input of parts) emptySecret(input);
   };
   const value = () => {
     const all = { region: region.value.trim(), model: engine.value, role_arn: role.value.trim() || null };

@@ -784,7 +784,7 @@ for (const kind of ["pagehide", "signedout"]) {
   window.addEventListener(kind, () => {
     for (const field of secretFields()) {
       if (kind === "signedout") sayWhyEmptied(field);
-      field.value = "";
+      emptySecret(field);
     }
   });
 }

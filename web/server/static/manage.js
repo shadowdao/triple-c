@@ -301,7 +301,10 @@ const CAN_HIDE = CSS.supports("-webkit-text-security", "disc");
 // text that shows only dots, with nothing that would pass the text on. Where a
 // browser cannot do that, it is one for passwords: hidden is what counts.
 // The price: a screen reader may say what is typed. What is stored is never here.
-function hideWhatIsIn(input) {
+//
+// `use` is given the field, and each one that `emptySecret` puts in its place: whoever
+// needs it asks for it there. What listens to it belongs on its label, which stays.
+function hideWhatIsIn(input, use) {
   input.classList.add("secret");
   // One with several lines has no type: see `maskWhatIsIn` in variables.js.
   if (input.matches("input")) input.type = CAN_HIDE ? "text" : "password";
@@ -315,9 +318,34 @@ function hideWhatIsIn(input) {
   });
   // Here and not in app.css, which may be missing.
   input.style.webkitTextSecurity = "disc";
+  keepSecret(input, use);
+}
+
+const usersOfSecrets = new WeakMap();
+
+function keepSecret(input, use) {
   // As in a field for passwords. What is in some can be made visible.
   const keep = (event) => input.classList.contains("secret") && event.preventDefault();
   for (const kind of ["copy", "cut", "dragstart"]) input.addEventListener(kind, keep);
+  usersOfSecrets.set(input, use);
+  use(input);
+}
+
+// Takes what is in a field for a secret out of the page. A browser would bring back with
+// Ctrl+Z what was in a field that is only emptied, so a new one takes its place.
+function emptySecret(field) {
+  const use = usersOfSecrets.get(field);
+  // Another one has its place already: what listens may empty fields too.
+  if (!use) return field;
+  usersOfSecrets.delete(field);
+  // With all its attributes, and with what is in it.
+  const other = field.cloneNode();
+  field.value = other.value = "";
+  const hadFocus = document.activeElement === field;
+  field.replaceWith(other);
+  keepSecret(other, use);
+  if (hadFocus) other.focus({ preventScroll: true });
+  return other;
 }
 
 const secretFields = () => document.querySelectorAll(".secret");
@@ -328,9 +356,10 @@ function sayWhyEmptied(field) {
   const why = document.createElement("p");
   why.className = "hint";
   why.role = "status";
-  field.closest("label").after(why);
+  const label = field.closest("label");
+  label.after(why);
   why.textContent = "This was emptied because you signed out in another tab.";
-  field.addEventListener("input", () => why.remove(), { once: true });
+  label.addEventListener("input", () => why.remove(), { once: true });
 }
 
 // Something to choose, with what there is to know about it below. `why` says

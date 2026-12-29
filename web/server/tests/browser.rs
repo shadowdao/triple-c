@@ -186,6 +186,8 @@ in_a_browser! {
     variables_fit_a_small_screen_and_are_only_text
     an_ssh_key_is_made_let_in_changed_replaced_and_deleted
     a_private_key_is_in_the_page_only_until_it_is_sent
+    a_private_key_that_was_taken_out_does_not_come_back
+    a_file_that_nobody_wants_any_more_lands_in_no_field
     ssh_keys_fit_a_small_screen_and_are_only_text
     notifications_are_turned_on_tried_changed_and_turned_off
     the_menu_of_the_account_says_nothing_of_ones_rights

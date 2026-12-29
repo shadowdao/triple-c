@@ -70,19 +70,19 @@ function addAwsPlatformFields(form, platform, about) {
   }
   const ofKey = added(aws, "div", "", "fields");
   const hint = hadKey ? "One is saved, which nobody can read here. Leave both empty to keep it." : "After it is saved, nobody can read it here.";
-  const parts = ["Access key ID", "Secret access key"].map((title) => {
+  const parts = [];
+  for (const [at, title] of ["Access key ID", "Secret access key"].entries()) {
     const input = addInput(ofKey, title, "", "", { required: false });
-    hideWhatIsIn(input);
+    hideWhatIsIn(input, (now) => (parts[at] = now));
     input.ariaDescription = hint;
-    return input;
-  });
+  }
   added(ofKey, "p", `${hint} Never use a key of the account's root user.`, "hint");
   const keep = addChoice(ofKey, "checkbox", "Keep the present key", "The one that you entered last was not taken, or nobody knows whether it was.");
   const show = () => {
     ofKey.hidden = hasRole;
     for (const input of parts) {
       input.disabled = hasRole;
-      if (hasRole) input.value = "";
+      if (hasRole) emptySecret(input);
     }
     ways.dispatchEvent(new Event("chosen"));
   };

@@ -395,20 +395,19 @@ function addTextField(place, title, value, hint = "", more = {}) {
   return input;
 }
 
-function addHiddenField(place, title) {
+// `use` here and below: see `hideWhatIsIn`.
+function addHiddenField(place, title, use) {
   const input = addTextField(place, title, "");
-  hideWhatIsIn(input);
-  return input;
+  hideWhatIsIn(input, use);
 }
 
 // A field with several lines, since some values have them. An input would put them all
 // into one without a word.
-function addValueField(place, title, rows) {
+function addValueField(place, title, rows, use) {
   const field = addField(place, title, "textarea");
   field.rows = rows;
-  hideWhatIsIn(field);
+  hideWhatIsIn(field, use);
   maskWhatIsIn(field, true);
-  return field;
 }
 
 // Shows the form for the secret with this ID, or for a new one for `key`, in `place`.
@@ -474,7 +473,7 @@ function addVariablePage(place, found, { id = null, key = null, isForAdmins }, m
       addedButton(problem, "Load what is saved", "", loadOther);
     });
     if (!isSaved) return fields.forget();
-    for (const field of form.querySelectorAll(".secret")) field.value = "";
+    for (const field of form.querySelectorAll(".secret")) emptySecret(field);
     if (hasNewKey && secret) made = await load().then((all) => all?.secrets.find((one) => one.id === id), () => null);
     if (listing !== mine) return;
     if (hasNewKey && made?.meta) showNewKey(place, made, secret, onSaved);
@@ -530,7 +529,7 @@ function addSecretFields(part, secret, where, isAdmin) {
   part.append(area);
   const forAll = addForAll(part, secret, where, isAdmin);
   const draw = () => {
-    for (const field of area.querySelectorAll(".secret")) field.value = "";
+    for (const field of area.querySelectorAll(".secret")) emptySecret(field);
     area.replaceChildren();
     now =
       kind === "env"
@@ -556,7 +555,8 @@ function addVariableFields(place, secret, { isShared, isRestricted }) {
     isRestricted ? refusedToManagers() : "Letters, digits and underscores, such as DATABASE_URL.",
     { pattern: A_VARIABLE, maxLength: 128 },
   );
-  const field = addValueField(place, "Value", 3);
+  let field;
+  addValueField(place, "Value", 3, (now) => (field = now));
   const hint = added(place, "p", "", "hint");
   const note = added(place, "p", "", "seen");
   const again = added(place, "p", "", "why");
@@ -597,7 +597,7 @@ function addVariableFields(place, secret, { isShared, isRestricted }) {
     );
     field.ariaDescription = `${again.textContent} ${hint.textContent}`.trim();
   };
-  for (const input of [variable, field, visible]) input.addEventListener("input", show);
+  for (const input of [variable, field.closest("label"), visible]) input.addEventListener("input", show);
   show();
 
   const value = () => {
@@ -648,7 +648,8 @@ function addCredentialFields(place, secret, kind) {
   const { seen, hidden } = PARTS_OF_CREDENTIALS.get(kind) ?? { seen: [], hidden: [] };
   const name = addTextField(place, "Name", secret?.name, "", { maxLength: 128 });
   const plain = seen.map(([field, title, hint]) => [field, addTextField(place, title, secret?.meta[field], hint)]);
-  const secrets = hidden.map(([field, title]) => [field, addHiddenField(place, title)]);
+  const secrets = hidden.map(([field]) => [field, null]);
+  for (const [at, [, title]] of hidden.entries()) addHiddenField(place, title, (now) => (secrets[at][1] = now));
   if (kind === "bedrock") {
     const instead = added(place, "p", "It is in the terminal as it is, so programs there can read and keep it. ", "why");
     instead.append("A ");
@@ -667,7 +668,7 @@ function addCredentialFields(place, secret, kind) {
     putText(words, !secret ? "" : !isNeeded() ? kept : isOther() && !isTyped() ? `Enter the ${titles} again, because what is above is changed.` : "");
     for (const [, input] of secrets) input.ariaDescription = words.textContent;
   };
-  for (const [, input] of [...plain, ...secrets]) input.addEventListener("input", show);
+  for (const [, input] of [...plain, ...secrets]) input.closest("label").addEventListener("input", show);
   show();
   const value = () => {
     const wanted = { name: name.value };
@@ -746,31 +747,46 @@ function addSshKeyFields(place, secret, { isShared }) {
   chooser.type = "file";
   chooser.hidden = true;
   chooser.ariaLabel = "File with the private key";
-  const key = addValueField(pasted, "Private key", 4);
+  const said = document.createElement("p");
+  said.className = "seen";
+  said.role = "status";
+  // Goes up with whatever makes a file that is still being read one that nobody wants.
+  let reading = 0;
+  const stopReading = () => {
+    reading += 1;
+    putText(said, "");
+  };
+  let key;
+  addValueField(pasted, "Private key", 4, (now) => {
+    key = now;
+    stopReading();
+  });
   const hint = added(pasted, "p", `It begins with ${KEY_BEGINS}. Better choose the file than paste it: this page cannot empty your clipboard.`, "hint");
   key.ariaDescription = hint.textContent;
   addedButton(pasted, "Choose a file", "", () => chooser.click());
-  pasted.append(chooser);
-  const said = added(pasted, "p", "", "seen");
-  said.role = "status";
+  pasted.append(chooser, said);
   chooser.addEventListener("change", async () => {
     const [file] = chooser.files;
     // Or the same one could not be chosen again. What it was called is of no use here.
     chooser.value = "";
     if (!file) return;
+    stopReading();
+    const mine = reading;
+    const isWanted = () => mine === reading && pasted.isConnected;
     if (file.size > LONGEST_KEY) return putText(said, "This file is too long for a key. Nothing was read.");
     try {
       const text = await file.text();
-      if (!pasted.isConnected || how !== "have") return;
+      if (!isWanted()) return;
       key.value = text;
       key.dispatchEvent(new Event("input", { bubbles: true }));
       said.textContent = "The file was read. It is sent when you save.";
     } catch {
-      putText(said, "This file could not be read.");
+      if (isWanted()) putText(said, "This file could not be read.");
     }
   });
-  key.addEventListener("input", () => putText(said, ""));
-  const passphrase = addHiddenField(pasted, "Passphrase, if it has one");
+  key.closest("label").addEventListener("input", stopReading);
+  let passphrase;
+  addHiddenField(pasted, "Passphrase, if it has one", (now) => (passphrase = now));
   passphrase.required = false;
   const isOnce = added(pasted, "p", "It is used once, now, and not kept.", "hint");
   passphrase.ariaDescription = isOnce.textContent;
@@ -778,10 +794,13 @@ function addSshKeyFields(place, secret, { isShared }) {
   const note = added(ofKey, "p", "", "why");
   note.role = "status";
 
+  const empty = () => {
+    for (const field of [key, passphrase]) emptySecret(field);
+  };
   const show = () => {
     pasted.hidden = how !== "have";
     key.required = how === "have";
-    if (how !== "have") key.value = passphrase.value = said.textContent = "";
+    if (how !== "have") empty();
     putText(note, secret && how !== "keep" ? "The present key still works at the other side until you remove its public half there. The new one has to be added there." : "");
   };
   show();
@@ -804,9 +823,9 @@ function addSshKeyFields(place, secret, { isShared }) {
     entered: () => [how, name.value, hosts.value, hostKeys.value, key.value !== "", passphrase.value !== ""],
     hasNewKey: () => how !== "keep",
     forget: () => {
-      if (key.value === "" && passphrase.value === "") return;
-      key.value = passphrase.value = "";
-      said.textContent = "The key and its passphrase were taken out of this page when they were sent. To try again, choose the file or paste it once more.";
+      const hadOne = key.value !== "" || passphrase.value !== "";
+      empty();
+      if (hadOne) said.textContent = "The key and its passphrase were taken out of this page when they were sent. To try again, choose the file or paste it once more.";
     },
   };
 }
@@ -994,7 +1013,8 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
     WHO_CAN_READ,
   ].filter(Boolean));
   part.classList.add("variable");
-  const field = addValueField(part, "Lines", 10);
+  let field;
+  addValueField(part, "Lines", 10, (now) => (field = now));
   field.required = true;
   const visible = addChoice(
     part,
@@ -1076,7 +1096,7 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
     ...forAll(),
     variables: read.found.map(({ name, value }) => ({ variable: name, value })),
   });
-  for (const input of [field, visible]) input.addEventListener("input", show);
+  for (const input of [field.closest("label"), visible]) input.addEventListener("input", show);
   // A browser may keep the page as it is when it is left. The field is emptied then, and
   // nothing may be kept of it here either.
   for (const kind of ["pagehide", "signedout"]) {
@@ -1093,7 +1113,7 @@ function addPastePage(place, found, { key, isForAdmins }, mine, changeFor, onSav
     const send = () => changeFor("POST", "/api/secrets/several", bodyOf());
     const isSaved = await once(submit, "Adding", problem, "None of them was added", send);
     if (!isSaved) return;
-    field.value = "";
+    emptySecret(field);
     read = null;
     // Said where the page goes on, or a line would be lost without a word.
     lastPasted = { count, left };
