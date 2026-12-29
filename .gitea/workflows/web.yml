@@ -22,6 +22,8 @@ on:
       - "container/triple-c-agent/**"
       - "container/entrypoint-lib.sh"
       - "container/triple-c-tmux.conf"
+      # web/moves tests the program against it.
+      - "docs/superpowers/specs/2026-12-28-web-move-format.md"
       - ".gitea/workflows/web.yml"
       # web/release tests what these two do with our releases.
       - ".gitea/workflows/cleanup-releases.yml"
@@ -293,7 +295,8 @@ jobs:
           fi
 
   # The scripts that build the VM template and the image for AWS, and the programs in
-  # the VM, with stand-ins for Proxmox, AWS and Docker.
+  # the VM, with stand-ins for Proxmox, AWS and Docker. And the program in a system that
+  # unpacks what was copied from the desktop app.
   proxmox:
     runs-on: ubuntu-latest
     steps:
@@ -315,6 +318,9 @@ jobs:
 
       - name: Test what updates a VM
         run: web/updates/tests/run.sh
+
+      - name: Test what puts a copied project into a system
+        run: web/moves/tests/run.sh
 
       - name: Test how a release is made
         run: web/release/tests/run.sh
