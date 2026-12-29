@@ -17,6 +17,7 @@ use ssh_key::{Algorithm, Cipher, EcdsaCurve, Error, Kdf, PrivateKey};
 use zeroize::Zeroizing;
 
 use super::invalid;
+use super::pair::{leaving_nothing, Pair, BEGIN, END};
 use crate::error::ApiError;
 
 const MAX_FILE: usize = 16 * 1024;
@@ -25,10 +26,6 @@ const MAX_PASSPHRASE: usize = 1024;
 /// the time. `ssh-keygen` does it 24 times if nobody asks for more.
 pub const MOST_ROUNDS: u32 = 100;
 const FEWEST_RSA_BITS: usize = 2048;
-
-/// In two pieces, so that nobody who looks for keys in this repository finds one here.
-const BEGIN: &str = concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----");
-const END: &str = concat!("-----END ", "OPENSSH PRIVATE KEY-----");
 
 const TOO_LONG: &str = "private_key must be at most 16 KiB";
 const NONE: &str = "private_key must not be empty";
@@ -44,6 +41,9 @@ const DAMAGED: &str = "this private key cannot be read: something of the file is
                        damaged, or it is of a kind that is not known here";
 const LOCKED: &str = "this key has a passphrase: enter it too";
 const WRONG_PASSPHRASE: &str = "the passphrase does not fit, or the file is damaged";
+const COMPRESSED: &str =
+    "this ECDSA key has its public half in a short form that ssh cannot read: use \
+                          another key";
 const HARDWARE: &str = "this is the file of a security key, which is no key without the device: \
                         use another one";
 const OTHER_TYPE: &str = "keys of this type are not supported: use Ed25519, ECDSA with 256, 384 \
@@ -65,10 +65,11 @@ pub(super) fn check_size(
 }
 
 /// The key in this file, without passphrase and comment. This can take a second or two.
-pub(super) fn read(
-    file: &str,
-    passphrase: Option<&Zeroizing<String>>,
-) -> Result<PrivateKey, ApiError> {
+pub(super) fn read(file: &str, passphrase: Option<&Zeroizing<String>>) -> Result<Pair, ApiError> {
+    leaving_nothing(|| unlocked(file, passphrase))
+}
+
+fn unlocked(file: &str, passphrase: Option<&Zeroizing<String>>) -> Result<Pair, ApiError> {
     let damaged = |_| invalid(DAMAGED);
     let bytes = decoded(body(file)?).ok_or_else(|| invalid(DAMAGED))?;
     let mut key = PrivateKey::from_bytes(&bytes).map_err(|error| match error {
@@ -100,15 +101,17 @@ pub(super) fn read(
             .map_err(|_| invalid(WRONG_PASSPHRASE))?;
     }
     check_halves(key.key_data())?;
-    PrivateKey::new(key.key_data().clone(), "").map_err(damaged)
+    let key = PrivateKey::new(key.key_data().clone(), "").map_err(damaged)?;
+    Pair::of(&key).ok_or_else(|| invalid(DAMAGED))
 }
 
 /// A new Ed25519 key.
-pub(super) fn make() -> Result<PrivateKey> {
+pub(super) fn make() -> Result<Pair> {
     let mut seed = Zeroizing::new([0; 32]);
     getrandom::fill(&mut *seed)
         .map_err(|error| anyhow::anyhow!("no random bytes for an SSH key: {error}"))?;
-    Ok(Ed25519Keypair::from_seed(&seed).into())
+    let pair = leaving_nothing(|| Pair::of(&Ed25519Keypair::from_seed(&seed).into()));
+    pair.ok_or_else(|| anyhow::anyhow!("a new SSH key cannot be written"))
 }
 
 /// What is between the first and the last line of a private key of OpenSSH.
@@ -158,11 +161,22 @@ fn check_type(algorithm: &Algorithm) -> Result<(), ApiError> {
 fn check_halves(key: &KeypairData) -> Result<(), ApiError> {
     let is_good = match key {
         KeypairData::Ed25519(_) => true,
+        // "ssh" reads only the other form, and takes this for a damaged file.
+        KeypairData::Ecdsa(pair) if is_compressed(pair) => return Err(invalid(COMPRESSED)),
         KeypairData::Ecdsa(pair) => is_whole_ecdsa(pair),
         KeypairData::Rsa(pair) => return check_rsa(pair),
         _ => return Err(invalid(OTHER_TYPE)),
     };
     is_good.then_some(()).ok_or_else(|| invalid(DAMAGED))
+}
+
+fn is_compressed(pair: &EcdsaKeypair) -> bool {
+    let first = match pair {
+        EcdsaKeypair::NistP256 { public, .. } => public.as_bytes().first(),
+        EcdsaKeypair::NistP384 { public, .. } => public.as_bytes().first(),
+        EcdsaKeypair::NistP521 { public, .. } => public.as_bytes().first(),
+    };
+    matches!(first, Some(2 | 3))
 }
 
 fn is_whole_ecdsa(pair: &EcdsaKeypair) -> bool {

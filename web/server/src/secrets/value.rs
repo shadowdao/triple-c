@@ -396,6 +396,16 @@ mod tests {
             assert!(json.capacity() >= json.len());
             assert!(json.capacity() < at_least + 256, "{}", json.capacity());
         }
+        // Of an SSH key nothing is escaped, so it is the length that has to be counted.
+        let given = json!({ "make": true, "hosts": ["box"] });
+        let given: crate::ssh_keys::Given = serde_json::from_value(given).unwrap();
+        let wanted = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async { given.read(&Default::default(), uuid::Uuid::nil()).await });
+        let key = wanted.ok().unwrap().whole().unwrap();
+        let length = key.sealed_form().0.len();
+        let json = SecretValue::SshKey(Box::new(key)).to_json();
+        assert!(json.capacity() >= 256 + 6 * length, "{}", json.capacity());
     }
 
     #[test]

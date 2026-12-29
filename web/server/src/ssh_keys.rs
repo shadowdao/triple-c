@@ -14,18 +14,22 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
+use ssh_key::{Algorithm, HashAlg, PublicKey};
 use tokio::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::ApiError;
-use crate::memory::{NoPlace, Places};
+use crate::memory::{NoPlace, Places, Taken};
 
+mod choice;
 mod hosts;
+mod pair;
 mod read;
 
+pub use choice::{is_wider, servers};
 pub use hosts::{Hosts, MOST_HOSTS};
+use pair::Pair;
 pub use read::MOST_ROUNDS;
 
 /// The most keys that a system is given. A server refuses whoever offers too many, and
@@ -40,12 +44,12 @@ const WAIT: Duration = Duration::from_secs(10);
 /// A private key without a passphrase and without the comment that it came with, which is
 /// often somebody's name, and the hosts that it is for.
 pub struct SshKey {
-    key: PrivateKey,
+    key: Pair,
     hosts: Hosts,
     is_made_here: bool,
 }
 
-/// It shows nothing: not even the crate's own is to be relied on for a private key.
+/// It shows nothing.
 impl fmt::Debug for SshKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SshKey(<redacted>)")
@@ -72,7 +76,7 @@ pub struct Given {
 
 /// A key without its hosts, which [`Wanted::hosts`] may still leave open.
 pub struct NewKey {
-    key: PrivateKey,
+    key: Pair,
     is_made_here: bool,
 }
 
@@ -86,11 +90,31 @@ pub struct Wanted {
 }
 
 /// The room for keys that are read. One at a time for each user or API token.
-pub struct Reading(Places);
+pub struct Reading {
+    places: Places,
+    wait: Duration,
+}
+
+/// The place of whoever has a key read, until it is dropped.
+pub struct Place(#[allow(dead_code)] Taken);
 
 impl Default for Reading {
     fn default() -> Reading {
-        Reading(Places::new(MOST_READ, 1))
+        Reading::with_wait(WAIT)
+    }
+}
+
+impl Reading {
+    /// Whoever comes in vain waits for so long.
+    pub fn with_wait(wait: Duration) -> Reading {
+        let places = Places::new(MOST_READ, 1);
+        Reading { places, wait }
+    }
+
+    /// `whose` is the user or the API token that asks.
+    pub async fn place(&self, whose: Uuid) -> Result<Place, NoPlace> {
+        let end = Instant::now() + self.wait;
+        self.places.of(whose).wait_until(end).await.map(Place)
     }
 }
 
@@ -121,9 +145,7 @@ impl Given {
             }
             (Some(file), false) => {
                 read::check_size(&file, self.passphrase.as_ref())?;
-                let end = Instant::now() + WAIT;
-                let place = room.0.of(whose).wait_until(end).await;
-                let place = place.map_err(NotRead::NoPlace)?;
+                let place = room.place(whose).await.map_err(NotRead::NoPlace)?;
                 let read = tokio::task::spawn_blocking(move || {
                     // Also if nobody waits for the answer any more.
                     let _place = place;
@@ -196,8 +218,7 @@ impl Wanted {
 impl SshKey {
     /// The private key as a file of OpenSSH. For systems alone.
     pub fn file(&self) -> Zeroizing<String> {
-        let file = self.key.to_openssh(LineEnding::LF);
-        file.expect("a key that was read can be written")
+        self.key.file()
     }
 
     /// Which hosts it is for, and their keys.
@@ -207,7 +228,7 @@ impl SshKey {
 
     /// The part that is not secret, and is shown.
     pub(crate) fn meta(&self) -> Value {
-        let public = self.key.public_key();
+        let public = self.key.public();
         let (kind, bits) = match public.key_data().algorithm() {
             Algorithm::Ed25519 => ("ed25519", 256),
             Algorithm::Ecdsa { curve } => ("ecdsa", read::bits(curve)),
@@ -231,11 +252,10 @@ impl SshKey {
     /// The private key in one line, as it is sealed: a line break would have JSON copy it
     /// to where nobody clears it.
     pub(crate) fn sealed_form(&self) -> (Zeroizing<String>, bool) {
-        let bytes = self.key.to_bytes();
-        let bytes = bytes.expect("a key that was read can be written");
+        let bytes = self.key.bytes();
         let length = base64::encoded_len(bytes.len(), true).expect("a key is short");
         let mut line = Zeroizing::new(String::with_capacity(length));
-        STANDARD.encode_string(&*bytes, &mut line);
+        STANDARD.encode_string(bytes, &mut line);
         (line, self.is_made_here)
     }
 
@@ -246,9 +266,8 @@ impl SshKey {
         host_keys: Vec<String>,
         is_made_here: bool,
     ) -> Option<SshKey> {
-        let key = PrivateKey::from_bytes(&read::decoded(line)?).ok()?;
         Some(SshKey {
-            key,
+            key: Pair::from_bytes(read::decoded(line)?)?,
             hosts: Hosts::as_sealed(hosts, host_keys),
             is_made_here,
         })
@@ -283,6 +302,7 @@ fn invalid(message: impl Into<String>) -> ApiError {
 mod tests {
     use serde_json::json;
     use ssh_key::private::Ed25519Keypair;
+    use ssh_key::PrivateKey;
 
     use super::*;
     use crate::secrets::SecretValue;
@@ -307,10 +327,10 @@ mod tests {
             };
             why.map(|why| matches!(why, NoPlace::OfUser))
         };
-        let of_ann = room.0.of(ann).wait_until(Instant::now()).await;
+        let of_ann = room.place(ann).await.ok().unwrap();
         assert_eq!(read(ann).await, Some(true));
         assert_eq!(read(bob).await, None);
-        let of_bob = room.0.of(bob).wait_until(Instant::now()).await;
+        let of_bob = room.place(bob).await.ok().unwrap();
         assert_eq!(read(carol).await, Some(false));
         drop(of_ann);
         assert_eq!(read(carol).await, None);
@@ -329,12 +349,12 @@ mod tests {
     /// Those that are in databases have to be read for ever.
     #[test]
     fn the_sealed_form_is_fixed() {
-        let key = Ed25519Keypair::from_seed(&[7; 32]).into();
+        let key: PrivateKey = Ed25519Keypair::from_seed(&[7; 32]).into();
         let line = PublicKey::from(&key).to_openssh().unwrap();
         let hosts = vec!["box".to_owned()];
         let key = SshKey {
             hosts: Hosts::checked(hosts, &format!("box {line}")).unwrap(),
-            key,
+            key: Pair::of(&key).unwrap(),
             is_made_here: true,
         };
         let one = SecretValue::SshKey(Box::new(key));

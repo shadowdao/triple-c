@@ -22,6 +22,20 @@ const MAX_KEYS: usize = 4 * 1024;
 /// The same before comments and empty lines are left out.
 const MAX_TEXT: usize = 16 * 1024;
 
+/// Host keys that everybody knows, and that each system with an SSH key gets. Each is from what
+/// the company publishes, over HTTPS and never from a connection to the host itself. **To be
+/// compared again before each release**: GitHub has changed one before.
+///
+/// - GitHub: `ssh_keys` in <https://api.github.com/meta>, the same as in
+///   <https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints>
+/// - GitLab.com: "SSH known_hosts entries" in <https://docs.gitlab.com/user/gitlab_com/>. It has
+///   one more of a type that `ssh` 10.2 does not know.
+/// - Bitbucket: <https://bitbucket.org/site/ssh>. The fingerprints are in
+///   <https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/>
+///
+/// Read on 2026-12-29.
+pub(super) const KNOWN_HOSTS: &str = include_str!("known_hosts");
+
 /// The hosts of a key, at least one, and lines for a `known_hosts` file that name no others.
 ///
 /// A name has only letters, digits, `.`, `-`, `_` and `:`, and never begins with a hyphen. One
@@ -155,6 +169,8 @@ const HASHED: &str = "has hidden names, which begin with |: get it with names th
                       such as with \"ssh-keyscan HOST\"";
 const NO_HOST: &str = "names something that is no host of this key: add that to its hosts, or \
                        take it out of the line";
+const KNOWN: &str = "is for github.com, gitlab.com or bitbucket.org, or a pattern that they are \
+                     below: their keys are known already, so take it out";
 const NO_KEY: &str = "has no public key of a host: Ed25519, ECDSA or RSA";
 
 /// The line as it is written, or what is wrong with it.
@@ -174,6 +190,10 @@ fn host_key(line: &str, hosts: &[String]) -> Result<String, &'static str> {
     if !names.split(',').all(|name| is_of(name, hosts)) {
         return Err(NO_HOST);
     }
+    // Else whoever manages a shared key could say how these are known.
+    if names.split(',').any(is_for_known) {
+        return Err(KNOWN);
+    }
     let key = PublicKey::from_openssh(&format!("{kind} {key}")).map_err(|_| NO_KEY)?;
     let is_known = matches!(
         key.algorithm(),
@@ -184,14 +204,34 @@ fn host_key(line: &str, hosts: &[String]) -> Result<String, &'static str> {
     Ok(format!("{} {}", names.to_ascii_lowercase(), key.trim_end()))
 }
 
+/// A name of a line without the port that it can have, if that is one.
+fn without_port(name: &str) -> Option<&str> {
+    let Some(rest) = name.strip_prefix('[') else {
+        return Some(name);
+    };
+    let (name, port) = rest.split_once("]:")?;
+    is_port(port).then_some(name)
+}
+
+/// Whether this name of a line is one of [`KNOWN_HOSTS`], or a pattern that one is below. On
+/// another port too.
+fn is_for_known(name: &str) -> bool {
+    let name = without_port(name).unwrap_or(name).to_ascii_lowercase();
+    let mut known = KNOWN_HOSTS
+        .lines()
+        .filter_map(|line| line.split(' ').next());
+    known.any(|host| {
+        host == name
+            || name
+                .strip_prefix('*')
+                .is_some_and(|end| host.ends_with(end))
+    })
+}
+
 /// Whether this name of a line, with or without a port, is one of the hosts or below one.
 fn is_of(name: &str, hosts: &[String]) -> bool {
-    let name = match name.strip_prefix('[') {
-        Some(rest) => match rest.split_once("]:") {
-            Some((name, port)) if is_port(port) => name,
-            _ => return false,
-        },
-        None => name,
+    let Some(name) = without_port(name) else {
+        return false;
     };
     let name = name.to_ascii_lowercase();
     is_host(&name)
@@ -205,4 +245,47 @@ fn is_of(name: &str, hosts: &[String]) -> bool {
 fn is_port(port: &str) -> bool {
     // `parse` alone would take a plus sign.
     port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use ssh_key::HashAlg;
+
+    use super::*;
+
+    /// The fingerprints are from what the companies publish too, beside the keys.
+    #[test]
+    fn the_known_hosts_are_whole() {
+        let lines: Vec<_> = KNOWN_HOSTS
+            .lines()
+            .map(|l| l.split_once(' ').unwrap())
+            .collect();
+        let fingerprints = |host: &str| {
+            let of_host = lines.iter().filter(|(name, _)| *name == host);
+            let keys = of_host.map(|(_, key)| PublicKey::from_openssh(key).unwrap());
+            let each = keys.map(|key| key.fingerprint(HashAlg::Sha256).to_string());
+            each.collect::<Vec<_>>()
+        };
+        let github = [
+            "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM",
+            "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s",
+        ];
+        let gitlab = [
+            "SHA256:eUXGGm1YGsMAS7vkcx6JOJdOGHPem5gQp4taiCfCLB8",
+            "SHA256:HbW3g8zUjNSksFbqTiUWPWg2Bq1x8xdGUrliXFzSnUw",
+            "SHA256:ROQFvPThGrW4RuWLoL9tq9I9zJ42fK4XywyRtbOz/EQ",
+        ];
+        assert_eq!(fingerprints("github.com"), github);
+        assert_eq!(fingerprints("gitlab.com"), gitlab);
+        let bitbucket = [
+            "SHA256:ybgmFkzwOSotHTHLJgHO0QN8L0xErw6vd0VhFA9m3SM",
+            "SHA256:FC73VB6C4OQLSCrjEayhMp9UMxS97caD/Yyi2bhW/J0",
+            "SHA256:46OSHA1Rmj8E8ERTC6xkNcmGOw9oFxYr0WF6zWW8l1E",
+        ];
+        for host in ["bitbucket.org", "ssh.bitbucket.org"] {
+            assert_eq!(fingerprints(host), bitbucket);
+        }
+        assert_eq!(lines.len(), 12);
+    }
 }
