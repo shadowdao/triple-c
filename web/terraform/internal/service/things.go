@@ -646,8 +646,10 @@ func (c *Client) Users(ctx context.Context) ([]User, error) {
 }
 
 type Platform struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// "proxmox" or "aws". A service from before there was a choice does not say it.
+	Kind    string `json:"kind"`
 	Enabled bool   `json:"enabled"`
 	Sizes   []Size `json:"sizes"`
 }
@@ -662,5 +664,11 @@ type Size struct {
 
 func (c *Client) Platforms(ctx context.Context) ([]Platform, error) {
 	var platforms []Platform
-	return platforms, c.get(ctx, "/api/platforms", Platforms, patience, &platforms)
+	err := c.get(ctx, "/api/platforms", Platforms, patience, &platforms)
+	for i := range platforms {
+		if platforms[i].Kind == "" {
+			platforms[i].Kind = "proxmox"
+		}
+	}
+	return platforms, err
 }

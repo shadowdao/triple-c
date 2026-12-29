@@ -75,8 +75,10 @@ variable "bedrock_key" {
 data "triplec_platforms" "all" {}
 
 locals {
-  # Sizes by their names, of all platforms.
-  sizes = { for size in flatten(data.triplec_platforms.all.platforms[*].sizes) : size.name => size.id... }
+  # Sizes by their names, of all platforms at a Proxmox. One at AWS can have a size of the same name, which
+  # costs money by the hour: name those apart, with "aws".
+  proxmox = [for platform in data.triplec_platforms.all.platforms : platform if platform.kind == "proxmox"]
+  sizes   = { for size in flatten(local.proxmox[*].sizes) : size.name => size.id... }
 }
 
 # They are always there. With this, a change on the page after the plan is refused rather than replaced.
@@ -219,7 +221,7 @@ that, limit the network of the systems. It needs a service with migration 28 or 
 |---|---|---|
 | `triplec_teams` | `teams`: `id`, `name`, `oidc_group`, `manager_group` | `teams` |
 | `triplec_users` | `users`: `id`, `label`, `email`, `is_admin`, `groups`, `blocked`. All of that gets into the state | `users` |
-| `triplec_platforms` | `platforms`: `id`, `name`, `enabled`, `sizes` with `id`, `name`, `cores`, `memory_mib`, `data_gib` | `platforms` |
+| `triplec_platforms` | `platforms`: `id`, `name`, `kind` (`proxmox` or `aws`), `enabled`, `sizes` with `id`, `name`, `cores`, `memory_mib`, `data_gib` | `platforms` |
 | `triplec_token` | `name`, `areas`, `ends_at`, `works_until` | none |
 
 ## What to know

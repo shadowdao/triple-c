@@ -17,16 +17,19 @@ use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgExecutor, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::aws::ec2::{InstanceId, InstanceType};
 use crate::error::ApiError;
 use crate::jobs::{Job, JobKind};
 use crate::limits;
-use crate::platforms::{self, Addressing, OfKind, Platform, Size};
+use crate::platforms::{self, Addressing, AwsPlatform, Kind, OfKind, Platform, Size};
 use crate::proxmox::{Vmid, VolumeId};
 use crate::systems::{self, SystemId};
 use crate::users;
 
 mod create;
 mod delete;
+mod enrolment;
+mod on_ec2;
 mod on_proxmox;
 pub(crate) mod power;
 pub mod set_up;
@@ -49,14 +52,14 @@ pub enum Wanted {
     Stopped,
 }
 
-/// What Proxmox said last.
+/// What Proxmox or AWS said last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum Power {
     Running,
     Stopped,
     /// No guest has its VMID: Proxmox lists none, and says so when it is asked
-    /// for that number.
+    /// for that number. Or AWS has ended it.
     Missing,
 }
 
@@ -65,11 +68,17 @@ pub struct Machine {
     pub system: SystemId,
     pub platform: Uuid,
     pub platform_name: String,
+    pub kind: Kind,
     pub cores: i32,
     pub memory_mib: i32,
     pub data_gib: i32,
     pub image: String,
     pub vmid: Option<Vmid>,
+    /// At AWS, what a VMID is at Proxmox.
+    pub instance: Option<InstanceId>,
+    pub instance_type: Option<InstanceType>,
+    /// The job whose launch may have made an instance, whether that is known or not.
+    pub launch_job: Option<Uuid>,
     /// `None` if the network's DHCP server gives it one.
     pub address: Option<Ipv4Addr>,
     /// What must be in `scsi0`.
@@ -101,7 +110,7 @@ pub struct Machine {
 impl Machine {
     /// Whether there is, or may be, something at its platform.
     pub fn is_made(&self) -> bool {
-        self.vmid.is_some()
+        self.vmid.is_some() || self.instance.is_some() || self.launch_job.is_some()
     }
 }
 
@@ -121,15 +130,27 @@ impl<'r> FromRow<'r, PgRow> for Machine {
         let leftovers = leftovers.into_iter().map(VolumeId::new);
         let vmid: Option<i32> = row.try_get("vmid")?;
         let address: Option<String> = row.try_get("address")?;
+        fn id<T: TryFrom<String, Error = &'static str>>(
+            row: &PgRow,
+            column: &str,
+        ) -> sqlx::Result<Option<T>> {
+            let id: Option<String> = row.try_get(column)?;
+            let id = id.map(T::try_from).transpose();
+            id.map_err(|error| sqlx::Error::Decode(error.into()))
+        }
         Ok(Machine {
             system: row.try_get("system_id")?,
             platform: row.try_get("platform_id")?,
             platform_name: row.try_get("platform_name")?,
+            kind: Kind::of_row(row, "platform_kind")?,
             cores: row.try_get("cores")?,
             memory_mib: row.try_get("memory_mib")?,
             data_gib: row.try_get("data_gib")?,
             image: row.try_get("image")?,
             vmid: checked(vmid.map(|vmid| Vmid::new(vmid.into())).transpose())?,
+            instance: id(row, "instance_id")?,
+            instance_type: id(row, "instance_type")?,
+            launch_job: row.try_get("launch_job")?,
             address: checked(address.map(|address| address.parse()).transpose())?,
             os_volume: volume("os_volume")?,
             data_volume: volume("data_volume")?,
@@ -160,7 +181,7 @@ pub async fn find_all(
 ) -> Result<HashMap<SystemId, Machine>> {
     let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
     let found: Vec<Machine> = sqlx::query_as(
-        "SELECT m.*, p.name AS platform_name,
+        "SELECT m.*, p.name AS platform_name, p.kind AS platform_kind,
                 ARRAY(SELECT volume FROM leftovers l
                       WHERE l.system_id = m.system_id AND NOT is_gone AND dropped_at IS NULL
                       ORDER BY since, volume) AS leftovers
@@ -178,7 +199,7 @@ pub async fn find_all(
 /// The machines on this platform.
 pub async fn on_platform(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Vec<Machine>> {
     sqlx::query_as(
-        "SELECT m.*, p.name AS platform_name,
+        "SELECT m.*, p.name AS platform_name, p.kind AS platform_kind,
                 ARRAY(SELECT volume FROM leftovers l
                       WHERE l.system_id = m.system_id AND NOT is_gone AND dropped_at IS NULL
                       ORDER BY since, volume) AS leftovers
@@ -235,7 +256,7 @@ pub async fn taken(db: impl PgExecutor<'_>, by: By) -> Result<InUse> {
                 coalesce(sum(data_gib), 0) AS data_gib
          FROM (SELECT m.cores, m.memory_mib, m.data_gib,
                       m.wanted = 'running'
-                      OR NOT m.data_ready AND m.vmid IS NOT NULL
+                      OR NOT m.data_ready AND num_nonnulls(m.vmid, m.instance_id, m.launch_job) > 0
                          AND (m.power IS NULL OR m.power = 'running') AS counts
                FROM systems s LEFT JOIN machines m ON m.system_id = s.id
                WHERE s.owner_id = $1 OR m.platform_id = $2) AS each",
@@ -356,7 +377,7 @@ pub async fn add(
 ) -> Result<(), ApiError> {
     let platform = match platform.of_kind() {
         OfKind::Proxmox(platform) => platform,
-        OfKind::Aws(_) => return Err(ApiError::Conflict(platforms::aws::NOT_YET.into())),
+        OfKind::Aws(platform) => return add_at_aws(tx, system, &platform, size).await,
     };
     let address = match &platform.network.addressing {
         Addressing::Dhcp => None,
@@ -397,6 +418,39 @@ pub async fn add(
     .context("cannot add a machine")?;
     // Nobody gets this one. If the owner disconnects the system before it has a
     // machine, this is what is gone then: see `systems::is_let_in`.
+    systems::new_enrolment(tx, system).await?;
+    Ok(())
+}
+
+/// Its address is AWS's business, and changes with each start.
+async fn add_at_aws(
+    tx: &mut Transaction<'_, Postgres>,
+    system: SystemId,
+    platform: &AwsPlatform,
+    size: &Size,
+) -> Result<(), ApiError> {
+    if !platforms::aws::is_in_order(platform) {
+        return Err(ApiError::Conflict(
+            "the settings or sizes of this platform were changed, or something was found to be \
+             wrong with them: an administrator has to check it first"
+                .into(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO machines
+             (system_id, platform_id, cores, memory_mib, data_gib, image, wanted, instance_type)
+         VALUES ($1, $2, $3, $4, $5, $6, 'running', $7)",
+    )
+    .bind(system)
+    .bind(platform.id)
+    .bind(size.cores)
+    .bind(size.memory_mib)
+    .bind(size.data_gib)
+    .bind(&platform.image)
+    .bind(&size.instance_type)
+    .execute(&mut **tx)
+    .await
+    .context("cannot add a machine")?;
     systems::new_enrolment(tx, system).await?;
     Ok(())
 }
@@ -529,6 +583,16 @@ pub struct MachineTiming {
     /// How long after the call to go back a VM without a lock proves that no disk was
     /// touched. Later somebody may have taken the lock away.
     pub untouched: Duration,
+    /// How often AWS is asked about a machine that should run, while it is waited for in
+    /// other ways.
+    pub watch: Duration,
+    /// How long after a change AWS may show a machine as it was before.
+    pub settles: Duration,
+    /// How long after the first sending the same launch may be sent again. AWS forgets it
+    /// some time later, and would make a second machine.
+    pub resend: Duration,
+    /// How long after it was put together a launch may be sent for the first time.
+    pub order: Duration,
 }
 
 impl Default for MachineTiming {
@@ -554,6 +618,11 @@ impl Default for MachineTiming {
             lock: minutes(10),
             busy: minutes(12 * 60),
             untouched: Duration::from_secs(30),
+            watch: Duration::from_secs(15),
+            settles: minutes(1),
+            resend: minutes(8),
+            // Less than the token in it is good for.
+            order: minutes(15),
         }
     }
 }

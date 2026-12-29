@@ -6,12 +6,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::Utc;
-use serde::Serialize;
 use serde_json::{json, Value};
-use zeroize::Zeroizing;
 
 use super::leftover;
 use crate::jobs::{Running, StepError};
+use crate::machines::enrolment::{Enrolment, AGENT_ADDRESS, ENROL_FILE};
 use crate::machines::power::START_CALLED;
 use crate::machines::work::{
     failed, forget, internal, note, noted, shut_out, waited, MachineWork, Off,
@@ -25,10 +24,6 @@ use crate::proxmox::{
 use crate::snapshots::CUT_OFF;
 use crate::systems::{self, CredentialId};
 
-/// Where the VM's programs look for what they need to enrol.
-const ENROL_FILE: &str = "/run/triple-c/enrol/enrol.json";
-/// Where the agent listens in the VM, for its connector.
-const AGENT_ADDRESS: &str = "127.0.0.1:47900";
 /// What is said while a task takes longer than a job waits for it at a time.
 pub(super) const STILL_BUSY: &str = "a task of the machine is still running at Proxmox";
 /// The image that the VM is to run, if not the one it has.
@@ -502,7 +497,7 @@ impl MachineWork {
             workspace: json!({ "image": image }),
             data: json!({ "new": new_data }),
         };
-        let file = file.write().map_err(internal)?;
+        let file = file.write(MAX_FILE).map_err(internal)?;
         job.act_now().await?;
         let written = proven.proxmox.agent_write(&proven.owned, ENROL_FILE, file);
         if let Err(error) = written.await {
@@ -515,31 +510,6 @@ impl MachineWork {
         job.answered();
         note(job, "delivered", &Utc::now());
         Ok(())
-    }
-}
-
-/// The VM's file.
-#[derive(Serialize)]
-struct Enrolment<'a> {
-    version: u32,
-    system: uuid::Uuid,
-    token: &'a str,
-    connector: Value,
-    workspace: Value,
-    data: Value,
-}
-
-impl Enrolment<'_> {
-    /// No copy of the token is left in memory: the text has all its room from the
-    /// start, and does not move.
-    fn write(&self) -> Result<Zeroizing<String>, anyhow::Error> {
-        let mut text = Zeroizing::new(vec![0; MAX_FILE]);
-        let mut rest = &mut text[..];
-        serde_json::to_writer(&mut rest, self).context("cannot write a VM's file")?;
-        let left = rest.len();
-        text.truncate(MAX_FILE - left);
-        let text = String::from_utf8(std::mem::take(&mut *text));
-        Ok(Zeroizing::new(text.context("a VM's file is no text")?))
     }
 }
 

@@ -28,7 +28,7 @@ pub const ENROL_FILE: &str = "/run/triple-c/enrol/enrol.json";
 /// Where the connector keeps its credential, on the OS disk.
 const CREDENTIAL_FILE: &str = "/var/lib/triple-c/credential";
 /// Longer than any test, and than what tests let pass.
-const NEVER: Duration = Duration::from_secs(7 * 24 * 3600);
+pub const NEVER: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// How long Proxmox must be out of reach for a system to be forgotten. It is
 /// counted from one look to another, so after a single one it is not over.
@@ -55,6 +55,10 @@ pub fn patient() -> MachineTiming {
         lock: NEVER,
         busy: NEVER,
         untouched: Duration::from_secs(30),
+        watch: Duration::from_millis(2),
+        settles: Duration::ZERO,
+        resend: NEVER,
+        order: NEVER,
     }
 }
 
@@ -424,10 +428,10 @@ fn in_workspace(started: &Started, well: &Agent) -> Agent {
 }
 
 /// What it proves itself with is not good.
-struct Refused;
+pub struct Refused;
 
 /// `None` if the service let it in, but gave the connection up at once, or is away.
-async fn connect(
+pub async fn connect(
     address: SocketAddr,
     authorization: &str,
     agent: &Agent,

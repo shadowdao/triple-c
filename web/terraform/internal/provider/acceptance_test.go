@@ -638,11 +638,15 @@ func TestAccDataSources(t *testing.T) {
 			output "size" {
 			  value = one(flatten([for p in data.triplec_platforms.all.platforms : [for s in p.sizes : s if s.id == "` + small + `"]]))
 			}
+			output "kind" {
+			  value = one([for p in data.triplec_platforms.all.platforms : p.kind if contains(p.sizes[*].id, "` + small + `")])
+			}
 			output "areas" {
 			  value = length(data.triplec_token.own.areas)
 			}`,
 		ConfigStateChecks: []statecheck.StateCheck{
 			statecheck.ExpectKnownOutputValue("team", knownvalue.Bool(true)),
+			statecheck.ExpectKnownOutputValue("kind", knownvalue.StringExact("proxmox")),
 			statecheck.ExpectKnownOutputValue("areas", knownvalue.Int64Exact(allAreas)),
 			statecheck.ExpectKnownOutputValue("user", knownvalue.ObjectExact(map[string]knownvalue.Check{
 				"id": knownvalue.StringExact(id), "label": knownvalue.NotNull(),

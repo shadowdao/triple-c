@@ -150,6 +150,8 @@ pub async fn due(state: &AppState) -> Result<Vec<Due>> {
         "SELECT s.id AS system, s.owner_id AS owner, u.facts, u.checked_at, u.try_again_at,
                 clock_timestamp() AS now
          FROM systems s JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id
+             -- What this service does not update it does not ask either.
+             JOIN platforms p ON p.id = m.platform_id AND p.kind = 'proxmox'
              LEFT JOIN system_updates u ON u.system_id = s.id
          WHERE s.id = ANY($1) AND m.data_ready AND m.failure IS NULL
              AND NOT m.restore_unfinished AND NOT o.blocked

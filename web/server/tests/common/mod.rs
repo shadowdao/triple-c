@@ -23,6 +23,7 @@ pub mod aws_signature;
 pub mod browser;
 pub mod by_hand;
 pub mod cases;
+pub mod cloud;
 pub mod creation;
 pub mod docker;
 pub mod ec2;
@@ -130,6 +131,11 @@ pub fn before_bedrock() -> String {
 /// The one that takes back migration 30.
 pub fn before_emergencies() -> String {
     from_the_readme("before-emergencies")
+}
+
+/// The one that takes back migration 34.
+pub fn before_aws_systems() -> String {
+    from_the_readme("before-aws-systems")
 }
 
 /// The one that takes back migration 23.

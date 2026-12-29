@@ -15,10 +15,13 @@ use tokio::net::{UnixListener, UnixStream};
 use triple_c_web::editor::{pinned::RELEASES, EDITOR_PORT};
 use triple_c_web::{reconcile, reports};
 
-use super::add_user;
+use super::cloud::{self, Cloud};
 use super::creation::Site;
+use super::jobs::Worker;
 use super::ports::{runs, talk, BASE};
 use super::provider::Provider;
+use super::terminals::Setup;
+use super::{add_user, Client};
 
 /// Runs `script` of `web/` with Node.js, for which `ann` has two secrets and may
 /// create systems. It has to end well, and by itself.
@@ -30,37 +33,63 @@ pub async fn in_browser(site: &Site, script: &str, arguments: &[&str]) {
 async fn in_browser_with(site: &Site, script: &str, arguments: &[&str], more: &[(&str, String)]) {
     // Long enough for the page to show the steps, and no longer.
     site.proxmox.tasks_take(Duration::from_millis(150));
-    let ann = site.setup.ann().await;
+    // What an admin would enter for the Proxmox that is not real.
+    let platform = ("PLATFORM", site.proxmox.platform("Second").to_string());
+    let more = [&[platform], more].concat();
+    let script = (script, arguments);
+    in_browser_of(&site.setup, &site.admin, site.worker(), script, &more).await;
+}
+
+/// The same with an AWS that is not real.
+pub async fn in_browser_at_aws(cloud: &Cloud, script: &str, arguments: &[&str]) {
+    cloud.ec2.changes_take(Duration::from_millis(400));
+    let platform = ("PLATFORM", cloud::fields().to_string());
+    let script = (script, arguments);
+    in_browser_of(
+        &cloud.setup,
+        &cloud.admin,
+        cloud.worker(),
+        script,
+        &[platform],
+    )
+    .await;
+}
+
+async fn in_browser_of(
+    setup: &Setup,
+    admin: &Client,
+    worker: Worker,
+    (script, arguments): (&str, &[&str]),
+    more: &[(&str, String)],
+) {
+    let ann = setup.ann().await;
     for name in ["First", "Second"] {
         let value = json!({ "env": { "variable": name, "value": "x" } });
         let secret = json!({ "scope": "user", "name": name, "value": value });
         let reply = ann.send(Method::POST, "/api/secrets", Some(secret)).await;
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
     }
-    let state = site.state().clone();
+    let state = setup.state.clone();
     let looks = tokio::spawn(async move {
         loop {
             reconcile::once(&state).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     });
-    let worker = site.worker();
-    let stopping = site.state().stopping.clone();
-    let reports = tokio::spawn(reports::run(site.state().clone(), stopping));
+    let stopping = setup.state.stopping.clone();
+    let reports = tokio::spawn(reports::run(setup.state.clone(), stopping));
 
-    let again = site.setup.ann().await;
+    let again = setup.ann().await;
     // The script ends by itself in time, if it gets any of the processor. Some
     // desktops let programs called "node" run only when nothing else does.
     let mut node = Command::new("timeout");
     node.args(["-k", "5", "300", "node"]);
     node.arg(format!("{}/../{script}", env!("CARGO_MANIFEST_DIR")))
         .args(arguments)
-        .env("SERVICE_PORT", site.setup.address.port().to_string())
+        .env("SERVICE_PORT", setup.address.port().to_string())
         .env("SESSION", ann.token.unwrap())
         .env("NEXT_SESSION", again.token.unwrap())
-        .env("ADMIN_SESSION", site.admin.token.clone().unwrap())
-        // What an admin would enter for the Proxmox that is not real.
-        .env("PLATFORM", site.proxmox.platform("Second").to_string())
+        .env("ADMIN_SESSION", admin.token.clone().unwrap())
         .envs(more.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null());
     let done = tokio::task::spawn_blocking(move || node.output()).await;

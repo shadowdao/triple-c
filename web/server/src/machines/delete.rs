@@ -1,13 +1,14 @@
-//! Destroys the VM of a system with all that is on it, and then forgets the
+//! Destroys the machine of a system with all that is on it, and then forgets the
 //! system.
 //!
-//! What may be destroyed is in [`super::on_proxmox`].
+//! What may be destroyed is in [`super::on_proxmox`] and [`super::on_ec2`].
 //!
-//! **When a system is forgotten.** Only once its VM is gone: Proxmox does not
-//! list it, and says that no guest has its number. A VM that is merely out of
-//! sight, since somebody took it out of the pool or a task on it was killed,
-//! keeps its row, and with it its VMID and address. Only an admin can have it
-//! forgotten all the same, see [`may_be_forgotten`].
+//! **When a system is forgotten.** Only once its machine is gone. At AWS that is when
+//! it has ended. Of a VM, Proxmox does not list it, and says that no guest has
+//! its number. A VM that is merely out of sight, since somebody took it out of
+//! the pool or a task on it was killed, keeps its row, and with it its VMID and
+//! address. Only an admin can have it forgotten all the same, see
+//! [`may_be_forgotten`].
 
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use sqlx::{Postgres, Transaction};
 use super::work::{internal, MachineWork, Tried};
 use super::{leftover, set_up};
 use crate::jobs::{self, Job, JobKind, Next, Phase, Running, To};
+use crate::platforms::{self, Kind};
 use crate::reconcile;
 use crate::systems::{self, SystemId};
 
@@ -89,9 +91,13 @@ pub(crate) async fn may_be_forgotten(
     };
     if is_being_deleted && !is_away {
         let waits = job.error.as_deref();
+        let who = match platforms::kind_of(&mut **tx, system).await? {
+            Some(Kind::Aws) => "AWS",
+            _ => "Proxmox or the platform's node",
+        };
         return Ok(Err(format!(
             "the system is still being deleted. It can be forgotten only if that fails, or if \
-             Proxmox or the platform's node does not answer for 10 minutes. So far: {}",
+             {who} does not answer for 10 minutes. So far: {}",
             waits.unwrap_or("nothing has gone wrong")
         )));
     }

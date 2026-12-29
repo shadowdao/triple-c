@@ -293,12 +293,27 @@ pub async fn open_count(db: impl PgExecutor<'_>) -> Result<i64> {
 /// Whether each of these systems is there, and updated by this service.
 pub async fn can_concern(db: impl PgExecutor<'_>, systems: &[SystemId]) -> Result<bool> {
     let ids: Vec<Uuid> = systems.iter().map(|system| system.0).collect();
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM machines WHERE system_id = ANY($1)")
-        .bind(ids)
-        .fetch_one(db)
-        .await
-        .context("cannot look up whether systems are there")?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM machines m
+             JOIN platforms p ON p.id = m.platform_id AND p.kind = 'proxmox'
+         WHERE m.system_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_one(db)
+    .await
+    .context("cannot look up whether systems are there")?;
     Ok(count == systems.len() as i64)
+}
+
+/// How many systems no emergency reaches, since this service does not update them.
+pub async fn left_out(db: impl PgExecutor<'_>) -> Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM machines m
+             JOIN platforms p ON p.id = m.platform_id AND p.kind <> 'proxmox'",
+    )
+    .fetch_one(db)
+    .await
+    .context("cannot count the systems that this service does not update")
 }
 
 /// What was said when it was declared. `None` if there is no such one.

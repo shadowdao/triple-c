@@ -1,8 +1,7 @@
 # Setting up AWS
 
-This prepares an AWS account for systems on EC2, and makes the image that they start from. **The service
-cannot make systems on AWS yet**: that comes with its next version. The
-[platform](../README.md#a-platform-at-aws) can be added and checked already.
+This prepares an AWS account for systems on EC2, and makes the image that they start from. What the service
+does with it is under [A platform at AWS](../README.md#a-platform-at-aws).
 
 Two scripts, both for a person who is signed in to AWS as an administrator. The service never gets these
 rights. They run in **AWS CloudShell**, in the region where the systems will be.

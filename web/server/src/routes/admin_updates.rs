@@ -55,7 +55,8 @@ struct Platform {
 }
 
 /// Nobody is asked for this: it is what is saved. A system that somebody connected by hand
-/// is theirs to update, and is not in it.
+/// is theirs to update, and is not in it. Nor is one on a platform where this service does not
+/// update systems; how many those are is said.
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let context = "cannot list the updates of all systems";
     let systems = systems::list_all(&state.pool).await?;
@@ -68,17 +69,19 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
                 u.facts, u.checked_at, u.updated_at, u.failure, u.failed_at, u.paused_by,
                 u.paused_at, u.terminals_ended,
                 u.put_off_since, u.last_turn_from, u.last_turn_until, u.lost_at IS NOT NULL AS is_lost
-         FROM machines m JOIN platforms p ON p.id = m.platform_id
+         FROM machines m JOIN platforms p ON p.id = m.platform_id AND p.kind = 'proxmox'
              LEFT JOIN system_updates u ON u.system_id = m.system_id",
     )
     .fetch_all(&state.pool)
     .await
     .context(context)?;
-    let platforms: Vec<Platform> =
-        sqlx::query_as("SELECT id, name, updates_stopped_at FROM platforms ORDER BY name, id")
-            .fetch_all(&state.pool)
-            .await
-            .context(context)?;
+    let platforms: Vec<Platform> = sqlx::query_as(
+        "SELECT id, name, updates_stopped_at FROM platforms
+         WHERE kind = 'proxmox' ORDER BY name, id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .context(context)?;
     // `None` if nothing is installed by itself.
     let everybody = rules::everybody(&state.pool).await?;
     let now = updates::now(&state.pool).await?;
@@ -153,14 +156,20 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         })
     });
     let platforms: Vec<Value> = platforms.collect();
-    Ok(Json(json!({
+    let mut all = json!({
         "window": everybody.as_ref().map(|all| update_window::shown(&all.window)),
         "enforced": everybody.as_ref().is_some_and(|all| all.enforced),
         "at_start": everybody.is_some_and(|all| all.at_start),
         "platforms": platforms,
         "sums": sums(&shown),
         "systems": shown,
-    })))
+    });
+    // Those of the platforms that this service does not update: their admins see to that.
+    let left_out = emergency::left_out(&state.pool).await?;
+    if left_out > 0 {
+        all["left_out"] = left_out.into();
+    }
+    Ok(Json(all))
 }
 
 /// A system can count for several of them.

@@ -62,6 +62,12 @@ impl Kind {
         all.into_iter().find(|kind| kind.as_str() == text)
     }
 
+    /// What the row says that it is. An unknown word is an error and never a Proxmox.
+    pub fn of_row(row: &PgRow, column: &str) -> sqlx::Result<Kind> {
+        let kind: String = row.try_get(column)?;
+        Kind::parse(&kind).ok_or_else(|| sqlx::Error::Decode("an unknown kind of platform".into()))
+    }
+
     pub const fn can(self) -> Can {
         match self {
             Kind::Proxmox => Can {
@@ -177,6 +183,16 @@ impl Platform {
             OfKind::Aws(platform) => bail!("platform {} is no Proxmox", platform.id),
         }
     }
+
+    /// The same for one at AWS.
+    pub fn on_aws(&self) -> Result<AwsPlatform, ApiError> {
+        match self.of_kind() {
+            OfKind::Aws(platform) => Ok(platform),
+            OfKind::Proxmox(platform) => {
+                Err(anyhow!("platform {} is not at AWS", platform.id).into())
+            }
+        }
+    }
 }
 
 impl From<ProxmoxPlatform> for Platform {
@@ -193,12 +209,6 @@ impl From<AwsPlatform> for Platform {
     }
 }
 
-/// What the row says that it is. An unknown word is an error and never a Proxmox.
-fn kind_in(row: &PgRow) -> sqlx::Result<Kind> {
-    let kind: String = row.try_get("kind")?;
-    Kind::parse(&kind).ok_or_else(|| sqlx::Error::Decode("an unknown kind of platform".into()))
-}
-
 impl<'r> FromRow<'r, PgRow> for Platform {
     fn from_row(row: &'r PgRow) -> sqlx::Result<Platform> {
         fn checked<T, E>(result: Result<T, E>) -> sqlx::Result<T>
@@ -213,7 +223,7 @@ impl<'r> FromRow<'r, PgRow> for Platform {
         Ok(Platform {
             id: row.try_get("id")?,
             name: text("name")?,
-            place: match kind_in(row)? {
+            place: match Kind::of_row(row, "kind")? {
                 Kind::Proxmox => Place::Proxmox(ProxmoxPlace::from_row(row)?),
                 Kind::Aws => Place::Aws(AwsPlace::from_row(row)?),
             },
@@ -258,6 +268,16 @@ pub struct Size {
     pub data_gib: i32,
     /// At AWS the type of machine, from which cores and memory follow; `None` elsewhere.
     pub instance_type: Option<String>,
+}
+
+/// The last check knew nothing of a new size, so what it has found does not hold any more.
+pub async fn forget_check(tx: &mut Transaction<'_, Postgres>, platform: Uuid) -> Result<()> {
+    sqlx::query("UPDATE platforms SET checked_at = NULL, findings = '[]' WHERE id = $1")
+        .bind(platform)
+        .execute(&mut **tx)
+        .await
+        .context("cannot forget what a check has found")?;
+    Ok(())
 }
 
 /// What marks this installation's guests: it stays the same for as long as the
@@ -503,7 +523,7 @@ impl Chooses {
 }
 
 /// The sizes of all platforms that count for `chooses`, by name.
-pub async fn sizes(pool: &PgPool, chooses: Chooses) -> Result<Vec<Size>> {
+pub async fn sizes(db: impl PgExecutor<'_>, chooses: Chooses) -> Result<Vec<Size>> {
     let (only_enabled, also_for_admins) = chooses.sees();
     sqlx::query_as(
         "SELECT s.* FROM sizes s JOIN platforms p ON p.id = s.platform_id
@@ -512,7 +532,7 @@ pub async fn sizes(pool: &PgPool, chooses: Chooses) -> Result<Vec<Size>> {
     )
     .bind(only_enabled)
     .bind(also_for_admins)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
     .context("cannot list sizes")
 }

@@ -1586,7 +1586,12 @@ async fn the_way_back_keeps_the_rest() {
         let end = command.find('`').unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(command[..end].to_owned()))
     };
-    // The later migrations first. This one has no way back in the README, only a backup.
+    // The later migrations first. That of platforms at AWS has no way back in the README, only a
+    // backup.
+    let systems = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_aws_systems()));
+    systems.execute(&world.pool).await.unwrap();
+    let emergencies = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()));
+    emergencies.execute(&world.pool).await.unwrap();
     sqlx::raw_sql(
         "ALTER TABLE machines DROP COLUMN instance_id;
          ALTER TABLE sizes DROP COLUMN instance_type;
@@ -1599,8 +1604,6 @@ async fn the_way_back_keeps_the_rest() {
     .execute(&world.pool)
     .await
     .unwrap();
-    let emergencies = sqlx::raw_sql(sqlx::AssertSqlSafe(common::before_emergencies()));
-    emergencies.execute(&world.pool).await.unwrap();
     let editor = command("DROP TABLE editor_rules;");
     editor.execute(&world.pool).await.unwrap();
     let own_voice = command("ALTER TABLE voice_rules DROP COLUMN own_voice;");

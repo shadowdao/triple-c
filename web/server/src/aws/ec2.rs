@@ -95,6 +95,22 @@ pub enum Ec2Error {
 }
 
 impl Ec2Error {
+    /// Whether AWS has decided on the call: then it has no effect later than now.
+    pub fn is_answer(&self) -> bool {
+        !matches!(
+            self,
+            Ec2Error::Unreachable | Ec2Error::TimedOut | Ec2Error::Fault | Ec2Error::Broken
+        )
+    }
+
+    /// Whether it may well pass by itself.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Ec2Error::Unreachable | Ec2Error::TimedOut | Ec2Error::Fault | Ec2Error::Throttled
+        )
+    }
+
     /// Whether it is certain that **this one sending** has made nothing. An earlier one of the
     /// same request may have come through, so nobody else sees this: they see [`SoFar`].
     fn is_certain_refusal(&self) -> bool {
@@ -106,11 +122,12 @@ impl Ec2Error {
             | Ec2Error::Quota
             | Ec2Error::NoCapacity
             | Ec2Error::NotOnThisPlan
+            // AWS turns it away for the rate of requests, before anything is done.
+            | Ec2Error::Throttled
             | Ec2Error::Refused(_) => true,
             // The last two did nothing by themselves, but there is or was an instance.
             Ec2Error::Unreachable
             | Ec2Error::TimedOut
-            | Ec2Error::Throttled
             | Ec2Error::Fault
             | Ec2Error::Broken
             | Ec2Error::OtherRequest
@@ -441,7 +458,10 @@ impl Ec2 {
     ///    given up or a new one take its place. Otherwise this is called again with the same
     ///    values, for as long as AWS surely remembers the job (counted from the first sending),
     ///    and after that [`Ec2::instances_of_job`] is asked.
-    ///    [`Ec2Error::EndedSince`] ends the job too: the one instance is terminated.
+    ///    [`Ec2Error::EndedSince`] ends the job too: the one instance is terminated. After
+    ///    [`Ec2Error::OtherRequest`] no sending can succeed any more, so that is asked at once.
+    ///    A job that stays at `MaybeMade` while nothing is shown has to end too. It then says
+    ///    that there may be a machine, and keeps [`Launch::job`], by which one is still found.
     /// 4. After an answer: the ID. The account is not compared here, [`Ec2::prove`] does that.
     pub async fn run(
         &self,
@@ -762,8 +782,8 @@ mod tests {
         }
     }
 
-    /// The design's rule: what has a status of the 400 kind made nothing, nor did the one
-    /// server error that says that there is no machine left. Of all others that is not known.
+    /// The design's rule: what has a status of the 400 kind made nothing, nor did the
+    /// server errors that say that there is no machine left, or that there were too many calls. Of all others that is not known.
     #[test]
     fn only_what_is_certain_counts_as_nothing_done() {
         use Ec2Error::*;
@@ -782,10 +802,10 @@ mod tests {
             (500, "VcpuLimitExceeded", "", Fault, false),
             (503, "BandwidthLimitExceeded", "", Fault, false),
             (500, "InvalidParameterCombination", free, Fault, false),
-            (503, "RequestLimitExceeded", "", Throttled, false),
-            (400, "RequestLimitExceeded", "", Throttled, false),
+            (503, "RequestLimitExceeded", "", Throttled, true),
+            (400, "RequestLimitExceeded", "", Throttled, true),
             // As some pages of AWS's documentation have them.
-            (400, "Client.RequestLimitExceeded", "", Throttled, false),
+            (400, "Client.RequestLimitExceeded", "", Throttled, true),
             (403, "Client.UnauthorizedOperation", "", Denied, true),
             (400, "Client.InstanceLimitExceeded", "", Quota, true),
             (400, "Client.Unsupported", "", refused("Unsupported"), true),

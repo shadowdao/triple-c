@@ -218,7 +218,7 @@ async fn candidates(state: &AppState) -> Result<Vec<Row>> {
                     AS started_at,
                 clock_timestamp() AS now
          FROM systems s JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id
-             JOIN platforms p ON p.id = m.platform_id
+             JOIN platforms p ON p.id = m.platform_id AND p.kind = 'proxmox'
              JOIN system_updates u ON u.system_id = s.id
          WHERE s.id = ANY($1) AND m.data_ready AND m.failure IS NULL
              AND NOT m.restore_unfinished AND NOT o.blocked AND p.updates_stopped_at IS NULL

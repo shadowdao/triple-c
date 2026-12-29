@@ -1,5 +1,8 @@
 //! The jobs of machines, and what their steps have in common.
 //!
+//! Which platform a machine is on decides who runs a step: [`super::on_proxmox`] or
+//! [`super::on_ec2`]. What follows is about the first.
+//!
 //! A step can be cut off anywhere and is then run again, so each looks at the
 //! VM, makes at most a few changes and looks again. [`MachineWork::look`] waits
 //! until nothing that was asked for before is under way, and gives a new proof
@@ -19,10 +22,10 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 
 use super::set_up::SET_UP;
-use super::{delete, on_proxmox, power, rebuild, restore, snapshot, update, Machine};
+use super::{create, delete, power, rebuild, restore, snapshot, update, Machine};
 use crate::agent::{AgentClient, ExecSpec};
 use crate::error::ApiError;
-use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, To, Work};
+use crate::jobs::{Job, JobKind, Next, Phase, Running, StepError, Work};
 use crate::platforms::{self, Kind};
 use crate::systems::{self, CredentialId, SystemId};
 use crate::AppState;
@@ -42,6 +45,8 @@ const MOST_REFUSALS: u32 = 4;
 const STUCK: Duration = Duration::from_secs(10 * 60);
 /// Whether going back needs an admin.
 const NEEDS_ADMIN: &str = "needs_admin";
+/// What keeps a machine from being removed, for an admin to read.
+pub(super) const IN_THE_WAY: &str = "in_the_way";
 
 /// What is done to machines, with one module for each kind of job.
 #[derive(Clone)]
@@ -50,7 +55,7 @@ pub struct MachineWork(pub AppState);
 impl Work for MachineWork {
     fn first(&self, kind: JobKind, phase: Phase) -> &'static str {
         match kind {
-            JobKind::Create => on_proxmox::create::first(phase),
+            JobKind::Create => create::first(phase),
             JobKind::Rebuild => rebuild::first(phase),
             JobKind::Start => power::first_of_start(phase),
             JobKind::Stop => power::first_of_stop(phase),
@@ -65,7 +70,7 @@ impl Work for MachineWork {
     fn limit(&self, job: &Job) -> Option<Duration> {
         match job.kind {
             _ if update::comes_before_set_up(job) => None,
-            JobKind::Create => on_proxmox::create::limit(job),
+            JobKind::Create => create::limit(job),
             JobKind::Rebuild => rebuild::limit(job),
             JobKind::Start | JobKind::Stop => power::limit(job),
             JobKind::Delete => delete::limit(job),
@@ -85,7 +90,7 @@ impl Work for MachineWork {
             let may_need_admin = job.phase == Phase::Back && may_need_admin(job);
             let tried = match self.kind(job.system).await {
                 Ok(Kind::Proxmox) => self.on_proxmox(job).await,
-                Ok(Kind::Aws) => return on_aws(job),
+                Ok(Kind::Aws) => self.on_ec2(job).await,
                 // Nothing is called without knowing where.
                 Err(error) => Err(error),
             };
@@ -94,15 +99,6 @@ impl Work for MachineWork {
                 false => tried,
             }
         })
-    }
-}
-
-/// Nothing is made there yet, so there is nothing to go back from either: the job ends and says
-/// so, and AWS is not called.
-fn on_aws(job: &Running) -> Tried {
-    match job.phase {
-        Phase::Forward => Err(StepError::Fail(platforms::aws::NOT_YET.into())),
-        Phase::Back => Ok(To::Done.into()),
     }
 }
 
@@ -253,6 +249,15 @@ pub fn left(error: Option<&str>) -> String {
     )
 }
 
+/// As [`left`], with what helps if that is known.
+pub fn left_by(job: &Job) -> String {
+    let left = left(job.error.as_deref());
+    match noted::<String>(job, IN_THE_WAY) {
+        Some(why) => format!("{left}. {why}"),
+        None => left,
+    }
+}
+
 /// Whether people can work there: the agent speaks our protocol, commands run
 /// as the user they should, and home and workspace can be written. The error is
 /// for the user, and quotes nothing that the machine said.
@@ -316,7 +321,7 @@ pub fn internal(error: impl Into<ApiError>) -> StepError {
     StepError::Retry("internal error".into())
 }
 
-/// Keeps something in `job.data` for the steps that follow. Never a secret. An
+/// Keeps something in `job.data` for the steps that follow. Never a secret that is not sealed. An
 /// error of the step forgets it, unless [`Running::save`] was called.
 pub fn note(job: &mut Running, key: &str, value: &impl Serialize) {
     let value = serde_json::to_value(value).expect("notes are plain data");

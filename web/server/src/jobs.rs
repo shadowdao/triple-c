@@ -129,7 +129,7 @@ pub struct Job {
     pub phase: Phase,
     /// Empty until a worker has begun the job.
     pub step: String,
-    /// What the steps noted. It must never hold a secret.
+    /// What the steps noted. It must never hold a secret, unless that is sealed.
     pub data: Value,
     /// In [`Phase::Back`], why the job failed. Before, why the last try of
     /// this step did, if it did: that will be tried again.

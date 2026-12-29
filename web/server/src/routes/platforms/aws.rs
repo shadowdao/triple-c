@@ -20,8 +20,8 @@ use crate::crypto::Sealer;
 use crate::error::ApiError;
 use crate::platforms::aws::check::{all_refused, sign_in};
 use crate::platforms::aws::{
-    self, AwsPlace, SealedKey, IMAGE, MOST_DATA_GIB, MOST_SUBNETS, MOST_SYSTEMS, NETWORK, NOT_YET,
-    TAG, TYPES,
+    self, AwsPlace, SealedKey, IMAGE, MOST_DATA_GIB, MOST_SUBNETS, MOST_SYSTEMS, NETWORK, TAG,
+    TYPES,
 };
 use crate::platforms::{self, AwsPlatform, OfKind, Platform};
 use crate::routes::extract::{name, present, ApiJson};
@@ -117,11 +117,8 @@ impl Fields {
             return Err(invalid("max_data_gib must be at least 1, or null"));
         }
         check_image(&self.image)?;
-        if self.enabled {
-            return Err(ApiError::Conflict(NOT_YET.into()));
-        }
         let (max_running_cores, max_running_memory_mib) = aws::running(self.max_systems);
-        Ok(Platform {
+        let mut platform = Platform {
             id,
             name: name(&self.name)?,
             place: AwsPlace {
@@ -148,8 +145,33 @@ impl Fields {
             findings: Vec::new(),
             api_reachable: None,
             created_at: old.map_or_else(|| Utc::now().trunc_subsecs(6), |old| old.created_at),
-        })
+        };
+        let was_open = old.is_some_and(|old| old.enabled);
+        if let Some(old) = old.filter(|old| is_only_opened(old, &platform)) {
+            // What the check has found is about these settings still.
+            platform.checked_at = old.checked_at;
+            platform.findings = old.findings.clone();
+            platform.api_reachable = old.api_reachable;
+        }
+        if platform.enabled && !was_open && !aws::is_in_order(&platform) {
+            return Err(ApiError::Conflict(
+                "a platform at AWS can be opened only when a check of its settings, as they are \
+                 saved, has found no error: check it first"
+                    .into(),
+            ));
+        }
+        Ok(platform)
     }
+}
+
+/// Or closed: whether nothing else has changed.
+fn is_only_opened(old: &AwsPlatform, new: &AwsPlatform) -> bool {
+    let without = |platform: &AwsPlatform| {
+        let mut settings = settings(platform);
+        settings["enabled"] = Value::Null;
+        settings
+    };
+    old.place.key == new.place.key && without(old) == without(new)
 }
 
 fn region(given: &str) -> Result<Region, ApiError> {
@@ -222,7 +244,6 @@ pub async fn about(State(state): State<AppState>) -> Json<Value> {
         "types": types,
         "most_data_gib": MOST_DATA_GIB,
         "max_systems": SYSTEMS,
-        "not_yet": NOT_YET,
     }))
 }
 

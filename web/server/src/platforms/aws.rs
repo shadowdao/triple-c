@@ -8,7 +8,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
 use uuid::Uuid;
 
-use super::AwsPlatform;
+use super::{AwsPlatform, Level};
 use crate::aws::ec2::{
     AccountId, AsWhom, Ec2, GroupId, ImageId, InstanceType, Launch, RootDevice, SubnetId,
 };
@@ -20,8 +20,15 @@ use crate::AppState;
 
 pub mod check;
 
-/// **Whoever makes systems on AWS possible removes this**, and with it each place that says it.
-pub const NOT_YET: &str = "systems on AWS come with the next version";
+/// Whether a check of the settings and sizes as they are now has found no error. Without that no
+/// platform is opened and no system is made there. Whose the account is only a check can say, and
+/// nothing is started or ended without knowing that.
+pub fn is_in_order(platform: &AwsPlatform) -> bool {
+    let mut findings = platform.findings.iter();
+    platform.place.account.is_some()
+        && platform.checked_at.is_some()
+        && !findings.any(|finding| finding.level == Level::Error)
+}
 
 /// What a type of machine has: cores, and memory in MiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

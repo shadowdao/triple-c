@@ -1,5 +1,5 @@
-//! Platforms at AWS: what is taken and shown of them, what a check finds, and that nothing is
-//! made on one yet.
+//! Platforms at AWS: what is taken and shown of them, what a check finds, and that only
+//! one that is in order is opened.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -9,10 +9,7 @@ use axum::Router;
 use chrono::TimeDelta;
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use triple_c_web::jobs::{enqueue, JobKind};
-use triple_c_web::machines::MachineWork;
-use triple_c_web::platforms::aws::NOT_YET;
-use triple_c_web::platforms::{self, Kind, OfKind};
+use triple_c_web::platforms;
 use triple_c_web::routes::router;
 use triple_c_web::AppState;
 use uuid::Uuid;
@@ -22,7 +19,6 @@ mod common;
 use common::aws::{Aws, Metadata, ID, SECRET};
 use common::ec2::{FakeEc2, How, ACCOUNT, GROUP, IMAGE, LONG, OTHER_ACCOUNT, REGION};
 use common::ec2::{OTHER_SUBNET, SUBNET};
-use common::jobs::{actor, ended, quick, Worker};
 use common::sign_in::count;
 use common::{add_user, Client, Reply};
 
@@ -31,7 +27,6 @@ struct Setup {
     state: AppState,
     router: Router,
     admin: Client,
-    admin_id: Uuid,
     aws: Aws,
     ec2: FakeEc2,
 }
@@ -51,7 +46,6 @@ impl Setup {
         let admin = add_user(&pool, "root", true, &[]).await;
         Setup {
             admin: Client::signed_in(&router, &pool, admin).await,
-            admin_id: admin,
             pool,
             state,
             router,
@@ -677,7 +671,6 @@ async fn what_aws_has_of_ours_is_offered() {
 
     let about = setup.admin.get("/api/platforms/aws").await.json();
     assert_eq!(about["installation"], json!(setup.state.installation));
-    assert_eq!(about["not_yet"], NOT_YET);
     assert_eq!(about["types"].as_array().unwrap().len(), 4);
 
     let user = add_user(&setup.pool, "user", false, &[]).await;
@@ -791,27 +784,46 @@ async fn a_proxmox_is_shown_as_before_with_its_kind() {
     setup.finish().await;
 }
 
-/// Not through the page, and also not if the row says that it is open.
+/// Whose the account is only a check can say, and whether a system of each size could start.
 #[tokio::test]
-async fn nobody_gets_a_system_on_aws_yet() {
+async fn a_platform_is_opened_only_after_a_good_check() {
     let setup = Setup::new().await;
+    let refused = |reply: Reply| {
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+        assert!(reply.text().contains("check it first"), "{}", reply.text());
+    };
     let open = with(fields(), "enabled", json!(true));
-    let reply = setup.post("/api/platforms", open.clone()).await;
-    assert_eq!(reply.status, StatusCode::CONFLICT);
-    assert!(reply.text().contains(NOT_YET), "{}", reply.text());
+    // Another key would be another setting.
+    let same = |enabled: bool| with(without(fields(), "key"), "enabled", json!(enabled));
+    refused(setup.post("/api/platforms", open.clone()).await);
     let id = setup.create(fields()).await;
-    let reply = setup.put(id, open).await;
-    assert_eq!(reply.status, StatusCode::CONFLICT);
-    assert!(reply.text().contains(NOT_YET), "{}", reply.text());
+    refused(setup.put(id, same(true)).await);
     let size = setup.add_size(id, small()).await.json()["id"].clone();
     let new = json!({ "name": "box", "size_id": size });
     let reply = setup.post("/api/systems", new.clone()).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
 
-    sqlx::query("UPDATE platforms SET enabled = true")
-        .execute(&setup.pool)
-        .await
-        .unwrap();
+    // It is in order but for one thing.
+    setup.ec2.set_image_tags(&[]);
+    let findings = setup.check(id).await;
+    assert!(findings.iter().any(|one| one.starts_with("error")));
+    refused(setup.put(id, same(true)).await);
+    setup.ec2.set_image_tags(&[("triple-c", "image")]);
+    setup.check(id).await;
+    // Not together with what the check has not seen.
+    refused(
+        setup
+            .put(id, with(same(true), "max_systems", json!(5)))
+            .await,
+    );
+    refused(setup.put(id, open).await);
+    let reply = setup.put(id, same(true)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    // What was found is about the same settings still.
+    let shown = setup.shown(id).await;
+    assert_eq!(shown["enabled"], true);
+    assert!(shown["checked_at"].is_string());
+
     // It is for admins only.
     let user = add_user(&setup.pool, "user", false, &[]).await;
     let user = Client::signed_in(&setup.router, &setup.pool, user).await;
@@ -821,98 +833,43 @@ async fn nobody_gets_a_system_on_aws_yet() {
         .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert!(reply.text().contains("no such size"), "{}", reply.text());
-    let sizes = setup.admin.get("/api/sizes").await.json();
-    assert_eq!(sizes.as_array().unwrap().len(), 1);
-    // And not yet for them either.
-    let reply = setup.post("/api/systems", new).await;
-    assert_eq!(reply.status, StatusCode::CONFLICT);
-    assert!(reply.text().contains(NOT_YET), "{}", reply.text());
-    for table in ["systems", "machines", "jobs"] {
-        assert_eq!(count(&setup.pool, table).await, 0, "{table}");
+
+    // With another setting it stays open, but nothing new is made before a check.
+    let changed = with(same(true), "max_systems", json!(5));
+    let reply = setup.put(id, changed.clone()).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    refused(setup.post("/api/systems", new.clone()).await);
+    assert_eq!(count(&setup.pool, "systems").await, 0);
+    setup.check(id).await;
+    for enabled in [false, true] {
+        let reply = setup
+            .put(id, with(changed.clone(), "enabled", json!(enabled)))
+            .await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
     }
-    assert!(setup.ec2.calls().is_empty());
+    let reply = setup.post("/api/systems", new).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
     setup.finish().await;
 }
 
-/// As if there were a system on it already: nothing falls through to what is for a Proxmox.
+/// A size that comes while a check goes on is not in what it finds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn whatever_is_not_made_for_aws_refuses() {
+async fn a_check_does_not_speak_for_a_size_that_it_has_not_seen() {
     let setup = Setup::new().await;
-    let platform = setup.create(fields()).await;
-    let owner = setup.admin_id;
-    let system = triple_c_web::systems::SystemId(Uuid::new_v4());
-    sqlx::query("INSERT INTO systems (id, owner_id, name) VALUES ($1, $2, 'box')")
-        .bind(system)
-        .bind(owner)
-        .execute(&setup.pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO machines (system_id, platform_id, instance_id, cores, memory_mib, data_gib,
-             image, data_ready, wanted, power)
-         VALUES ($1, $2, 'i-1234567890abcdef0', 2, 4096, 30, 'image:1', true, 'running',
-             'running')",
-    )
-    .bind(system)
-    .bind(platform)
-    .execute(&setup.pool)
-    .await
-    .unwrap();
-    let kind = platforms::kind_of(&setup.pool, system).await.unwrap();
-    assert_eq!(kind, Some(Kind::Aws));
-
-    let path = |what: &str| format!("/api/systems/{}/{what}", system.0);
-    for (what, body) in [
-        ("rebuild", None),
-        ("update", None),
-        ("snapshots", Some(json!({ "label": "before" }))),
-    ] {
-        let reply = setup.admin.send(Method::POST, &path(what), body).await;
-        assert_eq!(
-            reply.status,
-            StatusCode::CONFLICT,
-            "{what}: {}",
-            reply.text()
-        );
-        assert!(
-            reply.text().contains("this platform"),
-            "{what}: {}",
-            reply.text()
-        );
-    }
-    assert_eq!(count(&setup.pool, "jobs").await, 0);
-
-    // Nor does a job, wherever it comes from: it ends, and says why.
-    for kind in [
-        JobKind::Create,
-        JobKind::Start,
-        JobKind::Stop,
-        JobKind::Rebuild,
-    ] {
-        let mut tx = setup.pool.begin().await.unwrap();
-        enqueue(&mut tx, system, kind, json!({}), actor())
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        let work = Arc::new(MachineWork(setup.state.clone()));
-        let worker = Worker::start(&setup.pool, work, quick());
-        let (state, error) = ended(&setup.pool, system).await;
-        assert_eq!(state, "failed", "{kind:?}");
-        assert!(error.unwrap().contains(NOT_YET), "{kind:?}");
-        worker.stop().await;
-    }
-
-    triple_c_web::reconcile::once(&setup.state).await;
-    let of_kind = platforms::find(&setup.pool, platform)
-        .await
-        .unwrap()
-        .of_kind();
-    assert!(matches!(of_kind, OfKind::Aws(_)));
-    let power: String = sqlx::query_scalar("SELECT power FROM machines")
-        .fetch_one(&setup.pool)
-        .await
-        .unwrap();
-    assert_eq!(power, "running");
-    assert!(setup.ec2.calls().is_empty());
+    let id = setup.create(fields()).await;
+    setup.add_size(id, small()).await;
+    setup.ec2.fail(1, How::Held);
+    let path = format!("/api/platforms/{id}/check");
+    let checking = setup.admin.send(Method::POST, &path, None);
+    let adding = async {
+        common::machine::until(|| !setup.ec2.calls().is_empty()).await;
+        let more = with(small(), "name", json!("More"));
+        let reply = setup.add_size(id, more).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.text());
+        setup.ec2.recover();
+    };
+    let (reply, ()) = tokio::join!(checking, adding);
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert!(setup.shown(id).await["checked_at"].is_null());
     setup.finish().await;
 }

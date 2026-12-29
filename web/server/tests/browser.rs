@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
+use triple_c_web::machines::MachineTiming;
 use triple_c_web::routes::router;
 use triple_c_web::systems::SystemId;
 use triple_c_web::voice::own::Own;
@@ -17,9 +18,10 @@ use uuid::Uuid;
 mod common;
 
 use common::aws::{self, Aws};
-use common::browser::{at_ports, in_browser, programs};
+use common::browser::{at_ports, in_browser, in_browser_at_aws, programs};
+use common::cloud::Cloud;
 use common::creation::{Site, NO_IMAGE};
-use common::ec2::{FakeEc2, ACCOUNT, LONG, REGION};
+use common::ec2::{self, FakeEc2, ACCOUNT, LONG, REGION};
 use common::elevenlabs::{self, ElevenLabs};
 use common::kit::Stage;
 use common::machine::until;
@@ -275,6 +277,47 @@ at_aws! {
     a_platform_at_aws_is_added_from_what_is_there
     a_platform_at_aws_keeps_what_an_admin_does_not_change
     a_platform_at_aws_needs_no_key_where_this_service_has_a_role
+    beside_a_proxmox_nobody_pays_by_accident
+}
+
+/// A platform at AWS that is open, and whether something is there that no system has. What a
+/// person makes is gone in the end, and nothing else.
+async fn browse_the_cloud(name: &'static str, has_unknown: bool) {
+    let timing = |timing: &mut MachineTiming| timing.look = Duration::from_millis(20);
+    let cloud = Cloud::with(|_| {}, timing).await;
+    let mut left = Vec::new();
+    if has_unknown {
+        let nobodys = SystemId(Uuid::new_v4());
+        let tags = ec2::tags_of(cloud.state().installation, nobodys);
+        let tags: Vec<_> = tags.iter().map(|(tag, is)| (*tag, is.as_str())).collect();
+        left.push(cloud.ec2.add(ACCOUNT, &tags).to_string());
+    }
+    in_browser_at_aws(&cloud, "e2e/page/tests.mjs", &[name]).await;
+    // One that has ended is listed for a while.
+    let states = cloud.ec2.states().into_iter();
+    let still = states.filter(|(_, state)| *state != "terminated");
+    assert_eq!(still.map(|(id, _)| id).collect::<Vec<_>>(), left);
+    cloud.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_system_at_aws_says_what_it_costs_and_offers_what_there_is() {
+    browse_the_cloud(
+        "a_system_at_aws_says_what_it_costs_and_offers_what_there_is",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn an_admin_sees_what_there_is_at_aws_and_what_is_left_out() {
+    browse_the_cloud(
+        "an_admin_sees_what_there_is_at_aws_and_what_is_left_out",
+        true,
+    )
+    .await;
 }
 
 /// The same with a user who is in groups.

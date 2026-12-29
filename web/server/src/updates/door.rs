@@ -25,6 +25,7 @@ use uuid::Uuid;
 use super::{due, emergency, rules, save_failure, windows_stopped_for, Failure, Why};
 use crate::jobs::{self, Job, JobKind};
 use crate::machines::update;
+use crate::platforms;
 use crate::systems::{Caller, State, SystemId};
 use crate::AppState;
 
@@ -148,7 +149,8 @@ async fn is_new_start(db: impl PgExecutor<'_>, system: SystemId) -> Result<bool>
 }
 
 /// Whether a system that was off, or has another disk now, is updated before anybody gets in:
-/// if the admins have switched that on, and its last update is not just over.
+/// if the admins have switched that on, and its last update is not just over. One that this
+/// service does not update is open at once.
 async fn is_first_looked_at(state: &AppState, system: SystemId) -> Result<bool> {
     if !is_on(&state.pool).await? {
         return Ok(false);
@@ -156,6 +158,7 @@ async fn is_first_looked_at(state: &AppState, system: SystemId) -> Result<bool> 
     let of: Option<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT m.platform_id, s.owner_id
          FROM systems s JOIN machines m ON m.system_id = s.id JOIN users o ON o.id = s.owner_id
+             JOIN platforms p ON p.id = m.platform_id AND p.kind = 'proxmox'
              LEFT JOIN system_updates u ON u.system_id = s.id
          WHERE s.id = $1 AND m.data_ready AND m.failure IS NULL AND NOT m.restore_unfinished
              AND NOT o.blocked
@@ -248,7 +251,8 @@ pub(crate) async fn before_its_set_up(
     if emergency::is_locked(&mut **tx, system).await? {
         return Ok(Some(Why::Emergency));
     }
-    if !is_on(&mut **tx).await? {
+    let kind = platforms::kind_of(&mut **tx, system).await?;
+    if kind.is_some_and(|kind| !kind.can().updates) || !is_on(&mut **tx).await? {
         looked(&mut **tx, system).await?;
         return Ok(None);
     }
