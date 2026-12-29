@@ -153,6 +153,7 @@ fn keys_are_found_in_a_text() {
         // Plainly examples.
         "AWS_ACCESS_KEY_ID=AK¦IAIOSFODNN7EXAMPLE",
         "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "aws_secret_access_key = je7MtGbClwBF/2Zp9Utk/h3yCo8nvbEXAMPLEKEY",
         "AK¦IAXXXXXXXXXXXXXXXX",
         "ghp_your_github_token",
         "GITHUB_TOKEN=ghp_<your token of forty letters and digits>",
@@ -169,6 +170,8 @@ fn keys_are_found_in_a_text() {
         // And what people write in manuals and programs.
         "\"password\": \"SecurePass123!\"",
         "\"password\": \"P@ssw0rd123!\"",
+        "password: \"T3stP4ssw0rd\"",
+        "token = k8sV1Api2Get3(req)",
         "password: \"correct-horse-battery-staple\"",
         "password = os.environ[\"DB_PASSWORD_2\"]",
         "const token = getUserInfoV2Ab(req)",
