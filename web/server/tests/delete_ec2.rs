@@ -221,8 +221,12 @@ async fn looks_from_before_and_after_a_disturbance_prove_nothing() {
     cloud.ec2.fail_each("DescribeInstances", How::LoseAnswer);
     let failed = cloud.count("DescribeInstances");
     cloud.asked("DescribeInstances", failed + 3).await;
+    // Not while it tries: a try that began before the time has passed would take what it sees
+    // after the disturbance for seen before it.
+    worker.stop().await;
     age(cloud.pool(), system, 11 * MINUTE).await;
     cloud.ec2.recover();
+    let worker = cloud.worker();
     let after = cloud.count("DescribeInstances");
     cloud.asked("DescribeInstances", after + 10).await;
     assert!(cloud.found(system).await.is_some(), "it is written off");

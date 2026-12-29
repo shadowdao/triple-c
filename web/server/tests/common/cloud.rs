@@ -21,8 +21,8 @@ use super::aws::{Aws, ID, SECRET};
 use super::creation::{connect, patient, Refused, ENROL_FILE, NO_IMAGE};
 use super::ec2::{FakeEc2, Started, ACCOUNT, GROUP, IMAGE, LONG, REGION, SUBNET};
 use super::enrol::{new_credential, with_credential, with_token};
-use super::jobs::{ended, quick, Worker};
-use super::machine::{serving, soon, Agent, Machine};
+use super::jobs::{ended, last_of, quick, Worker};
+use super::machine::{serving, soon, Agent, Machine, HANGS};
 use super::terminals::Setup;
 use super::{add_user, Client, Reply};
 
@@ -277,12 +277,17 @@ impl Cloud {
 
     /// Waits until AWS was asked for this so many times.
     pub async fn asked(&self, action: &str, times: usize) {
-        soon(async {
+        let asks = async {
             while self.count(action) < times {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-        })
-        .await;
+        };
+        if tokio::time::timeout(HANGS, asks).await.is_err() {
+            // One that has ended asks no more, however long somebody waits.
+            let job = last_of(self.pool(), None).await;
+            let count = self.count(action);
+            panic!("it hangs: {action} came {count} times, not {times}. The last job: {job:?}");
+        }
     }
 
     /// Of the dry runs of a check nothing is counted.

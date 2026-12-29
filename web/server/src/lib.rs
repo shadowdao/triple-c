@@ -22,6 +22,7 @@ pub mod bedrock;
 pub mod client_address;
 pub mod config;
 mod containers;
+pub mod conversations;
 pub mod crypto;
 pub mod db;
 pub mod dictation;

@@ -187,7 +187,7 @@ async fn a_terminal_gets_one_message_at_a_time_also_if_the_browser_leaves() {
 
     go_on.send(()).unwrap();
     // The first one still gets there, and then the next may.
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + common::machine::HANGS;
     loop {
         let reply = world.says("third").await;
         if reply.status == StatusCode::OK {

@@ -53,6 +53,7 @@ use crate::activity::{self, Actor, Entry, Outcome};
 use crate::agent::{AgentClient, AgentError, Attached, Output, TerminalOutput, MAX_PIECE};
 use crate::auth::{self, authorize_change, session, Access, CurrentUser};
 use crate::bedrock;
+use crate::conversations::{self, Conversations};
 use crate::error::ApiError;
 use crate::hub::TerminalRoom;
 use crate::injection::Choice;
@@ -156,6 +157,17 @@ pub async fn list(
     Ok(Json(json!(terminals)))
 }
 
+/// The conversations that a new terminal can go on with.
+pub async fn conversations(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+) -> Result<Json<Conversations>, ApiError> {
+    let system = systems::find(&state.pool, &user, SystemId(id)).await?;
+    let found = conversations::list(&state.hub.agent(system.id)?).await?;
+    Ok(Json(found))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct New {
@@ -166,6 +178,8 @@ pub struct New {
     backend: Choice,
     /// What the settings say if absent. Only for Claude Code.
     permission_mode: Option<Mode>,
+    /// The conversation to go on with. Only for Claude Code.
+    conversation: Option<Uuid>,
 }
 
 pub async fn create(
@@ -179,7 +193,12 @@ pub async fn create(
         name,
         backend,
         permission_mode,
+        conversation,
     } = new;
+    if conversation.is_some() && kind != Kind::Claude {
+        let reason = "conversation is only for a terminal of Claude Code";
+        return Err(ApiError::Invalid(reason.into()));
+    }
     if permission_mode.is_some() && kind != Kind::Claude {
         let reason = "permission_mode is only for a terminal of Claude Code";
         return Err(ApiError::Invalid(reason.into()));
@@ -201,6 +220,22 @@ pub async fn create(
         let message = format!("there are already {MOST_PER_SYSTEM} terminals on this system");
         return Err(ApiError::Conflict(message));
     }
+    // While it is our turn: of two that ask for the same one, the second sees the first.
+    let continues = match conversation {
+        Some(id) => {
+            let found = conversations::find(&agent, id).await?;
+            let found = found.ok_or_else(|| {
+                ApiError::Conflict("this conversation is not there any more".into())
+            })?;
+            // Claude Code would only warn, and go on in both without the work of the other.
+            if found.open.is_some() {
+                let message = "this conversation is open already on this system";
+                return Err(ApiError::Conflict(message.into()));
+            }
+            Some(found.to_continue())
+        }
+        None => None,
+    };
     let (git_problem, backend_problem, settings_problem, memory_problem) =
         see_through(async move {
             let _turn = turn;
@@ -244,7 +279,8 @@ pub async fn create(
                 let now = Utc::now();
                 state.reports.opens(system.id, terminal, &name, now);
             }
-            let created = terminals::create(&agent, terminal, kind, &name, &given).await;
+            let continues = continues.as_ref();
+            let created = terminals::create(&agent, terminal, kind, continues, &name, &given).await;
             // An admin may have changed the rules since they were looked up.
             let created = match created {
                 Ok(()) => given.settings.check_still(&state.pool).await,
