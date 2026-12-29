@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 
+use super::super::{about, inside};
 use super::secrets::{secret_home, MARK};
 use super::*;
 use crate::host::{AgentEndpoint, ContainerTarget};
@@ -337,39 +338,50 @@ async fn over_the_agent_it_is_the_same_and_the_program_places_it() {
 async fn packing_ends_when_nobody_listens_any_more() {
     let world = World::filled();
     let machine = Machine::start(&image(), &world);
-    let large = "truncate -s 200G ~/.claude/large.bin";
-    machine.exec("claude", &["sh", "-c", large], b"");
-    let packs = || {
-        let look = ["sh", "-c", "pgrep -x 'tar|gzip|timeout' | wc -l"];
-        let said = machine.exec("root", &look, b"").stdout;
+    let unit = format!("{FOLDER}/{FIRST}");
+    let large = format!("truncate -s 200G ~/.claude/{unit}.jsonl");
+    machine.exec("claude", &["sh", "-c", &large], b"");
+    let count = |programs: &str| {
+        let look = format!("pgrep -x '{programs}' | wc -l");
+        let said = machine.exec("root", &["sh", "-c", &look], b"").stdout;
         String::from_utf8(said).unwrap().trim().to_string()
     };
     let agent = machine.agent().await;
     for inside in [machine.inside(), agent] {
-        let (names, length) = super::super::inside::names(["large.bin"]);
-        let read = |from: &mut dyn Read| {
-            std::io::copy(from, &mut std::io::sink()).map_err(super::super::inside::broken)
-        };
-        let packing = inside.run(super::super::inside::PACK, &length, names, read);
-        let begun = async {
-            while tokio::task::block_in_place(packs) != "3" {
+        for is_pack in [true, false] {
+            // More than a pipe holds, and the large one first.
+            let work = async {
+                if !is_pack {
+                    let done = about::conversations(&inside, vec![unit.clone(); 5000]).await;
+                    panic!("it reads for longer: {}", done.is_ok());
+                }
+                let mut paths = vec![format!("{unit}.jsonl")];
+                paths.extend((0..5000).map(|n| format!("{FOLDER}/{n:050}")));
+                let (names, length) = inside::names(paths.iter().map(String::as_str));
+                let read = |from: &mut dyn Read| {
+                    std::io::copy(from, &mut std::io::sink()).map_err(inside::broken)
+                };
+                let done = inside.run(inside::PACK, &length, names, read).await;
+                panic!("it packs for longer: {done:?}");
+            };
+            let begun = async {
+                while tokio::task::block_in_place(|| count("tar|grep")) != "1" {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            tokio::select! {
+                () = work => {}
+                _ = begun => {}
+            }
+            let gone = Instant::now();
+            let all = "tar|gzip|timeout|grep|head|tail";
+            while count(all) != "0" {
+                let left = count(all);
+                assert!(gone.elapsed() < Duration::from_secs(30), "{left} go on");
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-        };
-        tokio::select! {
-            ended = packing => panic!("it packs for longer: {ended:?}"),
-            _ = begun => {}
+            println!("packing {is_pack}: nothing left after {:?}", gone.elapsed());
         }
-        let gone = Instant::now();
-        while packs() != "0" {
-            assert!(
-                gone.elapsed() < Duration::from_secs(30),
-                "{} go on",
-                packs()
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        println!("nothing left after {:?}", gone.elapsed());
     }
 }
 

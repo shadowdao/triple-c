@@ -108,13 +108,11 @@ async fn forward(
 ) {
     let mut data = vec![0; 8192];
     while let Ok(size @ 1..) = from.read(&mut data).await {
-        if to
+        // As Docker and the agent do, it reads on when nobody listens any more: a
+        // program does not notice.
+        let _ = to
             .send(kind(bytes::Bytes::copy_from_slice(&data[..size])))
-            .await
-            .is_err()
-        {
-            break;
-        }
+            .await;
     }
 }
 

@@ -451,7 +451,7 @@ async fn nothing_goes_on_in_the_container_once_nobody_listens() {
         // One that takes no notice of being asked.
         (format!("trap '' TERM; {slowly} | gzip -1"), vec![]),
         (
-            format!("input \"$3\" | {{ cat > \"$H/names\"; {slowly}; }} | gzip -1"),
+            format!("input \"$3\"; printf '%s\\n' \"$names\" > \"$H/names\"; {slowly} | gzip -1"),
             names.clone(),
         ),
     ] {
@@ -478,7 +478,10 @@ async fn nothing_goes_on_in_the_container_once_nobody_listens() {
         }
         if !input.is_empty() {
             // Nothing of it is taken away from the script.
-            assert_eq!(std::fs::read(world.home.join("names")).unwrap(), input);
+            assert_eq!(
+                std::fs::read(world.home.join("names")).unwrap(),
+                b"one\ntwo\n"
+            );
         }
     }
 }
@@ -499,13 +502,111 @@ async fn a_script_ends_as_it_likes_as_long_as_somebody_listens() {
     assert_eq!(refused.err(), Some(MoveError::Tools));
     let names = b"one\0two\0".to_vec();
     let length = [names.len().to_string()];
-    let script = "input \"$3\" | { sleep 1; tr '\\0' ,; } | gzip -1";
+    let script = "input \"$3\"; { sleep 1; printf '%s\\n' \"$names\" | tr '\\n' ,; } | gzip -1";
     let (said, _) = world
         .inside()
         .run(script, &length, names, read)
         .await
         .unwrap();
     assert_eq!(said, b"one,two,");
+}
+
+/// More of them than a pipe holds, which `head` of uutils makes 1 MiB large: they are all taken before the work begins, or
+/// the end of the input would only be seen near the end of the work.
+#[tokio::test]
+async fn nor_does_it_with_a_long_list_of_names() {
+    for is_pack in [true, false] {
+        let world = World::new();
+        let large = world.write(&format!("{}.jsonl", unit(FIRST)), "");
+        let size = if is_pack { 200 << 30 } else { 300 << 20 };
+        let file = std::fs::File::options().write(true).open(&large).unwrap();
+        file.set_len(size).unwrap();
+        let inside = world.inside();
+        let work = async {
+            if is_pack {
+                let names: Vec<String> =
+                    (0..20_000).map(|n| format!("{FOLDER}/{n:0150}")).collect();
+                let first = [format!("{}.jsonl", unit(FIRST))];
+                let all = first.iter().chain(&names).map(String::as_str);
+                let (input, arguments) = inside::names(all);
+                assert!(input.len() > 3 << 20);
+                let read = |from: &mut dyn Read| {
+                    std::io::copy(from, &mut std::io::sink()).map_err(inside::broken)
+                };
+                let done = inside.run(inside::PACK, &arguments, input, read).await;
+                panic!("{done:?}");
+            }
+            let done = about::conversations(&inside, vec![unit(FIRST); 60_000]).await;
+            panic!("{}", done.is_ok());
+        };
+        let begun = async {
+            while work_in(&world.claude) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Until no more names fit into the pipe.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        };
+        tokio::select! {
+            () = work => {}
+            _ = begun => {}
+        }
+        let mut waits = 0;
+        while work_in(&world.claude) > 0 {
+            assert!(waits < 300, "packing: {is_pack}");
+            waits += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_of_a_long_list_comes_and_in_its_order() {
+    let world = World::new();
+    // Neither in the order of the letters nor in that of the disk.
+    let names: Vec<String> = (0..4000)
+        .map(|n| format!("{FOLDER}/{:050} é%s\\n", n * 7919 % 4001))
+        .collect();
+    for name in &names {
+        world.write(name, name);
+    }
+    let (input, arguments) = inside::names(names.iter().map(String::as_str));
+    assert!(input.len() > 3 << 16);
+    let read = |from: &mut dyn Read| {
+        let mut found = Vec::new();
+        read_archive(from, 4000, |head: Head, _| {
+            found.push(head.path);
+            Ok(())
+        })?;
+        Ok(found)
+    };
+    let done = world
+        .inside()
+        .run(inside::PACK, &arguments, input, read)
+        .await;
+    assert!(done.unwrap().0 == names);
+
+    let units: Vec<String> = (0..2000)
+        .map(|n| format!("{FOLDER}/{n:08}-1111-4111-8111-111111111111"))
+        .collect();
+    for one in &units {
+        world.write(
+            &format!("{one}.jsonl"),
+            conversation("Beans?", Some("peas")),
+        );
+    }
+    let told = about::conversations(&world.inside(), units.clone()).await;
+    let told = told.unwrap();
+    assert!(told.len() == 2000 && units.iter().all(|one| told[one].plans.len() == 1));
+}
+
+/// How many processes work in this folder.
+fn work_in(folder: &Path) -> usize {
+    let place = |entry: std::fs::DirEntry| std::fs::read_link(entry.path().join("cwd")).ok();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| place(entry.ok()?))
+        .filter(|place| place == folder)
+        .count()
 }
 
 /// How many processes have this among their words.

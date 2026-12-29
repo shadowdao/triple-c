@@ -50,9 +50,14 @@ const NO_TOOLS: i64 = 3;
 /// through gigabytes for nobody. But both end its input then, which stays open
 /// as long as somebody listens. `gone` waits for that and ends the script with
 /// all that it has started: `timeout`, Docker and the agent each give it a
-/// process group of its own. A script with input reads it with `input`, which
-/// waits behind it; `gone` begins at once for the others. It turns its outputs away
-/// itself: `dash` keeps the old ones open if that stands behind the call.
+/// process group of its own. It begins at once if there is no input. It turns its
+/// outputs away itself: `dash` keeps the old ones open if that stands behind the
+/// call.
+///
+/// All input is names, and `input` takes all of them into `$names`, one on each
+/// line, before the work begins: were they handed on one by one, `gone` could only
+/// begin with the last ones. They are in the memory of the shell and never on a
+/// disk, in their order, and no name that goes has a line break (`rules.rs`).
 const BEGIN: &str = r#"
 command -v gzip >/dev/null && command -v head >/dev/null || exit 3
 H=$1
@@ -66,7 +71,10 @@ gone() {
   sleep 5
   kill -s KILL 0
 }
-input() { head -c "$1"; gone & }
+input() {
+  names=$(head -c "$1" | tr '\0' '\n')
+  gone &
+}
 "#;
 
 const NO_INPUT: &str = "gone &\n";
@@ -395,7 +403,8 @@ pub fn read_all(from: &mut dyn Read, most: usize) -> Result<Vec<u8>, MoveError> 
 pub const PACK: &str = r#"
 command -v tar >/dev/null && tar --version 2>/dev/null | grep -q GNU || exit 3
 cd "$H/.claude" 2>/dev/null || exit 4
-input "$3" | tar -c -f - --format=gnu --null --no-recursion --hard-dereference --ignore-failed-read -T - | gzip -1
+input "$3"
+printf '%s\n' "$names" | tr '\n' '\0' | tar -c -f - --format=gnu --null --no-recursion --hard-dereference --ignore-failed-read -T - | gzip -1
 "#;
 
 /// One file that `tar` brings.

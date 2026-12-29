@@ -989,6 +989,9 @@ impl Watch {
 
 /// For what would go on for ever: it is killed with the test that starts it, also
 /// when the whole run is.
+/// Linux goes by the thread that starts it, not by the program: only to be called
+/// on the test's own thread, not in `tokio::spawn` or `spawn_blocking`, whose thread
+/// can end before the test does.
 fn ends_with_the_test(command: &mut Command) -> &mut Command {
     #[cfg(target_os = "linux")]
     unsafe {
