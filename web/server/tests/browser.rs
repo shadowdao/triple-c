@@ -275,6 +275,14 @@ async fn a_sleeping_backend_is_woken_before_a_conversation_goes_on() {
     browse_with_conversations_and(name, &settings).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn claude_starts_also_if_it_is_not_known_whether_waking_is_set_up() {
+    let settings = [("TCW_WAKE_SOCKET", "/nowhere/wake.sock")];
+    let name = "claude_starts_also_if_it_is_not_known_whether_waking_is_set_up";
+    browse_with_conversations_and(name, &settings).await;
+}
+
 macro_rules! with_conversations {
     ($($name:ident)*) => {$(
         #[tokio::test(flavor = "multi_thread")]
@@ -291,6 +299,7 @@ with_conversations! {
     conversations_that_cannot_be_listed_or_are_not_there_are_said
     a_conversation_gets_a_tab_of_its_own
     a_long_list_of_conversations_can_always_be_closed
+    without_waking_nothing_is_asked_before_claude_starts
 }
 
 /// The same with an AWS that is not real, where everything is that `web/aws` makes. This

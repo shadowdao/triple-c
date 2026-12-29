@@ -70,9 +70,11 @@ async function wakeBackend(path, { id, ...backend }, isWanted, sleeps, signal) {
 // answers or somebody does not want to wait: the system may not reach it, however awake it is.
 // Not if `signal` says so, or the tab is closed.
 async function wakeFirst(path, id, problem, tab, signal) {
+  // Whoever does not use this has nothing asked, whatever the page knows of backends.
+  if (!isWakingSetUp) return true;
   const find = () => usableBackends.find((one) => one.id === id);
   // They may not be read yet where nobody had to choose one.
-  if (id && id !== CLAUDE && !find()) await readBackends().catch(() => null);
+  if (id && id !== CLAUDE && !find()) await unlessOver(readBackends().catch(() => null), signal);
   const backend = find();
   if (!backend?.can_wake) return true;
   const mine = listing;
@@ -176,7 +178,7 @@ function addWakeButton(place, path, current, mine) {
 // Called for all that is done at a terminal: nothing here may take time. Only typing after a
 // pause asks something, so a terminal that is only open keeps no computer awake.
 globalThis.wakeForTyping = (mine, what) => {
-  if (mine.kind !== "claude" || !mine.backend || !TYPES.has(what)) return;
+  if (!isWakingSetUp || mine.kind !== "claude" || !mine.backend || !TYPES.has(what)) return;
   const now = Date.now();
   const isPause = now - (mine.typedAt ?? -Infinity) >= WAKE_AFTER;
   mine.typedAt = now;

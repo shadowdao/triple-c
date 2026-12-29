@@ -373,9 +373,10 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
   );
   const noWaking = added(where, "p", "", "why");
   noWaking.role = "status";
-  let isWakingSetUp = true;
+  // What is not known is not said.
+  let isNotSetUp = false;
   canWakeBackends.then((can) => {
-    isWakingSetUp = can;
+    isNotSetUp = !can;
     show();
   });
   const placeOfRegion = added(part, "div", "", "fields");
@@ -431,7 +432,7 @@ function addBackendFields(part, backend, { isShared, isCloudOnly }, me) {
     where.hidden = isCloud || isBedrock;
     address.disabled = where.hidden;
     mac.disabled = where.hidden;
-    putText(noWaking, mac.value.trim() && !isWakingSetUp ? NO_WAKING : "");
+    putText(noWaking, mac.value.trim() && isNotSetUp ? NO_WAKING : "");
     const isPlain = !isCloud && /^http:/i.test(address.value.trim());
     const isPrivate = !isCloud && backend && !isOtherAddress && backend.is_private;
     putText(warnings, warningsOf({ is_plain: isPlain, is_private: isPrivate }));
