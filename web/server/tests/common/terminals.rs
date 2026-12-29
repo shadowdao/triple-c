@@ -178,6 +178,10 @@ pub struct Tmux {
     pub absent: Option<PathBuf>,
     /// What the editor's script prints there, how it ends, and what it was asked to do.
     pub editor: (String, i64, Vec<String>),
+    /// The conversations there, as `src/conversations/look.py` prints them.
+    pub conversations: Vec<Value>,
+    /// How looking for them ends, and what it prints instead of the truth.
+    pub no_conversations: Option<(i64, String)>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// The same for the next one that asks for an answer of Claude's.
@@ -399,6 +403,18 @@ impl Fake {
                 let word = if how == "send" { "sent" } else { "put" };
                 let truth = || (format!("{word}\n"), 0);
                 return tmux.message.clone().unwrap_or_else(truth);
+            }
+            ["timeout", "-k", "1", "10", "/usr/bin/python3", "-I", "-c", script, ref what @ ..] => {
+                assert!(script.contains(".jsonl"), "{script}");
+                let is_wanted = |one: &&Value| match what {
+                    ["list"] => true,
+                    ["find", id] => one["id"] == *id,
+                    _ => panic!("{what:?}"),
+                };
+                let found: Vec<_> = tmux.conversations.iter().filter(is_wanted).collect();
+                let truth = json!({ "conversations": found, "are_all": true }).to_string();
+                let (code, text) = tmux.no_conversations.clone().unwrap_or((0, truth));
+                return (text, code);
             }
             ["sh", "-c", script, "triple-c-picture", _, "/tmp/triple-c-pictures"] => {
                 assert!(script.contains("mkdir"), "{script}");

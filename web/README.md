@@ -1536,6 +1536,25 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
   terminal is shown in the same window. Going back leads to the list.
 - A terminal has an address, `/terminal#terminal=SYSTEM/TERMINAL`, which works only for its owner. Loading the
   tab again, or signing in again in it, leads to the same terminal.
+- **"Continue a conversation"**, beside "New terminal", lists the conversations with Claude that are on the system, the
+  newest first, with their title or first words, their folder and their age. Choose one, and Claude goes on with it in a
+  new terminal, in the folder where it was begun. If that folder is not there any more, cannot be used, or is neither in
+  `/workspace` nor in `/home/claude`, it goes on in `/workspace`. The terminal gets the backend of the system and the permission mode of
+  your settings.
+  - One that is open already leads to its terminal. Two terminals with the same conversation would not see what the
+    other one does, and only one of the two would be there later.
+  - Conversations of scheduled tasks and of other programs (`claude -p`) are not listed. There are at most 50; in a
+    terminal of Claude Code, `/resume` leads to the others.
+  - If you have signed in to another Claude account since, Claude Code asks first. Choose "Copy to … and continue": only
+    pressing Enter ends it. The copy is a conversation of its own, and the first one stays.
+  - Claude Code itself removes conversations that were not used for 30 days, unless `cleanupPeriodDays` in its settings
+    says otherwise.
+  - **The new terminal is called by the title**, or by the first words if there is none, cut to 80 characters. Like the
+    name of every terminal that is then in the memory of the service, in tmux on the system, and in
+    [notifications](#an-app-and-notifications), so it can be on a locked screen. **Settings** > **Names in
+    notifications** leaves it out there.
+  - The service reads the list on the system when you ask for it, and neither stores nor logs it. If one of your variables
+    sets `CLAUDE_CONFIG_DIR`, the conversations are in another place and are not listed.
 - The activity log records who created, ended and attached to which terminal, never its name or what
   is in it. Attaching to the same terminal again from the same address within 10 minutes is not
   recorded again, also when the page does it by itself after a lost connection.
@@ -2043,7 +2062,8 @@ or iPad they work only in the installed app.
   sees the address of this service's machine, when something is sent, how urgent it is, and a key that is the
   same for all from here.
 - **It says that an agent needs you or is done, and which one, but never why, nor what Claude said.** A name
-  can be too much for a locked screen as well. **Settings** > **Names in notifications** leaves out the names
+  can be too much for a locked screen as well, above all that of a terminal in which you
+  [continue a conversation](#terminals): it is the title that Claude or you gave it, or your first words. **Settings** > **Names in notifications** leaves out the names
   of terminals and systems, and an admin can enforce that for everybody. A terminal is called what it was
   named when it was opened, whatever renames it on the system. The service forgets that when it restarts:
   of terminals that were open then it says "A terminal on notebook". So it is after a system was away for more
