@@ -164,6 +164,7 @@ impl Listing {
             left.unnamed += 1;
             return;
         }
+        self.kept += of.len() + all.len() + 2 * ENTRY;
         *self.named.entry((why, all)).or_default() += 1;
         *self.named.entry((why, of.to_string())).or_default() += 1;
         let is_first = before < most || of.is_empty();

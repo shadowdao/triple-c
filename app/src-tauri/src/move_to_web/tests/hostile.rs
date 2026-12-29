@@ -420,22 +420,22 @@ async fn what_is_kept_of_a_conversation_has_a_limit() {
 async fn it_ends_though_the_container_goes_on() {
     let world = World::new();
     let read = |from: &mut dyn Read| inside::read_all(from, 1 << 30);
-    let started = std::time::Instant::now();
     // So little that no other limit is reached, as output and as warnings.
     for script in [
-        "while echo x; do sleep 0.1; done",
+        "while echo x; do sleep 0.1; done | gzip -1",
         "while echo x >&2; do sleep 0.1; done",
     ] {
         // `timeout` in the container cannot be relied on.
         let script = format!("trap '' TERM; {script}");
         let longest = std::time::Duration::from_secs(3);
-        let ended = world
-            .inside()
-            .run_for(longest, &script, &[], Vec::new(), read)
-            .await;
-        assert!(ended.is_err());
+        let inside = world.inside();
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(40),
+            inside.run_for(longest, &script, &[], Vec::new(), read),
+        );
+        let ended = ended.await.expect("it goes on");
+        assert_eq!(ended.err(), Some(MoveError::Interrupted), "{script}");
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(60));
 }
 
 #[tokio::test]
