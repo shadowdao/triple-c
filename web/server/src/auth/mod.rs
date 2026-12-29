@@ -160,8 +160,8 @@ pub(crate) async fn guard(
     );
     let has_token = !has_its_own && request.headers().contains_key(header::AUTHORIZATION);
     // A connector has no origin to name, and is refused if it does. The same holds for
-    // a terminal's agent and for the desktop app. Nor has a program with a token, which no browser sends by
-    // itself.
+    // a terminal's agent and for the desktop app. Nor has a program with a token, which no
+    // browser sends by itself.
     if !has_its_own && !has_token {
         let needs_session = matches!(rule.access, Access::SignedIn | Access::Admin);
         // Those with a name of their own below the same domain get the session sent along,

@@ -691,14 +691,17 @@ async fn a_browser_is_refused_and_so_is_what_is_not_exactly_one_secret() {
     let basic = good.replace("Bearer", "Basic");
     let refused: [&[&str]; 5] = [&[], &[""], &[&app.secret], &[&good, &good], &[&basic]];
     for headers in refused {
-        let mut request = app.request(Method::GET, "/api/move");
-        request.headers_mut().remove(header::AUTHORIZATION);
-        for value in headers {
-            let value = value.parse().unwrap();
-            request.headers_mut().append(header::AUTHORIZATION, value);
+        // Also on a change, which does not have to name an origin here.
+        for method in [Method::GET, Method::DELETE] {
+            let mut request = app.request(method, "/api/move");
+            request.headers_mut().remove(header::AUTHORIZATION);
+            for value in headers {
+                let value = value.parse().unwrap();
+                request.headers_mut().append(header::AUTHORIZATION, value);
+            }
+            let reply = send(&world.router, request).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
         }
-        let reply = send(&world.router, request).await;
-        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     }
     // No body is read on any of these.
     let mut request = app.request(Method::POST, "/api/move/finish");

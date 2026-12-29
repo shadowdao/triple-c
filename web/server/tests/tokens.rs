@@ -121,6 +121,15 @@ fn id_of(reply: &Reply) -> Uuid {
     reply.json()["id"].as_str().unwrap().parse().unwrap()
 }
 
+/// The paths of those that have credentials of their own.
+const OF_OTHERS: [&str; 5] = [
+    "/connect",
+    "/mcp",
+    "/aws-credentials",
+    "/api/move",
+    "/api/move/finish",
+];
+
 #[tokio::test]
 async fn a_token_gets_to_the_routes_of_its_areas_and_no_other() {
     let pool = common::test_db().await;
@@ -172,8 +181,7 @@ async fn a_token_gets_to_the_routes_of_its_areas_and_no_other() {
                 let route = format!("{meant} {path}");
                 if !named.contains(&route) {
                     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED, "{what}");
-                } else if ["/connect", "/mcp", "/aws-credentials"].contains(path) {
-                    // Those have credentials of their own.
+                } else if OF_OTHERS.contains(path) {
                     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{what}");
                 } else if may(&areas, &route) {
                     assert_eq!(reply.status, StatusCode::OK, "{what}");
