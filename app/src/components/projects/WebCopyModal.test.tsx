@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import WebCopyModal from "./WebCopyModal";
 import WebCopyBanner from "./home/WebCopyBanner";
 import type { WebCopy } from "../../hooks/useWebCopy";
@@ -395,6 +395,22 @@ describe("what to copy", () => {
       /and 9 more, not named here/,
     ])
       expect(screen.getAllByText((_, node) => text.test(node?.textContent ?? "")).length).toBeGreaterThan(0);
+  });
+
+  it("says of plans what it knows, if not all conversations were asked for theirs", async () => {
+    for (const [without, more, text] of [
+      [0, false, "Plans that belong to no conversation"],
+      [7, false, "Plans that belong to none of the conversations that were looked into"],
+      [0, true, "Plans that belong to none of the conversations that were looked into"],
+    ] as const) {
+      const there = inventory({ without_titles: without });
+      there.not_copied.other_plans = ["plans/peas.md"];
+      there.conversations[0].has_more_plans = more;
+      webCopyLook.mockResolvedValue(there);
+      show(copyWith({ state: "none" }));
+      expect((await screen.findByText(/^Plans that belong/)).firstChild?.textContent).toBe(text);
+      cleanup();
+    }
   });
 
   it("lists thousands of conversations bit by bit", async () => {

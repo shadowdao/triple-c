@@ -321,6 +321,10 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
         `${several(names.length + others, one, more)}, to be added again there.`;
   const servers = list(not.mcp_servers, not.more_mcp_servers, "MCP server", "MCP servers");
   const plugins = list(not.plugins, not.more_plugins, "plugin", "plugins");
+  // Not all of them are asked which plans are theirs.
+  const knowsAllPlans =
+    there.without_titles + unlisted.conversations === 0 &&
+    !there.conversations.some((one) => one.has_more_plans);
   // What stays of a skill in the list above is told there.
   const skills = there.skills.map((one) => `${one.name}/`);
   const isTold = (name: string) => skills.some((skill) => name.startsWith(skill));
@@ -432,7 +436,9 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
             ))}
             {not.other_plans.length > 0 && (
               <li>
-                Plans that belong to no conversation
+                {knowsAllPlans
+                  ? "Plans that belong to no conversation"
+                  : "Plans that belong to none of the conversations that were looked into"}
                 <Names names={[...not.other_plans.map(ownName), ...unnamed(unlisted.other_plans)]} />
               </li>
             )}

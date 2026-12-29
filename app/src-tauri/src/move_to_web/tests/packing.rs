@@ -48,6 +48,45 @@ async fn what_is_there_is_shown() {
     assert!(!there.not_copied.is_incomplete);
 }
 
+/// Such a conversation is there, and only too much for the page.
+#[tokio::test]
+async fn the_plans_of_a_conversation_that_is_not_listed_belong_to_one() {
+    let world = World::new();
+    let slug = |n: usize| format!("{n:03}-{}", "x".repeat(190));
+    let mut slugs = String::new();
+    for n in 0..100 {
+        world.write(&format!("plans/{}.md", slug(n)), "A plan.");
+        slugs += &format!("{{\"slug\":\"{}\"}}\n", slug(n));
+    }
+    for n in 0..600 {
+        let id = format!("{n:08}-1111-4111-8111-111111111111");
+        world.write(
+            &format!("{FOLDER}/{id}.jsonl"),
+            conversation("Peas?", None) + &slugs,
+        );
+    }
+    world.write("plans/peas.md", "A plan.");
+    world.write("plans/peas-agent-a1.md", "A plan.");
+    world.write("plans/forgotten.md", "A plan.");
+    let oldest = world.write(
+        &format!("{FOLDER}/{FIRST}.jsonl"),
+        conversation("Peas?", Some("peas")),
+    );
+    std::fs::File::options()
+        .write(true)
+        .open(oldest)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(9000))
+        .unwrap();
+    let there = world.look().await;
+    assert!(there.unlisted.conversations > 0);
+    assert!(!there
+        .conversations
+        .iter()
+        .any(|one| one.name.contains(FIRST)));
+    assert_eq!(there.not_copied.other_plans, ["plans/forgotten.md"]);
+}
+
 #[tokio::test]
 async fn the_page_gets_no_more_than_it_can_show_and_hears_of_the_rest() {
     let world = World::new();

@@ -250,15 +250,13 @@ pub async fn look(inside: &Inside, known: &Known) -> Result<Inventory, MoveError
             .cmp(&one.time)
             .then_with(|| one.name.cmp(&other.name))
     });
+    // Those of conversations that are not listed belong to one, too.
+    let used: HashSet<String> = all.iter().flat_map(|one| one.plans.clone()).collect();
     let mut unlisted = Unlisted {
         conversations: cut(&mut all, MOST_CONVERSATIONS).len() as u64,
         ..Unlisted::default()
     };
     let without_titles = all.len().saturating_sub(with_titles);
-    let used: HashSet<&str> = all
-        .iter()
-        .flat_map(|one| one.plans.iter().map(String::as_str))
-        .collect();
 
     let mut files: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut text = 0;
