@@ -7410,7 +7410,7 @@ const TESTS = {
     await sees(page, "at http://llm.example.com, model big:cloud, smaller model small. Without a key.");
 
     // Somebody else changes it meanwhile.
-    const { id: _, scope, team_id, has_key, version, can_use, is_allowed, can_manage, is_in_a_rule, is_private, is_plain, ...now } = (await all())[0];
+    const { id: _, scope, team_id, has_key, version, can_use, is_allowed, can_manage, is_in_a_rule, is_private, is_plain, can_wake, ...now } = (await all())[0];
     await page.getByRole("link", { name: "Change Home" }).click();
     await field(page, "Model").fill("mine");
     await api("PUT", path, { ...now, model: "theirs", key: KEY });
@@ -8320,7 +8320,8 @@ const TESTS = {
     check(!(await page.getByText(SHARED_KEY).isVisible()), "nobody else can use it");
     await page.getByRole("radio", { name: /^Ollama Cloud/ }).focus();
     await page.keyboard.press("ArrowDown");
-    for (const text of ["Mine", "http://192.0.2.7:11434", "qwen3-coder"]) {
+    // Its computer never sleeps, so the hardware address stays empty.
+    for (const text of ["Mine", "http://192.0.2.7:11434", "", "qwen3-coder"]) {
       await page.keyboard.press("Tab");
       await page.keyboard.type(text);
     }
