@@ -17,6 +17,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::agent::{AgentClient, AgentError, Attached, ExecResult, ExecSpec};
+use crate::conversations::Continued;
 use crate::hub::TerminalRoom;
 use crate::injection::Injected;
 use crate::reports;
@@ -53,6 +54,18 @@ const UPDATE_PRELUDE: &str = concat!(
     "flock -w 90 -E 0 /tmp/.triple-c-claude-update.lock ",
     r#"timeout 60 claude update 2>&1 || echo "(update skipped — continuing)""#,
 );
+
+/// Comes after [`UPDATE_PRELUDE`] if a conversation goes on, whose folder is `$1`. That
+/// was there a moment ago, and somebody on the system may have put a link in its place
+/// since: only where it really leads counts.
+const GO_TO_FOLDER: &str = r#"cd -P -- "$1" 2>/dev/null && case $PWD/ in
+/workspace/* | /home/claude/*) ;;
+*) false ;;
+esac || {
+  cd /workspace
+  echo "Triple-C: the folder of this conversation is not there, so it goes on in /workspace"
+}
+shift"#;
 
 /// What the set-up terminal is to do, as variables: `repos` is a list in JSON,
 /// and each may be empty. No secret can have one of these names.
@@ -125,17 +138,25 @@ impl Kind {
         Kind::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
 
-    fn command(self) -> Vec<String> {
-        match self {
+    fn command(self, continues: Option<&Continued>) -> Vec<String> {
+        match (self, continues) {
             // Ends in a line end, because tmux would take a last `;` for the
             // end of its own command.
-            Kind::Claude => {
+            (Kind::Claude, None) => {
                 let script = format!("{UPDATE_PRELUDE}\nexec claude \"$@\"\n");
                 // The last is what the script itself is called.
                 vec!["bash".into(), "-c".into(), script, "claude".into()]
             }
-            Kind::Bash => vec!["bash".into(), "-l".into()],
-            Kind::Setup => vec!["bash".into(), "-c".into(), SET_UP.into()],
+            (Kind::Claude, Some(Continued { id, folder })) => {
+                let script = format!("{UPDATE_PRELUDE}\n{GO_TO_FOLDER}\nexec claude \"$@\"\n");
+                let mut command = vec!["bash".into(), "-c".into(), script, "claude".into()];
+                // The name of a folder can end in a `;`.
+                command.push(format!("{folder}/"));
+                command.extend(["--resume".into(), id.to_string()]);
+                command
+            }
+            (Kind::Bash, _) => vec!["bash".into(), "-l".into()],
+            (Kind::Setup, _) => vec!["bash".into(), "-c".into(), SET_UP.into()],
         }
     }
 }
@@ -157,7 +178,7 @@ pub struct Terminal {
 
 /// The terminals of a system.
 pub async fn list(agent: &AgentClient) -> Result<Vec<Terminal>, AgentError> {
-    let listing = run_for(agent, list_command(), &[], MAX_LISTING).await?;
+    let listing = run_for(agent, list_command(), &[], MAX_LISTING, COMMAND_TIMEOUT).await?;
     if listing.exit_code != 0 {
         return Err(AgentError::Broken);
     }
@@ -180,11 +201,13 @@ pub async fn find(agent: &AgentClient, id: TerminalId) -> Result<Option<Kind>, A
 /// command and its arguments can be read by everybody on the system. `given.git`
 /// is not for this: see [`crate::git_access::sync`]. Nor is the file of the
 /// settings, which has to be there first: see [`crate::settings::Prepared::put`].
-/// Of `given.settings` this takes how `claude` starts.
+/// Of `given.settings` this takes how `claude` starts. Only that can go on with a
+/// conversation.
 pub async fn create(
     agent: &AgentClient,
     id: TerminalId,
     kind: Kind,
+    continues: Option<&Continued>,
     name: &str,
     given: &Injected,
 ) -> Result<(), AgentError> {
@@ -196,7 +219,8 @@ pub async fn create(
         }
         Kind::Bash | Kind::Setup => Vec::new(),
     };
-    let command = create_command(id, kind, &arguments, name, given.backend.as_deref());
+    let inner = [kind.command(continues), arguments].concat();
+    let command = create_command(id, kind, &inner, name, given.backend.as_deref());
     match run(agent, command, &given.env).await?.exit_code {
         0 => Ok(()),
         _ => Err(AgentError::NotStarted),
@@ -228,7 +252,7 @@ pub(crate) async fn run(
     command: Vec<String>,
     env: &[Zeroizing<String>],
 ) -> Result<ExecResult, AgentError> {
-    run_for(agent, command, env, MAX_SMALL).await
+    run_for(agent, command, env, MAX_SMALL, COMMAND_TIMEOUT).await
 }
 
 /// The same as root, for what the user of the system is not to change by
@@ -240,7 +264,7 @@ pub(crate) async fn run_as_root(
 ) -> Result<ExecResult, AgentError> {
     let mut spec = spec(command, env);
     spec.user = "root".into();
-    run_spec(agent, &spec, MAX_SMALL).await
+    run_spec(agent, &spec, MAX_SMALL, COMMAND_TIMEOUT).await
 }
 
 /// Runs a command that is no use of the system, and so does not keep it from
@@ -263,25 +287,27 @@ pub(crate) async fn run_within(
     env: &[Zeroizing<String>],
     limit: Duration,
 ) -> Result<ExecResult, AgentError> {
-    let done = timeout(limit, agent.exec(&spec(command, env), MAX_SMALL)).await;
-    done.unwrap_or(Err(AgentError::TimedOut))
+    run_for(agent, command, env, MAX_SMALL, limit).await
 }
 
-async fn run_for(
+/// The same for one that may say up to `limit` bytes.
+pub(crate) async fn run_for(
     agent: &AgentClient,
     command: Vec<String>,
     env: &[Zeroizing<String>],
     limit: usize,
+    time: Duration,
 ) -> Result<ExecResult, AgentError> {
-    run_spec(agent, &spec(command, env), limit).await
+    run_spec(agent, &spec(command, env), limit, time).await
 }
 
 async fn run_spec(
     agent: &AgentClient,
     spec: &ExecSpec,
     limit: usize,
+    time: Duration,
 ) -> Result<ExecResult, AgentError> {
-    let done = timeout(COMMAND_TIMEOUT, agent.exec(spec, limit)).await;
+    let done = timeout(time, agent.exec(spec, limit)).await;
     done.unwrap_or(Err(AgentError::TimedOut))
 }
 
@@ -302,20 +328,19 @@ fn tmux(id: TerminalId, arguments: &[&str]) -> Vec<String> {
     command
 }
 
-/// `arguments` are those of `claude`, from closed lists: everybody on the system
-/// can read them. None may end in a `;`, as for all here.
+/// `inner` is what it runs. The arguments of `claude` in it are from closed lists:
+/// everybody on the system can read them. None may end in a `;`, as for all here.
 fn create_command(
     id: TerminalId,
     kind: Kind,
-    arguments: &[String],
+    inner: &[String],
     name: &str,
     backend: Option<&str>,
 ) -> Vec<String> {
     let start = ["-f", TMUX_CONF, "new-session", "-d", "-s", kind.as_str()];
     let mut command = tmux(id, &start);
     command.push("--".into());
-    command.extend(kind.command());
-    command.extend_from_slice(arguments);
+    command.extend_from_slice(inner);
     let mut set = |option: &str, value: String| {
         command.extend([";", "set-option", "-q", option].map(String::from));
         command.push(value);
@@ -476,16 +501,97 @@ mod tests {
     #[test]
     fn no_argument_but_the_separator_ends_in_a_semicolon() {
         let id = TerminalId(Uuid::from_u128(1));
-        for kind in Kind::ALL {
-            let command = create_command(id, kind, &[], "x;", Some("y;"));
+        let continued = Continued {
+            id: Uuid::from_u128(2),
+            folder: "/workspace/a;".into(),
+        };
+        let all = Kind::ALL.map(|kind| (kind, None));
+        for (kind, continues) in all.into_iter().chain([(Kind::Claude, Some(&continued))]) {
+            let inner = kind.command(continues);
+            let command = create_command(id, kind, &inner, "x;", Some("y;"));
             let ends = command.iter().filter(|word| word.ends_with(';'));
             assert_eq!(ends.collect::<Vec<_>>(), [";", ";"]);
-            let command = create_command(id, kind, &[], ";", None);
+            let command = create_command(id, kind, &inner, ";", None);
             assert!(!command.contains(&NAME_OPTION.to_string()));
             assert!(!command.contains(&BACKEND_OPTION.to_string()));
             // It must not pass for Claude.
-            let command = create_command(id, kind, &[], "x", Some(";"));
+            let command = create_command(id, kind, &inner, "x", Some(";"));
             assert_eq!(command[command.len() - 2..], [BACKEND_OPTION, "?"]);
+        }
+    }
+
+    /// What such a terminal runs, with a `claude` that says where it is and what it was
+    /// told, in a workspace that has these folders.
+    fn goes_on(folder: &str, prepare: impl FnOnce(&std::path::Path)) -> Vec<String> {
+        let place = tempfile::tempdir().unwrap();
+        let place = place.path().canonicalize().unwrap();
+        for folder in ["bin", "workspace/a b;", "etc"] {
+            std::fs::create_dir_all(place.join(folder)).unwrap();
+        }
+        for (name, does) in [
+            // Each time that it would be updated.
+            ("flock", "echo update in ${PWD##*/}"),
+            ("claude", "printf '%s\\n' \"$PWD\" \"$@\""),
+        ] {
+            let program = place.join("bin").join(name);
+            std::fs::write(&program, format!("#!/bin/sh\n{does}\n")).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(&program, mode).unwrap();
+        }
+        prepare(&place);
+        let continued = Continued {
+            id: Uuid::from_u128(1),
+            folder: place.join(folder).to_str().unwrap().into(),
+        };
+        let mut command = Kind::Claude.command(Some(&continued));
+        let workspace = place.join("workspace");
+        let there = workspace.to_str().unwrap();
+        assert_eq!(
+            command[2].matches("/workspace").count(),
+            3,
+            "{}",
+            command[2]
+        );
+        command[2] = command[2]
+            .replace("/workspace/*", &format!("{there}/*"))
+            .replace("cd /workspace", &format!("cd {there}"));
+        let paths = format!("{}:/usr/bin:/bin", place.join("bin").display());
+        let done = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .args(["--settings", "{}"])
+            .env("PATH", paths)
+            .current_dir(&workspace)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&done.stderr), "");
+        let said = String::from_utf8(done.stdout).unwrap();
+        let said = said.replace(place.to_str().unwrap(), "");
+        said.lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_conversation_goes_on_in_its_folder_after_one_update() {
+        let id = Uuid::from_u128(1).to_string();
+        let told = ["--resume", &id, "--settings", "{}"];
+        let there = [&["update in workspace", "/workspace/a b;"], &told[..]].concat();
+        assert_eq!(goes_on("workspace/a b;", |_| {}), there);
+        // Whatever was put in its place meanwhile.
+        let is_link = |place: &std::path::Path| {
+            std::os::unix::fs::symlink(place.join("etc"), place.join("workspace/link")).unwrap();
+        };
+        for (folder, prepare) in [
+            (
+                "workspace/gone",
+                Box::new(|_: &std::path::Path| {}) as Box<dyn FnOnce(&std::path::Path)>,
+            ),
+            ("etc", Box::new(|_: &std::path::Path| {})),
+            ("workspace/link", Box::new(is_link)),
+            ("workspace/../etc", Box::new(|_: &std::path::Path| {})),
+        ] {
+            let said = goes_on(folder, prepare);
+            assert_eq!(said[0], "update in workspace");
+            assert!(said[1].ends_with("so it goes on in /workspace"), "{said:?}");
+            assert_eq!(said[2..], [&["/workspace"], &told[..]].concat(), "{folder}");
         }
     }
 

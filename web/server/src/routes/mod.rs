@@ -1387,6 +1387,16 @@ pub fn table() -> Vec<Route> {
                 post(terminals::create),
             )
         },
+        // Somebody asks for it: it is a use, and more work than the list of terminals.
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/conversations",
+                Access::SignedIn,
+                get(terminals::conversations),
+            )
+        },
         Route {
             object: true,
             ..route(

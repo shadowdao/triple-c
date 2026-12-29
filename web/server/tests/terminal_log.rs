@@ -2,7 +2,7 @@
 //! binary of its own, which has the whole process's log to itself.
 
 use axum::body::Body;
-use axum::http::Method;
+use axum::http::{Method, StatusCode};
 use serde_json::json;
 use tracing_subscriber::util::SubscriberInitExt;
 use triple_c_web::log::subscriber;
@@ -63,6 +63,27 @@ async fn nothing_of_a_terminal_is_in_the_log() {
         let picture = b"\x89PNG\r\n\x1a\ns3cret-picture";
         let request = request.body(Body::from(&picture[..]));
         send(&setup.router, request.unwrap()).await;
+    }
+    // Nor what is known of a conversation.
+    let id = Uuid::new_v4();
+    let of = |id: Uuid, is_there: bool| {
+        json!({ "id": id, "title": "s3cret-title", "folder": "/workspace/s3cret-folder",
+                "is_folder_there": is_there, "ago": 5 })
+    };
+    setup.fake.tmux().conversations = vec![of(id, true), of(Uuid::new_v4(), false)];
+    let conversations = format!("/api/systems/{}/conversations", setup.system.0);
+    let listed = ann.get(&conversations).await.text().to_owned();
+    assert!(listed.contains("s3cret-title") && listed.contains("s3cret-folder"));
+    let body = json!({ "kind": "claude", "name": "s3cret-title", "conversation": id });
+    let reply = ann.send(Method::POST, &setup.path(), Some(body)).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    for said in [
+        "s3cret-nonsense",
+        r#"{"conversations":[{"id":"s3cret"}],"are_all":true}"#,
+    ] {
+        setup.fake.tmux().no_conversations = Some((0, said.into()));
+        let refused = ann.get(&conversations).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
     }
     // What a broken system says is not repeated either.
     setup.fake.tmux().listing = Some("s3cret-listing\n".repeat(10_000));
