@@ -88,7 +88,10 @@ impl Plan {
 
 pub async fn choose(inside: &Inside, known: &Known, choice: &Choice) -> Result<Plan, MoveError> {
     // Each of these can hold what Claude was shown.
-    if !choice.knows && (!choice.conversations.is_empty() || choice.memory) {
+    let has_secrets = !choice.conversations.is_empty()
+        || choice.memory
+        || (choice.instructions && known.has_key());
+    if !choice.knows && has_secrets {
         return Err(MoveError::NotAgreed);
     }
     let mut listing = find(inside).await?.listing;

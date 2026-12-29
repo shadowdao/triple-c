@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::about::{is_main, is_read};
+use super::about::{is_doubtful, is_main, is_read};
 use super::brings::{self, Word, Words};
 use super::error::MoveError;
 use super::inside::{self, broken, Inside};
@@ -703,7 +703,11 @@ impl Taken {
                 .size
                 .min(brings::MOST_READ.max(keys::MOST_READ) as u64);
             (&self.raw.file).take(most).read_to_end(&mut beginning)?;
-            if keys::in_text(&beginning) {
+            // The name was one of keys, and nothing was found in it then.
+            let is_unsure = *kind == Kind::Skill
+                && is_doubtful(&entry.path)
+                && (entry.size > keys::MOST_DOUBTED || keys::is_packed(&beginning));
+            if is_unsure || keys::in_text(&beginning) {
                 with_key.insert(entry.path.clone());
             }
             if is_read(*kind, &entry.path) {

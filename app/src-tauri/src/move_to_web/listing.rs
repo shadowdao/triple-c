@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::error::MoveError;
 use super::inside::{broken, Inside};
+use super::keys::blanked_path;
 use super::rules::{self, place_of, shown, Place, Why};
 
 /// One record for each thing, ended by a NUL: kind, size, time, mode, number
@@ -109,7 +110,7 @@ pub struct Listing {
     pub is_incomplete: bool,
     /// By skill.
     pub beside: BTreeMap<String, AllBeside>,
-    /// Files with a key in them, which were taken out of `files`.
+    /// Files with a key in them, or perhaps, which were taken out of `files`.
     pub with_key: BTreeSet<String>,
     /// How many names there are of a reason and a folder.
     named: HashMap<(Why, String), usize>,
@@ -169,9 +170,9 @@ impl Listing {
         *self.named.entry((why, of.to_string())).or_default() += 1;
         let is_first = before < most || of.is_empty();
         left.names.push(if is_first {
-            shown(named, 300)
+            shown(&blanked_path(named), 300)
         } else {
-            shown(of, 299) + "/"
+            shown(&blanked_path(of), 299) + "/"
         });
     }
 
@@ -183,7 +184,7 @@ impl Listing {
             return;
         };
         let unit = format!("skills/{skill}");
-        let name = shown(&named[unit.len() + 1..], 300) + slash;
+        let name = shown(&blanked_path(&named[unit.len() + 1..]), 300) + slash;
         if !self.beside.contains_key(&unit) {
             self.kept += unit.len() + ENTRY;
         }
@@ -199,12 +200,12 @@ impl Listing {
         }
     }
 
-    /// Takes a file out in which a key was found.
-    pub fn leave_with_key(&mut self, path: &str) {
-        if let Some(file) = self.files.remove(path) {
-            self.leave(Why::HasKey, path, file.size);
-            self.with_key.insert(path.to_string());
-        }
+    /// Takes a file out after a look into it. Says what it belonged to.
+    pub fn leave_out(&mut self, path: &str, why: Why) -> Option<Place> {
+        let file = self.files.remove(path)?;
+        self.leave(why, path, file.size);
+        self.with_key.insert(path.to_string());
+        Some(file.place)
     }
 
     fn parse(from: &mut dyn Read) -> Result<Listing, MoveError> {

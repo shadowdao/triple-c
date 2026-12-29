@@ -1177,8 +1177,10 @@ never a "move".
 - No text from the container gets into an error or the log, nor an error of the agent (`error.rs` has our own words only); the test home in
   `tests/secrets.rs` has a mark in every kind of secret. Add new kinds there.
 - **`keys.rs` says what looks like a key in a skill, an agent or a command**, by name (also of folders, and of copies such
-  as `credentials.json.bak`) and by content (private keys, tokens with known beginnings). When in doubt it stays, and the
-  inventory names it with its skill. A skill whose set of files is another one than at the choice stays as a whole.
+  as `credentials.json.bak`) and by content (private keys, tokens with known beginnings, values made by chance behind the name of a secret). When in
+  doubt it stays, and the inventory names it with its skill. Plain examples (`your_…`, `EXAMPLE`) are no keys, and an
+  `env.example`, a `Dockerfile` or the colours of a design go if they are small and nothing is found in them. Change a
+  rule only with tests in both directions, and try it with many real skills. A skill whose set of files is another one than at the choice stays as a whole.
 - **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:
   the container can lie about both. What is over a limit is an error or a number that is shown, never cut in silence.
 - What is packed lies in `<data_local_dir>/triple-c/moves/<project-id>/` (0700; not the roaming profile of Windows) until the system has it. Remove clears it,

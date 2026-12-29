@@ -12,7 +12,7 @@ use super::error::MoveError;
 use super::inside::{self, broken, read_all, Inside};
 use super::keys;
 use super::listing::Listing;
-use super::rules::{shown, Kind, Why};
+use super::rules::{shown, Kind, Place, Why};
 
 // ── conversations ────────────────────────────────────────────────────────────
 
@@ -174,7 +174,8 @@ pub fn told(text: &[u8]) -> Told {
         title: [custom, agent, ai, summary, first]
             .into_iter()
             .flatten()
-            .map(|title| shown(&title, 120))
+            // Before it is cut: a part of a token would not be known as one.
+            .map(|title| shown(&keys::blanked(&shown(&title, usize::MAX)), 120))
             .find(|title| !title.is_empty()),
         // Digits, `-`, `:`, `T`, `.` and `Z`, or nothing.
         last: time
@@ -333,6 +334,12 @@ pub fn is_read(kind: Kind, path: &str) -> bool {
     }
 }
 
+/// See [`keys::is_doubtful`]. For the files of skills.
+pub fn is_doubtful(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').skip(1).collect();
+    keys::is_doubtful(&parts)
+}
+
 /// The file without which nothing of it has a use.
 pub fn is_main(kind: Kind, unit: &str, path: &str) -> bool {
     is_read(kind, path) && (kind != Kind::Skill || path.len() == unit.len() + "/SKILL.md".len())
@@ -395,6 +402,8 @@ pub async fn look_into(
     let mut found: BTreeMap<String, Looked> = BTreeMap::new();
     let mut read = BTreeMap::new();
     let mut size = 0;
+    // The name is one of keys, and nobody can say that there is none in it.
+    let mut unsure = Vec::new();
     for (path, file) in &listing.files {
         let is_own = matches!(file.place.kind, Kind::Skill | Kind::Agent | Kind::Command);
         if !is_own || !wanted(&file.place.unit) {
@@ -403,6 +412,11 @@ pub async fn look_into(
         let looked = found.entry(file.place.unit.clone()).or_default();
         let is_read = is_read(file.place.kind, path);
         let is_looked = file.size <= keys::MOST_READ as u64 && size + file.size <= MOST_LOOKED;
+        let is_doubtful = file.place.kind == Kind::Skill && is_doubtful(path);
+        if is_doubtful && !(is_looked && file.size <= keys::MOST_DOUBTED) {
+            unsure.push(path.clone());
+            continue;
+        }
         if is_read {
             // Until it has been read.
             looked.brings.insert(Word::Unclear);
@@ -416,7 +430,7 @@ pub async fn look_into(
             read.insert(path.clone(), file.place.clone());
         }
     }
-    let (mut words, mut missing, mut bad) = (Vec::new(), read, Vec::new());
+    let (mut words, mut missing, mut bad, mut packed) = (Vec::new(), read, Vec::new(), Vec::new());
     if !missing.is_empty() {
         let (input, arguments) = inside::names(missing.keys().map(String::as_str));
         let go_through = move |from: &mut dyn Read| {
@@ -429,39 +443,59 @@ pub async fn look_into(
                     .take(brings::MOST_READ.max(keys::MOST_READ) as u64)
                     .read_to_end(&mut beginning)
                     .map_err(broken)?;
-                if keys::in_text(&beginning) {
+                let is_packed = keys::is_packed(&beginning);
+                if keys::in_text(&beginning) || (is_packed && is_doubtful(&head.path)) {
                     bad.push(head.path);
-                } else if is_read(place.kind, &head.path) {
+                    return Ok(());
+                }
+                if is_packed && head.size <= keys::MOST_READ as u64 {
+                    packed.push(place.unit.clone());
+                }
+                if is_read(place.kind, &head.path) {
                     let one = brings::in_file(&beginning, head.size, place.kind == Kind::Agent);
                     words.push((place.unit, one));
                 }
                 Ok(())
             })?;
-            Ok((words, missing, bad))
+            Ok((words, missing, bad, packed))
         };
-        (words, missing, bad) = inside
+        (words, missing, bad, packed) = inside
             .run(inside::PACK, &arguments, input, go_through)
             .await?
             .0;
     }
 
+    for unit in packed {
+        if let Some(looked) = found.get_mut(&unit) {
+            looked.not_looked += 1;
+        }
+    }
+    // One that could not be read was not looked into either.
+    unsure.extend(missing.keys().filter(|path| is_doubtful(path)).cloned());
+    for path in unsure {
+        listing.leave_out(&path, Why::Key);
+    }
+    let mut without_main = HashSet::new();
     for path in bad {
-        let Some(file) = listing.files.get(&path) else {
-            continue;
-        };
-        let (kind, unit) = (file.place.kind, file.place.unit.clone());
-        listing.leave_with_key(&path);
-        if is_main(kind, &unit, &path) {
-            found.remove(&unit);
-            let rest: Vec<String> = listing
-                .files
-                .iter()
-                .filter(|(_, file)| file.place.unit == unit)
-                .map(|(path, _)| path.clone())
-                .collect();
-            for path in rest {
-                listing.leave_with_key(&path);
+        if let Some(Place { kind, unit }) = listing.leave_out(&path, Why::HasKey) {
+            if is_main(kind, &unit, &path) {
+                found.remove(&unit);
+                // The others have no other files.
+                if kind == Kind::Skill {
+                    without_main.insert(unit);
+                }
             }
+        }
+    }
+    if !without_main.is_empty() {
+        let rest: Vec<String> = listing
+            .files
+            .iter()
+            .filter(|(_, file)| without_main.contains(&file.place.unit))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in rest {
+            listing.leave_out(&path, Why::HasKey);
         }
     }
 

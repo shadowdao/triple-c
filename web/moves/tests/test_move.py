@@ -226,6 +226,7 @@ class Format(Test):
             f"projects/{'a' * 208}/{FIRST}.jsonl", f"projects/-/{FIRST}.jsonl",
             f"{FOLDER}/memory/Straße nach Hause (2).md", f"{FOLDER}/memory/日本語.md", f"{FOLDER}/memory/_a.md",
             "plans/über-uns.md", "skills/a b/c d/e.tar.gz", "agents/x/y.md", "commands/z.md",
+            "skills/a b/.env.example", "skills/a b/c d/.env.sample", "skills/a b/.env.template",
         ]  # fmt: skip
         self.copy([File(name, name.encode()) for name in names], memory="leave")
         self.assertEqual(files(self.claude), {name: name.encode() for name in names})

@@ -50,7 +50,8 @@ fn both_take_the_same_names() {
         "plans/.a.md", "plans/.md", "plans/-a.md", "plans/ a.md", "plans/a .md", "plans/a.md ", "plans/日本.md", "plans/a\nb.md",
         "plans/a\\b.md", "plans/a\u{200d}b.md", "plans//a.md", "agents/a.md", "agents/a/b/c/d/e/f.md", "agents/a/b/c/d/e/f/g.md",
         "agents/../a.md", "commands/a.txt", "commands/a/b.md", "commands", "skills/a", "skills/a/b", "skills/a/b/c/d/e/f/g/h",
-        "skills/a/b/c/d/e/f/g", "skills/a/.git/x", "skills//b", "skills/a/", "Skills/a/b", "plugins/a.md", "history.jsonl",
+        "skills/a/b/c/d/e/f/g", "skills/a/.git/x", "skills/a/.env.example", "skills/a/b/.env.sample", "skills/a/.env.template", "skills/a/.env",
+        "skills/a/.env.example/b", "skills/.env.example", "skills/.env.example/a", "agents/.env.example", "skills/a/.env.example.md", ".env.example", "skills//b", "skills/a/", "Skills/a/b", "plugins/a.md", "history.jsonl",
         "projects/a/memory/a.md", "projects/a/memory/a.txt", "projects/a/memory/b/a.md", "projects/a.b/memory/a.md",
     ]
     .map(String::from)
