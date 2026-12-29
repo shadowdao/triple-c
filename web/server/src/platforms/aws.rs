@@ -55,7 +55,7 @@ const fn of_two_cores(name: &'static str, gib: i32) -> Type {
 }
 
 /// The largest data disk that the policy allows.
-pub const MOST_DATA_GIB: i32 = 50;
+pub const MOST_DATA_GIB: i32 = 200;
 /// The first disk of every system, which is as large as that of the image.
 pub const SYSTEM_GIB: u32 = 20;
 /// The most subnets that a platform has: one for each zone that it may use.
