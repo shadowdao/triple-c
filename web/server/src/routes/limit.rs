@@ -529,6 +529,9 @@ pub struct ActivityLimit {
     waking: Mutex<Counts<Uuid>>,
     /// Who was recorded to wake which: once in 10 minutes.
     woken: Mutex<Counts<Waking>>,
+    /// SSH keys that are read: 20 a minute. One with a passphrase keeps a processor busy for a
+    /// second or two, also if the passphrase is wrong.
+    unlocking: Mutex<Counts<Uuid>>,
 }
 
 impl Default for ActivityLimit {
@@ -560,6 +563,7 @@ impl ActivityLimit {
             entered: Mutex::new(Counts::new(1, TEN_MINUTES)),
             waking: Mutex::new(Counts::new(60, MINUTE)),
             woken: Mutex::new(Counts::new(1, TEN_MINUTES)),
+            unlocking: Mutex::new(Counts::new(20, MINUTE)),
         }
     }
 }
@@ -632,6 +636,13 @@ impl ActivityLimit {
 
     pub(super) fn entered(&self, what: Entering, now: Instant) {
         locked(&self.entered).add(what, now);
+    }
+
+    /// Counts an SSH key that is to be read, if `user`, or the token with this ID, may have
+    /// one more read.
+    pub(super) fn unlock(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.unlocking).spend(user, now);
+        spent.map_err(ApiError::TooMany)
     }
 
     /// Counts a look at a backend that may sleep, if `user` may have one more.

@@ -58,6 +58,7 @@ pub mod serve;
 pub mod settings;
 pub mod snapshots;
 pub mod speech;
+pub mod ssh_keys;
 pub mod systems;
 pub mod teams;
 pub mod terminals;
@@ -114,6 +115,8 @@ pub struct AppState {
     pub bodies: Arc<memory::Bodies>,
     /// The room for terminals that are given many secrets.
     pub large: Arc<memory::Large>,
+    /// The room for SSH keys that are being read.
+    pub ssh_keys: Arc<ssh_keys::Reading>,
     /// The room for sign-ins that are being finished.
     pub finishing: Arc<memory::Finishing>,
     /// The room for what the apps of moves ask of systems.
@@ -223,6 +226,7 @@ impl AppState {
             body_timeout: BODY_TIMEOUT,
             bodies: Arc::default(),
             large: Arc::default(),
+            ssh_keys: Arc::default(),
             finishing: Arc::default(),
             move_room: Arc::default(),
             hub: hub::Hub::default(),

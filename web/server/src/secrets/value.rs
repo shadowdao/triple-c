@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 use super::variable::{variable_rule, VariableRule};
 use crate::error::ApiError;
+use crate::ssh_keys::SshKey;
 
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_USERNAME: usize = 256;
@@ -18,7 +19,8 @@ const MAX_TOKEN: usize = 4 * 1024;
 pub const MAX_VARIABLE: usize = 128;
 
 /// A secret's value. In JSON, both in requests and sealed, it is
-/// `{"<kind>": {<fields>}}`.
+/// `{"<kind>": {<fields>}}`. An SSH key is never one in a request: it has to be read
+/// first, see [`crate::ssh_keys::Given`].
 ///
 /// It has no `Serialize`, so that no response can hold one, and its `Debug`
 /// shows the kind alone. What is secret is cleared from memory when dropped.
@@ -41,6 +43,20 @@ pub enum SecretValue {
     Env {
         variable: String,
         value: Zeroizing<String>,
+    },
+    #[serde(skip_deserializing)]
+    SshKey(Box<SshKey>),
+}
+
+/// [`SecretValue::SshKey`] as it was sealed.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Sealed {
+    SshKey {
+        key: Zeroizing<String>,
+        hosts: Vec<String>,
+        host_keys: Vec<String>,
+        made_here: bool,
     },
 }
 
@@ -65,6 +81,12 @@ enum Plain<'a> {
         variable: &'a str,
         value: &'a str,
     },
+    SshKey {
+        key: &'a str,
+        hosts: &'a [String],
+        host_keys: &'a [String],
+        made_here: bool,
+    },
 }
 
 impl fmt::Debug for SecretValue {
@@ -81,6 +103,7 @@ impl SecretValue {
             SecretValue::Bedrock { .. } => "bedrock",
             SecretValue::Git { .. } => "git",
             SecretValue::Env { .. } => "env",
+            SecretValue::SshKey(_) => "ssh_key",
         }
     }
 
@@ -93,6 +116,7 @@ impl SecretValue {
                 json!({ "host": host, "username": username })
             }
             SecretValue::Env { variable, .. } => json!({ "variable": variable }),
+            SecretValue::SshKey(key) => key.meta(),
         }
     }
 
@@ -141,10 +165,13 @@ impl SecretValue {
                 }
                 Ok(())
             }
+            // There is none that was not checked.
+            SecretValue::SshKey(_) => Ok(()),
         }
     }
 
-    pub(super) fn to_json(&self) -> Zeroizing<Vec<u8>> {
+    pub(crate) fn to_json(&self) -> Zeroizing<Vec<u8>> {
+        let ssh_key;
         let (plain, length) = match self {
             SecretValue::AnthropicApiKey { key } => (Plain::AnthropicApiKey { key }, key.len()),
             SecretValue::Bedrock {
@@ -174,6 +201,19 @@ impl SecretValue {
             SecretValue::Env { variable, value } => {
                 (Plain::Env { variable, value }, variable.len() + value.len())
             }
+            SecretValue::SshKey(key) => {
+                let (hosts, host_keys) = (key.hosts().names(), key.hosts().keys());
+                ssh_key = key.sealed_form();
+                let (key, made_here) = (&*ssh_key.0, ssh_key.1);
+                let plain = Plain::SshKey {
+                    key,
+                    hosts,
+                    host_keys,
+                    made_here,
+                };
+                let others = hosts.iter().chain(host_keys).map(String::len);
+                (plain, key.len() + others.sum::<usize>())
+            }
         };
         // Enough for the names, and for six characters to escape each byte: a
         // buffer that grew would leave a copy behind.
@@ -184,8 +224,18 @@ impl SecretValue {
 
     /// `None` if this is not what [`SecretValue::to_json`] wrote. Why not is
     /// left out, because it can quote the value.
-    pub(super) fn from_json(json: &[u8]) -> Option<SecretValue> {
-        serde_json::from_slice(json).ok()
+    pub(crate) fn from_json(json: &[u8]) -> Option<SecretValue> {
+        if let Ok(value) = serde_json::from_slice(json) {
+            return Some(value);
+        }
+        let Sealed::SshKey {
+            key,
+            hosts,
+            host_keys,
+            made_here,
+        } = serde_json::from_slice(json).ok()?;
+        let key = SshKey::from_sealed(&key, hosts, host_keys, made_here)?;
+        Some(SecretValue::SshKey(Box::new(key)))
     }
 }
 

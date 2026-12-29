@@ -28,17 +28,19 @@ use super::systems::check_version;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::auth::{authorize_change_in_area, Access, Principal};
 use crate::error::ApiError;
+use crate::memory::NoPlace;
 use crate::secrets::{
     self, variable_rule, Listed, Scope, SecretStore, SecretValue, SecretView, Terms, VariableRule,
     CREDENTIAL_ENDINGS, MAX_OWN, MAX_VARIABLE,
 };
+use crate::ssh_keys::{self, NotRead, Wanted};
 use crate::teams::{self, TeamView};
 use crate::{injection, AppState};
 
 /// How many secrets of a list are read at once.
 const PAGE: usize = 100;
 /// A part of a list is sent once it is as long as this. One with a visible value makes it
-/// up to 24 KiB longer.
+/// up to 24 KiB longer, and an SSH key with its hosts about half of that.
 const PART: usize = 64 * 1024;
 /// The most variables that can be added at once: as many as somebody may have.
 const MOST_AT_ONCE: usize = MAX_OWN as usize;
@@ -183,7 +185,36 @@ pub struct New {
     visible: bool,
     #[serde(default)]
     on_all_systems: bool,
-    value: SecretValue,
+    /// This or the next.
+    value: Option<SecretValue>,
+    ssh_key: Option<ssh_keys::Given>,
+}
+
+/// Reads or makes the key. Before the database is asked for anything: it takes a while, and
+/// there are few connections.
+async fn read_ssh_key(
+    state: &AppState,
+    user: &Principal,
+    given: ssh_keys::Given,
+) -> Result<Wanted, ApiError> {
+    if given.is_to_be_read() {
+        state.activity_limit.unlock(user.id(), Instant::now())?;
+    }
+    let read = given.read(&state.ssh_keys, user.id()).await;
+    read.map_err(|why| match why {
+        NotRead::Refused(error) => error,
+        NotRead::NoPlace(NoPlace::OfUser) => {
+            ApiError::Busy("another SSH key of yours is being read: try again in a moment")
+        }
+        NotRead::NoPlace(NoPlace::AtAll) => {
+            state.hub.full().note("SSH keys that are read");
+            ApiError::Full
+        }
+    })
+}
+
+fn one_of_both() -> ApiError {
+    ApiError::Invalid("a secret has either a value or an ssh_key".into())
 }
 
 pub async fn create(
@@ -193,31 +224,31 @@ pub async fn create(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let scope = scope(new.scope, new.team_id, &user)?;
     let name = name_of(&new.name, MAX_NAME)?;
-    new.value.check()?;
+    let value = match (new.value, new.ssh_key) {
+        (Some(value), None) => value,
+        (None, Some(given)) => {
+            let key = read_ssh_key(&state, &user, given).await?.whole()?;
+            SecretValue::SshKey(Box::new(key))
+        }
+        _ => return Err(one_of_both()),
+    };
+    value.check()?;
     let terms = Terms {
         required: new.required,
         visible: new.visible,
         on_all_systems: new.on_all_systems,
     };
-    terms.check(scope, new.value.kind(), Some(&new.value))?;
+    terms.check(scope, value.kind(), Some(&value))?;
     let mut tx = state.pool.begin().await.context("cannot create a secret")?;
     let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     secrets::require_writer(&mut tx, &actor, scope).await?;
     if terms.required {
         may_set_required(&actor, scope)?;
     }
-    may_set_variable(&actor, scope, &new.value.meta())?;
+    may_set_variable(&actor, scope, &value.meta())?;
     state.activity_limit.change(actor.id(), Instant::now())?;
-    let secret = secrets::insert(
-        &mut tx,
-        &state.secrets,
-        scope,
-        &name,
-        terms,
-        &new.value,
-        &actor,
-    )
-    .await?;
+    let secret =
+        secrets::insert(&mut tx, &state.secrets, scope, &name, terms, &value, &actor).await?;
     check_on_all(&mut tx, scope, terms).await?;
     let detail = values(&secret);
     activity::record(&mut tx, entry(actor, "create_secret", &secret, detail)).await?;
@@ -370,6 +401,8 @@ pub struct Change {
     visible: Option<bool>,
     on_all_systems: Option<bool>,
     value: Option<SecretValue>,
+    /// A new key, other hosts, or both. What is left out stays.
+    ssh_key: Option<ssh_keys::Given>,
     /// These two cannot change. They may be repeated.
     scope: Option<ScopeName>,
     team_id: Option<Uuid>,
@@ -389,16 +422,25 @@ pub async fn update(
         .map(|scope_name| scope(scope_name, change.team_id, &user))
         .transpose()?;
     let name = name_of(&change.name, MAX_NAME)?;
+    if change.value.is_some() && change.ssh_key.is_some() {
+        return Err(one_of_both());
+    }
     if let Some(value) = &change.value {
         value.check()?;
     }
+    let ssh_key = match change.ssh_key {
+        Some(given) => Some(read_ssh_key(&state, &user, given).await?),
+        None => None,
+    };
     let mut tx = state.pool.begin().await.context("cannot change a secret")?;
     let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
     let old = secrets::find_for_change(&mut tx, &actor, id).await?;
     if scope.is_some_and(|scope| scope != old.scope) {
         return Err(ApiError::Conflict("a secret's scope cannot change".into()));
     }
-    if change.value.as_ref().is_some_and(|v| v.kind() != old.kind) {
+    let kind = change.value.as_ref().map(SecretValue::kind);
+    let kind = kind.or(ssh_key.is_some().then_some("ssh_key"));
+    if kind.is_some_and(|kind| kind != old.kind) {
         return Err(ApiError::Conflict("a secret's kind cannot change".into()));
     }
     if let Some(given) = &change.version {
@@ -409,7 +451,16 @@ pub async fn update(
         visible: change.visible.unwrap_or(old.terms.visible),
         on_all_systems: change.on_all_systems.unwrap_or(old.terms.on_all_systems),
     };
-    let value = change.value.as_ref();
+    let has_new_key = ssh_key.as_ref().is_some_and(|wanted| wanted.key.is_some());
+    let ssh_key = match ssh_key {
+        Some(wanted) => Some(changed_key(&state, &mut tx, &old, wanted).await?),
+        None => None,
+    };
+    // The same hosts are no change, as long as the key stays.
+    let ssh_key = ssh_key.filter(|key| has_new_key || key.meta() != old.meta);
+    let value = change.value.or(ssh_key);
+    let value = value.as_ref();
+    let has_new_value = value.is_some_and(|value| value.kind() != "ssh_key") || has_new_key;
     terms.check(old.scope, &old.kind, value)?;
     if terms.required != old.terms.required {
         may_set_required(&actor, old.scope)?;
@@ -425,7 +476,7 @@ pub async fn update(
         may_set_variable(&actor, old.scope, &meta)?;
         // People get a required secret without choosing it, so what it is for
         // was an admin's decision.
-        let is_for_other = ["variable", "host"]
+        let is_for_other = ["variable", "host", "hosts", "host_keys"]
             .iter()
             .any(|of| meta[of] != old.meta[of]);
         if old.terms.required && is_for_other && !actor.is_admin() {
@@ -449,11 +500,35 @@ pub async fn update(
     let detail = json!({
         "old": values(&old),
         "new": values(&new),
-        "value_changed": value.is_some(),
+        "value_changed": has_new_value,
     });
     activity::record(&mut tx, entry(actor, "update_secret", &new, detail)).await?;
     tx.commit().await.context("cannot change a secret")?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The SSH key that `old` is to be, with what stays of it.
+async fn changed_key(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    old: &SecretView,
+    wanted: Wanted,
+) -> Result<SecretValue, ApiError> {
+    let key =
+        if wanted.leaves_something() {
+            match state.secrets.get_for_change(tx, old.id).await {
+                Ok(SecretValue::SshKey(key)) => wanted.instead_of(*key)?,
+                Err(error) if error.is::<sqlx::Error>() => return Err(error.into()),
+                Ok(_) | Err(_) => return Err(ApiError::Conflict(
+                    "the key that is there cannot be read: enter a new one, its hosts and their \
+                     keys"
+                        .into(),
+                )),
+            }
+        } else {
+            wanted.whole()?
+        };
+    Ok(SecretValue::SshKey(Box::new(key)))
 }
 
 pub async fn delete(
@@ -574,12 +649,16 @@ fn shown(secret: &SecretView) -> Value {
 
 /// What an activity entry says a shared secret was.
 fn values(secret: &SecretView) -> Value {
+    let meta = match &*secret.kind {
+        "ssh_key" => ssh_keys::for_activity(&secret.meta),
+        _ => secret.meta.clone(),
+    };
     json!({
         "scope": secret.scope.name(),
         "team_id": secret.scope.team_id(),
         "kind": secret.kind,
         "name": secret.name,
-        "meta": secret.meta,
+        "meta": meta,
         "required": secret.terms.required,
         "visible": secret.terms.visible,
     })

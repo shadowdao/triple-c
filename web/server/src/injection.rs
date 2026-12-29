@@ -29,6 +29,7 @@ use crate::memory::{NoPlace, Taken};
 use crate::secrets::{self, variable_rule, Scope, SecretStore, SecretValue, SecretView};
 use crate::secrets::{VariableRule, MAX_CHOSEN};
 use crate::settings::{self, Effective, Mode, Prepared};
+use crate::ssh_keys::{SshKey, MOST_ON_A_SYSTEM};
 use crate::systems::SystemId;
 use crate::terminals::Kind;
 use crate::AppState;
@@ -45,6 +46,8 @@ pub struct Injected {
     /// `NAME=value`.
     pub env: Vec<Zeroizing<String>>,
     pub git: Vec<GitLogin>,
+    /// None yet: see [`NOT_YET`].
+    pub ssh_keys: Vec<(Uuid, Box<SshKey>)>,
     pub withheld: Vec<Withheld>,
     /// What the backend is called. `None` for Claude.
     pub backend: Option<String>,
@@ -64,6 +67,7 @@ impl fmt::Debug for Injected {
         f.debug_struct("Injected")
             .field("env", &self.env.len())
             .field("git", &self.git.len())
+            .field("ssh_keys", &self.ssh_keys.len())
             .field("withheld", &self.withheld)
             .field("backend_problem", &self.backend_problem)
             .finish_non_exhaustive()
@@ -220,6 +224,9 @@ const NO_ROOM: &str = "there is no room for it: the secrets of a terminal can be
                        together, and git tokens 96 KiB";
 const CHANGED: &str = "it was being changed";
 const UNREADABLE: &str = "it cannot be read: save its value again";
+/// Nothing writes them on a system yet, so none is opened for one either.
+const NOT_YET: &str = "systems do not get SSH keys yet";
+const TOO_MANY_KEYS: &str = "a system gets at most 20 SSH keys, and others come first";
 const SECOND_FOR_HOST: &str = "another secret for this git host comes first: git uses this one \
                                only where the repository's URL has its user name";
 
@@ -236,6 +243,10 @@ pub fn variables<'a>(kind: &str, meta: &'a Value) -> Vec<&'a str> {
         "env" => meta["variable"].as_str().into_iter().collect(),
         _ => Vec::new(),
     }
+}
+
+fn is_ssh_key(secret: &SecretView) -> bool {
+    secret.kind == "ssh_key"
 }
 
 /// Whether it is what Claude signs in with.
@@ -293,6 +304,9 @@ fn leads_elsewhere(names: &[String]) -> bool {
 fn never(secret: &SecretView) -> Option<&'static str> {
     if secret.kind == "bedrock" && !matches!(secret.scope, Scope::User(_)) {
         return Some(SHARED_BEDROCK);
+    }
+    if is_ssh_key(secret) {
+        return Some(NOT_YET);
     }
     // Those of an API key or a Bedrock credential follow from its kind.
     let variable = (secret.kind == "env").then(|| secret.meta["variable"].as_str())?;
@@ -396,6 +410,7 @@ async fn judge_once(
     let mut taken = HashSet::new();
     let mut logins: Vec<(String, String)> = Vec::new();
     let mut is_signed_in = false;
+    let mut ssh_keys = 0;
     let (mut size, mut size_of_git) = (beside.backend.size(), 0);
     for secret in wanted {
         let names = variables(&secret.kind, &secret.meta);
@@ -403,7 +418,10 @@ async fn judge_once(
         let login = git_login(&secret);
         // Not whom it is for but who saved it: a team's manager is no admin either.
         let is_of_admin = secret.set_by_admin && !matches!(secret.scope, Scope::User(_));
-        let mut withheld = never(&secret)
+        ssh_keys += usize::from(is_ssh_key(&secret));
+        let mut withheld = (is_ssh_key(&secret) && ssh_keys > MOST_ON_A_SYSTEM)
+            .then_some(TOO_MANY_KEYS)
+            .or_else(|| never(&secret))
             .or_else(|| {
                 let is_kept_out = !is_of_admin && !beside.own_keys && leads_elsewhere(&names);
                 is_kept_out.then_some(NO_KEYS)
@@ -441,7 +459,7 @@ async fn judge_once(
                     if size > SMALL && given._room.is_none() {
                         given._room = Some(room(state, owner)?);
                     }
-                    given.add(value);
+                    given.add(secret.id, value);
                 }
             }
         }
@@ -537,6 +555,7 @@ fn sizes(value: &SecretValue) -> (usize, usize) {
             let size = git_access::line_size(host, username, token);
             (size, size)
         }
+        SecretValue::SshKey(key) => (json_size(&key.file()), 0),
     }
 }
 
@@ -742,7 +761,7 @@ impl Injected {
     }
 
     /// Adds what the value is for a terminal.
-    fn add(&mut self, value: SecretValue) {
+    fn add(&mut self, id: Uuid, value: SecretValue) {
         match value {
             SecretValue::AnthropicApiKey { key } => {
                 self.env.push(pair("ANTHROPIC_API_KEY", &key));
@@ -767,6 +786,7 @@ impl Injected {
                 username,
                 token,
             }),
+            SecretValue::SshKey(key) => self.ssh_keys.push((id, key)),
         }
     }
 }
@@ -838,6 +858,11 @@ pub async fn choose(
     if let Some(why) = first_clash(&chosen) {
         return Err(ApiError::Conflict(format!("{why}; choose one of them")));
     }
+    if has_too_many_keys(&chosen) {
+        return Err(ApiError::Conflict(format!(
+            "a system can have at most {MOST_ON_A_SYSTEM} SSH keys"
+        )));
+    }
     Ok(chosen)
 }
 
@@ -846,12 +871,24 @@ pub async fn choose(
 /// one was saved, in the same transaction, which must hold the user's row.
 pub async fn check_on_all(tx: &mut Transaction<'_, Postgres>, owner: Uuid) -> Result<(), ApiError> {
     let on_all = secrets::on_all_systems(tx, owner).await?;
+    if has_too_many_keys(&on_all) {
+        return Err(ApiError::Conflict(format!(
+            "at most {MOST_ON_A_SYSTEM} SSH keys can be on all systems"
+        )));
+    }
     match first_clash(&on_all) {
         Some(why) => Err(ApiError::Conflict(format!(
             "{why}; only one of them can be on all systems"
         ))),
         None => Ok(()),
     }
+}
+
+/// Whether these alone are more than a system gets. Together with those that others require
+/// they can still be: then [`judge_once`] withholds some.
+fn has_too_many_keys(secrets: &[SecretView]) -> bool {
+    let keys = secrets.iter().filter(|secret| is_ssh_key(secret));
+    keys.count() > MOST_ON_A_SYSTEM
 }
 
 /// Which two of these are in each other's way, and what about.
@@ -921,12 +958,15 @@ mod tests {
     fn values_are_in_no_debug_text() {
         let secret = || Zeroizing::new("marker".to_owned());
         let mut injected = Injected::default();
-        injected.add(SecretValue::AnthropicApiKey { key: secret() });
-        injected.add(SecretValue::Git {
-            host: "git.example.com".into(),
-            username: "bot".into(),
-            token: secret(),
-        });
+        injected.add(Uuid::nil(), SecretValue::AnthropicApiKey { key: secret() });
+        injected.add(
+            Uuid::nil(),
+            SecretValue::Git {
+                host: "git.example.com".into(),
+                username: "bot".into(),
+                token: secret(),
+            },
+        );
         let debug = format!("{injected:?} {injected:#?} {:?}", injected.git);
         assert!(debug.contains("git.example.com"), "{debug}");
         assert!(!debug.contains("marker"), "{debug}");

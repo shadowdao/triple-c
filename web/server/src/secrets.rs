@@ -218,6 +218,13 @@ pub trait SecretStore {
     /// secret by its id alone.
     fn get(&self, id: Uuid) -> impl Future<Output = Result<SecretValue>> + Send;
 
+    /// The same as part of `tx`, for a change that leaves some of it as it is.
+    fn get_for_change(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+    ) -> impl Future<Output = Result<SecretValue>> + Send;
+
     /// The same for a list, and only if the secret is visible and still has this version:
     /// what was seen of it before does not say that it is not hidden by now.
     fn visible(
@@ -237,6 +244,17 @@ pub struct DbSecretStore {
 impl DbSecretStore {
     pub fn new(pool: PgPool, sealer: Arc<Sealer>) -> DbSecretStore {
         DbSecretStore { pool, sealer }
+    }
+
+    async fn read(&self, db: impl PgExecutor<'_>, id: Uuid) -> Result<SecretValue> {
+        let sealed: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT sealed FROM secrets WHERE id = $1")
+                .bind(id)
+                .fetch_optional(db)
+                .await
+                .with_context(|| format!("cannot read secret {id}"))?;
+        let sealed = sealed.ok_or_else(|| anyhow!("there is no secret {id}"))?;
+        self.open(id, &sealed)
     }
 
     fn open(&self, id: Uuid, sealed: &[u8]) -> Result<SecretValue> {
@@ -274,14 +292,15 @@ impl SecretStore for DbSecretStore {
     }
 
     async fn get(&self, id: Uuid) -> Result<SecretValue> {
-        let sealed: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT sealed FROM secrets WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .with_context(|| format!("cannot read secret {id}"))?;
-        let sealed = sealed.ok_or_else(|| anyhow!("there is no secret {id}"))?;
-        self.open(id, &sealed)
+        self.read(&self.pool, id).await
+    }
+
+    async fn get_for_change(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+    ) -> Result<SecretValue> {
+        self.read(&mut **tx, id).await
     }
 
     async fn visible(&self, id: Uuid, version: i32) -> Result<Option<SecretValue>> {
