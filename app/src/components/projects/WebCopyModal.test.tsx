@@ -120,16 +120,16 @@ const copyWith = (view: WebCopyView, more: Partial<WebCopy> = {}): WebCopy => ({
 
 function show(copy: WebCopy, isRunning = true, name = "api") {
   const onClose = vi.fn();
-  const modal = (now: WebCopy) => (
+  const modal = (now: WebCopy, runs = isRunning) => (
     <WebCopyModal
       project={{ id: "p1", name }}
-      isRunning={isRunning}
+      isRunning={runs}
       copy={now}
       onClose={onClose}
     />
   );
   const { rerender } = render(modal(copy));
-  return { onClose, to: (now: WebCopy) => rerender(modal(now)) };
+  return { onClose, to: (now: WebCopy, runs?: boolean) => rerender(modal(now, runs)) };
 }
 
 const button = (name: string) => screen.getByRole("button", { name });
@@ -240,12 +240,15 @@ describe("what to copy", () => {
   it("does not show an old answer after it has looked again", async () => {
     let late: (there: WebCopyInventory) => void = () => {};
     webCopyLook.mockReturnValueOnce(new Promise((done) => (late = done)));
+    webCopyLook.mockReturnValueOnce(new Promise(() => {}));
     const copy = copyWith({ state: "none" });
     const { to } = show(copy);
-    to(copyWith(signedIn()));
+    // The project is stopped, and started again.
+    to(copy, false);
     expect(webCopyStopLooking).toHaveBeenCalledWith("p1");
+    to(copy, true);
     await act(async () => late(inventory()));
-    expect(screen.queryByText(/3 conversations \(/)).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("Looking through the project");
   });
 });
 

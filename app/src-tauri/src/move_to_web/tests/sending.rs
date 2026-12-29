@@ -25,7 +25,7 @@ pub(super) struct App {
     pub project: String,
 }
 
-struct Here {
+pub(super) struct Here {
     inside: Inside,
     is_running: Arc<AtomicBool>,
 }
@@ -401,10 +401,48 @@ async fn no_redirect_is_followed() {
 }
 
 #[tokio::test]
+#[ignore = "needs openssl"]
+async fn a_certificate_that_nobody_vouches_for_gets_no_code() {
+    let folder = tempfile::tempdir().unwrap();
+    let openssl = |arguments: &str| {
+        let mut command = tokio::process::Command::new("openssl");
+        command.args(arguments.split(' ')).current_dir(&folder);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.stderr(Stdio::null()).kill_on_drop(true);
+        command
+    };
+    let make =
+        "req -x509 -newkey rsa:2048 -nodes -keyout key -out cert -days 2 -subj /CN=localhost \
+                -addext subjectAltName=DNS:localhost";
+    let make = make.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(openssl(&make).status().await.unwrap().success());
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let serve = format!("s_server -accept 127.0.0.1:{port} -key key -cert cert");
+    let mut server = openssl(&serve).spawn().unwrap();
+    while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err()
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let app = App::new();
+    let line = format!("https://localhost:{port}/move#{CODE}");
+    let error = app.sign_in(&line).await.unwrap_err();
+    assert!(error.contains("does not trust the certificate"), "{error}");
+    server.start_kill().unwrap();
+    let said = server.wait_with_output().await.unwrap();
+    assert!(!String::from_utf8_lossy(&said.stdout).contains("made-up"));
+}
+
+#[tokio::test]
 async fn an_answer_without_an_end_is_not_read() {
     let service = Service::start().await;
     let app = App::new();
-    let huge = json!({"pass": PASS, "more": "x".repeat(3 << 20)});
+    let huge = json!({
+        "pass": PASS, "id": MOVE, "system": {"name": "garden"}, "more": "x".repeat(3 << 20)
+    });
     service.instead("POST /", 1, 201, huge);
     let error = app.sign_in(&service.line()).await.unwrap_err();
     assert!(error.contains("does not understand"), "{error}");

@@ -243,7 +243,7 @@ async fn handle(
     inner.credentials.push(credential.clone());
     assert!(!headers.contains_key("cookie") && !headers.contains_key("origin"));
 
-    let mut usual = |inner: &mut Inner| {
+    let usual = |inner: &mut Inner| {
         if what == "POST /" {
             assert!(body.is_empty());
             if credential != format!("Bearer {CODE}") || std::mem::replace(&mut inner.is_used, true)
@@ -262,7 +262,7 @@ async fn handle(
         inner.handle(method.as_str(), &path, uri.query().unwrap_or(""), &body)
     };
     let matching = |one: &mut Instead| one.times > 0 && what.starts_with(one.at);
-    let Some(at) = inner.instead.iter_mut().position(|one| matching(one)) else {
+    let Some(at) = inner.instead.iter_mut().position(matching) else {
         return usual(&mut inner);
     };
     if inner.instead[at].is_done {
