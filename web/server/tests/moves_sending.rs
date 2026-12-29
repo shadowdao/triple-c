@@ -21,7 +21,7 @@ use common::machine::{soon, Machine, HANGS};
 use common::mover::Mover;
 use common::moves::{sum, App};
 use common::terminals::Setup;
-use common::{add_user, Client, Reply};
+use common::{add_user, process_id, wait_for_blocked, Client, Reply};
 
 const FIRST: &[u8] = include_bytes!("../../moves/samples/good-1.tar.gz");
 const SECOND: &[u8] = include_bytes!("../../moves/samples/good-2.tar.gz");
@@ -883,6 +883,29 @@ async fn one_that_ends_while_it_is_begun_is_removed_all_the_same() {
         }
     })
     .await;
+    world.finish().await;
+}
+
+/// Between being let in and the first note of it: the app hears the same as at the door.
+#[tokio::test]
+async fn one_that_ends_just_before_it_is_begun_is_over_for_the_app() {
+    let mut world = World::new().await;
+    let app = world.app().await;
+    world.stop_working().await;
+    let pool = &world.setup.state.pool;
+    let mut holder = pool.begin().await.unwrap();
+    let pid = process_id(&mut holder).await;
+    sqlx::query("UPDATE moves SET state = 'cancelled', ended_at = now(), pass_hash = NULL")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let sender = app.clone();
+    let plan = tokio::spawn(async move { sender.plan().await });
+    wait_for_blocked(pool, pid, 1).await;
+    holder.commit().await.unwrap();
+    common::moves::is_over(&plan.await.unwrap());
+    assert!(world.mover.knobs().asked.is_empty());
+    world.work();
     world.finish().await;
 }
 
