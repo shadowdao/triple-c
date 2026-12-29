@@ -40,7 +40,8 @@ use crate::{injection, AppState};
 /// How many secrets of a list are read at once.
 const PAGE: usize = 100;
 /// A part of a list is sent once it is as long as this. One with a visible value makes it
-/// up to 24 KiB longer, and an SSH key with its hosts about half of that.
+/// up to 24 KiB longer, and an SSH key with its hosts about half of that. One that was chosen
+/// for others adds as much again for each different choice, at most 20 times.
 const PART: usize = 64 * 1024;
 /// The most variables that can be added at once: as many as somebody may have.
 const MOST_AT_ONCE: usize = MAX_OWN as usize;
@@ -99,6 +100,9 @@ impl Listing {
         let mut shown = shown(secret);
         shown["can_use"] = listed.can_use.into();
         shown["systems"] = json!(listed.systems);
+        if secret.kind == "ssh_key" {
+            shown["chosen_for"] = self.outgrown(listed).await?;
+        }
         if secret.terms.visible && listed.can_use {
             let found = self.state.secrets.visible(secret.id, secret.version).await;
             shown["value"] = match found {
@@ -113,6 +117,23 @@ impl Listing {
             };
         }
         Ok(shown)
+    }
+
+    /// On which systems of whoever asked a shared SSH key has to be chosen again, and which
+    /// servers it was chosen for. Its metadata has those of now.
+    async fn outgrown(&self, listed: &Listed) -> anyhow::Result<Value> {
+        let secret = &listed.secret;
+        let user = self.user.user_id().filter(|_| listed.can_use);
+        let Some(user) = user.filter(|_| !listed.systems.is_empty()) else {
+            return Ok(json!([]));
+        };
+        let choices = secrets::choices(&self.state.pool, user, secret.id).await?;
+        let each = choices.into_iter().filter_map(|(then, systems)| {
+            let mut then = injection::outgrown(secret, then.as_ref())?;
+            then["systems"] = json!(systems);
+            Some(then)
+        });
+        Ok(each.collect())
     }
 }
 
@@ -213,6 +234,21 @@ async fn read_ssh_key(
     })
 }
 
+/// Whoever it is now, if they may add a secret there.
+async fn may_create(
+    tx: &mut Transaction<'_, Postgres>,
+    user: &Principal,
+    scope: Scope,
+    required: bool,
+) -> Result<Principal, ApiError> {
+    let actor = authorize_change_in_area(tx, user, Access::SignedIn, None).await?;
+    secrets::require_writer(tx, &actor, scope).await?;
+    if required {
+        may_set_required(&actor, scope)?;
+    }
+    Ok(actor)
+}
+
 fn one_of_both() -> ApiError {
     ApiError::Invalid("a secret has either a value or an ssh_key".into())
 }
@@ -227,6 +263,10 @@ pub async fn create(
     let value = match (new.value, new.ssh_key) {
         (Some(value), None) => value,
         (None, Some(given)) => {
+            // Before the key is read, which takes a while, and again when it is saved.
+            let mut tx = state.pool.begin().await.context("cannot create a secret")?;
+            may_create(&mut tx, &user, scope, new.required).await?;
+            drop(tx);
             let key = read_ssh_key(&state, &user, given).await?.whole()?;
             SecretValue::SshKey(Box::new(key))
         }
@@ -240,11 +280,7 @@ pub async fn create(
     };
     terms.check(scope, value.kind(), Some(&value))?;
     let mut tx = state.pool.begin().await.context("cannot create a secret")?;
-    let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
-    secrets::require_writer(&mut tx, &actor, scope).await?;
-    if terms.required {
-        may_set_required(&actor, scope)?;
-    }
+    let actor = may_create(&mut tx, &user, scope, terms.required).await?;
     may_set_variable(&actor, scope, &value.meta())?;
     state.activity_limit.change(actor.id(), Instant::now())?;
     let secret =
@@ -429,7 +465,15 @@ pub async fn update(
         value.check()?;
     }
     let ssh_key = match change.ssh_key {
-        Some(given) => Some(read_ssh_key(&state, &user, given).await?),
+        Some(given) => {
+            // As in `create`.
+            let mut tx = state.pool.begin().await.context("cannot change a secret")?;
+            let actor = authorize_change_in_area(&mut tx, &user, Access::SignedIn, None).await?;
+            let old = secrets::find_for_change(&mut tx, &actor, id).await?;
+            check_kind("ssh_key", &old)?;
+            drop(tx);
+            Some(read_ssh_key(&state, &user, given).await?)
+        }
         None => None,
     };
     let mut tx = state.pool.begin().await.context("cannot change a secret")?;
@@ -440,8 +484,8 @@ pub async fn update(
     }
     let kind = change.value.as_ref().map(SecretValue::kind);
     let kind = kind.or(ssh_key.is_some().then_some("ssh_key"));
-    if kind.is_some_and(|kind| kind != old.kind) {
-        return Err(ApiError::Conflict("a secret's kind cannot change".into()));
+    if let Some(kind) = kind {
+        check_kind(kind, &old)?;
     }
     if let Some(given) = &change.version {
         check_version(given, &old.version.to_string())?;
@@ -505,6 +549,13 @@ pub async fn update(
     activity::record(&mut tx, entry(actor, "update_secret", &new, detail)).await?;
     tx.commit().await.context("cannot change a secret")?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn check_kind(kind: &str, old: &SecretView) -> Result<(), ApiError> {
+    match kind == old.kind {
+        true => Ok(()),
+        false => Err(ApiError::Conflict("a secret's kind cannot change".into())),
+    }
 }
 
 /// The SSH key that `old` is to be, with what stays of it.

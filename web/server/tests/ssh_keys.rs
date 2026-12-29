@@ -7,14 +7,18 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use chrono::Utc;
 use serde_json::{json, Value};
 use ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
+use ssh_key::public::EcdsaPublicKey;
 use ssh_key::{Cipher, Kdf, PrivateKey};
 use triple_c_web::error::ApiError;
+use triple_c_web::injection::{for_terminal, Choice};
 use triple_c_web::routes::router;
 use triple_c_web::routes::ActivityLimit;
 use triple_c_web::secrets::{SecretStore, SecretValue};
 use triple_c_web::ssh_keys::{Given, NotRead, Reading, SshKey, MOST_HOSTS, MOST_ROUNDS};
+use triple_c_web::terminals::Kind;
 use uuid::Uuid;
 
 mod common;
@@ -280,6 +284,42 @@ async fn halves_that_do_not_belong_together_are_refused() {
     assert!(file_refused(&armored(&bytes)).await.starts_with(DAMAGED));
 }
 
+/// `ssh-keygen` makes none like this, and says of one that it is damaged.
+#[tokio::test]
+async fn an_ecdsa_key_that_ssh_cannot_read_is_refused() {
+    use EcdsaKeypair::{NistP256, NistP384, NistP521};
+    for bits in ["256", "384", "521"] {
+        let made = keygen(&["-t", "ecdsa", "-b", bits], "");
+        let key = PrivateKey::from_openssh(&made.private).unwrap();
+        let pair = key.key_data().ecdsa().unwrap();
+        // 4, both halves of the point; or 2 or 3, and the first half.
+        let point = pair.public_key_bytes();
+        let half = 1 + point.len() / 2;
+        let short = [&[2 + (point.last().unwrap() & 1)], &point[1..half]].concat();
+        let short = EcdsaPublicKey::from_sec1_bytes(&short).unwrap();
+        let short = match (pair.clone(), short) {
+            (NistP256 { private, .. }, EcdsaPublicKey::NistP256(public)) => {
+                NistP256 { public, private }
+            }
+            (NistP384 { private, .. }, EcdsaPublicKey::NistP384(public)) => {
+                NistP384 { public, private }
+            }
+            (NistP521 { private, .. }, EcdsaPublicKey::NistP521(public)) => {
+                NistP521 { public, private }
+            }
+            _ => unreachable!(),
+        };
+        let short = PrivateKey::new(short.into(), "").unwrap();
+        let why = file_refused(&file(&short)).await;
+        assert!(
+            why.starts_with("this ECDSA key has its public half in a short form"),
+            "{why}"
+        );
+        let whole = read(given(&made.private, &[HOST])).await.unwrap();
+        assert_eq!(public_of(&whole.file()), made.public);
+    }
+}
+
 #[tokio::test]
 async fn a_file_that_is_damaged_anywhere_is_refused_and_never_a_failure() {
     let bytes = bytes_of(&file(&with_seed(&[7; 32], "")));
@@ -530,6 +570,74 @@ async fn host_keys_are_written_anew_and_name_only_hosts_of_the_key() {
         let said = refused(with(&text)).await;
         assert_eq!(said, "the host keys must be at most 4 KiB");
     }
+}
+
+/// Whoever manages a shared key could else say by which keys these are known.
+#[tokio::test]
+async fn nobody_says_the_keys_of_hosts_that_everybody_knows() {
+    let hosts = [
+        "GitHub.com",
+        "*.com",
+        "*.org",
+        "*.bitbucket.org",
+        "gitlab.com",
+        "ssh.github.com",
+    ];
+    let key = ed25519().public;
+    let with = |names: &str| {
+        let line = format!("{names} {key}");
+        json!({ "make": true, "hosts": hosts, "host_keys": line })
+    };
+    for names in [
+        "github.com",
+        "GITHUB.com",
+        "[github.com]:443",
+        "gitlab.com",
+        "bitbucket.org",
+        "ssh.bitbucket.org",
+        "*.bitbucket.org",
+        "*.com",
+        "[*.com]:443",
+        "*.org",
+        "ssh.github.com,github.com",
+    ] {
+        let why = refused(with(names)).await;
+        let expected = "line 1 of the host keys is for github.com, gitlab.com or bitbucket.org";
+        assert!(why.starts_with(expected), "{names}: {why}");
+    }
+    for names in [
+        "ssh.github.com",
+        "*.example.com",
+        "a.bitbucket.org",
+        "xgithub.com",
+    ] {
+        read(with(names)).await.unwrap();
+    }
+}
+
+/// The place is given back once the key is read, also if nobody waits for it any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_has_a_key_read_has_the_place_until_it_is_done() {
+    let room = Arc::new(Reading::with_wait(Duration::from_millis(1)));
+    let ann = Uuid::new_v4();
+    let key = with_seed(&[7; 32], "");
+    let (salt, rounds) = (vec![1; 16], MOST_ROUNDS);
+    let locked = key.encrypt_with(Cipher::Aes256Ctr, Kdf::Bcrypt { salt, rounds }, 7, "pass");
+    let given = with_passphrase(&file(&locked.unwrap()), "pass");
+    let given: Given = serde_json::from_value(given).unwrap();
+    let reads = tokio::spawn({
+        let room = room.clone();
+        async move { given.read(&room, ann).await.is_ok() }
+    });
+    // It takes far longer than these few looks.
+    let mut looks = 0;
+    while looks < 5 && !reads.is_finished() {
+        looks += u32::from(room.place(ann).await.is_err());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(looks, 5);
+    assert!(reads.await.unwrap());
+    assert!(room.place(ann).await.is_ok());
 }
 
 #[tokio::test]
@@ -873,6 +981,159 @@ async fn it_is_shared_as_variables_are() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_shared_key_for_more_servers_has_to_be_chosen_again() {
+    let world = World::new().await;
+    let line = |host: &str| format!("{host} {}", ed25519().public);
+    let (first, second) = (line(HOST), line(HOST));
+    let mut ssh_key = made(&[HOST, "*.lan"]);
+    ssh_key["host_keys"] = first.clone().into();
+    let deploy = world.of_team("deploy", ssh_key);
+    let deploy = world.add(&world.lea, deploy).await;
+    let own = world
+        .add(&world.ann, World::own("own", made(&[HOST])))
+        .await;
+    let both = [deploy.clone(), own.clone()];
+    assert_eq!(world.choose(&both).await.status, StatusCode::NO_CONTENT);
+    let changed = async |by: &Client, secret: &Value, hosts: &[&str], keys: &str| {
+        let ssh_key = json!({ "hosts": hosts, "host_keys": keys });
+        let body = json!({ "name": secret["name"], "ssh_key": ssh_key });
+        let reply = world.put(by, secret, body).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    };
+    let of_system = async |secret: &Value| {
+        let shown = world.ann.get(&world.of_system()).await.json();
+        let shown = shown["secrets"].as_array().unwrap().iter();
+        let mut shown = shown.filter(|item| item["id"] == secret["id"]);
+        shown.next().unwrap().clone()
+    };
+    let is_given = async || {
+        let id: Uuid = serde_json::from_value(deploy["id"].clone()).unwrap();
+        let (state, system) = (&world.setup.state, world.setup.system);
+        let (ann, now) = (world.setup.ann, Utc::now());
+        let choice = Choice::OfSystem;
+        let given = for_terminal(state, ann, system, Kind::Bash, choice, None, now);
+        let given = given.await.unwrap();
+        let why = given.withheld.iter().find(|one| one.secret == id);
+        !why.is_some_and(|one| one.reason.starts_with("its servers were changed"))
+    };
+    let servers = |hosts: &[&str], keys: &[&str]| json!({ "hosts": hosts, "host_keys": keys });
+    let then = servers(&[HOST, "*.lan"], &[&first]);
+    let shown = of_system(&deploy).await;
+    assert_eq!(
+        (&shown["servers"], &shown["chosen_for"]),
+        (&then, &Value::Null)
+    );
+    assert_eq!(
+        world.listed(&world.ann, &deploy).await["chosen_for"],
+        json!([])
+    );
+
+    // Less is no question, nor is the same, or another key or name.
+    changed(&world.lea, &deploy, &["a.lan"], "").await;
+    assert!(is_given().await);
+    changed(&world.lea, &deploy, &[HOST, "*.lan"], &first).await;
+    assert!(is_given().await);
+    let new = json!({ "name": "deploy", "ssh_key": { "make": true } });
+    world.put(&world.lea, &deploy, new).await;
+    assert!(is_given().await);
+
+    for (hosts, keys) in [
+        (&[HOST, "*.lan", "*.net"][..], &first),
+        (&[HOST], &second),
+        (&[HOST], &format!("{first}\n{second}")),
+    ] {
+        changed(&world.lea, &deploy, hosts, keys).await;
+        assert!(!is_given().await, "{hosts:?} {keys}");
+        let keys: Vec<_> = keys.lines().collect();
+        let shown = of_system(&deploy).await;
+        assert_eq!(
+            shown["withheld"],
+            "its servers were changed by whoever manages it: look at them and choose it again"
+        );
+        assert_eq!(shown["servers"], servers(hosts, &keys));
+        assert_eq!(shown["chosen_for"], then);
+        let listed = world.listed(&world.ann, &deploy).await;
+        assert_eq!(listed["meta"]["hosts"], json!(hosts));
+        let mut of_list = then.clone();
+        of_list["systems"] = json!([world.setup.system.0]);
+        assert_eq!(listed["chosen_for"], json!([of_list]));
+        // Nor does whoever manages it learn who has chosen it.
+        assert_eq!(
+            world.listed(&world.lea, &deploy).await["chosen_for"],
+            json!([])
+        );
+    }
+
+    // Whoever changes something else has not looked at it.
+    assert_eq!(world.choose(&both).await.status, StatusCode::NO_CONTENT);
+    assert!(!is_given().await);
+    let seen = async |seen: Value| {
+        let version = version(&world.ann, &world.of_system()).await;
+        let ids = [&deploy["id"], &own["id"]];
+        let body = json!({ "secret_ids": ids, "seen": seen, "version": version });
+        world
+            .ann
+            .send(Method::PUT, &world.of_system(), Some(body))
+            .await
+    };
+    let id = deploy["id"].as_str().unwrap();
+    let looked_at = of_system(&deploy).await["version"].clone();
+    // It was changed once more after they looked.
+    changed(&world.lea, &deploy, &[HOST, "*.net"], &second).await;
+    let reply = seen(json!({ id: looked_at })).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert!(!is_given().await);
+    let reply = seen(json!({ Uuid::new_v4().to_string(): "1" })).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    let looked_at = of_system(&deploy).await["version"].clone();
+    let reply = seen(json!({ id: looked_at })).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    assert!(is_given().await);
+    assert_eq!(of_system(&deploy).await["chosen_for"], Value::Null);
+    // To leave it out and choose it is to choose it again.
+    changed(&world.lea, &deploy, &[HOST, "*.org"], "").await;
+    assert!(!is_given().await);
+    assert_eq!(world.choose(&[]).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(world.choose(&both).await.status, StatusCode::NO_CONTENT);
+    assert!(is_given().await);
+
+    // For one's own there is no question.
+    changed(&world.ann, &own, &["*.org"], "").await;
+    let shown = of_system(&own).await;
+    assert_ne!(shown["withheld"], Value::Null);
+    assert!(
+        !shown["withheld"].as_str().unwrap().contains("servers"),
+        "{shown}"
+    );
+    assert_eq!(
+        world.listed(&world.ann, &own).await["chosen_for"],
+        json!([])
+    );
+
+    // Nor for one that an admin requires, who alone can change it then. The log has both.
+    let require = json!({ "name": "deploy", "required": true });
+    let reply = world.put(&world.root, &deploy, require).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    changed(&world.root, &deploy, &["*.info"], "").await;
+    assert!(is_given().await);
+    let last = entries(&world.setup.pool).await.pop().unwrap();
+    assert_eq!(last.detail["old"]["meta"]["hosts"], json!([HOST, "*.org"]));
+    assert_eq!(last.detail["new"]["meta"]["hosts"], json!(["*.info"]));
+    // It was chosen for others, once nobody requires it.
+    let free = json!({ "name": "deploy", "required": false });
+    world.put(&world.root, &deploy, free).await;
+    assert!(!is_given().await);
+    // And if nobody knows for which.
+    changed(&world.root, &deploy, &[HOST], "").await;
+    assert!(is_given().await);
+    let forget = sqlx::query("UPDATE system_secrets SET chosen_for = NULL");
+    forget.execute(&world.setup.pool).await.unwrap();
+    assert!(!is_given().await);
+    assert_eq!(of_system(&deploy).await["chosen_for"], servers(&[], &[]));
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_entry_has_the_fingerprint_and_the_hosts_of_a_shared_key() {
     let world = World::new().await;
     let host_key = ed25519().public;
@@ -961,6 +1222,84 @@ async fn a_system_has_at_most_twenty_and_is_not_given_them_yet() {
     world.setup.finish().await;
 }
 
+/// Unlocking takes a while. Whoever may not save it hears that, and not what is wrong with the
+/// key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_read_only_for_whoever_may_save_it() {
+    let world = World::new().await;
+    let wrong = with_passphrase(&keygen(&["-t", "ed25519"], "right").private, "wrong");
+    let of_team = world.of_team("deploy", made(&[HOST]));
+    let of_team = world.add(&world.lea, of_team).await;
+    let own = world
+        .add(&world.lea, World::own("own", made(&[HOST])))
+        .await;
+    let env = json!({ "env": { "variable": "A", "value": "b" } });
+    let variable = json!({ "scope": "user", "name": "env", "value": env });
+    let variable = world.add(&world.ann, variable).await;
+    let global = json!({ "scope": "global", "name": "a", "ssh_key": wrong });
+    let mut required = world.of_team("a", wrong.clone());
+    required["required"] = true.into();
+    for _ in 0..7 {
+        for body in [&world.of_team("a", wrong.clone()), &global] {
+            let reply = world.post(&world.ann, body.clone()).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+        }
+        let reply = world.post(&world.lea, required.clone()).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.text());
+        for (secret, status) in [
+            (&of_team, StatusCode::FORBIDDEN),
+            (&own, StatusCode::NOT_FOUND),
+            (&variable, StatusCode::CONFLICT),
+        ] {
+            let change = json!({ "name": "a", "ssh_key": wrong });
+            let reply = world.put(&world.ann, secret, change).await;
+            assert_eq!(reply.status, status, "{}", reply.text());
+        }
+    }
+    // None of these counts as one that was read.
+    let reply = world.post(&world.ann, World::own("a", wrong)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    assert!(error(&reply).starts_with("the passphrase does not fit"));
+    world.setup.finish().await;
+}
+
+/// It is said whose fault it is: only one of the two is one's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_waits_for_the_place_of_its_user() {
+    let world = World::new().await;
+    let mut state = world.setup.state.clone();
+    state.ssh_keys = Arc::new(Reading::with_wait(Duration::from_millis(100)));
+    let room = state.ssh_keys.clone();
+    let ann = Client::signed_in(&router(state), &world.setup.pool, world.setup.ann).await;
+    let own = World::own("a", given(&ed25519().private, &[HOST]));
+    let place = room.place(world.setup.ann).await.ok().unwrap();
+    let reply = world.post(&ann, own.clone()).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.text()
+    );
+    assert!(error(&reply).starts_with("another SSH key of yours is being read"));
+    // One that is made here takes none.
+    let make = World::own("b", made(&[HOST]));
+    assert_eq!(world.post(&ann, make).await.status, StatusCode::CREATED);
+    drop(place);
+    let first = room.place(Uuid::new_v4()).await.ok().unwrap();
+    let second = room.place(Uuid::new_v4()).await.ok().unwrap();
+    let reply = world.post(&ann, own.clone()).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.text()
+    );
+    assert!(!error(&reply).contains("yours"), "{}", reply.text());
+    drop((first, second));
+    assert_eq!(world.post(&ann, own).await.status, StatusCode::CREATED);
+    world.setup.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn keys_are_read_twenty_times_a_minute() {
     let world = World::new().await;
@@ -976,7 +1315,23 @@ async fn keys_are_read_twenty_times_a_minute() {
     // Others can, and she can have one made.
     let mut of_all = right;
     of_all["scope"] = "global".into();
-    world.add(&world.root, of_all).await;
+    world.add(&world.root, of_all.clone()).await;
+    // An API token counts as somebody of its own.
+    let root = sqlx::query_scalar("SELECT id FROM users WHERE is_admin");
+    let root = root.fetch_one(&world.setup.pool).await.unwrap();
+    let (router, pool) = (&world.setup.router, &world.setup.pool);
+    let program = Client::program(router, pool, root, &[("secrets", true)]);
+    let (_, program) = program.await;
+    let mut wrong = of_all;
+    wrong["ssh_key"]["passphrase"] = "wrong".into();
+    for expected in [
+        vec![StatusCode::BAD_REQUEST; 20],
+        vec![StatusCode::TOO_MANY_REQUESTS],
+    ] {
+        for status in expected {
+            assert_eq!(world.post(&program, wrong.clone()).await.status, status);
+        }
+    }
     world
         .add(&world.ann, World::own("a", self::made(&[HOST])))
         .await;

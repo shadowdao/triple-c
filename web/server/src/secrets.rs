@@ -395,6 +395,30 @@ pub async fn for_user(
         .collect())
 }
 
+/// The most of [`choices`] that are looked up.
+const MOST_CHOICES: i64 = 20;
+
+/// Which servers `user` has chosen a shared SSH key for, and on which of their systems. A few
+/// at most: each can be 10 KiB, and a system says it of its own ones.
+pub async fn choices(
+    pool: &PgPool,
+    user: Uuid,
+    secret: Uuid,
+) -> Result<Vec<(Option<Value>, Vec<Uuid>)>> {
+    sqlx::query_as(
+        "SELECT c.chosen_for, array_agg(y.id ORDER BY y.id)
+         FROM system_secrets c JOIN systems y ON y.id = c.system_id
+         WHERE c.secret_id = $1 AND y.owner_id = $2
+         GROUP BY c.chosen_for ORDER BY min(y.id::text) LIMIT $3",
+    )
+    .bind(secret)
+    .bind(user)
+    .bind(MOST_CHOICES)
+    .fetch_all(pool)
+    .await
+    .context("cannot look up what a secret was chosen for")
+}
+
 #[derive(sqlx::FromRow)]
 struct Usable {
     #[sqlx(flatten)]

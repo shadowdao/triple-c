@@ -118,7 +118,8 @@ async fn ssh_keys_come_to_secrets_in_use_and_can_be_taken_back() {
     let before = shape(&pool).await;
     let rows = async || -> String {
         let rows = "SELECT concat((SELECT string_agg(s::text, ';' ORDER BY s.id) FROM secrets s),
-            (SELECT string_agg(c::text, ';' ORDER BY c::text) FROM system_secrets c))";
+            (SELECT string_agg(concat(c.system_id, c.secret_id), ';' ORDER BY c.secret_id)
+                FROM system_secrets c))";
         sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap()
     };
     let kept = rows().await;

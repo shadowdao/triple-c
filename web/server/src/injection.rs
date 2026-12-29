@@ -9,13 +9,13 @@
 //! that starts a terminal**, or of the one that writes git's file. It is never
 //! part of a command, which everybody on a system can read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::{PgExecutor, Postgres, Transaction};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -29,7 +29,7 @@ use crate::memory::{NoPlace, Taken};
 use crate::secrets::{self, variable_rule, Scope, SecretStore, SecretValue, SecretView};
 use crate::secrets::{VariableRule, MAX_CHOSEN};
 use crate::settings::{self, Effective, Mode, Prepared};
-use crate::ssh_keys::{SshKey, MOST_ON_A_SYSTEM};
+use crate::ssh_keys::{self, SshKey, MOST_ON_A_SYSTEM};
 use crate::systems::SystemId;
 use crate::terminals::Kind;
 use crate::AppState;
@@ -93,6 +93,9 @@ pub struct Listed {
     pub withheld: Option<&'static str>,
     /// What else there is to know about it.
     pub remark: Option<&'static str>,
+    /// If it is withheld because it is for other servers now, which it was chosen for, as
+    /// [`ssh_keys::servers`] has them.
+    pub chosen_for: Option<Value>,
 }
 
 /// Which backend a new terminal is to have.
@@ -226,6 +229,8 @@ const CHANGED: &str = "it was being changed";
 const UNREADABLE: &str = "it cannot be read: save its value again";
 /// Nothing writes them on a system yet, so none is opened for one either.
 const NOT_YET: &str = "systems do not get SSH keys yet";
+const OTHER_SERVERS: &str = "its servers were changed by whoever manages it: look at them and \
+                             choose it again";
 const TOO_MANY_KEYS: &str = "a system gets at most 20 SSH keys, and others come first";
 const SECOND_FOR_HOST: &str = "another secret for this git host comes first: git uses this one \
                                only where the repository's URL has its user name";
@@ -247,6 +252,21 @@ pub fn variables<'a>(kind: &str, meta: &'a Value) -> Vec<&'a str> {
 
 fn is_ssh_key(secret: &SecretView) -> bool {
     secret.kind == "ssh_key"
+}
+
+/// Whether the choice of this secret holds only for the servers that it was for then.
+fn is_for_servers(secret: &SecretView) -> bool {
+    is_ssh_key(secret) && !matches!(secret.scope, Scope::User(_))
+}
+
+/// What this one was chosen for, if it is for more by now and nobody requires it.
+pub fn outgrown(secret: &SecretView, chosen_for: Option<&Value>) -> Option<Value> {
+    if !is_for_servers(secret) || secret.terms.required {
+        return None;
+    }
+    let then = chosen_for.cloned();
+    let then = then.unwrap_or_else(|| json!({ "hosts": [], "host_keys": [] }));
+    ssh_keys::is_wider(&secret.meta, &then).then_some(then)
 }
 
 /// Whether it is what Claude signs in with.
@@ -373,10 +393,13 @@ async fn judge(
 }
 
 /// The secrets that were chosen for a system, also those that its owner may not
-/// use any more.
-pub async fn chosen(db: impl PgExecutor<'_>, system: SystemId) -> Result<Vec<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT secret_id FROM system_secrets WHERE system_id = $1 ORDER BY secret_id",
+/// use any more. With each what [`save`] remembers of a shared SSH key.
+pub async fn chosen(
+    db: impl PgExecutor<'_>,
+    system: SystemId,
+) -> Result<Vec<(Uuid, Option<Value>)>> {
+    sqlx::query_as(
+        "SELECT secret_id, chosen_for FROM system_secrets WHERE system_id = $1 ORDER BY secret_id",
     )
     .bind(system)
     .fetch_all(db)
@@ -398,6 +421,8 @@ async fn judge_once(
         *given = Injected::default();
     }
     let chosen = chosen(&state.pool, system).await?;
+    let chosen_for: HashMap<Uuid, Option<Value>> = chosen.iter().cloned().collect();
+    let chosen: Vec<Uuid> = chosen.into_iter().map(|(id, _)| id).collect();
     let mut wanted = secrets::usable_by(&state.pool, owner, now).await?;
     wanted.retain(|secret| {
         let is_everywhere = secret.terms.required || secret.terms.on_all_systems;
@@ -419,8 +444,11 @@ async fn judge_once(
         // Not whom it is for but who saved it: a team's manager is no admin either.
         let is_of_admin = secret.set_by_admin && !matches!(secret.scope, Scope::User(_));
         ssh_keys += usize::from(is_ssh_key(&secret));
+        let then = chosen_for.get(&secret.id).and_then(Option::as_ref);
+        let outgrown = outgrown(&secret, then);
         let mut withheld = (is_ssh_key(&secret) && ssh_keys > MOST_ON_A_SYSTEM)
             .then_some(TOO_MANY_KEYS)
+            .or_else(|| outgrown.is_some().then_some(OTHER_SERVERS))
             .or_else(|| never(&secret))
             .or_else(|| {
                 let is_kept_out = !is_of_admin && !beside.own_keys && leads_elsewhere(&names);
@@ -484,6 +512,7 @@ async fn judge_once(
             secret: Some(secret),
             withheld,
             remark,
+            chosen_for: outgrown,
         });
     }
     for id in chosen {
@@ -498,6 +527,7 @@ async fn judge_once(
                 chosen: true,
                 withheld: Some(reason),
                 remark: None,
+                chosen_for: None,
             });
         }
     }
@@ -817,9 +847,15 @@ pub(crate) fn json_size(text: &str) -> usize {
     each.sum()
 }
 
+/// Secrets by their IDs, with the version that somebody has looked at.
+pub type Seen = HashMap<Uuid, String>;
+
 /// The secrets with these IDs, if `owner` may choose them together for a system
 /// at `now`: not found if they cannot use one, and a conflict if two are in
 /// each other's way or none of their systems could have one.
+///
+/// `seen` has the versions of some of them that whoever chooses has looked at: a conflict if
+/// one is another by now.
 ///
 /// Pass the transaction of the change, after
 /// [`crate::auth::authorize_change`] and before anything of the system is
@@ -828,8 +864,13 @@ pub async fn choose(
     tx: &mut Transaction<'_, Postgres>,
     owner: Uuid,
     ids: &[Uuid],
+    seen: &Seen,
     now: DateTime<Utc>,
 ) -> Result<Vec<SecretView>, ApiError> {
+    if seen.keys().any(|id| !ids.contains(id)) {
+        let reason = "seen has a secret that is not chosen";
+        return Err(ApiError::Invalid(reason.into()));
+    }
     if ids.len() > MAX_CHOSEN {
         let reason = format!("a system can have at most {MAX_CHOSEN} secrets");
         return Err(ApiError::Invalid(reason));
@@ -847,6 +888,13 @@ pub async fn choose(
     let is_missing = |id: &Uuid| chosen.iter().all(|secret| secret.id != *id);
     if ids.iter().any(is_missing) {
         return Err(ApiError::NotFound);
+    }
+    let is_other = |secret: &SecretView| {
+        let seen = seen.get(&secret.id);
+        seen.is_some_and(|version| *version != secret.version.to_string())
+    };
+    if chosen.iter().any(is_other) {
+        return Err(ApiError::changed());
     }
     let shared = |secret: &&SecretView| never(secret) == Some(SHARED_BEDROCK);
     if let Some(secret) = chosen.iter().find(shared) {
@@ -916,12 +964,19 @@ fn clash(one: &SecretView, other: &SecretView) -> Option<String> {
 }
 
 /// Makes `chosen` the secrets of the system, whose row must be locked or new.
+///
+/// Of a shared SSH key it remembers for which servers. One that was chosen before keeps what is
+/// remembered, unless it is among `seen`: whoever changes something else has not looked at it.
 pub async fn save(
     tx: &mut Transaction<'_, Postgres>,
     system: SystemId,
     chosen: &[SecretView],
+    seen: &Seen,
 ) -> Result<()> {
     let ids: Vec<Uuid> = chosen.iter().map(|secret| secret.id).collect();
+    let servers = |secret| is_for_servers(secret).then(|| ssh_keys::servers(&secret.meta));
+    let servers: Vec<Option<Value>> = chosen.iter().map(servers).collect();
+    let seen: Vec<Uuid> = seen.keys().copied().collect();
     sqlx::query("DELETE FROM system_secrets WHERE system_id = $1 AND secret_id <> ALL($2)")
         .bind(system)
         .bind(&ids)
@@ -929,11 +984,15 @@ pub async fn save(
         .await
         .context("cannot change the secrets of a system")?;
     sqlx::query(
-        "INSERT INTO system_secrets (system_id, secret_id) SELECT $1, unnest($2::uuid[])
-         ON CONFLICT DO NOTHING",
+        "INSERT INTO system_secrets AS there (system_id, secret_id, chosen_for)
+             SELECT $1, * FROM unnest($2::uuid[], $3::jsonb[])
+         ON CONFLICT (system_id, secret_id) DO UPDATE SET chosen_for = excluded.chosen_for
+             WHERE there.secret_id = ANY($4)",
     )
     .bind(system)
     .bind(&ids)
+    .bind(&servers)
+    .bind(&seen)
     .execute(&mut **tx)
     .await
     .map_err(|error| anyhow!(error).context("cannot save the secrets of a system"))?;

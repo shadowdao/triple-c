@@ -3598,7 +3598,7 @@ lost. The newer version can be started on the restored database at any time, and
 
 **To go back to the version from before SSH keys**, no backup is needed, as long as no later version has changed the
 database. Stop the service (`docker compose stop web`), and in the database run
-`DELETE FROM secrets WHERE kind = 'ssh_key'; ALTER TABLE secrets DROP CONSTRAINT secrets_kind_check, ADD CONSTRAINT secrets_kind_check CHECK (kind IN ('anthropic_api_key', 'bedrock', 'git', 'env')); DELETE FROM _sqlx_migrations WHERE description = 'ssh keys';`.
+`DELETE FROM secrets WHERE kind = 'ssh_key'; ALTER TABLE system_secrets DROP COLUMN chosen_for; ALTER TABLE secrets DROP CONSTRAINT secrets_kind_check, ADD CONSTRAINT secrets_kind_check CHECK (kind IN ('anthropic_api_key', 'bedrock', 'git', 'env')); DELETE FROM _sqlx_migrations WHERE description = 'ssh keys';`.
 Then get the older source and run `docker compose up -d --build`. The SSH keys that were saved are lost, also those that were
 made here and are nowhere else.
 
