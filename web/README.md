@@ -10,6 +10,9 @@ Your [variables and secrets](#variables-and-secrets) are there too, and the
 [notes](#shared-memory) that your agents keep for each other. `/admin` is for admins. All of it, and
 the rest, is in the JSON API under `/api/`.
 
+**Setting it up: [web/docs/deploy.md](docs/deploy.md)**, from the first command to the first system.\
+**Using it: [web/docs/user-guide.md](docs/user-guide.md).** This file is the reference.
+
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
 
