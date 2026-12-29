@@ -101,7 +101,8 @@ pub fn in_path(parts: &[&str]) -> Option<usize> {
 
 /// Its name is one of keys, but it is on the short list of those that most
 /// likely have none: an example for `.env`, a `Dockerfile`, a compose file, the
-/// colours of a design. It goes if [`super::doubt`] finds nothing in it.
+/// colours of a design. The two of Docker are looked at in the same way where
+/// their name says nothing, for people write passwords into them. It goes if [`super::doubt`] finds nothing in it.
 /// Everything that is not on the list stays.
 pub fn is_doubtful(parts: &[&str]) -> bool {
     let Some((file, folders)) = parts.split_last() else {
@@ -126,19 +127,26 @@ pub fn is_doubtful(parts: &[&str]) -> bool {
         let is_tools = TOOLS.contains(&without_copy(last).as_str());
         !is_tools && (SAMPLES.contains(&small.as_str()) || is_of_design(file))
     };
-    is_listed && like_a_key(parts).is_some()
+    match like_a_key(parts) {
+        Some(_) => is_listed,
+        None => has_docker_name(file),
+    }
 }
 
 /// `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` and so on. A
 /// `compose.env` or `compose.secrets.yml` has the real ones.
 fn is_of_docker(file: &str) -> bool {
+    has_docker_name(file) && !names_a_key(file)
+}
+
+fn has_docker_name(file: &str) -> bool {
     let small = file.to_lowercase();
     let is_file = small
         .strip_prefix("dockerfile")
         .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
     let is_compose = (small.ends_with(".yml") || small.ends_with(".yaml"))
         && words(&small).iter().any(|word| word == "compose");
-    (is_file || is_compose) && !names_a_key(file)
+    is_file || is_compose
 }
 
 /// `colors.json` in `tokens`, `design-tokens.json`.

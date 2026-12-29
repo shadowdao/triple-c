@@ -4,63 +4,30 @@
 //! one system: the container `TCW_LIVE_CONTAINER`, whose agent is reached through
 //! `docker exec`. It does nothing unless it is asked for.
 
-use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use triple_c_web::jobs::JobTiming;
-use triple_c_web::{moves, routes};
+use triple_c_web::routes;
 
 mod common;
 
+use common::container::agent_in;
 use common::enrol::{add_system, enrol, with_credential};
-use common::machine::{agent, reach, Agent, Machine};
+use common::machine::{reach, Machine};
 use common::moves::new_code;
 use common::service::{Place, Service};
 use common::{add_user, drop_test_db, state, test_db, Client};
 
-/// Each stream is one line into the container, where the real agent listens.
-fn in_container(name: String) -> Agent {
-    agent(move |stream| {
-        let name = name.clone();
-        async move {
-            let mut line = tokio::process::Command::new("docker")
-                .args(["exec", "-i", &name, "socat", "-", "TCP:127.0.0.1:47900"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            let (mut to, mut from) = (line.stdin.take().unwrap(), line.stdout.take().unwrap());
-            let (mut read, mut write) = tokio::io::split(stream);
-            let there = async {
-                let _ = tokio::io::copy(&mut read, &mut to).await;
-                // Its answer may still come.
-                std::future::pending::<()>().await;
-            };
-            let back = async {
-                let _ = tokio::io::copy(&mut from, &mut write).await;
-                let _ = write.shutdown().await;
-            };
-            tokio::select! { () = there => {}, () = back => {} }
-        }
-    })
-}
-
 async fn started(place: &Place, like: &triple_c_web::AppState) -> Service {
-    let service = Service::start(place, like, JobTiming::default()).await;
-    let state = service.state.clone();
-    tokio::spawn(moves::run(state.clone(), state.stopping.clone()));
-    service
+    Service::start(place, like, JobTiming::default()).await
 }
 
 async fn connected(place: &Place, credential: &str, container: &str) -> Machine {
     let authorization = with_credential(credential);
     loop {
         if let Ok(socket) = reach(place.address, &authorization).await {
-            if let Some(machine) = Machine::try_on(socket, in_container(container.into())).await {
+            if let Some(machine) = Machine::try_on(socket, agent_in(container.into())).await {
                 return machine;
             }
         }

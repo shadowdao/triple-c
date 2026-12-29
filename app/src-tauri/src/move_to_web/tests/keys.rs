@@ -120,7 +120,7 @@ fn files_of_keys_and_their_copies_are_known_by_name() {
         "SKILL.md", "LICENSE.txt", "scripts/peel.sh", "scripts/tokenizer.py", "token_counter.py", "tokens.css", "token.py", "tokenizer.json", "reset-password.md",
         "authentication.md", "secrets-management.md", "api-key-rotation.md", "environment.md", "env.py", "keyboard.json", "monkey.png", "keynote.pdf",
         "package.json", "config.json", "config.yaml", "requirements.txt", "data.csv", "turkey.txt", "aws/setup.md", "docker/build.sh", "docs/aws.md", "images/a.png",
-        "template.docx", "schema.xsd", "newsletter.txt", "old", "copy.txt", "v1.2/notes.txt", "wgpu.conf", "id.txt", "a.b.c",
+        "template.docx", "compose.md", "schema.xsd", "newsletter.txt", "old", "copy.txt", "v1.2/notes.txt", "wgpu.conf", "id.txt", "a.b.c",
     ];
     for name in others {
         let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
@@ -135,6 +135,18 @@ fn files_of_keys_and_their_copies_are_known_by_name() {
     ] {
         let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
         assert!(in_path(&parts).is_none() && is_doubtful(&parts), "{name}");
+    }
+    // Nothing in their name is one of keys, but people write passwords into them.
+    for name in [
+        "compose.yml", "docker-compose.yaml", "a/compose.override.yml", "Dockerfile", "a/Dockerfile.dev", "compose.auth.yml", "deploy/docker-compose.prod.yml",
+    ] {
+        let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
+        assert!(in_path(&parts).is_none() && is_doubtful(&parts), "{name}");
+    }
+    // Beside keys, or if it says that it has some, it stays in any case.
+    for name in ["secrets/compose.yml", "aws/compose.yml", "compose.secrets.yml", "Dockerfile.env"] {
+        let parts: Vec<&str> = ["peel"].into_iter().chain(name.split('/')).collect();
+        assert!(in_path(&parts).is_some() && !is_doubtful(&parts), "{name}");
     }
     // A name that is a token itself.
     let name = format!("{}.txt", tokens()[0]);
@@ -228,8 +240,8 @@ fn a_file_with_a_doubtful_name_is_only_clear_without_any_value() {
         "API_KEY=changeme",
         "API_KEY=change-me",
         "API_KEY=xxxxxxxxxxxx",
-        "API_KEY=sk-xxxxxxxx",
-        "API_KEY=sk-ant-api03-your-key-goes-here",
+        "API_KEY=s¦k-xxxxxxxx",
+        "API_KEY=s¦k-ant-api03-your-key-goes-here",
         "API_KEY=...",
         "API_KEY=********",
         "DB_PASSWORD=password",
@@ -252,11 +264,148 @@ fn a_file_with_a_doubtful_name_is_only_clear_without_any_value() {
         "{\"color\": {\"key\": {\"value\": \"#1A2b3C\"}, \"dark\": \"{color.red.500}\"}}",
         "# Get your API key: https://console.vendor.io/settings/keys",
     ] {
+        // No scanner is to find a whole one in the source, not even one that is made up.
+        let text = text.replace('¦', "");
         assert!(is_clear(text.as_bytes()), "{text}");
     }
     // Each of the words by which a value is known as a token elsewhere.
     for token in tokens() {
         assert!(!is_clear(token.as_bytes()), "{token}");
+    }
+}
+
+/// Not everybody writes a password right behind its name.
+#[test]
+fn a_value_is_found_wherever_it_stands_to_its_name() {
+    for text in [
+        // Arguments one by one.
+        "command: [\"x\", \"--password\", \"Sommer2024\"]",
+        "command: ['redis-server', '--requirepass', 'Sommer2024']",
+        "CMD [\"x\",\"--api-key\",\"abc\"]",
+        "command: [x, --password, Sommer2024]",
+        "command: [\"x\", \"-password\", \"Sommer2024\"]",
+        "command:\n  - x\n  - --password\n  - Sommer2024\n",
+        "command:\n  - \"--password\"\n  # the old one\n  - \"Sommer2024\"\n",
+        "[\n  \"--password\",\n  \"Sommer2024\"\n]",
+        "command: [\n  --password,\n  Sommer2024\n]",
+        "RUN x --password \\\n  Sommer2024",
+        "RUN x --password changeme --token Sommer2024",
+        // On a line further down.
+        "passwords:\n  - your-key\n  - Sommer2024\n",
+        "passwords:\n- your-key\n\n# another\n- Sommer2024\n",
+        "password:\n  # the one of the house\n  Sommer2024\n",
+        "password: # the one of the house\n  Sommer2024\n",
+        "PASSWORD=\\\nSommer2024",
+        "ENV PASSWORD= \\\r\n  Sommer2024",
+        "PASSWORD=\"\"\"\nSommer2024\n\"\"\"",
+        // The name is a value itself.
+        "- name: SMTP_PASS\n  value: Sommer2024",
+        "- name: SMTP_PASS\n  # of the house\n  value: \"Sommer2024\"",
+        "- value: Sommer2024\n  name: SMTP_PASS",
+        "- {name: SMTP_PASS, value: Sommer2024}",
+        "{\"name\": \"SMTP_PASS\", \"value\": \"Sommer2024\"}",
+        "\"Key\": \"SMTP_PASS\",\n\"Value\": \"Sommer2024\"",
+        // Other names.
+        "PASSCODE=Sommer2024",
+        "WIFI_PSK=Sommer2024",
+        "CREDS=Sommer2024",
+        "SECRET_VALUE=Sommer2024",
+        "TOKEN_GITHUB=Sommer2024",
+        "tokenGithub: Sommer2024",
+        "API_KEY_GITHUB=Sommer2024",
+        "PASSWORD_EU=Sommer2024",
+        "DB_PASSWORD_1A=Sommer2024",
+        "DB_PASS_EU=Sommer2024",
+        "- name: PASSWORD_EU\n  value: Sommer2024",
+    ] {
+        assert!(!is_clear(text.as_bytes()), "{text}");
+    }
+    for text in [
+        "command: [\"x\", \"--password\", \"$PASSWORD\", \"--port\", \"80\"]",
+        "command: [\"x\", \"--password\", \"${PASSWORD:?is missing}\"]",
+        "command: [\"x\", \"--no-password\", \"--port\", \"80\"]",
+        "command: [\"x\", \"--no-password\"]\nports:\n  - \"80:80\"",
+        "command:\n  - --password\n  - ${PASSWORD:?is missing}\n  - --port\n  - \"80\"",
+        "command:\n  - --no-password\n  - --port\n",
+        "passwords:\n  - your-key\n  # another\n  - changeme\nports:\n  - 80:80\n",
+        "secrets:\n  - source: db\n    target: /run/db\n  - db_password\nports:\n  - 80:80\n",
+        "secrets:\n  db:\n    file: ./db.txt\n  other:\n    external: true\n",
+        "ENV PASSWORD=changeme \\\n  PORT=80",
+        "ENV PASSWORD= \\\n  PORT=80",
+        "- name: SMTP_PASS\n  value: changeme\n- name: PORT\n  value: 80",
+        "- name: SMTP_PASS\n  valueFrom: x\n- name: PORT\n  value: 80",
+        "- {name: SMTP_PASS, value: \"${SMTP_PASS}\"}",
+        "- {name: SMTP_PASS, value: ${SMTP_PASS}}",
+        "- name: PORT\n  value: 80\n- name: SMTP_PASS\n  value: ${SMTP_PASS}",
+        "POSTGRES_PASSWORD_FILE=/run/secrets/db",
+        "TOKEN_URL=https://example.com/token",
+        "PASSWORD_MIN_LENGTH=12",
+        "TOKEN_GITHUB=your-token\nPASSWORD_EU=",
+        "image: example/secrets-init:1.2",
+        "image: example/token-refresher:1.2",
+        "RUN x --password \\\n  $PASSWORD",
+        "secrets:\n  db:\n    - anything\n",
+    ] {
+        assert!(is_clear(text.as_bytes()), "{text}");
+    }
+}
+
+/// Nothing with which a comment can begin makes a value one.
+#[test]
+fn a_value_that_begins_as_a_comment_does_is_found() {
+    let mut seed = 7u64;
+    let mut random = |many: usize| -> String {
+        let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            letters[(seed >> 33) as usize % letters.len()] as char
+        };
+        // One digit at least, or it can be two words.
+        format!(
+            "{}7{}",
+            next(),
+            (2..many).map(|_| next()).collect::<String>()
+        )
+    };
+    let mut values = vec!["Sommer2024".to_string()];
+    for many in [12, 16, 24, 32, 44] {
+        values.extend((0..200).map(|_| random(many)));
+    }
+    for sign in [
+        "/", "//", "/*", "#", "##", ";", "*", "-", "--", "<!--", "%", "!",
+    ] {
+        for value in &values {
+            for text in [
+                format!("password:\n  {sign}{value}\n"),
+                format!("password: # of the house\n  {sign}{value}\n"),
+                format!("password: {sign}{value}\n"),
+                format!("PASSWORD={sign}{value}\n"),
+                format!("PASSWORD=\\\n{sign}{value}\n"),
+                format!("PASSWORD=changeme {sign}{value}\n"),
+                format!("RUN x --password \\\n  {sign}{value}\n"),
+                format!("RUN x --password {sign}{value}\n"),
+                format!("command: [\"x\", \"--password\", \"{sign}{value}\"]"),
+                format!("command:\n  - --password\n  - {sign}{value}\n"),
+                format!("passwords:\n  - your-key\n  - {sign}{value}\n"),
+                format!("- name: SMTP_PASS\n  value: {sign}{value}\n"),
+            ] {
+                assert!(!is_clear(text.as_bytes()), "{text}");
+            }
+        }
+    }
+    for text in ["PASSWORD=\\\naB3dE5=", "password: <!--Sommer-->"] {
+        assert!(!is_clear(text.as_bytes()), "{text}");
+    }
+    for text in [
+        "password:\n  // of the house\n  changeme\n",
+        "password:\n  #\n  ## of the house\n  changeme\n",
+        "password: changeme # of the house\n",
+        "RUN x --password \\\n  # of the house\n  changeme\n",
+        "RUN x --no-password --port=80 -v",
+    ] {
+        assert!(is_clear(text.as_bytes()), "{text}");
     }
 }
 
@@ -266,13 +415,13 @@ fn a_token_is_only_made_up_if_all_of_it_is() {
     let real = chance(24);
     for text in [
         format!("ghp_{}yOur{}", &real[..12], &real[12..]),
-        format!("ghp_example{real}"),
+        format!("gh¦p_example{real}"),
         format!("glpat-{}-your-{}", &real[..8], &real[8..16]),
-        format!("glpat-your-{}", &real[..15]),
+        format!("gl¦pat-your-{}", &real[..15]),
         format!("hf_{real}dummy{}", &real[..8]),
         format!("AK¦IA{}", "Q3YOUR7PLM2XKD5T"),
         format!("AIza{real}insert{}", &real[..8]),
-        format!("sk-ant-api03-placeholder-{real}"),
+        format!("s¦k-ant-api03-placeholder-{real}"),
         format!("ghp_{real}12345678"),
         format!("ghp_{real}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
         format!(
@@ -290,9 +439,9 @@ fn a_token_is_only_made_up_if_all_of_it_is() {
         "gh¦p_yourtokenyourtokenyourtoken",
         "gh¦p_YourGithubTokenGoesHere",
         "gh¦p_abcdefghijklmnopqrstuvwxyz1234567890",
-        "sk-ant-api03-xxxxxxxxxxxxxxxxxxxxxxxx",
+        "s¦k-ant-api03-xxxxxxxxxxxxxxxxxxxxxxxx",
         "gl¦pat-INSERT-YOUR-TOKEN-HERE",
-        "hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "h¦f_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     ] {
         let text = text.replace('¦', "");
         assert!(!in_text(text.as_bytes()), "{text}");
@@ -317,7 +466,7 @@ fn keys_are_found_in_a_text() {
         "-----BEGIN PUBLIC KEY-----",
         "-----BEGIN CERTIFICATE-----",
         "Tokens begin with ghp_, sk-ant- or AKIA.",
-        "ghp_xxxx, sk-ant-..., npm_install_everything",
+        "gh¦p_xxxx, s¦k-ant-..., n¦pm_install_everything",
         "a task-force-of-many-people-in-one-room-or-two",
         "class=\"sk-loading-spinner-of-the-large-kind\"",
         "Keep the private key in a safe.",
@@ -326,18 +475,18 @@ fn keys_are_found_in_a_text() {
         "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
         "aws_secret_access_key = je7MtGbClwBF/2Zp9Utk/h3yCo8nvbEXAMPLEKEY",
         "AK¦IAXXXXXXXXXXXXXXXX",
-        "ghp_your_github_token",
-        "GITHUB_TOKEN=ghp_<your token of forty letters and digits>",
-        "ghp_example1234567890",
-        "sk-ant-api03-your-key-goes-here",
-        "sk-ant-placeholder-not-a-key",
-        "OPENAI_API_KEY=sk-proj-your-api-key-goes-here",
+        "gh¦p_your_github_token",
+        "GITHUB_TOKEN=gh¦p_<your token of forty letters and digits>",
+        "gh¦p_example1234567890",
+        "s¦k-ant-api03-your-key-goes-here",
+        "s¦k-ant-placeholder-not-a-key",
+        "OPENAI_API_KEY=s¦k-proj-your-api-key-goes-here",
         "SLACK_BOT_TOKEN=xo¦xb-your-bot-token",
         "xo¦xb-1234567890-your-token",
-        "sk_test_your_key_goes_here",
-        "tskey-auth-your-key-goes-here",
-        "whsec_your_signing_secret_here",
-        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0",
+        "s¦k_test_your_key_goes_here",
+        "t¦skey-auth-your-key-goes-here",
+        "w¦hsec_your_signing_secret_here",
+        "e¦yJhbGciOiJIUzI1NiJ9.e¦yJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0",
         // And what people write in manuals and programs.
         "\"password\": \"SecurePass123!\"",
         "\"password\": \"P@ssw0rd123!\"",
@@ -352,7 +501,7 @@ fn keys_are_found_in_a_text() {
         "secret: kubernetes-dashboard-csrf",
         "\"next_token\": \"Ab3dE6gH9jK2mN5pQ8rT\"",
         "postgres://user:password@localhost:5432/app",
-        "hvs.is_the_beginning_of_a_vault_token",
+        "h¦vs.is_the_beginning_of_a_vault_token",
     ] {
         // For the secret scan, which would take some of them for real ones.
         let text = text.replace('¦', "");
@@ -574,6 +723,8 @@ async fn what_has_the_name_of_a_key_goes_if_there_is_none_in_it() {
             "docker/compose.yml",
             b"db_pwd: Sommer2024 tcw-mark\n".to_vec(),
         ),
+        // Outside of `docker` too.
+        ("compose.yml", b"db_pwd: Sommer2024 tcw-mark\n".to_vec()),
         (
             "tokens/dark.json",
             format!("{{\"t\":\"{}\"}}", chance(16)).into_bytes(),
@@ -616,7 +767,7 @@ async fn what_has_the_name_of_a_key_goes_if_there_is_none_in_it() {
         stays,
         [
             (".env.example.local", Why::Hidden), ("a/.env.sample", Why::HasKey), ("b/.env.example/", Why::Hidden),
-            ("c/env.template", Why::Key), ("docker/compose.env", Why::Key), ("docker/compose.yml", Why::HasKey),
+            ("c/env.template", Why::Key), ("compose.yml", Why::HasKey), ("docker/compose.env", Why::Key), ("docker/compose.yml", Why::HasKey),
             ("env.example", Why::Key), ("env.sample", Why::HasKey), ("env.template", Why::Key), ("example.p12", Why::Key),
             ("tokens/alice.json", Why::Key), ("tokens/dark.json", Why::HasKey),
         ]

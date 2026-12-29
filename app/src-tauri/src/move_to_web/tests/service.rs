@@ -49,6 +49,13 @@ pub struct Inner {
     /// How many bytes of pieces came.
     pub bytes: usize,
     pub most_piece: Option<usize>,
+    /// The size of each, and when it came.
+    pub pieces: Vec<(usize, std::time::Instant)>,
+    /// How fast it lets the app go, and for how many pieces somebody types. An older one
+    /// says neither.
+    pub says: Option<(u64, usize)>,
+    /// So long takes each piece of more than 32 KiB.
+    pub takes: Duration,
     /// The answer to this is held back for so long; it is done at once.
     pub hold: Option<(&'static str, Duration)>,
     /// It names another number of files each time.
@@ -220,8 +227,14 @@ impl Inner {
                 }
                 data.extend_from_slice(body);
                 self.bytes += body.len();
+                self.pieces.push((body.len(), std::time::Instant::now()));
                 assert!(data.len() as u64 <= *size);
-                answer(200, json!({"received": data.len()}))
+                let mut there = json!({"received": data.len()});
+                if let Some((pace, typed)) = self.says {
+                    there["pace"] = pace.into();
+                    there["typing"] = (self.pieces.len() < typed).into();
+                }
+                answer(200, there)
             }
             ("POST", ["bundles", _, "unpack"]) => {
                 let Some((number, sum, size, data)) = self.current.take() else {
@@ -246,10 +259,14 @@ async fn handle(
 ) -> Response {
     let what = format!("{method} {}", uri.path());
     let hold = service.inner().hold;
+    let takes = match method == Method::PUT && body.len() > 32 << 10 {
+        true => service.inner().takes,
+        false => Duration::ZERO,
+    };
     let answer = handled(service, method, uri, headers, body).await;
     match hold {
         Some((at, long)) if at == what => tokio::time::sleep(long).await,
-        _ => {}
+        _ => tokio::time::sleep(takes).await,
     }
     answer
 }

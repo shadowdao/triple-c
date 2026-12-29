@@ -343,12 +343,14 @@ impl AgentLimit {
 /// than there are copies at once: passes that are good are only forgotten for others that
 /// are. Strangers from many addresses are held up by the limit for everybody together.
 const MOST_OF_MOVES: usize = 56;
+/// How often the app of one move can ask in a minute.
+pub(crate) const REQUESTS_OF_MOVE: u32 = 2400;
 /// What all of it takes at most.
 pub(crate) const MOVE_LIMIT: usize = of_credentials(MOST_OF_MOVES);
 
 /// The limit on codes and passes of the desktop app, as for those at `/mcp` and apart from
-/// them and from API tokens, so that none stops another. Each can ask 600 times a minute:
-/// that is 5 MiB a second in pieces of 512 KiB. Failures count for a [`customer`], who has more
+/// them and from API tokens, so that none stops another. Each can ask 2400 times a minute:
+/// that is 20 MiB a second in pieces of 512 KiB. Failures count for a [`customer`], who has more
 /// networks than are remembered.
 pub struct MoveLimit(AgentLimit);
 
@@ -356,7 +358,7 @@ impl Default for MoveLimit {
     fn default() -> MoveLimit {
         MoveLimit(AgentLimit {
             by: customer,
-            ..AgentLimit::of(600, MOST_OF_MOVES)
+            ..AgentLimit::of(REQUESTS_OF_MOVE, MOST_OF_MOVES)
         })
     }
 }

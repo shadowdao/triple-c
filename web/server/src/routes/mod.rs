@@ -71,7 +71,7 @@ pub use limit::{
     ActivityLimit, AgentLimit, AwsLimit, ConnectLimit, MoveLimit, NotesLimit, SignInLimit,
     TokenLimit,
 };
-pub(crate) use limit::{AWS_LIMIT, MOVE_LIMIT};
+pub(crate) use limit::{AWS_LIMIT, MOVE_LIMIT, REQUESTS_OF_MOVE};
 pub use sign_in::{prune as prune_sign_ins, report_turned_away};
 pub use terminals::TerminalTiming;
 

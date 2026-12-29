@@ -131,7 +131,9 @@ async fn type_keys(mut terminal: Attached, stop: Arc<AtomicBool>) -> Vec<f64> {
             }
         }
         took.push(begin.elapsed().as_secs_f64() * 1000.0);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Not in step with the pieces, or all keys would fall between two or into one.
+        let wait = 60 + u64::from(rand::random::<u8>() / 2);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
     }
     took
 }
@@ -146,8 +148,13 @@ async fn terminal(client: &AgentClient) -> Attached {
     client.attach(&spec, 80, 24).await.unwrap()
 }
 
-/// Does `what` while keys are typed, and prints how long both took.
-async fn measured<T>(client: &AgentClient, name: &str, what: impl Future<Output = T>) -> (T, f64) {
+/// Does `what` while keys are typed, and prints how long both took: all of it, and what 99 of
+/// 100 keys stay below.
+async fn measured<T>(
+    client: &AgentClient,
+    name: &str,
+    what: impl Future<Output = T>,
+) -> (T, f64, f64) {
     let stop = Arc::new(AtomicBool::new(false));
     let keys = tokio::spawn(type_keys(terminal(client).await, stop.clone()));
     let begin = Instant::now();
@@ -158,13 +165,14 @@ async fn measured<T>(client: &AgentClient, name: &str, what: impl Future<Output 
     keys.sort_by(f64::total_cmp);
     let at = |part: f64| keys[((keys.len() - 1) as f64 * part) as usize];
     println!(
-        "  {name}: {took:.1} s; {} keys, middle {:.0} ms, 90% {:.0} ms, longest {:.0} ms",
+        "  {name}: {took:.1} s; {} keys, middle {:.0} ms, 90% {:.0} ms, 99% {:.0} ms, longest {:.0} ms",
         keys.len(),
         at(0.5),
         at(0.9),
+        at(0.99),
         at(1.0)
     );
-    (done, took)
+    (done, took, at(0.99))
 }
 
 fn accepted(status: StatusCode, text: &str) {
@@ -242,21 +250,23 @@ async fn a_project_gets_into_a_real_system() {
         for (number, bundle) in (1..).zip(&bundles) {
             // Over the slow line a part of the first is enough to see what it does.
             let is_part = rate < 1e9 && number == 1;
-            let sent = match is_part {
-                true => &bundle[..30 * PIECE],
-                false => &bundle[..],
-            };
+            let most = Duration::from_secs(if is_part { 60 } else { 600 });
             if rate < 1e9 && number == 2 {
                 break;
             }
             let reply = app.announce(number, bundle).await;
             accepted(reply.status, reply.text());
             let (mut each, whole) = (Vec::new(), sum(bundle));
+            let (mut at, mut is_quiet) = (0, false);
+            // As `move_to_web/run.rs` of the app goes on, with what the service says.
             let send = async {
-                for (at, piece) in sent.chunks(PIECE).enumerate() {
+                let started = Instant::now();
+                while at < bundle.len() && started.elapsed() < most {
                     let begin = Instant::now();
+                    let size = if is_quiet { 32 << 10 } else { PIECE };
+                    let piece = &bundle[at..bundle.len().min(at + size)];
                     // Not `app.piece`, which goes over the whole bundle each time.
-                    let (at, own) = (at * PIECE, sum(piece));
+                    let own = sum(piece);
                     let path =
                         format!("/api/move/bundles/{number}/{at}?bundle={whole}&sha256={own}");
                     let mut request = app.request(Method::PUT, &path);
@@ -264,16 +274,26 @@ async fn a_project_gets_into_a_real_system() {
                     let reply = send(&setup.router, request).await;
                     accepted(reply.status, reply.text());
                     each.push(begin.elapsed().as_millis());
+                    let is_felt = is_quiet || begin.elapsed() > Duration::from_millis(200);
+                    let said = reply.json();
+                    is_quiet = is_felt && said["typing"] == true;
+                    at += piece.len();
+                    let pace = Duration::from_millis(said["pace"].as_u64().unwrap());
+                    sleep_until(begin + pace).await;
                 }
             };
-            let (_, took) = measured(&client, "sending", send).await;
+            let (_, took, keys) = measured(&client, "sending", send).await;
+            // What somebody who works in the system does not notice.
+            let least = 2.0 * delay.as_secs_f64() * 1000.0;
+            let good = if delay.is_zero() { 30.0 } else { 60.0 };
+            assert!(
+                (least..good).contains(&keys),
+                "99% of keys took up to {keys} ms"
+            );
             let shown: Vec<_> = each.iter().step_by(each.len().div_ceil(12)).collect();
             println!("    pieces took, in ms: {shown:?}");
-            let speed = sent.len() as f64 / took / 1e6;
-            println!(
-                "    {:.1} MB, {speed:.1} MB a second",
-                sent.len() as f64 / 1e6
-            );
+            let speed = at as f64 / took / 1e6;
+            println!("    {:.1} MB, {speed:.1} MB a second", at as f64 / 1e6);
             if is_part {
                 continue;
             }
@@ -283,7 +303,7 @@ async fn a_project_gets_into_a_real_system() {
                 is_true(&setup, "work IS NULL").await;
                 app.show().await.json()
             };
-            let (shown, _) = measured(&client, "unpacking", unpack).await;
+            let (shown, ..) = measured(&client, "unpacking", unpack).await;
             assert_eq!(shown["failure"], Value::Null, "{shown}");
         }
         if rate < 1e9 {
@@ -297,7 +317,7 @@ async fn a_project_gets_into_a_real_system() {
                 is_true(&setup, "work IS NULL").await;
                 app.show().await.json()
             };
-            let (shown, _) = measured(&client, "placing", place).await;
+            let (shown, ..) = measured(&client, "placing", place).await;
             assert_eq!(shown["placed"]["files"], 5040, "{shown}");
             assert_eq!(
                 shown["placed"]["counts"],

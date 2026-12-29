@@ -357,13 +357,36 @@ async fn a_list_that_goes_backwards_ends() {
 }
 
 #[tokio::test]
-async fn it_is_done_although_the_end_cannot_be_told() {
-    let service = Service::start().await;
-    let app = App::new();
-    service.instead("POST /finish", u32::MAX, 500, json!({"error": "x"}));
-    app.begun(&service).await;
-    app.done().await;
-    assert!(app.copies.kept_text(&app.project).is_none());
+async fn if_the_end_cannot_be_told_it_is_not_said_that_it_was_heard() {
+    // The last two are a proxy's.
+    for status in [500, 503, 401, 404] {
+        let service = Service::start().await;
+        let app = App::new();
+        service.instead("POST /finish", u32::MAX, status, json!({"error": "x"}));
+        app.begun(&service).await;
+        app.ended_unseen().await;
+        assert!(!service.inner().is_finished);
+        assert!(app.copies.kept_text(&app.project).is_none());
+        app.again().ended_unseen().await;
+    }
+}
+
+#[tokio::test]
+async fn nor_is_it_after_cancel() {
+    for status in [503, 401, 404] {
+        let service = Service::start().await;
+        let app = App::new();
+        // It is under way when somebody cancels, and then there is another answer.
+        service.inner().hold = Some(("POST /api/move/finish", ms(2500)));
+        service.instead("POST /finish", u32::MAX, status, json!({"error": "x"}));
+        app.begun(&service).await;
+        service.until("POST /finish").await;
+        service.inner().hold = None;
+        app.cancel().await;
+        app.ended_unseen().await;
+        assert!(!service.inner().is_finished);
+        app.again().ended_unseen().await;
+    }
 }
 
 #[tokio::test]
@@ -398,7 +421,7 @@ async fn at_the_end(status: u16) -> (Service, App) {
 }
 
 #[tokio::test]
-async fn a_copy_that_has_ended_before_the_service_said_so_is_not_done() {
+async fn a_copy_that_has_ended_before_the_service_said_so_shows_what_came_of_it() {
     // The answer is lost, or the copy was taken back meanwhile: the pass says the same.
     for is_lost in [true, false] {
         let service = Service::start().await;
@@ -416,18 +439,15 @@ async fn a_copy_that_has_ended_before_the_service_said_so_is_not_done() {
             service.instead("POST /finish", 1, 401, ended);
         }
         app.begun(&service).await;
-        assert_eq!(
-            app.stopped().await,
-            ("end-unseen".to_string(), [false, false, true])
-        );
-        let View::Stopped { problem, .. } = app.view() else {
-            unreachable!();
-        };
-        assert!(problem.text.contains("page of the system"));
+        let there = app.ended_unseen().await;
+        assert!(there.placed.files > 0);
         assert!(app.copies.kept_text(&app.project).is_none());
+        assert_eq!(app.files(), ["done.json", "lock"]);
+        // After a restart, too, until somebody has read it.
+        let app = app.again();
+        assert_eq!(app.ended_unseen().await, there);
+        assert_eq!(app.copies.forget(&app.project).await.unwrap(), View::None);
         assert!(app.folder_is_empty());
-        // Nor after a restart.
-        assert_eq!(app.again().view(), View::None);
     }
 }
 
@@ -441,17 +461,28 @@ async fn cancel_while_the_end_is_told_does_not_say_that_it_is_done() {
     service.until("POST /finish").await;
     service.inner().hold = None;
     assert!(service.inner().is_finished);
-    assert_eq!(code_of(&app.cancel().await), "end-unseen");
-    assert_eq!(app.stopped().await.1, [false, false, true]);
+    assert!(matches!(
+        app.cancel().await,
+        View::Done {
+            is_unseen: true,
+            ..
+        }
+    ));
+    assert!(app.ended_unseen().await.placed.files > 0);
     assert!(app.copies.kept_text(&app.project).is_none());
-    assert!(app.folder_is_empty());
 }
 
 #[tokio::test]
 async fn cancel_before_the_end_could_be_told_tells_it() {
     let (service, app) = at_the_end(503).await;
     service.inner().instead.clear();
-    assert!(matches!(app.cancel().await, View::Done { .. }));
+    assert!(matches!(
+        app.cancel().await,
+        View::Done {
+            is_unseen: false,
+            ..
+        }
+    ));
     assert!(service.inner().is_finished && !service.inner().is_cancelled);
 }
 
@@ -460,7 +491,8 @@ async fn an_app_that_is_closed_while_the_end_is_told_knows_what_came_of_it() {
     let (service, app) = at_the_end(503).await;
     app.copies.kill_for_tests(&app.project).await;
     let app = app.again();
-    assert!(matches!(app.view(), View::Done { .. }));
+    // Whether the service has heard it, nobody knows.
+    assert!(app.ended_unseen().await.placed.files > 0);
     assert!(app.copies.kept_text(&app.project).is_none());
     assert_eq!(app.files(), ["done.json", "lock"]);
     drop(service);
