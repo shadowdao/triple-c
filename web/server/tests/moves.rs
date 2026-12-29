@@ -170,6 +170,10 @@ async fn a_code_is_shown_once_and_gives_the_app_a_pass() {
 
     let list = world.list().await;
     assert_eq!(list[0]["state"], "open");
+    assert_eq!(list[0]["arrived"], 0);
+    // The clock of whoever looks may be wrong.
+    let now = time(&world.client.get(&world.path()).await.json()["now"]);
+    assert!((Utc::now() - now).abs() < TimeDelta::minutes(2));
     let stored = world.stored().await;
     assert!(stored.contains(&made["id"].as_str().unwrap().to_owned()));
     for secret in [&code, &pass] {

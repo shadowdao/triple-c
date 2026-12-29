@@ -62,10 +62,13 @@ pub async fn list(
     Id(id): Id,
 ) -> Result<Json<Value>, ApiError> {
     let system = systems::find(&state.pool, &user, SystemId(id)).await?;
-    let moves = moves::list(&state.pool, &user, system.id, Utc::now()).await?;
+    let now = Utc::now();
+    let moves = moves::list(&state.pool, &user, system.id, now).await?;
     // Why nothing goes on now, if so.
     let trouble = sending::trouble(&state, system.id);
-    Ok(Json(json!({ "moves": moves, "trouble": trouble })))
+    Ok(Json(
+        json!({ "moves": moves, "trouble": trouble, "now": now.to_rfc3339() }),
+    ))
 }
 
 /// Withdraws a code, or ends a move whose app has its pass already.

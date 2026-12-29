@@ -84,6 +84,12 @@ impl World {
         let _ = worker.await;
     }
 
+    /// How many bytes have come, as the owner sees it.
+    async fn arrived(&self) -> usize {
+        let list = ok(self.client.get(&self.path("")).await);
+        list["moves"][0]["arrived"].as_u64().unwrap() as usize
+    }
+
     /// The app of a new move, which gets the ID of the samples.
     async fn app(&self) -> App {
         let app = App::started(&self.setup.router, &self.client, self.system).await;
@@ -253,13 +259,17 @@ async fn a_project_comes_in_pieces_and_is_placed_and_taken_back() {
         assert_eq!(name, &format!("1.{sum}.{offset}.{size}"));
     }
     assert!(world.mover.files().is_empty());
+    // The owner sees how much has come, also of a bundle that is not unpacked yet.
+    assert_eq!(world.arrived().await, FIRST.len());
     accepted(app.unpack(1).await);
     assert_eq!(app.rest().await["unpacked"], 1);
+    assert_eq!(world.arrived().await, FIRST.len());
     // Whoever did not hear that asks again.
     accepted(app.unpack(1).await);
     app.send_bundle(2, SECOND, PIECE).await;
     accepted(app.unpack(2).await);
     assert_eq!(app.rest().await["unpacked"], 2);
+    assert_eq!(world.arrived().await, FIRST.len() + SECOND.len());
     assert!(
         world.mover.files().is_empty(),
         "something is there before it is placed"
