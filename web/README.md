@@ -3401,7 +3401,7 @@ AWS first**, and look in the console: a restored database does not know them. Th
 so for every version before it: the ways below begin only once a database is restored that does not have the change. An update from a version
 before platforms at AWS brings both changes at once, and then only the backup leads back.
 
-**If you go back by more than one of the ways in this file**, take the newest first: copies from the desktop app, systems at AWS, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.
