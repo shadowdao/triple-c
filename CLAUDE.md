@@ -1223,7 +1223,8 @@ never a "move".
   restart are the same case. Whatever repeats must have an end if nothing moves on, or wait visibly.
 - Tests: `tests/sending.rs` against a small service in the process (`tests/service.rs`); `tests/whole.rs` (ignored) from
   a container through the app's code and the **real** service into another container. Run it after changes to
-  `client.rs`, `run.rs` or the service's `moves`; how is written at its top.
+  `client.rs`, `run.rs` or the service's `moves`; how is written at its top. `tests/live_copy.rs` is the app as
+  a program for the service's live test into a VM (`a_copy_from_first_to_last` in `web/server/tests/live_proxmox.rs`).
 
 ### Marketplace
 

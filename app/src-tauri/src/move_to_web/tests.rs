@@ -27,6 +27,8 @@ mod hostile;
 mod keys;
 mod live;
 #[cfg(target_os = "linux")]
+mod live_copy;
+#[cfg(target_os = "linux")]
 mod packing;
 mod parts;
 #[cfg(target_os = "linux")]
