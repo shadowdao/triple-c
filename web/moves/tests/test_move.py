@@ -355,6 +355,7 @@ class Calls(Test):
             there.chmod(0o700)
         self.assertEqual(files(self.claude), {f"{FOLDER}/memory/MEMORY.md": b"mine\n"})
 
+    @unittest.skipIf(os.geteuid() == 0, "root may enter everything; it runs in the containers too")
     def test_a_project_that_may_not_be_entered_is_passed_over(self):
         self.write("projects/-z/a.jsonl", b"{}\n")
         closed = self.write("projects/-closed/a.jsonl", b"{}\n").parent
