@@ -586,7 +586,7 @@ async fn every_route_enforces_its_access() {
             "{name} names something: mark it `object`, so that its ownership check is tested"
         );
     }
-    assert_eq!((terminals, on_aws, of_moves), (1, 1, 11));
+    assert_eq!((terminals, on_aws, of_moves), (1, 1, 12));
     assert!(public > 0 && signed_in > 0 && admins > 0 && connectors > 0 && in_areas > 30);
 
     common::drop_test_db(pool).await;
@@ -680,7 +680,7 @@ async fn what_the_desktop_app_has_opens_its_own_move_and_nothing_else() {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}");
         }
     }
-    assert!(walked > 150 && own == 11, "{walked} {own}");
+    assert!(walked > 150 && own == 12, "{walked} {own}");
     assert_eq!(
         (count("activity").await, count("systems").await),
         before,
@@ -926,7 +926,7 @@ fn window() -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 24] = [
+const NOT_LIMITED: [&str; 25] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
     // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
@@ -964,6 +964,9 @@ const NOT_LIMITED: [&str; 24] = [
     "PUT /api/move/bundles/{bundle}/{offset}",
     "POST /api/move/bundles/{bundle}/unpack",
     "POST /api/move/place",
+    // It changes nothing, and has that limit too. The names are in the body, as nothing on the
+    // way is to write them down.
+    "POST /api/move/look",
     // Every page sends it, and it changes when a device was seen. It adds to the log
     // only as it removes a device of somebody else, which spent the limit.
     "POST /api/me/devices/visit",

@@ -144,6 +144,8 @@ pub struct AppState {
     pub file_timing: files::FileTiming,
     /// The downloads that are running.
     pub downloads: Arc<files::Downloads>,
+    /// Whether copies can bring the files of a project: see [`config::Config::copies_files`].
+    pub copies_files: bool,
     /// When systems were asked about their updates in vain.
     pub looks: Arc<updates::look::Looks>,
     /// Who worked when a system was to be updated.
@@ -214,6 +216,7 @@ impl AppState {
             installation: Uuid::nil(),
             pool,
             provider: Arc::new(auth::oidc::Provider::new(&config.oidc)?),
+            copies_files: config.copies_files,
             config: Arc::new(config),
             sign_in_limit: Arc::default(),
             turned_away: Arc::default(),

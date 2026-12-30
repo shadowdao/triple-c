@@ -34,6 +34,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep_until, Instant};
 use triple_c_web::agent::{AgentClient, Attached, ExecSpec, Output};
+use triple_c_web::systems::SystemId;
 
 mod common;
 
@@ -213,21 +214,8 @@ async fn a_project_gets_into_a_real_system() {
     ] {
         println!("{name}");
         let delay = Duration::from_millis(delay);
-        let system = add_system(&setup.pool, setup.ann, &name.replace(' ', "-")).await;
-        let (credential, ..) = enrol(&setup.pool, system).await;
-        let through = line(setup.address, Line { delay, rate }).await;
-        let connector = agent(async |mut stream| {
-            let mut agent = TcpStream::connect(AGENT).await.unwrap();
-            agent.set_nodelay(true).unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut agent).await;
-        });
-        let _machine = Machine::connect(through, &with_credential(&credential), connector).await;
-        let client = loop {
-            match state.hub.agent(system) {
-                Ok(client) => break client,
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-            }
-        };
+        let (system, _machine) = connected(&setup, name, Line { delay, rate }).await;
+        let client = state.hub.agent(system).unwrap();
         let owner = setup.ann().await;
         let app = App::started(&setup.router, &owner, system).await;
         sqlx::query("UPDATE moves SET id = $1::uuid WHERE state = 'open'")
@@ -351,6 +339,159 @@ async fn a_project_gets_into_a_real_system() {
             .execute(&setup.pool)
             .await
             .unwrap();
+    }
+    worker.abort();
+    setup.finish().await;
+}
+
+/// A system behind such a line, whose agent is the real one.
+async fn connected(setup: &Setup, name: &str, through: Line) -> (SystemId, Machine) {
+    let system = add_system(&setup.pool, setup.ann, &name.replace(' ', "-")).await;
+    let (credential, ..) = enrol(&setup.pool, system).await;
+    let through = line(setup.address, through).await;
+    let connector = agent(async |mut stream| {
+        let mut agent = TcpStream::connect(AGENT).await.unwrap();
+        agent.set_nodelay(true).unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut agent).await;
+    });
+    let machine = Machine::connect(through, &with_credential(&credential), connector).await;
+    while setup.state.hub.agent(system).is_err() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (system, machine)
+}
+
+/// How an app sends the pieces of a bundle.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    /// So many at once, whatever the service says.
+    Always(usize),
+    /// As many as the service says, and small ones while somebody types who would feel it.
+    AsItSays,
+}
+
+/// Sends pieces for as long as `most`, and says how much of the bundle has come.
+async fn send_for(app: &App, bundle: &Arc<Vec<u8>>, way: Way, most: Duration) -> usize {
+    let reply = app.announce(1, bundle).await;
+    accepted(reply.status, reply.text());
+    let whole = sum(bundle);
+    let (mut received, mut next) = (0, 0);
+    let mut at_once = match way {
+        Way::Always(count) => count,
+        Way::AsItSays => reply.json()["at_once"].as_u64().unwrap() as usize,
+    };
+    let mut is_quiet = false;
+    let mut under_way = tokio::task::JoinSet::new();
+    let started = Instant::now();
+    let mut may_begin = started;
+    loop {
+        let is_over = started.elapsed() >= most || next == bundle.len();
+        // Only one can wait for the one in front of it, and no further away than one piece.
+        let has_room = under_way.len() < at_once && next <= received + PIECE;
+        if !is_over && has_room {
+            sleep_until(may_begin).await;
+            may_begin = Instant::now() + Duration::from_millis(26);
+            let size = if is_quiet { 32 << 10 } else { PIECE };
+            let end = bundle.len().min(next + size);
+            let ahead = if under_way.is_empty() {
+                ""
+            } else {
+                "&ahead=yes"
+            };
+            let (app, bundle, whole) = (app.clone(), bundle.clone(), whole.clone());
+            under_way.spawn(async move {
+                let begin = Instant::now();
+                let piece = &bundle[next..end];
+                let own = sum(piece);
+                let path = format!("/api/move/bundles/1/{next}?bundle={whole}&sha256={own}{ahead}");
+                let mut request = app.request(Method::PUT, &path);
+                *request.body_mut() = Body::from(piece.to_vec());
+                (send(&app.router, request).await, begin.elapsed())
+            });
+            next = end;
+            continue;
+        }
+        let Some(done) = under_way.join_next().await else {
+            return received;
+        };
+        let (reply, took) = done.unwrap();
+        accepted(reply.status, reply.text());
+        let said = reply.json();
+        received = received.max(said["received"].as_u64().unwrap() as usize);
+        if way == Way::AsItSays {
+            at_once = said["at_once"].as_u64().unwrap() as usize;
+            is_quiet = said["typing"] == true && (is_quiet || took > Duration::from_millis(200));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a workspace with the real agent: see above"]
+async fn two_pieces_at_once_are_faster_and_keys_stay_as_quick() {
+    let setup = Setup::empty(|state| state.copies_files = true).await;
+    let worker = tokio::spawn(triple_c_web::moves::run(
+        setup.state.clone(),
+        setup.state.stopping.clone(),
+    ));
+    let megabit = 1e6 / 8.0;
+    for (name, rate) in [
+        ("40 ms away", 1e12),
+        ("40 ms away, 100 Mbit a second", 100.0 * megabit),
+        ("40 ms away, 20 Mbit a second", 20.0 * megabit),
+    ] {
+        println!("{name}");
+        let delay = Duration::from_millis(20);
+        let (system, _machine) = connected(&setup, name, Line { delay, rate }).await;
+        let client = setup.state.hub.agent(system).unwrap();
+        let app = App::started(&setup.router, &setup.ann().await, system).await;
+        let plan = json!({
+            "format": 2, "project": "Garden", "files": 200_000, "bytes": 1u64 << 30,
+            "memory": "beside", "workspace_files": 190_000, "workspace_bytes": 1u64 << 29,
+            "largest": 1u64 << 29,
+        });
+        let reply = app.send_json(Method::PUT, "/api/move/plan", plan).await;
+        accepted(reply.status, reply.text());
+        let mut speeds = Vec::new();
+        for (way, how) in [
+            (Way::Always(1), "one"),
+            (Way::Always(2), "two at once"),
+            (Way::AsItSays, "as the service says"),
+        ] {
+            // Another one each time, so that nothing of it is there.
+            let bundle: Vec<u8> = (0..400 << 17)
+                .flat_map(|_| rand::random::<[u8; 8]>())
+                .collect();
+            let bundle = Arc::new(bundle);
+            let sent = send_for(&app, &bundle, way, Duration::from_secs(20));
+            let (sent, took, keys) = measured(&client, how, sent).await;
+            let speed = sent as f64 / took / 1e6;
+            println!("    {:.1} MB, {speed:.1} MB a second", sent as f64 / 1e6);
+            speeds.push(speed);
+            if way == Way::AsItSays {
+                // Whoever types hardly notices it, also over a narrow line.
+                assert!((40.0..80.0).contains(&keys), "99% of keys took {keys} ms");
+            }
+        }
+        // Nobody types, so an app that does as it is told is as fast as two at once.
+        let bundle: Vec<u8> = (0..400 << 17)
+            .flat_map(|_| rand::random::<[u8; 8]>())
+            .collect();
+        let begin = Instant::now();
+        let most = Duration::from_secs(20);
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let sent = send_for(&app, &Arc::new(bundle), Way::AsItSays, most).await;
+        let took = begin.elapsed().as_secs_f64() - 12.0;
+        let speed = sent as f64 / took / 1e6;
+        println!(
+            "  nobody types: {:.1} MB, {speed:.1} MB a second",
+            sent as f64 / 1e6
+        );
+        if rate > 1e9 {
+            assert!(speeds[1] > 1.5 * speeds[0], "{speeds:?}");
+            assert!(speed > 1.5 * speeds[0], "{speed} {speeds:?}");
+        }
+        assert_eq!(app.give_up().await, StatusCode::NO_CONTENT);
+        is_true(&setup, "bool_and(NOT left_over)").await;
     }
     worker.abort();
     setup.finish().await;

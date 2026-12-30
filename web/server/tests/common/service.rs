@@ -65,6 +65,7 @@ impl Service {
         state.installation = installation;
         state.machine_timing = like.machine_timing;
         state.update_timing = like.update_timing;
+        state.copies_files = like.copies_files;
         state.activity_limit = like.activity_limit.clone();
         let listener = bound(place.address).listen(1024).unwrap();
 
