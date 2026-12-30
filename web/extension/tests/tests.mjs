@@ -1711,7 +1711,8 @@ const TESTS = {
         const choice = document.getElementById("for");
         return { names: [...choice.options].map(({ textContent }) => textContent), whole: document.getElementById("whole").textContent };
       });
-    await until("both are there", async () => (await seen()).names.length === 2);
+    // The list comes first, the rest once the extension has answered.
+    await until("both are there", async () => (await seen()).names.length === 2 && (await seen()).whole !== "");
     const { names, whole } = await seen();
     check(names.every((name, at) => name.length <= 30 && name.endsWith(services[at].slice(-12))), `they are ${names}`);
     check(whole === services[0].slice("https://".length), `the whole one is ${whole}`);
