@@ -1432,8 +1432,8 @@ const TESTS = {
 
   async a_file_that_changes_on_the_device_is_not_mixed(world) {
     const { page } = await begin(world);
-    // More than one piece, however large.
-    const size = 1200 * KIB;
+    // More than two pieces, however large: the last is read after a look at those before it.
+    const size = 2100 * KIB;
     let count = 0;
     world.way.meddle = async (asked) => {
       if (isPiece(asked) && (count += 1) === 2) await page.evaluate(() => void (globalThis.hasChanged = true));
@@ -1458,7 +1458,7 @@ const TESTS = {
 
   async an_upload_goes_on_after_a_reload(world) {
     const { page } = await begin(world);
-    const content = randomBytes(900 * KIB);
+    const content = randomBytes(2100 * KIB);
     let count = 0;
     world.way.meddle = (asked) => (isPiece(asked) && (count += 1) > 2 ? "hang" : undefined);
     await choose(page, [file("a.bin", content), file("b.bin", content)]);
@@ -1515,7 +1515,8 @@ const TESTS = {
 
   async an_upload_waits_and_is_cancelled(world) {
     const { page } = await begin(world);
-    const content = randomBytes(900 * KIB);
+    // More than two pieces, also once the line is found to be very quick.
+    const content = randomBytes(2100 * KIB);
     let release = null;
     const held = () => new Promise((done) => (release = done));
     let count = 0;
@@ -1756,6 +1757,11 @@ const TESTS = {
     await choose(page, [file("100%.txt", Buffer.from("x"))]);
     await button(page, "Put the paths into the terminal").click();
     await typed("'/workspace/my shop/it'\\''s.txt' '/workspace/my shop/100%.txt' ");
+    // Closed and opened again it is as it was, with its uploads.
+    await button(page, "Close the files").click();
+    await opens.click();
+    await isIn(page, "my shop");
+    check((await page.locator("#beside .upload").count()) === 2, "it began anew");
     await button(page, "Go to /workspace").click();
     await isIn(page, "workspace");
     const one = await menu(page, "a.txt");
@@ -1822,9 +1828,12 @@ const TESTS = {
     await page.evaluate(() => lookAgain());
     check((await page.locator("#status").textContent()) === "Attached.", "the terminal says something else");
     world.way.meddle = () => undefined;
-    await page.evaluate(() => shown.socket.close());
+    // Also not by itself again before the press.
+    await page.evaluate(() => {
+      shown.socket.close();
+      Object.defineProperty(shown, "socket", { get: () => null, set: () => {} });
+    });
     const one = await menu(page, "a.txt");
-    await page.evaluate(() => Object.defineProperty(shown, "socket", { value: null, writable: true }));
     await button(one, "Put the path into the terminal").click();
     await sees(page, "The terminal is not connected. Try again once it is.");
   },
