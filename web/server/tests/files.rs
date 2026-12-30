@@ -366,6 +366,9 @@ async fn each_value_of_the_setting_holds_at_once() {
             let make = world.make("workspace", &old).await;
             let case = format!("{scope} {value} {enforced}");
             assert_eq!(look.status.is_success(), can_look, "{case}");
+            if can_look {
+                assert_eq!(look.json()["allowed"], value, "{case}");
+            }
             assert_eq!(rename.status.is_success(), can_change, "{case}");
             assert_eq!(make.status.is_success(), can_change, "{case}");
             let refusals =

@@ -359,6 +359,18 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/files.js",
+            Access::Public,
+            get(page::files_script),
+        ),
+        route(
+            Method::GET,
+            "/uploads.js",
+            Access::Public,
+            get(page::uploads_script),
+        ),
+        route(
+            Method::GET,
             "/copies.js",
             Access::Public,
             get(page::copies_script),

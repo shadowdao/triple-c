@@ -1485,16 +1485,16 @@ def brings(kind, entries):
     found = {"programs"} if any(entry.run for entry in entries) else set()
     for entry in entries:
         if kind != "skill" or os.path.basename(entry.path).lower() == "skill.md":
-            found |= brought_by(kind, entry)
+            with open(entry.staged, "rb") as file:
+                found |= brought_by(kind, file.read(BRINGS), entry.size)
     return sorted(found)
 
 
-def brought_by(kind, entry):
-    with open(entry.staged, "rb") as file:
-        data = file.read(BRINGS)
+def brought_by(kind, data, size):
+    """By the beginning of a file and its whole size."""
     text = data.decode("utf-8", "replace").replace("\r\n", "\n")
     # Read as far as it can be; the rest may be anything.
-    found = {"unclear"} if entry.size > BRINGS or "\ufffd" in text else set()
+    found = {"unclear"} if size > BRINGS or "\ufffd" in text else set()
     head = HEAD_OF_TEXT.match(text)
     if head:
         head = head[1]

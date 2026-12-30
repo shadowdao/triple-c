@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::extract::ws::{Message as AgentMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -34,6 +34,7 @@ use triple_c_web::AppState;
 use uuid::Uuid;
 
 use super::enrol::{add_system, enrol, with_credential};
+use super::files::{self, Tree};
 use super::kit::Kit;
 use super::machine::{serving, soon, Agent, Machine, Socket};
 use super::mover::Mover;
@@ -198,6 +199,8 @@ pub struct Tmux {
     pub no_conversations: Option<(i64, String)>,
     /// What runs the real `triple-c-move` there, if a copy is to come.
     pub mover: Option<Mover>,
+    /// Real folders with the real `triple-c-browse`, if there are any.
+    pub tree: Option<Tree>,
     /// The answer to the next command says that it is there, and waits.
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// The same for the next one that asks for an answer of Claude's.
@@ -706,7 +709,16 @@ async fn exec(
     State(fake): State<Fake>,
     headers: HeaderMap,
     Json(spec): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Response, StatusCode> {
+    let tree = fake.tmux().tree.clone();
+    if let Some(tree) = tree.filter(|_| Tree::is_for(&spec)) {
+        return Ok(files::answer(tree, spec).await);
+    }
+    let answered = exec_here(fake, headers, spec).await;
+    answered.map(IntoResponse::into_response)
+}
+
+async fn exec_here(fake: Fake, headers: HeaderMap, spec: Value) -> Result<Json<Value>, StatusCode> {
     let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     let user = spec["user"].as_str().unwrap().to_owned();
     let env: Vec<String> = serde_json::from_value(spec["env"].clone()).unwrap();
@@ -775,6 +787,10 @@ async fn attach(State(fake): State<Fake>, upgrade: WebSocketUpgrade) -> Response
             return;
         };
         let spec: Value = serde_json::from_str(&spec).unwrap();
+        let tree = fake.tmux().tree.clone();
+        if let Some(tree) = tree.filter(|_| Tree::is_for(&spec)) {
+            return files::given(tree, spec, socket).await;
+        }
         let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
         if command.iter().any(|word| word == "socat") {
             assert_eq!(spec["tty"], false);

@@ -144,7 +144,7 @@ fn nearly_has_a_head(text: &str) -> bool {
 }
 
 /// The letter for which a pattern without case would take it.
-fn small(c: char) -> char {
+pub(super) fn small(c: char) -> char {
     match c {
         '\u{130}' | '\u{131}' => 'i',
         '\u{17f}' => 's',

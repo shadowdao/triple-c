@@ -58,6 +58,8 @@ const FINISH_PAGE: &str = include_str!("../../static/finish.html");
 const FINISH: &str = include_str!("../../static/finish.js");
 const OPEN_PAGE: &str = include_str!("../../static/open-page.js");
 const PORTS: &str = include_str!("../../static/ports.js");
+const FILES: &str = include_str!("../../static/files.js");
+const UPLOADS: &str = include_str!("../../static/uploads.js");
 const PORT_PAGE: &str = include_str!("../../static/port.html");
 const PORT: &str = include_str!("../../static/port.js");
 const COPIES: &str = include_str!("../../static/copies.js");
@@ -133,6 +135,8 @@ pub fn version() -> &'static str {
             FINISH_PAGE,
             FINISH,
             PORTS,
+            FILES,
+            UPLOADS,
             UPDATES,
             PORT_PAGE,
             PORT,
@@ -345,6 +349,16 @@ pub async fn open_page_script(headers: HeaderMap) -> Response {
 /// The addresses of a system's ports.
 pub async fn ports_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, PORTS)
+}
+
+/// The files of a system.
+pub async fn files_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, FILES)
+}
+
+/// Those on their way into one.
+pub async fn uploads_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, UPLOADS)
 }
 
 /// Copies of projects from the desktop app, at their system.
