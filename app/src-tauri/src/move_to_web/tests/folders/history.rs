@@ -62,6 +62,8 @@ async fn a_history_of_which_all_is_known_goes_without_a_yes() {
     sh(&world, "cd shop; printf 'P\\0NG' >picture; yes line | head -c 3000000 >long; git add .; git commit -qm two; git tag -a v1 -m one; git tag v2 v1; git worktree add -q ../fix");
     // Nothing is staged in one whose folder and index are gone.
     sh(&world, "mkdir -p shop/.git/worktrees/old; echo /nowhere/.git >shop/.git/worktrees/old/gitdir; : >shop/.git/info/grafts");
+    // The files of a submodule are not of this one, so nothing is missing without its folder.
+    sh(&world, "cd shop; git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),lib; git commit -qm lib");
     let mut folders = world.folders().await;
     let shown = folders.shown();
     let history = &repository(&shown, "shop").history;
@@ -245,6 +247,16 @@ async fn whatever_git_or_a_folder_hides_asks() {
             vec![Open::Files],
         ),
         (
+            "a file that is gone, whose name is no text and looks like another one",
+            "echo x >$(printf 'b\\377'); echo x >$(printf 'b\\357\\277\\275'); git add .; git commit -qm two; mv $(printf 'b\\377') $HOME/".into(),
+            vec![Open::Files],
+        ),
+        (
+            "a file so deep that nobody goes there",
+            "p=$(printf 'd/%.0s' $(seq 700)); mkdir -p $p; echo x >$p/x; git add .; git commit -qm two".into(),
+            vec![Open::Files],
+        ),
+        (
             "a file of which only the beginning can be seen",
             "yes line | head -c 17000000 >long; git add .; git commit -qm long".into(),
             vec![Open::Files],
@@ -392,7 +404,8 @@ async fn the_time_of_a_repository_ends_what_git_has_started_too() {
         let start = Instant::now();
         let looked = tokio::time::timeout(Duration::from_secs(90), world.folders());
         let shown = looked.await.unwrap().shown();
-        assert!(start.elapsed().as_secs() >= 4, "nobody waited");
+        // Its clock knows whole seconds only.
+        assert!(start.elapsed().as_secs() >= 3, "nobody waited");
         assert_eq!(repository(&shown, "shop").obstacles, [Obstacle::Git].into());
         assert!(repository(&shown, "yard").obstacles.is_empty());
         until_left(&pipe).await;
