@@ -232,8 +232,9 @@ function fitPage() {
   const { height, scale, offsetTop } = visualViewport;
   const { style, dataset } = document.body;
   const isForFinger = hasFinger.matches && !box.hidden;
-  // Whoever has made the page larger sees a part of it, and `height` is that of the part.
-  const whole = Math.round(height * scale);
+  // Whoever has made the page larger sees a part of it, and `height` is that of the part. A page as
+  // for a computer is made smaller, and all of it is seen.
+  const whole = Math.round(height * Math.max(1, scale));
   const wanted = isForFinger ? `${whole}px` : "";
   if (style.height !== wanted) style.height = wanted;
   // The browser has moved the page to show where one types.

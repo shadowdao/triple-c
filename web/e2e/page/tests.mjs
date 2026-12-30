@@ -14919,6 +14919,11 @@ const TESTS = {
       await isHigh("it is as high as before, and larger", high);
       await covers(high);
       await isHigh("it is as high as before", high);
+      // As with "Desktop site" in Chrome, which shows a larger page at a smaller scale.
+      await covers(high, 0.5);
+      await isHigh("it is as high as a page for a computer", 2 * high);
+      await covers(high);
+      await isHigh("it is as high as before that", high);
       await page.context().close();
     }
   },
