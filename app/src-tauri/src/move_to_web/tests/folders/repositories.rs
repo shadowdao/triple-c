@@ -330,8 +330,9 @@ async fn what_stands_in_the_way_of_a_history_is_named_and_the_files_come() {
     assert!(made.unwrap().success());
     world.git("odd", &["checkout", "-q", "-f", "-b", "a/-b"]);
 
-    let folders = world.folders().await;
+    let mut folders = world.folders().await;
     let shown = folders.shown();
+    let mut all = Vec::new();
     for (place, wanted) in [
         ("merging", Some(Obstacle::UnderWay)),
         ("bisects", Some(Obstacle::UnderWay)),
@@ -352,7 +353,7 @@ async fn what_stands_in_the_way_of_a_history_is_named_and_the_files_come() {
             .copied()
             .collect();
         assert_eq!(found, Vec::from_iter(wanted), "{place}");
-        let chosen = world.chosen(&only(&[place])).await;
+        let chosen = ready(folders.choose(&world.inside(), &only(&[place])).await);
         assert_eq!(
             chosen.repositories.len(),
             usize::from(wanted.is_none()),
@@ -368,8 +369,9 @@ async fn what_stands_in_the_way_of_a_history_is_named_and_the_files_come() {
                 "{place}"
             );
         }
-        world.arrives(&only(&[place])).await;
+        all.push(place);
     }
+    world.arrives(&only(&all)).await;
     assert_eq!(repository(&shown, "replaced").left_refs.count, 1);
 }
 
