@@ -1743,6 +1743,211 @@ export interface WebCopyChoice {
   knows: boolean;
 }
 
+// Files of the project: `move_to_web/folders/`. All paths are below `/workspace`. A `path` goes
+// back as it came, and a `name` is what is shown.
+
+/** `move_to_web::folders::choose::Choice`: what is ticked. */
+export interface WebCopyFolderChoice {
+  folders: string[];
+  loose: string[];
+  /** Lines of what is off otherwise. */
+  more: string[];
+  /** Files that look like keys, or are doubtful, each by itself. */
+  keys: string[];
+  /** Repositories whose history needs a yes, and got it. */
+  history: string[];
+  /** Files that can run something, and a yes to them. */
+  runs: string[];
+}
+
+export interface WebCopyFolderAmount extends WebCopyAmount {
+  links: number;
+}
+
+export interface WebCopyPath {
+  path: string;
+  name: string;
+}
+
+/** The first of them by name, and how many there are. */
+export interface WebCopyNamed {
+  count: number;
+  names: string[];
+}
+
+/** `move_to_web::folders::sort::Why`. */
+export type WebCopyFolderWhy =
+  | "remade"
+  | "ignored"
+  | "key"
+  | "has-key"
+  | "doubtful"
+  | "name"
+  | "token-in-name"
+  | "link"
+  | "special"
+  | "unreadable"
+  | "too-large"
+  | "not-a-repository"
+  | "makes-repository";
+
+/** `move_to_web::folders::repositories::Obstacle`: why only the files of a repository can come. */
+export type WebCopyObstacle =
+  | "under-way"
+  | "borrowed"
+  | "partial"
+  | "form"
+  | "elsewhere"
+  | "of-submodule"
+  | "main-stays"
+  | "circle"
+  | "link"
+  | "index"
+  | "branch"
+  | "stash-log"
+  | "unreadable"
+  | "git"
+  | "busy"
+  | "split-index"
+  | "ref-not-text"
+  | "too-large"
+  | "long-path"
+  | "off";
+
+/** `move_to_web::folders::links::Word`: what can run something by itself. */
+export type WebCopyRunsWord =
+  | "claude-settings"
+  | "mcp"
+  | "vscode-tasks"
+  | "envrc"
+  | "mise"
+  | "code-workspace"
+  | "bare-repository"
+  | "claude-skill"
+  | "claude-agent"
+  | "claude-command";
+
+export interface WebCopyRuns extends WebCopyPath {
+  word: WebCopyRunsWord;
+  /** A bare repository: nobody has looked into its history. */
+  has_unseen_history: boolean;
+}
+
+/** `move_to_web::folders::history::Open`: what is not known of a history. */
+export type WebCopyHistoryOpen = "git" | "names" | "index" | "hidden" | "worktree" | "files" | "gone";
+
+export interface WebCopyHistory {
+  /** What may be a key in it: by name, in a file as it is now, or doubtful. */
+  reasons: { name: string; why: WebCopyFolderWhy }[];
+  more_reasons: number;
+  /** To be said with each: in older versions only the names of files were looked at. */
+  is_only_by_names: boolean;
+  open: WebCopyHistoryOpen[];
+  /** It only comes if its repository is in `WebCopyFolderChoice.history`. */
+  needs_yes: boolean;
+  amount: WebCopyFolderAmount;
+}
+
+/** `null` is "not known", and never "none". */
+export interface WebCopyFolderRepository extends WebCopyPath {
+  /** The main repository of a worktree or submodule. */
+  of: string | null;
+  is_worktree: boolean;
+  branch: string | null;
+  ahead: number | null;
+  changed: number | null;
+  stashes: number | null;
+  /** Files that git was told not to look at. */
+  unwatched: number;
+  /** All branches and tags, that is: what only the reflog knows is not counted. */
+  pushed: "all" | "not-all" | "unknown";
+  obstacles: WebCopyObstacle[];
+  history: WebCopyHistory;
+  /** `move_to_web::folders::config::Lost`: what of its settings does not come. */
+  lost: string[];
+  hooks: number;
+  left_refs: WebCopyNamed;
+  left_logs: number;
+}
+
+export interface WebCopyFolderKey extends WebCopyPath {
+  why: WebCopyFolderWhy;
+  is_tracked: boolean;
+}
+
+/** `move_to_web::folders::shown::Aside`. */
+export type WebCopyAside =
+  | "submodule"
+  | "worktree"
+  | "bare-repository"
+  | "in-git"
+  | "empty-folder"
+  | "turned-link";
+
+/** More than one copy can hold: `move_to_web::error::OverLimit`. */
+export interface WebCopyOverLimit {
+  what: "files" | "bytes" | "folders" | "names";
+  has: number;
+  most: number;
+  /** The folder that has the most of it. */
+  name: string;
+}
+
+export interface WebCopyFolder extends WebCopyPath {
+  amount: WebCopyFolderAmount;
+  is_on: boolean;
+  lines: (WebCopyPath & { why: WebCopyFolderWhy; amount: WebCopyFolderAmount })[];
+  more_lines: number;
+  keys: WebCopyFolderKey[];
+  more_keys: number;
+  doubtful: WebCopyFolderKey[];
+  more_doubtful: number;
+  repositories: WebCopyFolderRepository[];
+  stays: Partial<Record<WebCopyFolderWhy, WebCopyNamed>>;
+  aside: Partial<Record<WebCopyAside, WebCopyNamed>>;
+  over: WebCopyOverLimit | null;
+  not_searched: WebCopyNamed;
+  left_links: WebCopyNamed;
+}
+
+/** `move_to_web::folders::shown::Shown`: what a copy could have of `/workspace`. */
+export interface WebCopyFolders {
+  folders: WebCopyFolder[];
+  more_folders: number;
+  loose: (WebCopyPath & { bytes: number; key: WebCopyFolderWhy | null })[];
+  more_loose: number;
+  stays: Partial<Record<WebCopyFolderWhy, WebCopyNamed>>;
+  runs: WebCopyRuns[];
+  more_runs: number;
+  is_incomplete: boolean;
+  over: WebCopyOverLimit | null;
+}
+
+/** `move_to_web::copies::Checked`: what comes of the ticks, before anybody signs in. */
+export interface WebCopyChecked {
+  folders: ({ path: string } & WebCopyFolderAmount)[];
+  files: number;
+  bytes: number;
+  /** Nobody said yes to these yet. */
+  runs: WebCopyRuns[];
+  /** Repositories that come without their history only because nobody said yes to it. */
+  without_yes: WebCopyPath[];
+  over: WebCopyOverLimit | null;
+}
+
+/** `move_to_web::copies::OfFiles`: whether files of the project can go there. */
+export interface WebCopyOfFiles {
+  /** `null` if the system could not be asked. Nothing begins before it is known. */
+  is_possible: boolean | null;
+  /** On the disk with the projects of the system. */
+  needed: number;
+  free: number | null;
+  /** Names that are there already. `to` is how ours will be called; `null`: it stays out. */
+  taken: { name: string; is_folder: boolean; to: string | null }[];
+  /** It could be copied without the files. */
+  has_more: boolean;
+}
+
 /** What becomes of Claude's notes if the system has some: `move_to_web::run::Notes`. */
 export type WebCopyNotes = "beside" | "leave";
 
@@ -1765,6 +1970,8 @@ export interface WebCopyProgress {
   done: number;
   all: number;
   seconds_left: number | null;
+  /** Grows while the system works. Nobody knows how far. */
+  steps?: number;
   waiting: WebCopyProblem | null;
 }
 
@@ -1779,8 +1986,45 @@ export interface WebCopyThing {
 
 /** Something that was chosen and was not sent. */
 export interface WebCopyBehind {
+  /** With `is_of_project` a path below `/workspace`. */
   name: string;
-  why: "gone" | "grown" | "empty" | "changed" | "has-key";
+  why: WebCopyBehindWhy;
+  is_of_project?: boolean;
+}
+
+/** `move_to_web::copying::StayedWhy`. From `removed` on only of files of the project. */
+export type WebCopyBehindWhy =
+  | "gone"
+  | "grown"
+  | "empty"
+  | "changed"
+  | "has-key"
+  | "removed"
+  | "off"
+  | "runs"
+  | { "cannot-come": WebCopyFolderWhy }
+  | "of-git"
+  | { history: WebCopyObstacle }
+  | "history-has-key"
+  | "history-unsure";
+
+/** `move_to_web::run::Came`: a folder of the project in the system, or a loose file. */
+export interface WebCopyCame {
+  kind: string;
+  name: string;
+  status: string;
+  to: string | null;
+  why: string | null;
+  files: number | null;
+  bytes: number | null;
+  links: number | null;
+  repositories: number | null;
+  /** Its files came, but not its history, and why. */
+  history: string | null;
+  /** Repositories in which git finds something else than here, and what. */
+  differs: [string, string[]][];
+  differs_more: number;
+  filtered: number;
 }
 
 /** `move_to_web::run::Lack`: what was chosen and is not there any more. */
@@ -1802,6 +2046,8 @@ export interface WebCopyOutcome {
   beside: WebCopyThing[];
   stayed: WebCopyBehind[];
   more: number;
+  /** Of the project. */
+  folders?: WebCopyCame[];
 }
 
 /** `move_to_web::copies::View`: where the copy of a project is. */
@@ -1815,6 +2061,8 @@ export type WebCopyView =
       conversations: number | null;
       has_memory: boolean;
       trouble: WebCopyProblem | null;
+      /** Only with files of the project. */
+      files?: WebCopyOfFiles;
     }
   | { state: "going"; to: WebCopyTo; progress: WebCopyProgress }
   | {

@@ -365,7 +365,8 @@ async fn handle(
     }
     if is_piece && service.inner().one_line {
         let _line = service.line.lock().await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Much longer than all else that is done for a piece, which two do at once.
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let broken = {
         let mut inner = service.inner();

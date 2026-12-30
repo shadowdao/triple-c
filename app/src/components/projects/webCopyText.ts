@@ -1,5 +1,5 @@
 import { formatBytes } from "../../lib/formatBytes";
-import type { WebCopyBrings, WebCopyProgress, WebCopyThing } from "../../lib/types";
+import type { WebCopyBehindWhy, WebCopyBrings, WebCopyProgress, WebCopyThing } from "../../lib/types";
 
 /** The words of "Copy to Triple-C Web". Those for problems come from `move_to_web/problem.rs`. */
 
@@ -81,7 +81,20 @@ const STAYED: Record<string, string> = {
   "has-key": "has a key or a token in it now",
 };
 
-export const stayedText = (why: string) => STAYED[why] ?? STAYED.gone;
+/** Only of files of the project: `move_to_web::copying::StayedWhy`. */
+const STAYED_OF_PROJECT: Record<string, string> = {
+  removed: "was removed after you chose it",
+  off: "is new, and of a kind that is only copied if you tick it",
+  runs: "can run something by itself, and is new since you chose",
+  "of-git": "is a part of Git that has no place in the system",
+  "history-has-key": "came without its history: something in it looks like a key",
+  "history-unsure": "came without its history: not all of it could be looked through any more",
+};
+
+export function stayedText(why: WebCopyBehindWhy): string {
+  if (typeof why === "string") return STAYED[why] ?? STAYED_OF_PROJECT[why] ?? "was not copied";
+  return "history" in why ? "came without its history" : "cannot be copied";
+}
 
 /** One, and several. */
 const THINGS: [string, string, string][] = [
