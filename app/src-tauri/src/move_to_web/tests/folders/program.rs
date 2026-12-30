@@ -134,11 +134,13 @@ fn both_follow_links_to_the_same_places_and_see_the_same_that_can_run() {
     #[rustfmt::skip]
     const NAMES: &[&str] = &[
         "a", "b", "c", ".claude", ".vscode", "settings.json", "tasks.json", ".mcp.json", ".envrc", "HEAD", "objects", "refs", "commondir", ".git",
+        ".claude/skills", ".claude/agents", ".claude/commands", "skills", "packed-refs",
     ];
     let mut dice = Dice(7);
+    let mut in_claude = 0;
     let mut asked = Vec::new();
     let mut ours = Vec::new();
-    for _ in 0..6_000 {
+    for _ in 0..12_000 {
         let mut paths: Vec<String> = Vec::new();
         for _ in 0..dice.throw(9) {
             let depth = 1 + dice.throw(3);
@@ -180,7 +182,18 @@ fn both_follow_links_to_the_same_places_and_see_the_same_that_can_run() {
                 .map(|(word, _)| json!(word).to_string())
                 .collect();
             let words: Vec<Value> = words.iter().map(|word| word.parse().unwrap()).collect();
-            json!({ "leads": leads, "runs": words })
+            let claude: Vec<Value> = links::in_claude(&files, &folders, &leads)
+                .iter()
+                .map(|one| {
+                    let word = json!(one.word);
+                    let kind = word.as_str().unwrap().strip_prefix("claude-").unwrap();
+                    json!([kind, one.path, one.real])
+                })
+                .collect();
+            in_claude += usize::from(!claude.is_empty());
+            let mut claude: Vec<String> = claude.iter().map(Value::to_string).collect();
+            claude.sort_unstable();
+            json!({ "leads": leads, "runs": words, "in_claude": claude })
         }));
     }
     let Some(theirs) = kit(&["links"], &json!(asked)) else {
@@ -189,11 +202,19 @@ fn both_follow_links_to_the_same_places_and_see_the_same_that_can_run() {
     let (mut out, mut running) = (0, 0);
     for ((asked, ours), theirs) in asked.iter().zip(ours).zip(theirs.as_array().unwrap()) {
         let ours = ours.unwrap_or(Value::Null);
-        assert_eq!(&ours, theirs, "{asked}");
+        let mut theirs = theirs.clone();
+        if let Some(all) = theirs.get_mut("in_claude") {
+            let texts = all.as_array().unwrap().iter().map(Value::to_string);
+            let mut texts: Vec<String> = texts.collect();
+            texts.sort_unstable();
+            *all = json!(texts);
+        }
+        assert_eq!(ours, theirs, "{asked}");
         out += usize::from(ours.is_null());
         running += usize::from(ours["runs"].as_array().is_some_and(|runs| !runs.is_empty()));
     }
-    assert!(out > 300 && running > 300, "{out} {running}");
+    let is_enough = out > 300 && running > 300 && in_claude > 100;
+    assert!(is_enough, "{out} {running} {in_claude}");
 }
 
 /// The kernel follows 40 links, and what comes after those counts too.

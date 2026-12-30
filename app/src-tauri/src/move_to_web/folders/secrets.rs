@@ -25,6 +25,16 @@ pub fn is_name_of_key(file: &str) -> bool {
 
 // ── by what is in it ─────────────────────────────────────────────────────────
 
+/// The same of more than is looked at in one go. The pieces lie over each other, so that a key
+/// is as a whole in one of them.
+pub fn in_long_text(data: &[u8]) -> bool {
+    const OVER: usize = 16 << 10;
+    let starts = (0..data.len()).step_by(keys::MOST_READ - OVER);
+    starts
+        .map(|start| &data[start..data.len().min(start + keys::MOST_READ)])
+        .any(in_text)
+}
+
 /// Everything that `keys.rs` finds, and more.
 pub fn in_text(data: &[u8]) -> bool {
     if keys::in_text(data) {

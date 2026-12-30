@@ -10,10 +10,11 @@ use super::config::{values, Follows, Lost, Module, Remote};
 use super::links::{self, Word};
 use super::names::{is_place, Stage, IN_WORKSPACE};
 use super::repositories::{coming, Belongs, Obstacle, Repository};
-use super::search::look_into;
+use super::search::{self, look_into};
 use super::sort::{sort, to_search, Fate, Sorted, Why};
 use super::tree::{mark, Id, Kind, Seen, ROOT};
 use super::Folders;
+use crate::move_to_web::brings;
 use crate::move_to_web::error::{Limit, MoveError, OverLimit};
 use crate::move_to_web::inside::Inside;
 use crate::move_to_web::rules;
@@ -21,6 +22,8 @@ use crate::move_to_web::rules;
 /// Of a copy, by the format.
 const MOST_BYTES: u64 = 64 << 30;
 const MOST_FOLDERS: usize = 1_000;
+/// Of all skills, agents and commands of a project, so much is read.
+const MOST_BROUGHT: u64 = 256 << 20;
 /// Folders in all folders, and the length of all their paths.
 const MOST_INSIDE: u64 = 400_000;
 const MOST_INSIDE_TEXT: u64 = 64 << 20;
@@ -96,6 +99,9 @@ pub struct Chosen {
     pub follows: Vec<Follows>,
     pub modules: Vec<Module>,
     pub runs: BTreeSet<(Word, String)>,
+    /// Of skills, agents and commands: nobody has read these yet. Until then they count as
+    /// something that can run.
+    pub unread: BTreeSet<Id>,
     /// Links that would lead out of their folder. They stay.
     pub left_links: BTreeSet<String>,
     /// Absolute links that became relative ones.
@@ -120,7 +126,11 @@ impl Folders {
         look_into(inside, &mut self.tree, more).await?;
         self.sorted = sort(&self.tree, &self.repositories, &ticks);
 
-        let chosen = self.settle(|name| choice.folders.contains(name), choice, &ticks);
+        let is_chosen = |name: &str| choice.folders.contains(name);
+        let mut chosen = self.settle(is_chosen, choice, &ticks);
+        if self.read_unread(inside, &chosen).await? {
+            chosen = self.settle(is_chosen, choice, &ticks);
+        }
         if chosen.files.is_empty() && chosen.links.is_empty() {
             return Err(MoveError::NothingChosen);
         }
@@ -331,6 +341,7 @@ impl Folders {
                         .cloned()
                         .collect();
                     chosen.runs = links::runs(&work, &folders, &leads);
+                    self.look_at_claude(&mut chosen, &work, &folders, &leads);
                     break leads;
                 }
                 Err(out) => {
@@ -366,6 +377,65 @@ impl Folders {
             .collect();
         self.say(&mut chosen, &comes);
         chosen
+    }
+
+    /// What of the skills, agents and commands needs a yes, as far as it was read.
+    fn look_at_claude(
+        &self,
+        chosen: &mut Chosen,
+        work: &HashSet<String>,
+        folders: &HashSet<String>,
+        leads: &HashMap<String, Option<String>>,
+    ) {
+        let those = links::in_claude(work, folders, leads);
+        if those.is_empty() {
+            return;
+        }
+        let files: HashMap<&str, (Id, bool)> = chosen
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), (file.id, file.run)))
+            .collect();
+        for one in those {
+            let Some((id, run)) = files.get(one.real.as_str()) else {
+                continue;
+            };
+            let brings = self.brings.get(id);
+            if one.is_text() && brings.is_none() {
+                chosen.unread.insert(*id);
+            }
+            let is_agent = one.word == Word::ClaudeAgent;
+            let does = brings.is_none_or(|brings| brings[usize::from(is_agent)]);
+            if *run || one.is_text() && does {
+                chosen.runs.insert((one.word, one.path));
+            }
+        }
+    }
+
+    /// Reads them. False if there are none.
+    pub async fn read_unread(
+        &mut self,
+        inside: &Inside,
+        chosen: &Chosen,
+    ) -> Result<bool, MoveError> {
+        let mut room = MOST_BROUGHT;
+        // What nobody can read may bring anything.
+        let unknown = chosen.unread.iter().map(|id| (*id, [true; 2]));
+        self.brings.extend(unknown);
+        let ids = chosen.unread.iter().copied().filter(|id| {
+            let size = self.tree[*id].size;
+            let is_read = size <= room && size <= brings::MOST_READ as u64;
+            room -= if is_read { size } else { 0 };
+            is_read
+        });
+        let look = |data: &[u8], size| {
+            [false, true].map(|is_agent| !brings::in_file(data, size, is_agent).is_empty())
+        };
+        let most = brings::MOST_READ as u64;
+        let ids = ids.collect();
+        let read = search::read(inside, &self.tree, ids, most, look).await?;
+        self.brings.extend(read);
+        Ok(!chosen.unread.is_empty())
     }
 
     pub fn is_key(&self, id: Id) -> bool {

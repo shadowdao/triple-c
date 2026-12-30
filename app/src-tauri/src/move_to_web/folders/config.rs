@@ -139,6 +139,11 @@ fn address(text: &str) -> Option<(String, bool)> {
             }
         }
     }
+    // Whatever is before a further `@` can be a password with a `/` in it, or a token.
+    let is_web = url.contains("://") && !url.starts_with("ssh://");
+    if is_web && url.contains('@') {
+        return None;
+    }
     // Some services take a token as a folder.
     let is_fine = is_address(&url) && !url.split('/').any(is_opaque);
     let is_other = url != text;

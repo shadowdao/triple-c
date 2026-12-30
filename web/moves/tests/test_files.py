@@ -136,6 +136,15 @@ class Test(test_move.Test):
     def there(self):
         return content(self.workspace)
 
+    def runs(self, files, **links):
+        files, more = self.folders(shop=files)
+        more = [archives.folder("shop", files, links=len(links))]
+        more += (archives.link(f"shop/{path}", to) for path, to in links.items())
+        self.copy(files, more, files=10_000, workspace_files=10_000, bytes=1 << 24, workspace_bytes=1 << 23)
+        found = self.items()["shop"].get("runs", [])
+        self.anew()
+        return found
+
     def nothing_waits(self):
         self.assertFalse((self.workspace / ".triple-c-moves").exists())
 
@@ -237,7 +246,8 @@ class Format(Test):
         for shape in (kit.Files.PLAN, kit.Files.HEAD, *kit.Files.MORE.values()):
             for key in shape:
                 self.assertIn(f"`{key}`", text, key)
-        for word in (*(word for word, _ in kit.RUNS), "bare-repository", "look", *kit.Files.answer()):
+        kinds = ("claude-" + kind for kind in kit.BY_CONTENT.values())
+        for word in (*(word for word, _ in kit.RUNS), *kinds, "bare-repository", "look", *kit.Files.answer()):
             self.assertIn(f"`{word}", text, word)
         self.assertIn(f"{kit.MOST_FOLDERS:,} folders", text)
         self.assertIn(f"{kit.MOST_INSIDE:,}", text)
@@ -641,6 +651,20 @@ class Content(Test):
             self.anew()
         self.copy(*self.folders(shop={"x/HEAD": b"", "x/objects/a": b"", "x/refs/heads/a": b"", "objects/a": b"", "HEAD": b""}))
         self.assertEqual(self.items()["shop"]["runs"], ["bare-repository"])
+        self.anew()
+        head = b"---\nname: x\nhooks: {}\n---\n"
+        for path, data, words in (
+            (".claude/skills/a/SKILL.md", head, ["claude-skill"]), (".claude/skills/a/skill.MD", b"!`date`", ["claude-skill"]),
+            (".claude/skills/a/other.md", head, []), (".claude/skills/a/SKILL.md", b"Water", []), ("x/.claude/agents/a/b.md", head, ["claude-agent"]),
+            (".claude/agents/b.md", b"!`date`", []), (".claude/agents/b.txt", head, []), (".claude/commands/b.md", b"!`date`", ["claude-command"]),
+            (".claude/commands/b.md", b"a" * ((1 << 20) + 1), ["claude-command"]), ("commands/b.md", head, []), ("skills/SKILL.md", head, []),
+        ):  # fmt: skip
+            self.assertEqual(self.runs({path: data}), words, path)
+        self.assertEqual(self.runs({"b/x": head, "c": b""}, **{".claude": "a", "a/commands": "../b", "b/y.md": "x"}), ["claude-command"])
+        self.assertEqual(self.runs({"b/x.md": head, "c/z": b""}, **{".claude/commands/d": "../../c", "c/e": "../b"}), ["claude-command"])
+        files = [File("workspace/shop/.claude/skills/a/go", b"", run=True)]
+        self.copy(files, [archives.folder("shop", files)])
+        self.assertEqual(self.items()["shop"]["runs"], ["claude-skill"])
         self.anew()
         files = [File("workspace/.mcp.json", b"{}")]
         self.copy(files)
@@ -2032,13 +2056,10 @@ class Workspace(Test):
                                   capture_output=True, check=False)  # fmt: skip
             self.assertNotEqual(done.returncode, 0)
 
-    def runs(self, files, **links):
-        files, more = self.folders(shop=files)
-        more = [archives.folder("shop", files, links=len(links))]
-        self.copy(files, [*more, *(archives.link(f"shop/{path}", to) for path, to in links.items())])
-        found = self.items()["shop"].get("runs", [])
-        self.anew()
-        return found
+    def test_a_folder_of_links_to_each_other_is_looked_through_once(self):
+        links = {f".claude/skills/{n}": f"../../d/{n}" for n in range(300)}
+        links.update({f"d/{n}/{m}": f"../{m}" for n in range(300) for m in range(n, min(n + 9, 300)) if m != n})
+        self.assertEqual(self.runs({f"d/{n}/SKILL.md": b"!`date`" if n == 299 else b"x" for n in range(300)}, **links), ["claude-skill"])
 
     def test_what_runs_is_found_behind_links_too(self):
         repository = {"x/HEAD": b"", "x/config": b"", "y/a": b""}

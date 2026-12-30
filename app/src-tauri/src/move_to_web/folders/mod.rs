@@ -33,7 +33,6 @@ pub mod tree;
 
 use super::error::MoveError;
 use super::inside::Inside;
-use super::keys;
 use names::is_ref;
 use repositories::{Belongs, Obstacle, Repository};
 use sort::{Sorted, Why};
@@ -55,6 +54,9 @@ pub struct Folders {
     workspace: String,
     /// Folders in which the rights say nothing.
     without_rights: HashSet<Id>,
+    /// Whether the text of a skill or command, or of an agent, needs a yes, for those that were
+    /// read.
+    brings: HashMap<Id, [bool; 2]>,
 }
 
 /// Looks at all folders. Nothing in the container is changed.
@@ -90,13 +92,17 @@ pub async fn look(inside: &Inside) -> Result<Folders, MoveError> {
     let sorted = sort::sort(&tree, &repositories, &none);
     say_what_git_has(&tree, &mut repositories);
     let without_rights = sort::without_rights(&tree);
-    Ok(Folders {
+    let mut folders = Folders {
         tree,
         repositories,
         sorted,
         workspace: inside.workspace(),
         without_rights,
-    })
+        brings: HashMap::new(),
+    };
+    let all = folders.settle(|_| true, &choose::Choice::default(), &none);
+    folders.read_unread(inside, &all).await?;
+    Ok(folders)
 }
 
 /// A key in a file that git has is most often in its objects too, also if the file itself
@@ -180,9 +186,7 @@ async fn leave_logs(inside: &Inside, tree: &Tree, all: &mut [Repository]) -> Res
     let small = logs.iter().map(|(_, id)| *id);
     let small = small.filter(|id| tree[*id].size <= MOST_LOG).collect();
     let is_clean = |data: &[u8], size| {
-        size <= MOST_LOG
-            && !search::has_login(data)
-            && !data.chunks(keys::MOST_READ).any(secrets::in_text)
+        size <= MOST_LOG && !search::has_login(data) && !secrets::in_long_text(data)
     };
     let read = search::read(inside, tree, small, MOST_LOG, is_clean).await?;
     let clean: HashSet<Id> = read

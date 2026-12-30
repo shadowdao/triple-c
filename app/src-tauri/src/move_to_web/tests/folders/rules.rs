@@ -75,6 +75,25 @@ fn a_password_in_a_log_is_seen_and_the_user_of_ssh_is_none() {
         ("see https://git.example.com?mail=a@example.com", false),
         ("git@git.example.com:a", false),
         ("://", false),
+        (
+            "clone: from gardener:made-up@git.example.com:shop.git",
+            true,
+        ),
+        (
+            "Gardener <gardener@example.invalid> 1700000000 +0100",
+            false,
+        ),
+        ("clone: from git@git.example.com:shop.git", false),
+        (
+            "clone: from https://git.example.com/shop.git?private_token=made-up",
+            true,
+        ),
+        (
+            "clone: from https://git.example.com/shop.git?a=b&X-Auth=made-up",
+            true,
+        ),
+        ("see https://git.example.com/issues?page=2&token=", false),
+        ("is it a=b&key=c?", false),
         ("", false),
     ] {
         assert_eq!(has_login(text.as_bytes()), is_so, "{text}");
@@ -91,6 +110,7 @@ fn of_the_settings_only_a_few_come_and_the_rest_is_named() {
         "remote.origin.fetch\n+refs/replace/*:refs/replace/*",
         "remote.here.url\n/home/gardener/shop",
         "remote.runs.url\next::sh -c x",
+        "remote.odd.url\nhttps://gardener:made/up@git.example.com/shop.git",
         "remote.runs.url\nhttps://git.example.com/x",
         "branch.main.remote\norigin",
         "branch.main.merge\nrefs/heads/main",

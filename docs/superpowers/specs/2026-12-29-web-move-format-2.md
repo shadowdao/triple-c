@@ -197,7 +197,9 @@ the call prints **without the lines of the branches that were left out**. If it 
 Whoever takes a line out of `packed-refs` also takes the one behind it that begins with `^`, if there is one. All else stays as it is.
 
 The program looks into none of these files but `packed-refs`, only git does. **`logs` can hold an address with a password**, which an older git wrote there when
-it cloned. The app searches them and leaves such a log out; if it is that of the stashes, the history stays too.
+it cloned. **The search for keys is a help and no promise**: it knows the names and forms of many, and nobody knows all. The
+app does not say that there are none, only that it found none. In a history it looks at names alone: not at a key in an older version of a harmless
+file, nor at objects that nothing points to any more, such as a dropped stash. A page has to say both. The app searches the logs and leaves such a log out; if it is that of the stashes, the history stays too.
 
 **Everything else stays**, also what git makes again by itself: `commit-graph`, `multi-pack-index`, bitmaps, `.rev`, `.keep`,
 `ORIG_HEAD`, `FETCH_HEAD`. A repository cannot come with its history, and its files are offered alone, if
@@ -520,6 +522,13 @@ same ones, so this is the definition, for both:
 | `vscode-tasks` | `.vscode/tasks.json` |
 | `envrc` | `.envrc` |
 | `bare-repository` | a repository as said above. Git takes it for a repository if it is called in there, with all that its config says |
+
+| `claude-skill` | in a folder `skills` of a folder `.claude`: a file with `run`, or a `SKILL.md` (in any case of letters) in which something is found by the rules for `brings` of format 1, `unclear` too |
+| `claude-agent`, `claude-command` | the same in `agents` and `commands`, for each file that ends in `.md`, in any case of letters |
+
+For the last three a folder is called `.claude`, or `skills` in it, also if that is the name of a link that leads to it. All that is in such
+a folder counts, at any depth, and all that its links lead to, one after another. A link to a file counts under its own name, with the content
+and `run` of that file.
 
 As with `brings`, nothing there does not mean harmless: a `Makefile` or a `package.json` can run anything when it is used.
 

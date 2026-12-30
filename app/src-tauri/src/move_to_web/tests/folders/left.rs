@@ -530,3 +530,101 @@ async fn folders_that_are_too_deep_are_named_and_not_kept() {
     // The paths of 100 to 400 and "a" are short enough.
     assert_eq!(shop.amount.files, 5);
 }
+
+/// They need the same yes as those of the person.
+#[tokio::test]
+async fn skills_agents_and_commands_of_a_project_need_a_yes_for_what_they_bring() {
+    let world = World::new();
+    let runs = "---\nname: x\nhooks:\n  Stop: []\n---\n";
+    let harmless = "---\nname: x\ndescription: Waters the garden\n---\nOnly !`text` in an agent.\n";
+    for (path, text) in [
+        (".claude/skills/one/SKILL.md", runs),
+        (".claude/skills/one/more.md", runs),
+        (".claude/skills/two/skill.md", "Runs !`date` at once"),
+        (".claude/skills/quiet/SKILL.md", "Waters the garden"),
+        (".claude/skills/quiet/tool.sh", "echo"),
+        (".claude/agents/one.md", runs),
+        (".claude/agents/quiet.md", harmless),
+        ("part/.claude/commands/deep/one.md", harmless),
+        ("part/.claude/commands/quiet.md", "Water the garden"),
+        ("shared/outside.md", runs),
+        ("docs/commands/one.md", runs),
+    ] {
+        world.work(&format!("shop/{path}"), text);
+    }
+    world.work("shop/.claude/agents/long.md", "a".repeat((1 << 20) + 1));
+    world.runs("shop/.claude/skills/quiet/tool.sh");
+    world.link("shop/part/.claude/agents", "../../shared");
+    world.link("shop/.claude/commands/linked.md", "../../shared/outside.md");
+    let mut folders = world.folders().await;
+    let wanted: BTreeSet<(Word, String)> = [
+        (Word::ClaudeSkill, ".claude/skills/one/SKILL.md"),
+        (Word::ClaudeSkill, ".claude/skills/two/skill.md"),
+        (Word::ClaudeSkill, ".claude/skills/quiet/tool.sh"),
+        (Word::ClaudeAgent, ".claude/agents/one.md"),
+        (Word::ClaudeAgent, ".claude/agents/long.md"),
+        (Word::ClaudeAgent, "shared/outside.md"),
+        (Word::ClaudeCommand, "part/.claude/commands/deep/one.md"),
+        (Word::ClaudeCommand, ".claude/commands/linked.md"),
+    ]
+    .map(|(word, path)| (word, format!("shop/{path}")))
+    .into();
+    let shown = folders.shown().runs;
+    let shown: BTreeSet<_> = shown
+        .into_iter()
+        .map(|one| (one.word, one.thing.path))
+        .collect();
+    assert_eq!(shown, wanted);
+    let answer = folders.choose(&world.inside(), &only(&["shop"])).await;
+    assert!(matches!(answer, Ok(Answer::Ask(open)) if open == wanted));
+    let choice = Choice {
+        runs: wanted.iter().map(|(_, path)| path.clone()).collect(),
+        ..only(&["shop"])
+    };
+    let Some((_, items)) = world.place(&world.chosen(&choice).await) else {
+        return;
+    };
+    assert_eq!(
+        items[0]["runs"],
+        json!(["claude-agent", "claude-command", "claude-skill"])
+    );
+}
+
+/// Nobody has looked into what is ignored until it is ticked.
+#[tokio::test]
+async fn a_skill_in_something_that_is_ticked_later_needs_a_yes_too() {
+    let world = World::new();
+    world.work("shop/a", "a");
+    world.work(
+        "shop/node_modules/x/.claude/commands/run.md",
+        "Runs !`date`",
+    );
+    let mut folders = world.folders().await;
+    assert!(folders.shown().runs.is_empty());
+    let choice = Choice {
+        more: strings(&["shop/node_modules"]),
+        ..only(&["shop"])
+    };
+    let answer = folders.choose(&world.inside(), &choice).await;
+    let path = "shop/node_modules/x/.claude/commands/run.md".to_string();
+    assert!(
+        matches!(answer, Ok(Answer::Ask(open)) if open == BTreeSet::from([(Word::ClaudeCommand, path)]))
+    );
+}
+
+#[test]
+fn a_key_between_two_pieces_of_a_log_is_found() {
+    use super::super::super::folders::secrets::in_long_text;
+    let token = ["ghp¦_", &"a1B2".repeat(9)].concat().replace('¦', "");
+    let most = super::super::super::keys::MOST_READ;
+    for at in [0, most - 20, most - 1, most, 2 * most - 20, 3 * most] {
+        let mut log = "word ".repeat(4 * most / 5).into_bytes();
+        assert!(!in_long_text(&log));
+        log[at..at + token.len()].copy_from_slice(token.as_bytes());
+        log[at + token.len()] = b' ';
+        if at > 0 {
+            log[at - 1] = b' ';
+        }
+        assert!(in_long_text(&log), "{at}");
+    }
+}

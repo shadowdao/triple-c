@@ -163,6 +163,9 @@ pub(super) enum Runs {
     VscodeTasks,
     Envrc,
     BareRepository,
+    ClaudeSkill,
+    ClaudeAgent,
+    ClaudeCommand,
 }
 
 /// What of a repository is not as it was, or why nobody could look.

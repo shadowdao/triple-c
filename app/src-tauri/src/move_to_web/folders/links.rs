@@ -103,9 +103,103 @@ pub enum Word {
     VscodeTasks,
     Envrc,
     BareRepository,
+    ClaudeSkill,
+    ClaudeAgent,
+    ClaudeCommand,
 }
 
-/// What can run something by itself, by its path. What a link leads to is there
+/// A file of a skill, an agent or a command in the project. Whether it needs a yes is
+/// seen in the file itself, as with those of the person.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InClaude {
+    pub word: Word,
+    pub path: String,
+    /// The file that is meant, if `path` is a link.
+    pub real: String,
+}
+
+impl InClaude {
+    /// Claude Code reads it, so what is written in it counts.
+    pub fn is_text(&self) -> bool {
+        let last = self.path.rsplit('/').next().unwrap_or("").to_lowercase();
+        match self.word {
+            Word::ClaudeSkill => last == "skill.md",
+            _ => last.ends_with(".md"),
+        }
+    }
+}
+
+/// All that is in `skills`, `agents` or `commands` of a `.claude`, also behind links
+/// (`in_claude` in `triple-c-files`).
+pub fn in_claude(
+    files: &HashSet<String>,
+    folders: &HashSet<String>,
+    leads: &HashMap<String, Option<String>>,
+) -> BTreeSet<InClaude> {
+    let last = |path: &str| path.rsplit('/').next().unwrap_or("").to_string();
+    let to_folder = |link: &String| leads.get(link)?.as_ref().filter(|to| folders.contains(*to));
+    let mut by_path: Vec<&String> = leads.keys().collect();
+    by_path.sort_unstable();
+    let real = folders.iter().filter(|path| last(path) == ".claude");
+    let linked = by_path.iter().filter(|link| last(link) == ".claude");
+    let claude: BTreeSet<&String> = real
+        .chain(linked.filter_map(|link| to_folder(link)))
+        .collect();
+    let mut found = BTreeSet::new();
+    for (name, word) in [
+        ("skills", Word::ClaudeSkill),
+        ("agents", Word::ClaudeAgent),
+        ("commands", Word::ClaudeCommand),
+    ] {
+        let is_in = |tops: &HashSet<String>, path: &str| {
+            std::iter::successors(Some(path), |path| Some(path.rsplit_once('/')?.0))
+                .any(|above| tops.contains(above))
+        };
+        let mut tops: HashSet<String> = HashSet::new();
+        let mut todo: Vec<String> = claude
+            .iter()
+            .filter_map(|above| {
+                let path = format!("{above}/{name}");
+                match leads.contains_key(&path) {
+                    true => to_folder(&path).cloned(),
+                    false => folders.contains(&path).then_some(path),
+                }
+            })
+            .collect();
+        while let Some(top) = todo.pop() {
+            if is_in(&tops, &top) {
+                continue;
+            }
+            let front = format!("{top}/");
+            let start = by_path.partition_point(|link| **link < front);
+            let below = by_path[start..].iter();
+            let below = below.take_while(|link| link.starts_with(&front));
+            todo.extend(below.filter_map(|link| to_folder(link).cloned()));
+            tops.insert(top);
+        }
+        if tops.is_empty() {
+            continue;
+        }
+        let linked = leads
+            .iter()
+            .filter_map(|(link, to)| Some((link, to.as_ref().filter(|to| files.contains(*to))?)));
+        found.extend(
+            files
+                .iter()
+                .map(|path| (path, path))
+                .chain(linked)
+                .filter(|(path, _)| !path.contains("/.git/") && is_in(&tops, path))
+                .map(|(path, real)| InClaude {
+                    word,
+                    path: path.clone(),
+                    real: real.clone(),
+                }),
+        );
+    }
+    found
+}
+
+/// What can run something by itself, by its path alone. What a link leads to is there
 /// under the name of the link too.
 pub fn runs(
     files: &HashSet<String>,

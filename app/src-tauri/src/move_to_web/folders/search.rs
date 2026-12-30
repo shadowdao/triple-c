@@ -200,6 +200,10 @@ pub async fn look_into(
 /// Whether an address with a user or a password is in it. An older git wrote
 /// that into its logs when it cloned or pulled. The user of `ssh` is no secret.
 pub fn has_login(text: &[u8]) -> bool {
+    let is_end = |byte: &u8| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'');
+    if text.split(is_end).any(has_login_without_scheme) {
+        return true;
+    }
     let mut rest = text;
     while let Some(at) = rest.windows(3).position(|part| part == b"://") {
         let is_ssh = rest[..at].ends_with(b"ssh");
@@ -216,4 +220,28 @@ pub fn has_login(text: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// `gardener:PASSWORD@host:path`, or a parameter as in `?private_token=…`.
+fn has_login_without_scheme(word: &[u8]) -> bool {
+    let at = |part: &[u8], wanted: u8| part.iter().position(|byte| *byte == wanted);
+    let has_scheme = word.windows(3).any(|part| part == b"://");
+    if let Some((user, host)) = at(word, b'@').map(|end| (&word[..end], &word[end + 1..])) {
+        let password = at(user, b':').map(|end| &user[end + 1..]);
+        if !has_scheme && password.is_some_and(|one| !one.is_empty()) && host.contains(&b':') {
+            return true;
+        }
+    }
+    word.split(|byte| matches!(byte, b'?' | b'&'))
+        .skip(1)
+        .any(|part| {
+            let Some(end) = at(part, b'=') else {
+                return false;
+            };
+            let name = part[..end].to_ascii_lowercase();
+            let is_secret = ["token", "secret", "passw", "key", "auth", "signature"]
+                .iter()
+                .any(|one| name.windows(one.len()).any(|here| here == one.as_bytes()));
+            has_scheme && is_secret && part.len() > end + 1
+        })
 }

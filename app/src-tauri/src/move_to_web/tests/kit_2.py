@@ -55,7 +55,12 @@ def follow(one):
         leads = kit.Project.follow_links(project)
     except kit.Stop:
         return None
-    return {"leads": leads, "runs": kit.runs_of(one["files"], one["links"], set(one["folders"]), leads)}
+    folders = set(one["folders"])
+    return {
+        "leads": leads,
+        "runs": kit.runs_of(one["files"], one["links"], folders, leads),
+        "in_claude": sorted(kit.in_claude(one["files"], one["links"], folders, leads)),
+    }
 
 
 def call(*arguments):
