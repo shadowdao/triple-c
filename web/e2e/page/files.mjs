@@ -1539,6 +1539,8 @@ const TESTS = {
     world.way.meddle = () => undefined;
     await button(page, "Try again: b.txt").click();
     await until("it is there", () => existsSync(at("workspace/b.txt")));
+    // The list is drawn anew then, and a click that comes just before that is lost.
+    await entry(page, "b.txt").waitFor();
 
     // Since it was looked at, somebody has taken the right away. From root nobody can, and one of
     // the machines that run this in CI is root.
