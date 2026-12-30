@@ -603,10 +603,14 @@ async fn it_goes_as_fast_as_the_service_says() {
     for (says, least, most) in [(0, 10, 500), (1 << 40, 900, 20_000)] {
         let service = Service::start().await;
         service.inner().says = Some((says, 0));
-        let (_, between) = pieces(&service, FAST, 2).await;
-        // The first piece went before it had said anything.
-        let one = between[1..].iter().min().unwrap();
-        assert!((least..most).contains(one), "{says}: {between:?}");
+        let (_, between) = pieces(&service, FAST, 4).await;
+        // The first piece went before it had said anything. After one that comes late
+        // the next is early, so it is the one in the middle that counts.
+        let mut rest = between[1..].to_vec();
+        rest.sort_unstable();
+        assert!(rest.len() >= 3, "{between:?}");
+        let one = rest[rest.len() / 2];
+        assert!((least..most).contains(&one), "{says}: {between:?}");
     }
 }
 
