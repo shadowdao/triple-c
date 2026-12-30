@@ -6,11 +6,13 @@ It runs with any Python from 3.9 on: run.sh does that. Some of it needs a user w
 for whom nothing is forbidden; run as root, it says so and fails.
 """
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
 import os
 import random
+import re
 import select
 import shutil
 import signal
@@ -46,6 +48,14 @@ os.%s = _stuck
 """
 
 sys.dont_write_bytecode = True
+
+# As in the program.
+BLOCK = 32 << 10
+NOTHING = bytes(32)
+
+
+def wraps_in(lines):
+    return "".join(f"    {line}\n" for line in lines.splitlines())
 
 
 def load():
@@ -817,6 +827,437 @@ class Sending(Test):
 
         self.kit.os = types.SimpleNamespace(**{**vars(os), "open": exchanged})
         self.assertEqual(self.kit.look(os.fsencode(self.file))["size"], 300_000)
+
+
+def summed(content, start=NOTHING):
+    """As a page does it."""
+    for at in range(0, len(content), BLOCK):
+        start = hashlib.sha256(start + content[at : at + BLOCK]).digest()
+    return start
+
+
+class Uploading(Test):
+    def setUp(self):
+        super().setUp()
+        self.file = self.work / "file"
+        self.content = random.Random(2).randbytes(5 * BLOCK + 77)
+        self.waits = self.work / ".triple-c-uploads"
+        self.free()
+
+    def free(self, enough=True):
+        """As if the disk had as much room as is needed, whatever it really has."""
+        self.rooms = "(1 << 50)" if enough else "(LEAST_FREE + 99_999)"
+
+    def changed(self, text):
+        self.assertIn("about.f_bavail * about.f_frsize", text)
+        text = text.replace("about.f_bavail * about.f_frsize", self.rooms)
+        # And only there, not in the real /tmp.
+        text, count = re.subn("^PLACES = .*$", lambda _: f"PLACES = {self.places!r}", text, flags=re.M)
+        self.assertEqual(count, 1)
+        return text
+
+    def ask(self, verb, *arguments, given=b"", change=lambda text: text):
+        program = self.started(verb, *arguments, change=lambda text: change(self.changed(text)))
+        try:
+            program.stdin.write(given)
+        except BrokenPipeError:
+            pass
+        said = program.stdout.read()
+        self.code = program.wait(20)
+        return json.loads(said) if said else None
+
+    def begun(self, content=None, name="file", folder=None, key=1):
+        content = self.content if content is None else content
+        folder = digits(folder or self.work)
+        return self.ask("begun", folder, digits(name), f"{key:064x}", len(content))
+
+    def add(self, start, end, content=None, name="file", folder=None, key=1, version="none", **named):
+        content = self.content if content is None else content
+        end = min(end, len(content))
+        sums = [summed(content[:at]).hex() for at in (start, end)]
+        arguments = [digits(folder or self.work), digits(name), f"{key:064x}", len(content)]
+        arguments += [start, end - start, *sums, version]
+        return self.ask("add", *arguments, given=named.pop("given", content[start:end]), **named)
+
+    def upload(self, content=None, start=0, step=2 * BLOCK, **named):
+        """All that is missing, in pieces."""
+        content = self.content if content is None else content
+        for at in range(start, max(len(content), 1), step):
+            answer = self.add(at, at + step, content, **named)
+        return answer
+
+    def version(self, name="file"):
+        return self.begun(name=name, key=99)["there"]["version"]
+
+    def test_a_file_comes_in_pieces_and_has_its_name_only_once_it_is_whole(self):
+        for at in range(0, 5 * BLOCK, 2 * BLOCK):
+            self.assertFalse(self.file.exists())
+            answer = self.add(at, at + 2 * BLOCK)
+            end = min(at + 2 * BLOCK, len(self.content))
+            self.assertEqual((answer["received"], answer["done"]), (end, end == len(self.content)))
+            self.assertEqual(answer["chain"], summed(self.content[:end]).hex())
+        self.assertEqual(answer["replaced"], False)
+        self.assertEqual(self.file.read_bytes(), self.content)
+        self.assertEqual(self.file.stat().st_mode & 0o7777, 0o644)
+        # Nothing else is left.
+        self.assertEqual(os.listdir(self.work), ["file"])
+
+    def test_a_small_or_empty_file_is_one_piece(self):
+        for name, given in (("small", b"x"), ("empty", b"")):
+            self.assertTrue(self.add(0, 1, given, name=name)["done"])
+            self.assertEqual((self.work / name).read_bytes(), given)
+        self.assertEqual(sorted(os.listdir(self.work)), ["empty", "small"])
+
+    def test_what_waits_is_for_nobody_else_to_read(self):
+        self.add(0, BLOCK)
+        [waits] = self.waits.iterdir()
+        self.assertEqual(self.waits.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(waits.stat().st_mode & 0o777, 0o600)
+
+    def test_it_goes_on_where_it_ended(self):
+        self.assertEqual(self.begun(), {"ok": True, "received": 0, "chain": NOTHING.hex(), "there": None})
+        self.add(0, 2 * BLOCK)
+        found = self.begun()
+        self.assertEqual((found["received"], found["chain"]), (2 * BLOCK, summed(self.content[: 2 * BLOCK]).hex()))
+        # A piece that came before, or too early, changes nothing.
+        for start in (0, 4 * BLOCK):
+            answer = self.add(start, start + BLOCK)
+            self.assertEqual((answer["received"], answer["done"]), (2 * BLOCK, False))
+        self.assertTrue(self.upload(start=2 * BLOCK, step=BLOCK)["done"])
+        self.assertEqual(self.file.read_bytes(), self.content)
+
+    def test_another_file_with_the_same_name_size_and_time_is_not_mixed_in(self):
+        self.add(0, 2 * BLOCK)
+        other = bytes(len(self.content))
+        answer = self.add(2 * BLOCK, 4 * BLOCK, other)
+        self.assertEqual((answer["received"], answer["done"]), (2 * BLOCK, False))
+        self.assertEqual(answer["chain"], summed(self.content[: 2 * BLOCK]).hex())
+        self.assertTrue(self.upload(start=2 * BLOCK)["done"])
+        self.assertEqual(self.file.read_bytes(), self.content)
+
+    def test_a_last_piece_that_comes_again_is_done(self):
+        self.upload()
+        self.assertEqual(self.add(4 * BLOCK, 6 * BLOCK)["again"], True)
+        # Not so if something else is there.
+        self.file.write_bytes(bytes(len(self.content)))
+        answer = self.add(4 * BLOCK, 6 * BLOCK)
+        self.assertEqual((answer["received"], answer["done"]), (0, False))
+        self.assertEqual(self.file.read_bytes(), bytes(len(self.content)))
+        self.assertEqual(os.listdir(self.work), ["file"])
+
+    def test_a_wrong_sum_a_cut_and_nonsense_change_nothing(self):
+        self.add(0, BLOCK)
+        before = content(self.root)
+        wrong = b"x" * BLOCK
+        self.assertEqual(self.add(BLOCK, 2 * BLOCK, given=wrong), {"ok": False, "error": "damaged"})
+        program = self.started(
+            "add", digits(self.work), digits("file"), f"{1:064x}", len(self.content), BLOCK, BLOCK,
+            summed(self.content[:BLOCK]).hex(), summed(self.content[: 2 * BLOCK]).hex(), "none",
+        )
+        program.stdin.write(self.content[BLOCK : 2 * BLOCK - 1])
+        program.stdin.close()
+        self.assertEqual(program.wait(10), 1)
+        a_sum, large = NOTHING.hex(), (4 << 30) + 1
+        for size, start, length, first in (
+            (large, 0, BLOCK, a_sum),
+            (BLOCK * 99, 0, BLOCK * 17, a_sum),
+            (BLOCK, 0, BLOCK * 2, a_sum),
+            (BLOCK * 9, 1, BLOCK, a_sum),
+            (BLOCK * 9, 0, BLOCK - 1, a_sum),
+            (BLOCK * 9, 0, 0, a_sum),
+            (BLOCK * 9, 0, BLOCK, "ab"),
+        ):
+            arguments = (digits(self.work), digits("file"), f"{1:064x}", size, start, length, first, a_sum, "none")
+            self.assertEqual(self.ask("add", *arguments), {"ok": False, "error": "usage"}, arguments[3:])
+        self.assertEqual(self.ask("begun", digits(self.work), digits("a"), f"{1:064x}", large)["error"], "usage")
+        self.assertEqual(content(self.root), before)
+        # The first piece begins with nothing before it.
+        some = b"s" * 32
+        answer = self.ask("add", digits(self.work), digits("file"), f"{2:064x}", 1, 0, 1, some.hex(), summed(b"x", some).hex(), "none", given=b"x")
+        self.assertEqual(answer["error"], "damaged")
+
+    def test_nothing_is_replaced_that_appears_at_the_last_moment(self):
+        kinds = {
+            "file": lambda: self.file.write_bytes(b"old"),
+            "link": lambda: self.file.symlink_to(self.outside / "there"),
+            "folder": self.file.mkdir,
+            "pipe": lambda: os.mkfifo(self.file),
+        }
+        (self.outside / "there").write_bytes(b"old")
+        for number, (kind, make) in enumerate(kinds.items()):
+            with self.subTest(kind=kind):
+                self.add(0, 4 * BLOCK, key=number)
+                make()
+                before = content(self.outside)
+                answer = self.add(4 * BLOCK, 6 * BLOCK, key=number)
+                self.assertEqual(answer, {"ok": False, "error": "exists"})
+                self.assertEqual(content(self.outside), before)
+                self.assertEqual(self.begun(key=number)["there"]["kind"], "other" if kind == "pipe" else kind)
+                # All of it is still there, so another name is all that it needs.
+                answer = self.add(len(self.content), len(self.content), key=number, name=f"other {kind}")
+                self.assertTrue(answer["done"])
+                self.assertEqual((self.work / f"other {kind}").read_bytes(), self.content)
+                os.rename(self.file, self.outside / f"was {kind}")
+
+    def test_only_the_file_that_somebody_has_seen_is_replaced(self):
+        self.file.write_bytes(b"old")
+        self.file.chmod(0o751)
+        seen = self.version()
+        found = self.begun()["there"]
+        self.assertEqual((found["kind"], found["size"]), ("file", 3))
+        self.file.write_bytes(b"new")
+        self.assertEqual(self.upload(version=seen), {"ok": False, "error": "changed"})
+        self.assertEqual(self.file.read_bytes(), b"new")
+        answer = self.add(len(self.content), len(self.content), version=self.version())
+        self.assertEqual((answer["done"], answer["replaced"]), (True, True))
+        self.assertEqual(self.file.read_bytes(), self.content)
+        self.assertEqual(self.file.stat().st_mode & 0o7777, 0o751)
+        self.assertEqual(os.listdir(self.work), ["file"])
+        # And if it is gone, there is nothing to replace.
+        os.rename(self.file, self.outside / "file")
+        self.assertEqual(self.upload(version=seen)["replaced"], False)
+
+    def test_a_file_that_is_exchanged_at_the_last_moment_is_put_back(self):
+        self.file.write_bytes(b"old")
+        self.add(0, 5 * BLOCK)
+        late = "        renamed(waiting.folder, between, waiting.target, name, RENAME_EXCHANGE)\n    except"
+        for what in ("changes", "goes", "is a link"):
+            does = {
+                "changes": f"open({str(self.file)!r}, 'w').write('late')",
+                "goes": f"os.rename({str(self.file)!r}, {str(self.outside / 'gone')!r})",
+                "is a link": f"os.symlink('nowhere', {str(self.file)!r})",
+            }[what]
+            if what == "is a link":
+                does = f"os.unlink({str(self.file)!r}); {does}"
+
+            def change(text):
+                self.assertIn(late, text)
+                return text.replace(late, f"        {does}\n{late}")
+
+            with self.subTest(what=what):
+                start = self.begun()["received"]
+                answer = self.add(start, len(self.content), version=self.version(), change=change)
+                self.assertEqual(answer, {"ok": False, "error": "changed"})
+                if what == "changes":
+                    self.assertEqual(self.file.read_bytes(), b"late")
+                elif what == "goes":
+                    self.assertFalse(self.file.exists())
+                    self.file.write_bytes(b"old")
+                else:
+                    self.assertEqual(os.readlink(self.file), "nowhere")
+        # All of it still waits.
+        self.assertEqual(self.begun()["received"], len(self.content))
+
+    def test_whatever_ends_it_no_half_file_has_the_name_and_the_next_goes_on(self):
+        """At each change that it makes, before and after it."""
+        calls = ("mkdir", "open", "ftruncate", "pwrite", "fdatasync", "rename", "unlink", "fchmod")
+        harm = """
+_left = [%d]
+def _ends(real):
+    def call(*rest, **named):
+        _left[0] -= 1
+        if _left[0] == 0: os._exit(9)
+        done = real(*rest, **named)
+        _left[0] -= 1
+        if _left[0] == 0: os._exit(9)
+        return done
+    return call
+"""
+        for old in (None, b"old"):
+            for step in range(1, 200):
+                if old:
+                    self.file.write_bytes(old)
+                version = self.version() if old else "none"
+
+                def change(text):
+                    wraps = "".join(f"os.{call} = _ends(os.{call})\n" for call in calls)
+                    text = text.replace("def call(arguments):", harm % step + "def call(arguments):")
+                    text = text.replace("    return does(*rest)", wraps_in(wraps) + "    return does(*rest)")
+                    self.assertIn("if renameat2(folder", text)
+                    return text.replace("if renameat2(folder", "if _ends(renameat2)(folder")
+
+                answer = self.upload(b"new" * BLOCK, step=2 * BLOCK, version=version, change=change)
+                now = self.file.read_bytes() if self.file.exists() else None
+                self.assertIn(now, (old, b"new" * BLOCK), step)
+                whole = self.code == 0 and answer and answer["done"]
+                if now != b"new" * BLOCK:
+                    if old:
+                        version = self.version()
+                    start = self.begun(b"new" * BLOCK)["received"]
+                    self.assertTrue(self.upload(b"new" * BLOCK, start=start, version=version)["done"], step)
+                self.assertEqual(self.file.read_bytes(), b"new" * BLOCK)
+                os.unlink(self.file)
+                if whole:
+                    break
+            self.assertGreater(step, 10)
+            self.assertLess(step, 199)
+
+    def test_a_disk_without_room_is_seen_before_and_in_the_middle(self):
+        self.free(False)
+        before = content(self.root)
+        needed = {"ok": False, "error": "no-room", "needed": len(self.content), "free": 99_999}
+        self.assertEqual(self.begun(), needed)
+        self.assertEqual(self.add(0, BLOCK), needed)
+        self.assertEqual(content(self.root), before)
+        self.free()
+        self.add(0, BLOCK)
+        self.rooms = "(LEAST_FREE + 9)"
+        self.assertEqual(self.add(BLOCK, 2 * BLOCK)["free"], 9)
+
+        # And if it says that there is room, and there is not.
+        def change(text):
+            full = """
+_real = os.pwrite
+def _full(descriptor, data, at):
+    if at % BLOCK: raise OSError(errno.ENOSPC, "")
+    return _real(descriptor, data[:1000], at)
+os.pwrite = _full
+"""
+            return text.replace("# How it is called\n", full + "# How it is called\n")
+
+        self.free()
+        self.assertEqual(self.add(BLOCK, 2 * BLOCK, change=change), {"ok": False, "error": "no-room"})
+        [waits] = self.waits.iterdir()
+        self.assertEqual(waits.stat().st_size, BLOCK)
+        self.assertTrue(self.upload(start=BLOCK)["done"])
+        self.assertEqual(self.file.read_bytes(), self.content)
+
+    @unittest.skipUnless("SMALL_DISK" in os.environ, "needs a small disk of its own, as run.sh has in its containers")
+    def test_on_another_disk_it_waits_beside_its_folder_also_when_that_is_full(self):
+        small = Path(os.environ["SMALL_DISK"])
+        self.assertLess(shutil.disk_usage(small).total, 2 << 20)
+        self.places = (os.fsencode(small.parent),)
+        self.rooms = "(LEAST_FREE + (1 << 50))"
+        large = random.Random(3).randbytes(40 * BLOCK)
+        at, answer = 0, {"ok": True}
+        while answer["ok"]:
+            answer, at = self.add(at, at + 3 * BLOCK, large, folder=small), at + 3 * BLOCK
+        self.assertEqual(answer, {"ok": False, "error": "no-room"})
+        [waits] = small.iterdir()
+        self.assertTrue(waits.name.startswith(".triple-c-upload-"))
+        there = self.begun(large, folder=small)["received"]
+        self.assertEqual((there, waits.stat().st_size), (at - 3 * BLOCK, there))
+        self.assertGreater(there, 20 * BLOCK)
+        self.assertEqual(self.ask("give-up", digits(small), f"{1:064x}", len(large)), {"ok": True})
+        self.assertTrue(self.upload(folder=small)["done"])
+        self.assertEqual((small / "file").read_bytes(), self.content)
+        self.assertEqual(os.listdir(small), ["file"])
+        self.assertEqual(os.listdir(small.parent), ["small"])
+        os.unlink(small / "file")
+
+    def test_what_was_given_up_goes_with_the_next_upload(self):
+        self.add(0, BLOCK, key=1)
+        (self.home / "sub").mkdir()
+        self.add(0, BLOCK, key=2, folder=self.home / "sub")
+        self.add(0, BLOCK, key=3)
+        old = [one for one in self.waits.iterdir() if one.name in self.names_of(1)]
+        old += (self.home / ".triple-c-uploads").iterdir()
+        (self.waits / "of somebody").write_bytes(b"")
+        for path in (*old, self.waits / "of somebody"):
+            os.utime(path, (time.time() - 25 * 3600,) * 2)
+        self.assertTrue(self.add(0, 1, b"x", key=4, name="next")["done"])
+        self.assertEqual([path.exists() for path in old], [False, False])
+        self.assertTrue((self.waits / "of somebody").exists())
+        self.assertEqual(self.begun(key=3)["received"], BLOCK)
+        self.assertEqual(self.begun(key=1)["received"], 0)
+
+    def names_of(self, key):
+        place = os.fsencode(self.work).hex()
+        about = json.dumps([place, f"{key:064x}", len(self.content)], separators=(",", ":"))
+        found = hashlib.sha256(about.encode()).hexdigest()[:32]
+        return [one.name for one in self.waits.iterdir() if one.name.startswith(found)]
+
+    def test_giving_up_leaves_nothing(self):
+        self.add(0, BLOCK, key=1)
+        self.add(0, BLOCK, key=2)
+        give_up = lambda key: self.ask("give-up", digits(self.work), f"{key:064x}", len(self.content))
+        self.assertEqual(give_up(1), {"ok": True})
+        self.assertEqual(self.begun(key=2)["received"], BLOCK)
+        give_up(2)
+        self.assertEqual(os.listdir(self.work), [])
+        self.assertEqual(give_up(2), {"ok": True})
+
+    def test_two_with_the_same_name_wait_apart_and_the_second_does_not_replace_the_first(self):
+        other = bytes(len(self.content))
+        for at in range(0, 4 * BLOCK, 2 * BLOCK):
+            self.add(at, at + 2 * BLOCK, key=1)
+            self.add(at, at + 2 * BLOCK, other, key=2)
+        self.assertTrue(self.add(4 * BLOCK, 6 * BLOCK, key=1)["done"])
+        self.assertEqual(self.add(4 * BLOCK, 6 * BLOCK, other, key=2)["error"], "exists")
+        self.assertEqual(self.file.read_bytes(), self.content)
+
+    def test_many_at_once_do_not_get_into_each_others_way(self):
+        """The same piece, sent again by an impatient page, and others beside it."""
+        answers = []
+        run = lambda key: answers.append(self.add(0, 2 * BLOCK, key=key))
+        threads = [threading.Thread(target=run, args=(number % 3,)) for number in range(9)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual([answer.get("received") for answer in answers], [2 * BLOCK] * 9)
+        self.assertEqual(len(list(self.waits.iterdir())), 3)
+        for key in range(3):
+            self.assertTrue(self.upload(start=2 * BLOCK, key=key, name=f"file {key}")["done"])
+            self.assertEqual((self.work / f"file {key}").read_bytes(), self.content)
+
+    def test_whoever_waits_too_long_for_a_turn_is_told(self):
+        self.add(0, BLOCK)
+        import fcntl
+
+        holds = os.open(self.waits, os.O_RDONLY)
+        self.addCleanup(os.close, holds)
+        fcntl.flock(holds, fcntl.LOCK_EX)
+        change = lambda text: text.replace("TURN = 5\n", "TURN = 0.2\n")
+        self.assertEqual(self.add(BLOCK, 2 * BLOCK, change=change), {"ok": False, "error": "busy"})
+
+    def test_it_goes_only_where_something_may_be_changed(self):
+        (self.work / "out").symlink_to(self.outside)
+        for folder in (self.outside, self.work / "out", self.root):
+            self.assertEqual(self.add(0, 1, b"x", folder=folder)["error"], "outside")
+            self.assertEqual(self.begun(folder=folder)["error"], "outside")
+        self.assertEqual(self.begun(folder=self.work / "none")["error"], "gone")
+        (self.work / "closed").mkdir(0o500)
+        for ask in (self.begun, lambda **named: self.add(0, BLOCK, **named)):
+            self.assertEqual(ask(folder=self.work / "closed")["error"], "not-allowed")
+        (self.work / "unseen").mkdir(0o300)
+        self.assertEqual(self.begun(folder=self.work / "unseen")["received"], 0)
+        self.assertTrue(self.upload(folder=self.work / "unseen")["done"])
+        self.assertEqual(content(self.outside), {})
+
+    def test_a_link_in_place_of_the_folder_of_what_waits_leads_nowhere(self):
+        self.waits.symlink_to(self.outside)
+        self.add(0, 2 * BLOCK)
+        self.assertEqual(content(self.outside), {})
+        # It waits beside its folder then, under a name that is not shown by itself.
+        [waits] = [name for name in os.listdir(self.work) if name != ".triple-c-uploads"]
+        self.assertTrue(waits.startswith(".triple-c-upload-"))
+        self.assertEqual(self.begun()["received"], 2 * BLOCK)
+        self.assertTrue(self.upload(start=2 * BLOCK)["done"])
+        self.assertEqual(sorted(os.listdir(self.work)), [".triple-c-uploads", "file"])
+
+    def test_a_backup_or_new_rights_meanwhile_do_not_end_it(self):
+        """As they do with a download."""
+        self.add(0, 2 * BLOCK)
+        [waits] = self.waits.iterdir()
+        os.link(waits, self.outside / "backup")
+        waits.chmod(0o640)
+        self.waits.chmod(0o750)
+        self.assertTrue(self.upload(start=2 * BLOCK)["done"])
+        self.assertEqual(self.file.read_bytes(), self.content)
+
+    def test_what_waits_and_was_shortened_begins_again(self):
+        self.add(0, 2 * BLOCK)
+        [waits] = self.waits.iterdir()
+        os.truncate(waits, 10)
+        self.assertEqual(self.add(2 * BLOCK, 4 * BLOCK)["error"], "changed")
+        self.assertEqual(self.begun()["received"], 0)
+
+    def test_a_disk_that_cannot_give_names_safely_says_so_before_anything_is_sent(self):
+        change = lambda text: text.replace("if renameat2(folder, name, to, new, how) != 0:", "if ctypes.set_errno(22) is not None:")
+        answer = self.add(0, BLOCK, change=change)
+        self.assertEqual(answer, {"ok": False, "error": "cannot-here"})
+        self.assertEqual(os.listdir(self.work), [])
 
 
 class Calling(Test):
