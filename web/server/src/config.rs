@@ -61,6 +61,11 @@ pub struct Config {
     pub ecs_path: Option<EcsPath>,
     /// Where the helper that wakes the computers of backends listens. `None`: nobody can.
     pub wake_socket: Option<PathBuf>,
+    /// Whether copies from the desktop app can bring the files of the project too. **It is not
+    /// for people yet**, so it is in no guide and off unless it is set: neither the app nor the
+    /// page can do anything with it. See "Whether a service offers it" in
+    /// `docs/superpowers/specs/2026-12-29-web-move-format-2.md`.
+    pub copies_files: bool,
 }
 
 pub struct OidcConfig {
@@ -183,11 +188,7 @@ impl Config {
 
         let master_key = master_key(&Zeroizing::new(vars.required("TCW_MASTER_KEY")?))?;
 
-        let allow_all_users = match vars.optional("TCW_ALLOW_ALL_USERS")?.as_deref() {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(_) => return Err("TCW_ALLOW_ALL_USERS must be true or false".into()),
-        };
+        let allow_all_users = vars.is_on("TCW_ALLOW_ALL_USERS")?;
 
         // Not quoted, as below.
         let session_hours = match vars.optional("TCW_SESSION_MAX_HOURS")? {
@@ -282,6 +283,7 @@ impl Config {
             voice_ca: vars.certificates("TCW_VOICE_CA")?,
             ecs_path,
             wake_socket: vars.wake_socket()?,
+            copies_files: vars.is_on("TCW_COPY_FILES")?,
         })
     }
 }
@@ -310,6 +312,15 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
                 let value = value.trim();
                 Ok((!value.is_empty()).then(|| value.to_string()))
             }
+        }
+    }
+
+    /// What is off if nothing is said.
+    fn is_on(&self, name: &str) -> Result<bool, String> {
+        match self.optional(name)?.as_deref() {
+            None | Some("false") => Ok(false),
+            Some("true") => Ok(true),
+            Some(_) => Err(format!("{name} must be true or false")),
         }
     }
 
@@ -739,6 +750,7 @@ mod tests {
             ("TCW_OIDC_ISSUER", "not a url"),
             ("TCW_LISTEN", "8080"),
             ("TCW_ALLOW_ALL_USERS", "yes"),
+            ("TCW_COPY_FILES", "yes"),
             ("TCW_TRUSTED_PROXIES", "10.0.0.1"),
             ("TCW_MASTER_KEY", "!!!"),
             ("TCW_SESSION_MAX_HOURS", "0"),
@@ -750,6 +762,14 @@ mod tests {
             let e = error(&with(name, value));
             assert!(e.contains(name), "{name}: {e}");
         }
+    }
+
+    /// Nothing that people see can do anything with it yet.
+    #[test]
+    fn copies_bring_no_files_unless_that_is_set() {
+        assert!(!load(&vars()).unwrap().copies_files);
+        assert!(!load(&with("TCW_COPY_FILES", "false")).unwrap().copies_files);
+        assert!(load(&with("TCW_COPY_FILES", "true")).unwrap().copies_files);
     }
 
     #[test]

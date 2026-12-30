@@ -3671,34 +3671,40 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**To go back to the version whose copies from the desktop app could not bring the files of a project**, no backup is needed, as
+long as no later version has changed the database. (No app offers these files yet, so there is nothing else to look after.) Stop
+the service (`docker compose stop web`), and in the database run
+`ALTER TABLE moves DROP COLUMN format, DROP COLUMN plan_largest, DROP COLUMN ahead_from, DROP COLUMN ahead_to, DROP COLUMN steps; DELETE FROM _sqlx_migrations WHERE description = 'move files';`.
+Then get the older source and run `docker compose up -d --build`. Copies that are under way go on.
+
 **To go back to the version from before SSH keys**, no backup is needed, as long as no later version has changed the
-database. Stop the service (`docker compose stop web`), and in the database run
+database, or what it changed is taken back: first what copies of files need, as above. Stop the service (`docker compose stop web`), and in the database run
 `DELETE FROM secrets WHERE kind = 'ssh_key'; ALTER TABLE system_secrets DROP COLUMN chosen_for; ALTER TABLE secrets DROP CONSTRAINT secrets_kind_check, ADD CONSTRAINT secrets_kind_check CHECK (kind IN ('anthropic_api_key', 'bedrock', 'git', 'env')); DELETE FROM _sqlx_migrations WHERE description = 'ssh keys';`.
 Then get the older source and run `docker compose up -d --build`. The SSH keys that were saved are lost, also those that were
 made here and are nowhere else. Systems that are running keep them in memory until they are restarted.
 
 **To go back to the version from before [waking the computer of a backend](#waking-the-computer-of-a-backend)**, no backup is
-needed, as long as no later version has changed the database, or what it changed is taken back: first SSH keys, as above. Stop the service (`docker compose stop web`), and in the database run
+needed, as long as no later version has changed the database, or what it changed is taken back: first what copies of files need and SSH keys, as above. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE backends DROP COLUMN mac_address; DELETE FROM _sqlx_migrations WHERE description = 'waking';`.
 If the [helper](#waking-the-computer-of-a-backend) runs, end it with `docker compose stop wake` and take `compose.wake.yml` out of
 `COMPOSE_FILE`. Then get the older source and run `docker compose up -d --build`. The hardware addresses of backends are lost, and
 nothing else.
 
 **To go back to the version whose copies from the desktop app had only a code and a pass**, but could not send anything yet, no backup is
-needed, as long as no later version has changed the database, or what it changed is taken back: first SSH keys and the hardware addresses of
-backends, as above. Cancel or finish all copies first: what they left in a system is else
+needed, as long as no later version has changed the database, or what it changed is taken back: first what copies of files need, SSH keys and the hardware
+addresses of backends, as above. Cancel or finish all copies first: what they left in a system is else
 removed only by the next copy into it. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE moves DROP COLUMN plan_files, DROP COLUMN plan_bytes, DROP COLUMN unpacked, DROP COLUMN sent, DROP COLUMN bundle_sha256, DROP COLUMN bundle_size, DROP COLUMN received, DROP COLUMN work, DROP COLUMN tries, DROP COLUMN begun_at, DROP COLUMN failed_at, DROP COLUMN look_at, DROP COLUMN is_placing, DROP COLUMN left_over, DROP COLUMN failure, DROP COLUMN failure_noted, DROP COLUMN placed, DROP COLUMN back; DELETE FROM _sqlx_migrations WHERE description = 'move progress';`.
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before copies from the desktop app** ("Copy to Triple-C Web"), no backup is needed, as long as
-no later version has changed the database, or what it changed is taken back: first SSH keys, the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
+no later version has changed the database, or what it changed is taken back: first what copies of files need, SSH keys, the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
 `DROP TABLE moves; DELETE FROM _sqlx_migrations WHERE description = 'moves';`.
 Then get the older source and run `docker compose up -d --build`. Copies that were not finished cannot go on, and which there were is
 only in the activity log.
 
 **To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first SSH keys, the hardware addresses of backends and the two of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+database, or what it changed is taken back: first SSH keys, the hardware addresses of backends and the three of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
 `triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
 service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
 
@@ -3738,7 +3744,7 @@ AWS first**, and look in the console: a restored database does not know them. Th
 so for every version before it: the ways below begin only once a database is restored that does not have the change. An update from a version
 before platforms at AWS brings both changes at once, and then only the backup leads back.
 
-**If you go back by more than one of the ways in this file**, take the newest first: SSH keys, waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: what copies of files need, SSH keys, waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.

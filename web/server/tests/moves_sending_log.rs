@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use tracing::Level;
 use triple_c_web::moves;
 
@@ -16,12 +16,13 @@ use common::mover::Mover;
 use common::moves::App;
 use common::terminals::Setup;
 
-const FIRST: &[u8] = include_bytes!("../../moves/samples/good-1.tar.gz");
+const FIRST: &[u8] = include_bytes!("../../moves/samples-2/good-1.tar.gz");
 
 #[tokio::test]
 async fn the_log_holds_nothing_of_what_is_copied_or_said_about_it() {
     let log = Log::capture(Level::DEBUG);
     let setup = Setup::empty(|state| {
+        state.copies_files = true;
         state.move_timing.look = Duration::from_millis(20);
         state.move_timing.look_later = Duration::from_millis(20);
         state.move_timing.again = Duration::from_millis(20);
@@ -39,7 +40,15 @@ async fn the_log_holds_nothing_of_what_is_copied_or_said_about_it() {
     })
     .await;
     let app = App::started(&setup.router, &setup.ann().await, system).await;
-    assert_eq!(app.plan().await.status, StatusCode::OK);
+    for (names, status) in [
+        (["a-name-of-a-folder"], StatusCode::OK),
+        (["../a-name-of-a-folder"], StatusCode::BAD_REQUEST),
+    ] {
+        let names = serde_json::json!({ "names": names });
+        let reply = app.send_json(Method::POST, "/api/move/look", names).await;
+        assert_eq!(reply.status, status, "{}", reply.text());
+    }
+    assert_eq!(app.plan_files().await.status, StatusCode::OK);
     app.send_bundle(1, FIRST, 1 << 19).await;
     // What is no answer of the program, and failures with a name in them.
     let worker = tokio::spawn(moves::run(
@@ -64,7 +73,13 @@ async fn the_log_holds_nothing_of_what_is_copied_or_said_about_it() {
     let text = log.take();
     assert!(text.contains("UPDATE moves"), "nothing was logged");
     let pass = &app.secret["tcwp_".len()..];
-    for not_there in [pass, "Mein G", "rtchen", "a-word-of-the-system"] {
+    for not_there in [
+        pass,
+        "Mein G",
+        "rtchen",
+        "a-word-of-the-system",
+        "a-name-of-a-folder",
+    ] {
         assert!(!text.contains(not_there), "{not_there}: {text}");
     }
     setup.finish().await;

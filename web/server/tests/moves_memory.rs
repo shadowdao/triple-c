@@ -42,7 +42,13 @@ static ALLOCATOR: Counting = Counting;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pieces_take_no_more_than_was_counted_for_them() {
-    let setup = Setup::empty(|_| ()).await;
+    of_four_copies(1).await;
+    of_four_copies(2).await;
+}
+
+/// Each of them with so many pieces at once.
+async fn of_four_copies(at_once: usize) {
+    let setup = Setup::empty(|state| state.copies_files = at_once > 1).await;
     let bundle: Vec<u8> = (0..3 * MOVE_PIECE).map(|n| (n % 251) as u8).collect();
     let mut all = Vec::new();
     for name in ["bob", "eve", "joe", "kim", "lee", "max"] {
@@ -76,14 +82,21 @@ async fn pieces_take_no_more_than_was_counted_for_them() {
     PEAK.store(before, Relaxed);
     let mut held = Vec::new();
     for (app, mover, _) in &all[..4] {
-        let (is_there, go_on) = mover.hold_piece();
-        let (app, bundle) = (app.clone(), bundle.clone());
-        let piece = tokio::spawn(async move {
-            let reply = app.piece(1, &bundle, 0, &bundle[..MOVE_PIECE]).await;
-            reply.status
-        });
-        soon(is_there).await.unwrap();
-        held.push((piece, go_on));
+        for at in 0..at_once {
+            let (is_there, go_on) = mover.hold_piece();
+            let (app, bundle) = (app.clone(), bundle.clone());
+            let piece = tokio::spawn(async move {
+                let start = at * MOVE_PIECE;
+                let piece = &bundle[start..start + MOVE_PIECE];
+                let reply = match at {
+                    0 => app.piece(1, &bundle, start, piece).await,
+                    _ => app.ahead(1, &bundle, start, piece).await,
+                };
+                reply.status
+            });
+            soon(is_there).await.unwrap();
+            held.push((piece, go_on));
+        }
     }
     // Whoever comes on top of that is refused, however often, and leaves nothing.
     for _ in 0..30 {
@@ -92,15 +105,19 @@ async fn pieces_take_no_more_than_was_counted_for_them() {
             async move { app.piece(1, bundle, 0, &bundle[..MOVE_PIECE]).await.status }
         });
         for status in futures_util::future::join_all(more).await {
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            // Two bodies are all that one copy has room for, so a third does not get as far.
+            let is_refused = status == StatusCode::SERVICE_UNAVAILABLE
+                || at_once == 2 && status == StatusCode::TOO_MANY_REQUESTS;
+            assert!(is_refused, "{status}");
         }
     }
     let took = PEAK.load(Relaxed) - before;
     // The bundle of each app is the test's own, as is what the systems got.
-    let of_test = 4 * bundle.len();
+    let of_test = 4 * at_once * bundle.len();
     // The six that are refused at a time are in the room for bodies too.
-    let counted = 4 * (BODY * MOVE_PIECE + STREAM + REQUEST) + 6 * BODY * MOVE_PIECE;
-    println!("{} KiB of {} KiB", took >> 10, (counted + of_test) >> 10);
+    let counted = 4 * at_once * (BODY * MOVE_PIECE + STREAM + REQUEST) + 6 * BODY * MOVE_PIECE;
+    let most = (counted + of_test) >> 10;
+    println!("{at_once} at once: {} KiB of {most} KiB", took >> 10);
     assert!(took <= counted + of_test, "{took}");
     for (piece, go_on) in held {
         go_on.send(()).unwrap();

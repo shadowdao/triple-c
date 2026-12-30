@@ -95,7 +95,7 @@ pub enum State {
 /// brought to its end all the same, as the program can do nothing else with it then.
 /// Everything else of it is removed from the system: see [`work`].
 const ENDS: &str = "pass_hash = NULL, bundle_sha256 = NULL, bundle_size = NULL, received = 0,
-    look_at = NULL, tries = 0,
+    ahead_from = NULL, ahead_to = NULL, look_at = NULL, tries = 0,
     work = CASE WHEN is_placing AND placed IS NULL THEN 'place'
                 WHEN work = 'take-back' THEN work END";
 /// The state of one that ends by itself. All that the app had left to do then was to say so.
@@ -349,6 +349,9 @@ struct Stuck {
     is_placing: bool,
     is_placed: bool,
     is_back: bool,
+    /// Whether something with files stayed that could be looked at once more: a terminal in a
+    /// folder may be closed by now.
+    can_go_back: bool,
     work: Option<Work>,
     has_failed: bool,
 }
@@ -362,7 +365,8 @@ async fn hold_stuck(
 ) -> Result<Stuck, ApiError> {
     systems::lock(tx, system.id).await?;
     let found: Option<Stuck> = sqlx::query_as(
-        "SELECT is_placing, placed IS NOT NULL AS is_placed, back IS NOT NULL AS is_back, work,
+        "SELECT is_placing, placed IS NOT NULL AS is_placed, back IS NOT NULL AS is_back,
+             format = 2 AND coalesce((back->>'stayed')::bigint > 0, false) AS can_go_back, work,
              failure IS NOT NULL AS has_failed
          FROM moves WHERE id = $1 AND system_id = $2 AND owner_id = $3 AND state <> 'waiting'
          FOR UPDATE",
@@ -428,7 +432,7 @@ pub async fn take_back(
     now: DateTime<Utc>,
 ) -> Result<(), ApiError> {
     let found = hold_stuck(tx, &user, system, id).await?;
-    if found.is_back {
+    if found.is_back && !found.can_go_back {
         return Err(ApiError::Conflict("this was taken back already".into()));
     }
     match found.work {
@@ -439,8 +443,8 @@ pub async fn take_back(
         _ => {}
     }
     sqlx::query(
-        "UPDATE moves SET work = 'take-back', tries = 0, begun_at = NULL, look_at = NULL,
-             failure = NULL, failure_noted = false, pass_hash = NULL,
+        "UPDATE moves SET work = 'take-back', tries = 0, steps = NULL, begun_at = NULL,
+             look_at = NULL, failure = NULL, failure_noted = false, pass_hash = NULL,
              state = CASE WHEN state <> 'open' THEN state
                           WHEN placed IS NULL THEN 'cancelled' ELSE 'finished' END,
              ended_at = coalesce(ended_at, $2)

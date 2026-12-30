@@ -3,218 +3,26 @@
 
 use std::time::Duration;
 
-use axum::http::{header, Method, StatusCode};
+use axum::http::{Method, StatusCode};
 use serde_json::{json, Value};
-use tokio::task::JoinHandle;
-use triple_c_web::activity;
 use triple_c_web::agent::ExecSpec;
 use triple_c_web::moves::{self, MoveTiming};
 use triple_c_web::routes::router;
-use triple_c_web::systems::SystemId;
 use triple_c_web::updates::door::{Leaf, Shut};
 use triple_c_web::AppState;
-use uuid::Uuid;
 
 mod common;
 
+use common::copying::{
+    accepted, connect, connect_with, connected, ok, quick, refused, World, FIRST, MOVE, PIECE,
+    SECOND,
+};
 use common::enrol::{add_system, enrol, with_credential};
-use common::machine::{soon, stand_in_router, Machine, HANGS};
+use common::machine::{soon, HANGS};
 use common::mover::Mover;
 use common::moves::{sum, App};
 use common::terminals::Setup;
 use common::{add_user, process_id, wait_for_blocked, Client, Reply};
-
-const FIRST: &[u8] = include_bytes!("../../moves/samples/good-1.tar.gz");
-const SECOND: &[u8] = include_bytes!("../../moves/samples/good-2.tar.gz");
-/// The move that the samples belong to.
-const MOVE: &str = "00000000-0000-4000-8000-000000000001";
-const PIECE: usize = 512 * 1024;
-
-fn quick() -> MoveTiming {
-    MoveTiming {
-        look: Duration::from_millis(20),
-        look_later: Duration::from_millis(20),
-        // Long enough for Python to start on a slow machine.
-        grace: Duration::from_secs(5),
-        answer: Duration::from_secs(30),
-        again: Duration::from_millis(20),
-    }
-}
-
-struct World {
-    setup: Setup,
-    mover: Mover,
-    system: SystemId,
-    machine: Option<Machine>,
-    client: Client,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl World {
-    async fn new() -> World {
-        World::with(quick()).await
-    }
-
-    async fn with(timing: MoveTiming) -> World {
-        let setup = Setup::empty(|state| state.move_timing = timing).await;
-        let mover = Mover::new();
-        let (system, machine) = connected(&setup, setup.ann, &mover).await;
-        let client = setup.ann().await;
-        let mut world = World {
-            setup,
-            mover,
-            system,
-            machine: Some(machine),
-            client,
-            worker: None,
-        };
-        world.work();
-        world
-    }
-
-    /// Looks after moves from now on.
-    fn work(&mut self) {
-        let state = self.setup.state.clone();
-        let stopping = state.stopping.clone();
-        self.worker = Some(tokio::spawn(moves::run(state, stopping)));
-    }
-
-    async fn stop_working(&mut self) {
-        let worker = self.worker.take().unwrap();
-        worker.abort();
-        let _ = worker.await;
-    }
-
-    /// How many bytes have come, as the owner sees it.
-    async fn arrived(&self) -> usize {
-        let list = ok(self.client.get(&self.path("")).await);
-        list["moves"][0]["arrived"].as_u64().unwrap() as usize
-    }
-
-    /// The app of a new move, which gets the ID of the samples.
-    async fn app(&self) -> App {
-        let app = App::started(&self.setup.router, &self.client, self.system).await;
-        let of = self.system.0;
-        self.run(&format!(
-            "UPDATE moves SET id = '{MOVE}' WHERE state = 'open' AND system_id = '{of}'"
-        ))
-        .await;
-        app
-    }
-
-    /// The same, with its plan in the system.
-    async fn begun(&self) -> App {
-        let app = self.app().await;
-        ok(app.plan().await);
-        app
-    }
-
-    /// The same, with both bundles unpacked.
-    async fn unpacked(&self) -> App {
-        let app = self.begun().await;
-        for (number, bundle) in [(1, FIRST), (2, SECOND)] {
-            app.send_bundle(number, bundle, PIECE).await;
-            accepted(app.unpack(number).await);
-            let shown = app.rest().await;
-            assert_eq!(shown["unpacked"], number, "{shown}");
-        }
-        app
-    }
-
-    async fn run(&self, sql: &str) {
-        let sql = sqlx::AssertSqlSafe(sql.to_owned());
-        sqlx::raw_sql(sql).execute(&self.setup.pool).await.unwrap();
-    }
-
-    async fn one(&self, what: &str) -> Value {
-        let query = format!("SELECT to_jsonb({what}) FROM moves WHERE id = '{MOVE}'");
-        let found = sqlx::query_scalar(sqlx::AssertSqlSafe(query));
-        let found: Option<Value> = found.fetch_one(&self.setup.pool).await.unwrap();
-        found.unwrap_or_default()
-    }
-
-    /// Waits until this holds for the move in the database.
-    async fn until(&self, what: &str) {
-        soon(async {
-            while self.one(what).await != true {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-    }
-
-    fn path(&self, rest: &str) -> String {
-        format!("/api/systems/{}/moves{rest}", self.system.0)
-    }
-
-    async fn log(&self) -> Vec<(String, String, Value)> {
-        let rows = activity::list(&self.setup.pool, None, 200).await.unwrap();
-        let rows = rows.into_iter().rev();
-        rows.map(|row| (row.action, row.result, row.detail))
-            .collect()
-    }
-
-    async fn finish(mut self) {
-        self.stop_working().await;
-        self.setup.finish().await;
-    }
-}
-
-async fn connected(setup: &Setup, owner: Uuid, mover: &Mover) -> (SystemId, Machine) {
-    let system = add_system(&setup.pool, owner, "box").await;
-    let machine = connect(setup, system, mover).await;
-    (system, machine)
-}
-
-async fn connect(setup: &Setup, system: SystemId, mover: &Mover) -> Machine {
-    let (credential, ..) = enrol(&setup.pool, system).await;
-    connect_with(setup, system, mover, &with_credential(&credential)).await
-}
-
-/// With what it had before, as after a restart.
-async fn connect_with(
-    setup: &Setup,
-    system: SystemId,
-    mover: &Mover,
-    authorization: &str,
-) -> Machine {
-    let machine = Machine::connect(
-        setup.address,
-        authorization,
-        mover.beside(stand_in_router("stand-in")),
-    )
-    .await;
-    soon(async {
-        while setup.state.hub.agent(system).is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    machine
-}
-
-fn ok(reply: Reply) -> Value {
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
-    reply.json()
-}
-
-fn accepted(reply: Reply) -> Value {
-    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
-    reply.json()
-}
-
-/// Refused with this status and code. Says when to try again, or 0.
-fn refused(reply: &Reply, status: u16, code: &str) -> u64 {
-    let text = reply.text();
-    assert_eq!(
-        (reply.status.as_u16(), &reply.json()["code"]),
-        (status, &json!(code)),
-        "{text}"
-    );
-    assert!(reply.json()["error"].as_str().unwrap().len() > 10, "{text}");
-    let wait = reply.headers.get(header::RETRY_AFTER);
-    wait.map_or(0, |wait| wait.to_str().unwrap().parse().unwrap())
-}
 
 #[tokio::test]
 async fn a_project_comes_in_pieces_and_is_placed_and_taken_back() {

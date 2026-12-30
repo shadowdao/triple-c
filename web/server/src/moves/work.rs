@@ -5,6 +5,10 @@
 //!
 //! The program is started and then asked how far it is. If it is ended from outside, such as
 //! by a restart of the system, it is started again, but only [`MOST_TRIES`] times.
+//!
+//! With the files of a project (format 2) it can take long, so what was cut off after it got
+//! further does not count as a try. And if these files cannot be taken back, that is given up in
+//! the end, which leaves them where people see them.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -18,15 +22,17 @@ use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::program::{self, Answer, By, Counts, Failed, Fault, Stage, Sum, TakenBack, Work};
+use super::program::{Answer, By, Counts, Disk, Failed, Fault, Program, Stage, Sum, TakenBack};
+use super::program::{Work, WITH_FILES};
 use super::{hold, MoveId, State};
 use crate::activity::{self, Actor, Entry, Outcome};
-use crate::agent::AgentClient;
 use crate::systems::{System, SystemId};
 use crate::{users, AppState};
 
 /// How often something is begun: once, and three times more if it was cut off.
 const MOST_TRIES: i32 = 4;
+/// How often after that taking files back is given up, which can be cut off too.
+const MOST_ENDS: i32 = 3;
 /// How many systems are asked at once. One that does not answer keeps nobody else waiting.
 const MOST_AT_ONCE: usize = 8;
 /// More than there ever is between two looks at something that works.
@@ -40,6 +46,7 @@ struct Row {
     system_id: SystemId,
     owner_id: Uuid,
     state: State,
+    format: i32,
     work: Option<Work>,
     unpacked: i32,
     bundle_sha256: Option<String>,
@@ -50,6 +57,10 @@ struct Row {
     plan_files: Option<i64>,
     plan_bytes: Option<i64>,
     is_placed: bool,
+    /// Whether it was taken back before.
+    is_back: bool,
+    /// How much was done when it was begun last.
+    steps: Option<i64>,
 }
 
 /// Looks after all moves until the service stops.
@@ -116,9 +127,10 @@ async fn due(state: &AppState, busy: &HashSet<Uuid>) -> Result<Vec<Row>> {
     }
     let busy: Vec<Uuid> = busy.iter().copied().collect();
     sqlx::query_as(
-        "SELECT * FROM (SELECT DISTINCT ON (m.owner_id) m.id, m.system_id, m.owner_id, m.state, m.work,
-             m.unpacked, m.bundle_sha256, m.bundle_size, m.tries, m.begun_at, m.failed_at,
-             m.plan_files, m.plan_bytes, m.placed IS NOT NULL AS is_placed, m.look_at
+        "SELECT * FROM (SELECT DISTINCT ON (m.owner_id) m.id, m.system_id, m.owner_id, m.state,
+             m.format, m.steps, m.work, m.unpacked, m.bundle_sha256, m.bundle_size, m.tries,
+             m.begun_at, m.failed_at, m.plan_files, m.plan_bytes, m.placed IS NOT NULL AS is_placed,
+             m.back IS NOT NULL AS is_back, m.look_at
          FROM moves m JOIN systems s ON s.id = m.system_id AND s.owner_id = m.owner_id
              JOIN users u ON u.id = m.owner_id AND NOT u.blocked
          WHERE m.system_id = ANY($1) AND m.owner_id <> ALL($2)
@@ -141,7 +153,15 @@ async fn go_on(state: &AppState, row: Row) -> Result<()> {
         // It has just gone. It is due again when it is back.
         return later(state, &row, state.move_timing.again, false).await;
     };
-    let look = Look { state, row, client };
+    let program = Program {
+        client,
+        has_files: state.copies_files || row.format == WITH_FILES,
+    };
+    let look = Look {
+        state,
+        row,
+        program,
+    };
     match look.row.work {
         Some(work) => look.at(work).await,
         None => look.clean_up().await,
@@ -151,14 +171,14 @@ async fn go_on(state: &AppState, row: Row) -> Result<()> {
 struct Look<'a> {
     state: &'a AppState,
     row: Row,
-    client: AgentClient,
+    program: Program,
 }
 
 impl Look<'_> {
     async fn ask(&self, verb: &str) -> Option<Answer> {
         let id = self.row.id.0.to_string();
         let arguments = [verb, &id];
-        let ask = program::ask(&self.client, By::Service, &arguments);
+        let ask = self.program.ask(By::Service, &arguments);
         // A `cancel` waits up to ten seconds for what it stops.
         let answer = timeout(self.state.move_timing.answer, ask).await;
         // Why is of no use to anybody: the same is asked again.
@@ -202,6 +222,10 @@ impl Look<'_> {
                 return self.went_back(work, unpacked).await;
             }
             (Work::Place, Some(Stage::Done)) => return self.placed(&answer).await,
+            // Of one that is taken back again this is still from the time before.
+            (Work::TakeBack, Some(Stage::TakenBack)) if row.is_back && row.tries == 0 => {}
+            (Work::TakeBack, Some(Stage::TakenBack))
+                if row.is_back && (answer.working || self.has_just_begun()) => {}
             (Work::TakeBack, Some(Stage::TakenBack)) => return self.taken_back(&answer).await,
             (Work::TakeBack, Some(Stage::Sending | Stage::Cancelled)) => {
                 return self.never_placed().await;
@@ -220,7 +244,24 @@ impl Look<'_> {
             row.begun_at.is_some() && failed.verb == work && Some(failed.at) != row.failed_at
         });
         let is_before_placing = answer.state == Some(Stage::Sending);
+        let steps = answer.steps.map(|steps| steps.min(i64::MAX as u64) as i64);
+        let tries = match steps > row.steps {
+            true => 0,
+            false => row.tries,
+        };
+        // Files of a project are never left behind in our own folder, however often it fails.
+        let can_be_ended = work == Work::TakeBack
+            && row.format == WITH_FILES
+            && answer.state == Some(Stage::TakingBack);
         if let Some(failed) = new {
+            // The program gets further each time, however long it takes in the end. One that says
+            // so and does not is not begun for ever.
+            if row.format == WITH_FILES && failed.is_only_time() && tries < MOST_TRIES {
+                return self.begin(work, last, tries, steps).await;
+            }
+            if can_be_ended && tries < MOST_TRIES + MOST_ENDS {
+                return self.wait_after(&failed, tries, steps).await;
+            }
             let failure = Failure::from(failed);
             return self
                 .failed(
@@ -232,14 +273,14 @@ impl Look<'_> {
                 )
                 .await;
         }
-        if row.tries > 0 && self.since_begun() < self.state.move_timing.grace {
+        if self.has_just_begun() {
             return later(self.state, row, self.state.move_timing.look, false).await;
         }
         if row.state != State::Open && work == Work::Place && is_before_placing {
             // It ended before anything was placed. Then nothing is.
             return self.give_up_work().await;
         }
-        if row.tries >= MOST_TRIES {
+        if tries >= MOST_TRIES + if can_be_ended { MOST_ENDS } else { 0 } {
             let failure = Failure::of(Fault::CutOff);
             return self
                 .failed(
@@ -251,7 +292,33 @@ impl Look<'_> {
                 )
                 .await;
         }
-        self.begin(work, last).await
+        self.begin(work, last, tries, steps).await
+    }
+
+    /// Then it may not be seen to work yet.
+    fn has_just_begun(&self) -> bool {
+        self.row.tries > 0 && self.since_begun() < self.state.move_timing.grace
+    }
+
+    /// Whatever kept it from taking files back may be over soon. At the next look it is as if
+    /// it had not been begun, and that failure is not news.
+    async fn wait_after(&self, failed: &Failed, tries: i32, steps: Option<i64>) -> Result<()> {
+        let row = &self.row;
+        sqlx::query(
+            "UPDATE moves SET tries = $4, begun_at = NULL, failed_at = $5, look_at = $6, steps = $7
+             WHERE id = $1 AND work = $2 AND tries = $3",
+        )
+        .bind(row.id)
+        .bind(row.work)
+        .bind(row.tries)
+        .bind(tries.max(1))
+        .bind(failed.at)
+        .bind(Utc::now() + of(self.back_off()))
+        .bind(steps)
+        .execute(&self.state.pool)
+        .await
+        .context("cannot save when a move is taken back again")?;
+        Ok(())
     }
 
     fn since_begun(&self) -> Duration {
@@ -278,7 +345,14 @@ impl Look<'_> {
 
     /// Starts it. That is saved before: if the service ends in between, it counts as a try,
     /// and what has begun to be placed is never taken for something that can be cancelled.
-    async fn begin(&self, work: Work, failed_at: Option<f64>) -> Result<()> {
+    /// `tries` are those before it that got nowhere, and `steps` how far it got until now.
+    async fn begin(
+        &self,
+        work: Work,
+        failed_at: Option<f64>,
+        tries: i32,
+        steps: Option<i64>,
+    ) -> Result<()> {
         let row = &self.row;
         let [id, bundles, next] = [
             row.id.0.to_string(),
@@ -291,11 +365,16 @@ impl Look<'_> {
             // It was given up.
             (Work::Unpack, None) => return later(self.state, row, self.back_off(), true).await,
             (Work::Place, _) => &["place", &id, &bundles],
+            // It looks at nothing any more, and removes nothing: whatever is still there stays.
+            (Work::TakeBack, _) if row.format == WITH_FILES && tries >= MOST_TRIES => {
+                &["cancel", &id]
+            }
             (Work::TakeBack, _) => &["take-back", &id],
         };
         let look = self.state.move_timing.look;
         let begun = sqlx::query(
-            "UPDATE moves SET tries = tries + 1, begun_at = $5, failed_at = $6, look_at = $7,
+            "UPDATE moves SET tries = $8 + 1, steps = $9, begun_at = $5, failed_at = $6,
+                 look_at = $7,
                  is_placing = is_placing OR work = 'place'
              WHERE id = $1 AND work = $2 AND tries = $3 AND state = $4",
         )
@@ -306,12 +385,14 @@ impl Look<'_> {
         .bind(Utc::now())
         .bind(failed_at)
         .bind(Utc::now() + of(look))
+        .bind(tries)
+        .bind(steps)
         .execute(&self.state.pool)
         .await
         .context("cannot save that something of a move is begun")?;
         if begun.rows_affected() == 1 {
             // If that does not work, it is seen at the next look, as if it was cut off.
-            let _ = program::begin(&self.client, arguments).await;
+            let _ = self.program.begin(arguments).await;
         }
         Ok(())
     }
@@ -321,7 +402,7 @@ impl Look<'_> {
         sqlx::query(
             "UPDATE moves SET work = NULL, tries = 0, failure = NULL, unpacked = unpacked + 1,
                  sent = sent + coalesce(bundle_size, 0), bundle_sha256 = NULL, bundle_size = NULL,
-                 received = 0
+                 received = 0, ahead_from = NULL, ahead_to = NULL
              WHERE id = $1 AND work = 'unpack' AND unpacked = $2 AND state = 'open'",
         )
         .bind(row.id)
@@ -341,7 +422,8 @@ impl Look<'_> {
         sqlx::query(
             "UPDATE moves SET work = NULL, tries = 0, unpacked = $3, bundle_sha256 = NULL,
                  sent = CASE WHEN $3 < unpacked THEN 0 ELSE sent END,
-                 bundle_size = NULL, received = 0, is_placing = false, failure = $4
+                 bundle_size = NULL, received = 0, ahead_from = NULL, ahead_to = NULL,
+                 is_placing = false, failure = $4
              WHERE id = $1 AND work = $2 AND state = 'open'",
         )
         .bind(row.id)
@@ -398,7 +480,8 @@ impl Look<'_> {
         sqlx::query(
             "UPDATE moves SET work = 'take-back', is_placing = true, tries = 0, begun_at = NULL,
                  look_at = NULL, failure = NULL, pass_hash = NULL, bundle_sha256 = NULL,
-                 bundle_size = NULL, received = 0, ended_at = coalesce(ended_at, $3),
+                 bundle_size = NULL, received = 0, ahead_from = NULL, ahead_to = NULL,
+                 ended_at = coalesce(ended_at, $3),
                  state = CASE state WHEN 'open' THEN 'cancelled' ELSE state END
              WHERE id = $1 AND work = $2",
         )
@@ -416,7 +499,8 @@ impl Look<'_> {
         sqlx::query(
             "UPDATE moves SET work = NULL, tries = 0, left_over = false, is_placing = false,
                  failure = $3, unpacked = 0, sent = 0, plan_files = NULL, plan_bytes = NULL,
-                 bundle_sha256 = NULL, bundle_size = NULL, received = 0
+                 plan_largest = NULL, bundle_sha256 = NULL, bundle_size = NULL, received = 0,
+                 ahead_from = NULL, ahead_to = NULL
              WHERE id = $1 AND work = $2",
         )
         .bind(self.row.id)
@@ -462,6 +546,7 @@ impl Look<'_> {
                  received = CASE WHEN $5 OR $7 THEN 0 ELSE m.received END,
                  bundle_sha256 = CASE WHEN NOT $7 THEN m.bundle_sha256 END,
                  bundle_size = CASE WHEN NOT $7 THEN m.bundle_size END,
+                 ahead_from = NULL, ahead_to = NULL,
                  is_placing = m.is_placing AND NOT $6
              FROM (SELECT failure_noted FROM moves WHERE id = $1) before
              WHERE m.id = $1 AND m.work = $2 AND m.tries = $3
@@ -533,8 +618,18 @@ impl Look<'_> {
     /// Removes what is there of a move that has ended before anything was placed.
     async fn clean_up(&self) -> Result<()> {
         let row = &self.row;
-        let answer = self.ask("cancel").await;
+        // Of one with files `cancel` would give up what the system is still taking back.
+        let before = match row.format {
+            WITH_FILES => self.ask("state").await,
+            _ => None,
+        };
+        let is_going_back = |answer: &Answer| answer.state == Some(Stage::TakingBack);
+        let answer = match before.filter(is_going_back) {
+            Some(before) => Some(before),
+            None => self.ask("cancel").await,
+        };
         let (is_clean, goes_on) = match answer.map(|answer| (answer.error, answer.state)) {
+            Some((None, Some(Stage::TakingBack))) => (false, Some(Work::TakeBack)),
             Some((None | Some(Fault::NoMove), _)) => (true, None),
             // The database is older than the system, and did not know that yet.
             Some((Some(Fault::WrongState), Some(Stage::Placing | Stage::Done))) => {
@@ -625,6 +720,7 @@ struct Failure {
     why: Option<String>,
     needed: Option<u64>,
     free: Option<u64>,
+    disk: Option<Disk>,
     /// Whether it was seen before anything went to its place, so that the move can still be
     /// cancelled.
     is_before_placing: bool,
@@ -637,6 +733,7 @@ impl Failure {
             why: None,
             needed: None,
             free: None,
+            disk: None,
             is_before_placing: false,
         }
     }
@@ -648,6 +745,9 @@ impl Failure {
             if let Some(value) = value {
                 shown[name] = value.into();
             }
+        }
+        if let Some(disk) = self.disk {
+            shown["disk"] = json!(disk);
         }
         if let Some(why) = &self.why {
             shown["why"] = why.as_str().into();
@@ -663,6 +763,7 @@ impl From<Failed> for Failure {
             why: failed.why,
             needed: failed.needed,
             free: failed.free,
+            disk: failed.disk,
             is_before_placing: false,
         }
     }

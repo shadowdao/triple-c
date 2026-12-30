@@ -26,6 +26,7 @@ pub mod by_hand;
 pub mod cases;
 pub mod cloud;
 pub mod container;
+pub mod copying;
 pub mod creation;
 pub mod docker;
 pub mod ec2;

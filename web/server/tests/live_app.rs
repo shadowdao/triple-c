@@ -40,7 +40,9 @@ async fn connected(place: &Place, credential: &str, container: &str) -> Machine 
 async fn a_service_for_the_app() {
     let container = std::env::var("TCW_LIVE_CONTAINER").expect("which container is the system");
     let pool = test_db().await;
-    let like = state(pool.clone());
+    let mut like = state(pool.clone());
+    // An app without files must not notice that others can bring some.
+    like.copies_files = std::env::var_os("TCW_TEST_COPIES_FILES").is_some();
     let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = free.local_addr().unwrap();
     drop(free);
