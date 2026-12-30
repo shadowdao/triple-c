@@ -32,7 +32,11 @@ fn world_with(kilobytes: usize) -> World {
 }
 
 impl App {
-    async fn sign_in_files(&self, line: &str, files: &FolderChoice) -> Result<View, String> {
+    pub(super) async fn sign_in_files(
+        &self,
+        line: &str,
+        files: &FolderChoice,
+    ) -> Result<View, String> {
         let home = self.choice().await;
         let has_more = !home.conversations.is_empty();
         let home = if has_more { home } else { Choice::default() };
@@ -57,7 +61,7 @@ impl App {
         app
     }
 
-    async fn without_files(&self) -> Result<View, String> {
+    pub(super) async fn without_files(&self) -> Result<View, String> {
         let source = self.source();
         self.copies.without_files(&self.project, source).await
     }
