@@ -2,7 +2,8 @@
 stands for ~/.claude. Pieces are put there as the agent does it.
 
   python3 -I web/moves/tests/test_move.py            all but what needs a small disk
-  ... --small-disk DIRECTORY                         only that, on a disk of 64 MiB
+  ... -v TakeBack End.test_a_test ...                only these
+  FILL_SMALL_DISK=yes ... --small-disk DIRECTORY     only that, on a disk of 64 MiB. **It fills it.**
 
 It runs with any Python from 3.9 on: run.sh does that.
 """
@@ -25,6 +26,8 @@ import tempfile
 import time
 import types
 import unittest
+import unittest.mock
+from collections import Counter
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -49,6 +52,8 @@ File, FOLDER, MOVE, NOTE = archives.File, archives.FOLDER, archives.MOVE, archiv
 FIRST, SECOND = archives.FIRST, archives.SECOND
 OTHER_MOVE = MOVE[:-1] + "2"
 SMALL_DISK = None
+# In all, not what is free: 1 GiB.
+MOST_DISK = 1 << 30
 
 
 class Cut(BaseException):
@@ -2084,8 +2089,67 @@ class NoRoom(Test):
             self.assertGreater(step, 1)
 
 
+class Runner(unittest.TestCase):
+    """No test is forgotten, and none fills the disk of a person."""
+
+    def run_it(self, *arguments, **environment):
+        return subprocess.run([sys.executable, "-I", "-B", str(Path(__file__)), *arguments], capture_output=True, text=True,
+                              env={**os.environ, "FILL_SMALL_DISK": "", **environment}, timeout=60, check=False)  # fmt: skip
+
+    def test_a_class_or_a_test_that_would_not_run_is_noticed(self):
+        good = "class A(unittest.TestCase):\n    def test_a(self):\n        pass\n"
+        no_test_case = good + "class B:\n    def test_b(self):\n        pass\n"
+        same_class = good + good.replace("test_a", "test_b")
+        same_name = good + "    def test_a(self):\n        pass\n"
+        behind = good + "def f():\n    class C(unittest.TestCase):\n        def test_c(self):\n            pass\n"
+        for source, code in ((good, 0), (no_test_case, 1), (same_class, 1), (same_name, 1), (behind, 1)):
+            with self.subTest(source):
+                names = {"unittest": unittest}
+                exec(source, names)
+                with contextlib.redirect_stderr(StringIO()):
+                    self.assertEqual(run(names, source, []), code)
+
+    def test_a_disk_is_only_filled_if_that_is_said_and_it_is_small(self):
+        def disk(size):
+            return lambda _: types.SimpleNamespace(f_blocks=size // 4096, f_frsize=4096)
+
+        self.assertIsNone(why_not_filled("/", {"FILL_SMALL_DISK": "yes"}, disk(64 << 20)))
+        self.assertIsNotNone(why_not_filled("/", {"FILL_SMALL_DISK": "yes"}, disk(1 << 30)))
+        self.assertIsNotNone(why_not_filled("/", {}, disk(64 << 20)))
+        self.assertIsNotNone(why_not_filled("/", {"FILL_SMALL_DISK": "1"}, disk(64 << 20)))
+
+    def test_without_that_nothing_is_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done = self.run_it("--small-disk", directory)
+            self.assertEqual((done.returncode, os.listdir(directory)), (1, []), done.stderr)
+            self.assertIn("Nothing was run", done.stderr)
+
+    def test_the_small_disk_is_never_chosen_by_name(self):
+        done = self.run_it("-v", "SmallDisk")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("Ran 0 tests", done.stderr)
+
+    def test_however_it_is_started_it_looks_first(self):
+        case = SmallDisk("test_on_a_full_disk_it_can_be_taken_back")
+        result = unittest.TestResult()
+        with unittest.mock.patch.dict(os.environ, {"FILL_SMALL_DISK": ""}):
+            case.run(result)
+        self.assertEqual((result.testsRun, len(result.skipped), result.errors, result.failures), (1, 1, [], []))
+        with self.assertRaises(unittest.SkipTest):
+            SmallDisk.fill(case, None, 0)
+
+
 class SmallDisk(Test):
     """On a real disk of 64 MiB, which others fill."""
+
+    def may_fill(self):
+        why = why_not_filled(SMALL_DISK) if SMALL_DISK else "no small disk was named"
+        if why:
+            self.skipTest(why)
+
+    def setUp(self):
+        SmallDisk.may_fill(self)
+        super().setUp()
 
     def test_it_is_full_while_it_unpacks_and_while_it_places(self):
         # So that the disk itself says that it is full, and not we before it.
@@ -2116,17 +2180,62 @@ class SmallDisk(Test):
         self.assertEqual(files(self.claude), {})
 
     def fill(self, path, but):
+        SmallDisk.may_fill(self)
         with path.open("wb", buffering=0) as file, contextlib.suppress(OSError):
             while shutil.disk_usage(self.root).free > but:
                 file.write(bytes(min(1 << 16, max(1, shutil.disk_usage(self.root).free - but))))
 
 
+def written(source):
+    """All tests that stand in a file, as `Class.test_name`, wherever and however often."""
+    return [
+        f"{one.name}.{inside.name}" for one in ast.walk(ast.parse(source)) if isinstance(one, ast.ClassDef)
+        for inside in one.body if isinstance(inside, ast.FunctionDef) and inside.name.startswith("test")
+    ]  # fmt: skip
+
+
+def why_not_filled(directory, environment=os.environ, statvfs=os.statvfs):
+    """Why a disk must not be filled. Only one that was made for it may be: once the tests were
+    started by hand, and filled that of a person."""
+    if environment.get("FILL_SMALL_DISK") != "yes":
+        return "FILL_SMALL_DISK=yes is not set"
+    there = statvfs(directory)
+    if there.f_blocks * there.f_frsize >= MOST_DISK:
+        return "this disk is not a small one"
+    return None
+
+
+def run(names, source, arguments, small=("SmallDisk",)):
+    """Runs all tests that a file has. `small` are the only ones that are left out, and they alone run
+    with `--small-disk`. No other can be forgotten: what is written there and does not run is a
+    failure."""
+    global SMALL_DISK
+    is_small = arguments[:1] == ["--small-disk"]
+    if is_small:
+        SMALL_DISK, arguments = arguments[1], arguments[2:]
+        why = why_not_filled(SMALL_DISK)
+        if why:
+            print(f"Nothing was run: {why}", file=sys.stderr)
+            return 1
+    verbosity, is_short = 2 if "-v" in arguments else 1, "-f" in arguments
+    only = [one for one in arguments if one not in ("-v", "-f")]
+    load_tests, tests = unittest.defaultTestLoader, unittest.TestSuite()
+    for name, one in names.items():
+        if isinstance(one, type) and issubclass(one, unittest.TestCase) and (name in small) == is_small:
+            chosen = [each for each in load_tests.getTestCaseNames(one) if not only or {name, f"{name}.{each}"} & set(only)]
+            tests.addTests(map(one, chosen))
+    chosen = [f"{type(one).__name__}.{one._testMethodName}" for one in tests]
+    result = unittest.TextTestRunner(verbosity=verbosity, failfast=is_short).run(tests)
+    there = written(source)
+    print(f"{result.testsRun} of the {len(there)} tests in this file, {len(result.skipped)} of them skipped", file=sys.stderr)
+    if only:
+        return int(not result.wasSuccessful() or not chosen)
+    wanted = [one for one in there if (one.split(".")[0] in small) == is_small]
+    if sorted(chosen) != sorted(wanted):
+        print("These are there and did not run, or are there twice:", sorted((Counter(wanted) - Counter(chosen)).elements()), file=sys.stderr)
+        return 1
+    return int(not result.wasSuccessful())
+
+
 if __name__ == "__main__":
-    wanted = [Format, Calls, Pieces, Conflicts, Times, Items, TakeBack, End, CutOff, NoRoom]
-    if sys.argv[1:2] == ["--small-disk"]:
-        SMALL_DISK, wanted = sys.argv[2], [SmallDisk]
-        del sys.argv[1:3]
-    if len(sys.argv) > 1:
-        unittest.main()
-    tests = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(one) for one in wanted)
-    sys.exit(not unittest.TextTestRunner(verbosity=1).run(tests).wasSuccessful())
+    sys.exit(run(dict(globals()), Path(__file__).read_text(), sys.argv[1:]))

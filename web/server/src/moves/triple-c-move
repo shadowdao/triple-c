@@ -12,6 +12,9 @@ skills, agents and commands. It runs there as the user `claude`.
   cancel MOVE                           ends it, before anything was placed
   take-back MOVE                        removes what has not been changed since
 
+With `triple-c-files` it knows a second format, in which the files of the project come too.
+Whatever is different then is behind FORMS and `move.form`; without it both are empty.
+
 Each prints one line of JSON. What comes in, how and in which sizes is described in
 docs/superpowers/specs/2026-12-28-web-move-format.md.
 
@@ -24,6 +27,7 @@ What must hold, whatever is sent, killed or cut off:
 - Every call can be made again and goes on where the last one ended.
 """
 
+import base64
 import collections
 import contextlib
 import errno
@@ -41,6 +45,9 @@ import zlib
 
 VERSION = 1
 FORMATS = (1,)
+# What `triple-c-files` adds: a format by its number, and more verbs.
+FORMS = {}
+MORE_VERBS = {}
 OLDEST_PYTHON = (3, 9)
 
 CLAUDE = "/home/claude/.claude"
@@ -238,34 +245,34 @@ def make_spare():
             remove(path)
 
 
-def disk():
-    path = CLAUDE
+def disk(path=None):
+    path = path or CLAUDE
     # Without Claude Code ever having run there is no such folder.
     while not os.path.exists(path):
         path = os.path.dirname(path)
     return os.statvfs(path)
 
 
-def free():
-    there = disk()
+def free(path=None):
+    there = disk(path)
     return there.f_bavail * there.f_frsize
 
 
-def fits(needed, files):
-    there, inodes = free(), disk()
+def fits(needed, files, path=None, **more):
+    there, inodes = free(path) if path else free(), disk(path)
     # Some file systems have no number of files, and say 0.
     if there < needed or (inodes.f_files and inodes.f_favail < files + 1000):
-        stop("no-room", needed=needed, free=there)
+        stop("no-room", needed=needed, free=there, **more)
 
 
 # Places in ~/.claude. Each folder is opened from the one before, and never through a link.
 
 
 @contextlib.contextmanager
-def folder(path, make=None):
-    """The descriptor of a folder below CLAUDE. `make` is told of each one that is missing,
-    before it is made."""
-    descriptor = os.open(CLAUDE, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+def folder(path, make=None, root=None, mode=0o700):
+    """The descriptor of a folder below CLAUDE, or another root. `make` is told of each one that
+    is missing, before it is made."""
+    descriptor = os.open(root or CLAUDE, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         so_far = ""
         for part in path.split("/") if path else ():
@@ -280,7 +287,7 @@ def folder(path, make=None):
                     raise
                 make(so_far)
                 with contextlib.suppress(FileExistsError):
-                    os.mkdir(part, 0o700, dir_fd=descriptor)
+                    os.mkdir(part, mode, dir_fd=descriptor)
                 below = open_folder(part, descriptor)
             os.close(descriptor)
             descriptor = below
@@ -460,7 +467,7 @@ NOTES = {
     "back": lambda value: value in ("removed", "stayed"),
 }
 HEAD = {
-    "format": lambda value: type(value) is int and value in FORMATS,
+    "format": lambda value: type(value) is int and value == 1,
     "move": is_text(ID),
     "bundle": is_number(1, MOST_BUNDLES),
     "files": is_number(1, MOST_FILES),
@@ -618,7 +625,6 @@ class Move:
     def __init__(self, name):
         self.name = name
         self.path = f"{MOVES}/{name}"
-        self.pieces = self.path + "/pieces"
         self.bundles = self.path + "/bundles"
         self.log = self.path + "/log"
         self.failed = self.path + "/failed.json"
@@ -629,21 +635,40 @@ class Move:
             self.state["state"] not in ("sending", "cancelled") and not has_all(self.state, PLACED_STATE)
         ):
             self.state = None
+        if any(form.is_damaged(self.state) for form in FORMS.values()):
+            self.state = None
+
+    @property
+    def form(self):
+        number = self.state and self.state["plan"].get("format")
+        return next((form for known, form in FORMS.items() if known == number), None)
+
+    @property
+    def pieces(self):
+        return self.form.pieces(self) if self.form else self.path + "/pieces"
+
+    def is_foreign(self):
+        """Of a format that only a newer program knows."""
+        return bool(self.state) and self.state["plan"].get("format", 1) not in FORMATS
 
     def found(self, *states):
         if not self.state:
             stop("no-move")
+        if self.is_foreign() and "cancelled" not in states:
+            stop("other-format", formats=FORMATS)
         if states and self.state["state"] not in states:
             stop("wrong-state", state=self.state["state"])
         return self
 
     def become(self, state, **more):
         self.state = {**self.state, **more, "state": state}
-        save(self.path + "/state.json", self.state)
+        save(self.path + "/state.json", self.form.sealed(self.state) if self.form else self.state)
 
     def is_ours(self):
         if any(map(os.path.islink, (self.pieces, self.bundles))):
             stop("failed", why="our own folder is a link")
+        if self.form:
+            self.form.is_ours(self)
 
     def goes_on(self):
         if os.path.lexists(self.stop):
@@ -655,7 +680,7 @@ class Move:
         while not os.path.islink(self.bundles):
             try:
                 with open(f"{self.bundles}/{len(found) + 1}/list", "rb") as file:
-                    head = record(file.readline(MOST_LINE), HEAD)
+                    head = record(file.readline(MOST_LINE), self.form.HEAD if self.form else HEAD)
             except (FileNotFoundError, NotADirectoryError):
                 break
             if not head:
@@ -666,7 +691,10 @@ class Move:
     def list_of(self, bundle):
         staged = f"{self.bundles}/{bundle}"
         with open(staged + "/list", "rb") as file:
-            return read_list(file.read, os.fstat(file.fileno()).st_size, self.name, bundle, staged)[1]
+            size = os.fstat(file.fileno()).st_size
+            if self.form:
+                return self.form.at_home(self, file.read, size, bundle, staged)
+            return read_list(file.read, size, self.name, bundle, staged)[1]
 
     def pieces_of(self, bundle, sha256):
         """How far a bundle is here without a gap, and from where to where in which files."""
@@ -713,6 +741,7 @@ class Move:
             },
             "failed": load(self.failed),
             "free": free(),
+            **(self.form.answer(self) if self.form else {}),
         }
 
 
@@ -756,11 +785,17 @@ def all_moves():
 def clean_up():
     """Removes what nobody comes back for. Only whoever has the lock may."""
     now = time.time()
+    for form in FORMS.values():
+        form.rescue()
     for move in all_moves():
         signs = [move.path, move.pieces, move.bundles, move.path + "/state.json"]
         silent = now - max(os.lstat(path).st_mtime for path in signs if os.path.lexists(path))
         state = move.state and move.state["state"]
-        if state == "sending" and (silent > SILENT or os.path.lexists(move.stop)):
+        if move.is_foreign() and state != "sending":
+            # What it has to be taken back with is not ours to tidy.
+            if state in ("done", "cancelled", "taken-back") and silent > KEPT:
+                drop(move.path)
+        elif state == "sending" and (silent > SILENT or os.path.lexists(move.stop)):
             end(move)
         elif state in ("done", "cancelled", "taken-back"):
             tidy(move)
@@ -768,17 +803,24 @@ def clean_up():
                 drop(move.path)
         elif not state and silent > DAY:
             drop(move.path)
+    for form in FORMS.values():
+        form.clean_up(now)
     if not any(move.state for move in all_moves()):
         remove(MOVES + "/spare")
 
 
 def tidy(move):
     """What has ended needs no bundles any more. The log is for taking it back."""
-    clear(move.path, ("state.json",) if move.state["state"] == "cancelled" else ("state.json", "log"))
+    keep = ("state.json",) if move.state["state"] == "cancelled" else ("state.json", "log")
+    if move.form:
+        keep = move.form.tidy(move, keep)
+    clear(move.path, keep)
 
 
 def end(move):
     # First of all the room: without any, the state could not be written.
+    if move.form:
+        move.form.make_room(move)
     clear(move.path, ("state.json", "stop"))
     move.become("cancelled")
     tidy(move)
@@ -793,7 +835,8 @@ def state(name=None, *more):
             with contextlib.suppress(Stop, OSError), locked(0):
                 clean_up()
         moves = [{"move": move.name, "state": move.state["state"]} for move in all_moves() if move.state]
-        return {"version": VERSION, "formats": FORMATS, "free": free(), **already_there(), "moves": moves[-100:]}
+        more = {key: value for form in FORMS.values() for key, value in form.answer().items()}
+        return {"version": VERSION, "formats": FORMATS, "free": free(), **more, **already_there(), "moves": moves[-100:]}
     move = Move(name).found()
     if not more:
         # Before the rest: if it ends in between, whoever asks sees what came of it.
@@ -835,18 +878,24 @@ def begin(name, plan):
             if other.state and other.state["state"] in ("sending", "placing", "taking-back"):
                 stop("other-move", move=other.name)
         size = plan["bytes"]
-        fits(size + size // 10 + min(size, BUNDLE) + plan["files"] * BLOCK + LEAST_FREE, plan["files"])
+        form = FORMS.get(plan["format"])
+        if form:
+            form.room(plan)
+        else:
+            fits(size + size // 10 + min(size, BUNDLE) + plan["files"] * BLOCK + LEAST_FREE, plan["files"])
         if os.path.islink(move.path):
             stop("failed", why="our own folder is a link")
         # Of one that was not begun to its end, or whose state is damaged.
         clear(move.path)
-        for path in (move.path, move.pieces, move.bundles):
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(path, 0o700)
         move.state = {
             "plan": plan, "files": plan["files"], "bytes": size, "memory": plan["memory"],
             "project": plain_name(plan["project"]),
         }  # fmt: skip
+        if form:
+            form.open(move)
+        for path in (move.path, move.pieces, move.bundles):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(path, 0o700)
         move.become("sending")
         make_spare()
         return move.answer()
@@ -894,13 +943,19 @@ def whole_bundle(move, bundle, size, sha256, heads):
     part = f"{move.bundles}/part"
     drop(part)
     os.mkdir(part, 0o700)
+    if move.form:
+        move.form.begin_part(move, bundle)
     try:
         take_apart(move, bundle, Unzipped(chunks(pieces)), part, heads)
     except (Stop, OSError):
         shutil.rmtree(part)
+        if move.form:
+            move.form.drop_part(move)
         raise
     # Everything at once: one after another takes minutes with many small files.
     os.sync()
+    if move.form:
+        move.form.end_part(move, bundle)
     os.rename(part, f"{move.bundles}/{bundle}")
     sync_directory(move.bundles)
 
@@ -922,12 +977,16 @@ def chunks(pieces):
 def take_apart(move, bundle, archive, part, heads):
     size = next_member(archive, "list")
     with contextlib.closing(Copy(part + "/list")) as kept:
-        head, entries = read_list(lambda most: kept.write(archive.read(most)), size, move.name, bundle, part)
+        read = move.form.reader(move) if move.form else read_list
+        head, entries = read(lambda most: kept.write(archive.read(most)), size, move.name, bundle, part)[:2]
     skip_padding(archive, size)
     for what in ("files", "bytes"):
         if sum(one[what] for one in heads) + head[what] > move.state[what]:
             stop("too-much", why=f"there are more {what} than were announced")
-    fits(head["bytes"] + head["files"] * BLOCK + LEAST_FREE, head["files"])
+    if move.form:
+        move.form.fits(entries)
+    else:
+        fits(head["bytes"] + head["files"] * BLOCK + LEAST_FREE, head["files"])
     for number, entry in enumerate(entries):
         move.goes_on()
         if next_member(archive, str(number)) != entry.size:
@@ -941,7 +1000,7 @@ def take_apart(move, bundle, archive, part, heads):
                 left -= len(data)
                 if left and (entry.size - left) % (64 * CHUNK) == 0:
                     move.goes_on()
-                    fits(LEAST_FREE, 0)
+                    fits(LEAST_FREE, 0, move.form and os.path.dirname(entry.staged))
         if found.hexdigest() != entry.sha256:
             refuse("a file has another content than in the list")
         skip_padding(archive, entry.size)
@@ -974,6 +1033,8 @@ def place(name, bundles):
                 if len(move.unpacked()) != bundles:
                     stop("incomplete", why="there is another number of bundles")
                 units = gather(move, bundles)
+                if move.form:
+                    move.form.gather(move, bundles)
                 # From here on it can only go on.
                 move.become("placing", bundles=bundles, at=int(time.time()))
             elif move.state["bundles"] != bundles:
@@ -1029,6 +1090,9 @@ def place_all(move, units):
             placed = [part for part in item["parts"] if part[1] == "placed"]
             files += len(placed)
             size += sum(part[2] for part in placed)
+    if move.form:
+        more = move.form.place(move, counts)
+        files, size = files + more[0], size + more[1]
     os.sync()
     move.become("done", counts=counts, things=len(units), placed={"files": files, "bytes": size})
 
@@ -1475,11 +1539,12 @@ def is_plain(head):
 def items_from(move, start):
     log, _ = read_log(move)
     found, size, following = [], 0, None
-    for number, (name, item) in enumerate(log["items"].items()):
+    more = move.form.items(move) if move.form else []
+    for number, (name, item) in enumerate([*log["items"].items(), *more]):
         if number < start:
             continue
         one = {"name": name, **{key: value for key, value in item.items() if key not in ("parts", "own")}}
-        if name in log["back"]:
+        if name in log["back"] and number < len(log["items"]):
             one["back"] = log["back"][name]
         size += len(json.dumps(one))
         if found and size > MOST_ANSWER:
@@ -1493,16 +1558,40 @@ def items_from(move, start):
 
 
 def cancel(name):
-    move = Move(name).found("sending", "cancelled")
+    if not Move(name).state and any(form.hides(name) for form in FORMS.values()):
+        with locked():
+            for form in FORMS.values():
+                form.rescue()
+    # A way out for what can neither be taken back to its end nor go on.
+    more = ("taking-back", "taken-back") if Move(name).form else ()
+    move = Move(name).found("sending", "cancelled", *more)
     if move.state["state"] == "sending":
         with contextlib.suppress(FileExistsError, OSError):
             os.close(os.open(move.stop, NEW, 0o600))
     with locked():
-        move = Move(name).found("sending", "cancelled")
+        move = Move(name).found("sending", "cancelled", *more)
+        if move.state["state"] == "taking-back":
+            give_up(move)
         if move.state["state"] == "sending":
             end(move)
         tidy(move)
         return move.answer()
+
+
+def give_up(move):
+    """Ends a take back where it is. What was not looked at yet stays."""
+    remove(MOVES + "/spare")
+    remove(move.failed)
+    log, _ = read_log(move)
+    removed = stayed = 0
+    for name, item in log["items"].items():
+        placed = sum(part[1] == "placed" for part in item["parts"])
+        if log["back"].get(name) == "removed":
+            removed += placed
+        else:
+            stayed += bool(placed)
+    more = move.form.give_up(move)
+    move.become("taken-back", back={"removed": removed + more[0], "stayed": stayed + more[1]})
 
 
 def take_back(name):
@@ -1515,6 +1604,8 @@ def take_back(name):
         if move.state["state"] in ("placing", "done"):
             # Before anything is noted: `place` would take what is noted now for whole.
             move.become("taking-back", is_half=move.state["state"] == "placing")
+        elif move.state["state"] == "taken-back" and move.form and move.form.can_go_back(move):
+            move.become("taking-back", is_half=False)
         remove(move.failed)
         if move.state["state"] != "taken-back":
             if move.state.get("is_half"):
@@ -1526,6 +1617,9 @@ def take_back(name):
             with Log(move) as log:
                 removed, stayed = remove_unchanged(log, move.state["at"])
                 unknown = move.state.get("things", 0) - len(log.items)
+            if move.form:
+                more = move.form.take_back(move)
+                removed, stayed, unknown = removed + more[0], stayed + more[1], max(unknown, 0) + more[2]
             os.sync()
             back = {"removed": removed, "stayed": stayed}
             # The log was damaged. What it does not tell stays where it is.
@@ -1718,17 +1812,30 @@ def understood(arguments):
         "place": [(ID.fullmatch, is_count)],
         "cancel": [(ID.fullmatch,)],
         "take-back": [(ID.fullmatch,)],
+        **{word: shapes for word, (_, shapes) in MORE_VERBS.items()},
     }  # fmt: skip
     if not any(len(shape) == len(rest) and all(one(text) for one, text in zip(shape, rest)) for shape in shapes.get(verb, ())):
         stop("usage")
     if verb == "begin":
-        plan = record(rest[1].encode("utf-8", "replace"), PLAN)
+        said = rest[1].encode("utf-8", "replace")
+        form = FORMS.get(format_of(said))
+        plan = record(said, form.PLAN if form else PLAN)
         if not plan:
             stop("usage", why="the plan is not as it has to be")
         if plan["format"] not in FORMATS:
             stop("other-format", formats=FORMATS)
         rest[1] = plan
     return verb, rest
+
+
+def format_of(plan):
+    """Its number, also if all else is not as we know it."""
+    try:
+        found = json.loads(plan.decode())
+    except (ValueError, RecursionError):
+        return None
+    number = found.get("format") if isinstance(found, dict) else None
+    return number if PLAN["format"](number) else None
 
 
 def check_user():
@@ -1745,6 +1852,8 @@ def call(arguments):
     verb, rest = understood(arguments)
     os.umask(0o077)
     check_user()
+    if verb in MORE_VERBS:
+        return MORE_VERBS[verb][0](*rest)
     if verb not in ("begin", "state") and not os.path.isdir(MOVES):
         stop("no-move")
     does = {"begin": begin, "state": state, "unpack": unpack, "place": place, "cancel": cancel, "take-back": take_back}
@@ -1795,4 +1904,6 @@ def main(arguments):
 
 
 if __name__ == "__main__":
+    if os.environ.get("MOVE_FILES"):
+        exec(compile(zlib.decompress(base64.b64decode(os.environ.pop("MOVE_FILES"))), "triple-c-files", "exec"))
     sys.exit(main(sys.argv[1:]))

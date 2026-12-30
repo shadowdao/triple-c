@@ -192,6 +192,12 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/touch.js",
+            Access::Public,
+            get(page::touch_script),
+        ),
+        route(
+            Method::GET,
             "/dictate.js",
             Access::Public,
             get(page::dictate_script),
