@@ -8,6 +8,8 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
+use crate::files::Problem;
+
 #[derive(Debug)]
 pub enum ApiError {
     NotFound,
@@ -60,6 +62,8 @@ pub enum ApiError {
     Busy(&'static str),
     /// The service has no room for more, whoever asks.
     Full,
+    /// Something about a file of a system. With a code, so that a page can act on it.
+    File(Problem),
     /// Something of a copy from the desktop app, which goes on by the code.
     Copy(Box<Refusal>),
     Internal(anyhow::Error),
@@ -89,6 +93,7 @@ impl ApiError {
             ApiError::Starting(_) => Some("starting"),
             ApiError::Absent(_) => Some("absent"),
             ApiError::Shut(_) => Some("shut"),
+            ApiError::File(problem) => Some(problem.code()),
             ApiError::Copy(refusal) => Some(refusal.code),
             _ => None,
         }
@@ -178,6 +183,7 @@ impl IntoResponse for ApiError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the service is full; try again later".into(),
             ),
+            ApiError::File(problem) => (problem.status(), problem.message().into()),
             ApiError::Copy(refusal) => {
                 more = refusal.more;
                 (refusal.status, refusal.message.into())

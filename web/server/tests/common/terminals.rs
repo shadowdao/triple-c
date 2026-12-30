@@ -424,6 +424,14 @@ impl Fake {
                 let truth = || (format!("{word}\n"), 0);
                 return tmux.message.clone().unwrap_or_else(truth);
             }
+            // Of a folder with nothing in it. More of it in `tests/files.rs`.
+            ["timeout", "-k", "1", "10", "/usr/bin/python3", "-I", "-c", script, _, folder, ..]
+                if script.contains("BROWSE") =>
+            {
+                let empty = json!({ "ok": true, "path": folder, "rows": [], "next": null,
+                    "are_all": true, "version": "0", "can_change": true });
+                return (empty.to_string(), 0);
+            }
             ["timeout", "-k", "1", "10", "/usr/bin/python3", "-I", "-c", script, ref what @ ..] => {
                 assert!(script.contains(".jsonl"), "{script}");
                 let is_wanted = |one: &&Value| match what {

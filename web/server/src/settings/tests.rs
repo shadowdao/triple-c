@@ -59,10 +59,11 @@ fn full(is_first: bool) -> Values {
         } else {
             WebPorts::Allowed
         }),
+        files: Some(if is_first { Files::Off } else { Files::Upload }),
     }
 }
 
-const ALL: [Key; 17] = [
+const ALL: [Key; 18] = [
     Key::PermissionMode,
     Key::Instructions,
     Key::Tui,
@@ -80,6 +81,7 @@ const ALL: [Key; 17] = [
     Key::SpellCheck,
     Key::SharedMemory,
     Key::WebPorts,
+    Key::Files,
 ];
 
 #[test]

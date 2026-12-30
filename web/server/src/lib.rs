@@ -28,6 +28,7 @@ pub mod db;
 pub mod dictation;
 pub mod editor;
 pub mod error;
+pub mod files;
 pub mod finishing;
 pub mod git_access;
 pub mod groups;

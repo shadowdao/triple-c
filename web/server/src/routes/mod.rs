@@ -34,6 +34,7 @@ mod devices;
 mod editor;
 mod emergencies;
 mod extract;
+mod files;
 mod finish;
 mod groups;
 mod limit;
@@ -82,6 +83,10 @@ pub const NO_BODY: usize = 1024;
 /// The body limit of a route that reads JSON. The largest is a platform, with
 /// two certificates of 16 KiB and little else.
 pub const JSON_BODY: usize = 64 * 1024;
+
+/// The body limit of a route about files: the longest path and two names, of which each odd
+/// byte takes three. Their bodies stay until the system has answered.
+pub const FILES_BODY: usize = 16 * 1024;
 
 /// The body limit of a route that reads a secret. The store takes values of 64
 /// KiB, of which JSON can make six times that: a control character becomes
@@ -1436,6 +1441,37 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/conversations",
                 Access::SignedIn,
                 get(terminals::conversations),
+            )
+        },
+        // Each has its path in the body, so that it is in nobody's log of addresses.
+        Route {
+            object: true,
+            body_limit: FILES_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/list",
+                Access::SignedIn,
+                post(files::list),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: FILES_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/rename",
+                Access::SignedIn,
+                post(files::rename),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: FILES_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/folders",
+                Access::SignedIn,
+                post(files::make_folder),
             )
         },
         Route {
