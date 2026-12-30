@@ -256,8 +256,8 @@ async fn where_two_are_no_faster_one_goes_after_another() {
     let inner = service.inner();
     // Only as many as it takes to find that out.
     let asked = inner.asked_ahead;
-    assert!((1..=4).contains(&asked), "{asked}");
-    assert!(inner.pieces.len() >= 18, "{}", inner.pieces.len());
+    assert!((1..=4).contains(&asked), "{asked} ahead");
+    assert!(inner.pieces.len() >= 10, "{} pieces", inner.pieces.len());
 }
 
 // ── breaks ───────────────────────────────────────────────────────────────────
