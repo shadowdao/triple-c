@@ -315,6 +315,8 @@ fn with_pipe() -> (World, PathBuf) {
     (world, pipe)
 }
 
+/// Behind this the time of one repository runs.
+const LIMIT: &str = "  END=$(($(date +%s) + T))\n";
 const SLOW: (&str, &str) = ("log.mailmap false", "log.mailmap true");
 
 /// `git stash list` starts `git log`, and that would open the names of people.
@@ -331,9 +333,10 @@ async fn nobody_waits_for_a_pipe_that_the_settings_name() {
 async fn the_time_of_a_repository_ends_what_git_has_started_too() {
     for has_groups in [true, false] {
         let (world, pipe) = with_pipe();
-        let mut script = ask::ASK
-            .replace(SLOW.0, SLOW.1)
-            .replace("T=$4 L=$5", "T=4 L=4");
+        let mut script = ask::ASK.replace(SLOW.0, SLOW.1).replace(
+            LIMIT,
+            &format!("  case $1 in shop*) T=4 L=4 ;; esac\n{LIMIT}"),
+        );
         if !has_groups {
             // As that of BusyBox is.
             script = script.replace("\nF=--foreground\n", "\nF=--no-such-word\n");
