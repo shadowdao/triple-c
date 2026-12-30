@@ -154,7 +154,7 @@ async fn a_file_comes_in_pieces_and_is_recorded_once_by_its_size() {
     // The answer was lost, and the page sends it again.
     let answer = good(&upload.piece(&world.ann, 2 * STEP, 3 * STEP).await);
     assert_eq!(answer["done"], true);
-    let expected = json!({ "files": 1, "bytes": 2 * STEP + 5, "replaced": false });
+    let expected = json!({ "files": 1, "bytes": 2 * STEP + 5, "replaced": 0 });
     assert_eq!(world.uploaded().await, [expected]);
 
     // The largest piece, and a file with nothing in it, are one request each.
@@ -164,6 +164,10 @@ async fn a_file_comes_in_pieces_and_is_recorded_once_by_its_size() {
         assert_eq!(world.there(name).unwrap(), upload.content);
     }
     assert_eq!(world.names(), ["empty", "large", "new.txt"]);
+    // They came within a minute, so it is still one entry.
+    let bytes = 2 * STEP + 5 + MOST_PIECE;
+    let expected = json!({ "files": 3, "bytes": bytes, "replaced": 0 });
+    assert_eq!(world.uploaded().await, [expected]);
     world.setup.finish().await;
 }
 
@@ -195,7 +199,7 @@ async fn a_file_that_is_there_is_replaced_only_as_somebody_has_seen_it() {
     let body = upload.body(STEP, STEP, Some(seen));
     assert_eq!(good(&upload.give(&world.ann, body).await)["done"], true);
     assert_eq!(world.there("new.txt").unwrap(), upload.content);
-    let expected = json!({ "files": 1, "bytes": STEP, "replaced": true });
+    let expected = json!({ "files": 1, "bytes": STEP, "replaced": 1 });
     assert_eq!(world.uploaded().await, [expected]);
     world.setup.finish().await;
 }
@@ -465,6 +469,25 @@ async fn a_page_learns_why_an_upload_does_not_go_on() {
         let piece = upload.piece(&world.ann, 0, STEP).await;
         assert_eq!(piece.status, StatusCode::BAD_GATEWAY, "{said}");
     }
+    // Nor that it is done, unless this was the last piece and all of it is there.
+    let whole = sum(&upload.content);
+    let done = |received: usize, chain: &str| {
+        format!(r#"{{"ok":true,"received":{received},"chain":"{chain}","done":true}}"#)
+    };
+    for (to, said) in [
+        (STEP, done(2 * STEP, &whole)),
+        (2 * STEP, done(STEP, &whole)),
+        (2 * STEP, done(2 * STEP, &nothing)),
+    ] {
+        world.says(&said);
+        let from = to - STEP;
+        let piece = upload.piece(&world.ann, from, to).await;
+        assert_eq!(piece.status, StatusCode::BAD_GATEWAY, "{said}");
+        assert!(world.uploaded().await.is_empty(), "{said}");
+    }
+    world.says(&done(2 * STEP, &whole));
+    let piece = upload.piece(&world.ann, STEP, 2 * STEP).await;
+    assert_eq!(good(&piece)["done"], true);
     world.setup.finish().await;
 }
 

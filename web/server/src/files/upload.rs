@@ -196,4 +196,9 @@ impl Begun {
             && version.is_none_or(|version| is_version(version));
         is_good.then_some(self)
     }
+
+    /// Whether all of it is there, with this sum.
+    pub(super) fn is_whole(&self, of: &Upload, sum: &str) -> bool {
+        self.received == of.size && self.chain == sum
+    }
 }

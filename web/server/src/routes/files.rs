@@ -22,7 +22,7 @@ use tokio::time::{sleep_until, timeout_at};
 
 use super::extract::{parameters, ApiJson, Id};
 use super::limit::Browsing;
-use super::terminals::{record, see_through};
+use super::terminals::see_through;
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::agent::AgentClient;
 use crate::auth::{authorize_change, session, Access, CurrentUser};
@@ -205,10 +205,10 @@ pub async fn add_piece(
                 target: Some(target),
                 result: Outcome::Ok,
                 detail: json!({
-                    "files": 1, "bytes": begun.received, "replaced": begun.replaced
+                    "files": 1, "bytes": begun.received, "replaced": u64::from(begun.replaced)
                 }),
             };
-            record(&state, entry).await?;
+            add_up(&state, entry).await?;
         }
         drop((place, open));
         Ok(answer(&state, &user, &begun))
@@ -362,6 +362,15 @@ fn disposition(name: &str) -> String {
     format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{coded}")
 }
 
+/// Records it with what else the person has uploaded or downloaded there within a minute.
+async fn add_up(state: &AppState, entry: Entry) -> Result<(), ApiError> {
+    let begin = state.pool.begin().await;
+    let mut tx = begin.context("cannot record activity")?;
+    activity::add_up(&mut tx, entry).await?;
+    tx.commit().await.context("cannot record activity")?;
+    Ok(())
+}
+
 /// A download on its way to a browser.
 struct Sending {
     state: AppState,
@@ -394,9 +403,10 @@ impl Sending {
                 true => Outcome::Ok,
                 false => Outcome::Failed,
             },
-            detail: json!({ "files": 1, "bytes": sent, "of": self.size }),
+            // Of a file that a browser gets in parts, each is one.
+            detail: json!({ "parts": 1, "bytes": sent, "of": self.size }),
         };
-        if let Err(error) = record(&self.state, entry).await {
+        if let Err(error) = add_up(&self.state, entry).await {
             tracing::error!("a download is not recorded: {error:?}");
         }
     }
