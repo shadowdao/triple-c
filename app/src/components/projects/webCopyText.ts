@@ -93,13 +93,14 @@ const STAYED_OF_PROJECT: Record<string, string> = {
   "not-chosen": "was left out when you chose, so it stays left out",
   unlisted:
     "could not be looked through, so what is new or changed in it, its links and its Git history are not copied. Files that had come before stay there",
-  "no-room": "was changed after it had been sent, or is new, and there is no room to send it",
+  "no-room":
+    "was changed after it had been sent, or is new, and there is no room to send it. If an older copy of it had come, it is taken out of the system again",
   unsearched:
     "is new or has grown since you chose, and could not be searched for keys, mostly because it is too large",
   "key-sent":
-    "has a key or a token in it, which was found only after it had been sent. It is taken out of the system again, but change that key",
+    "has a key or a token in it. An earlier version of it had been sent, which was too large to be searched, so the key may have been in it. That is taken out of the system again, but change the key to be safe",
   "history-key-sent":
-    "came without its history: something in it looks like a key, and was found only after the history had been sent. It is taken out of the system again, but change that key",
+    "came without its history: something in it looks like a key, which was found only after a part of the history had been sent, so it may have been sent with it. That is taken out of the system again, but if it is a key, change it to be safe",
 };
 
 export function stayedText(why: WebCopyBehindWhy): string {

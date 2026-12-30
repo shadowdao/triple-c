@@ -574,6 +574,23 @@ describe("when something that was chosen is missing", () => {
     expect(copy.resume).toHaveBeenCalledWith(11);
   });
 
+  it("says of a key only what is known, and that an old copy goes when there is no room", () => {
+    const why = ["key-sent", "history-key-sent", "no-room", "unsearched"] as const;
+    const names = why.map((why) => ({ name: `shed/${why}`, why, is_of_project: true }));
+    show(
+      copyWith(
+        stopped({
+          problem: { code: "missing", text: "The project has changed." },
+          missing: { files: 4, of_files: 14, conversations: 0, of_conversations: 7, names },
+        }),
+      ),
+    );
+    expect(screen.getByText(/so the key may have been in it/)).toBeTruthy();
+    expect(screen.getByText(/so it may have been sent with it/)).toBeTruthy();
+    expect(screen.getByText(/no room to send it.*it is taken out of the system again/)).toBeTruthy();
+    expect(screen.getByText(/could not be searched for keys/)).toBeTruthy();
+  });
+
   it("counts below the fold all that is missing, not the lines", () => {
     const names = Array.from({ length: 8 }, (_, n) => ({ name: `plans/${n}.md`, why: "gone" }));
     show(
