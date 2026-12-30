@@ -1188,8 +1188,14 @@ never a "move".
   - **Git must not run what a repository names** (`ask.rs`): our settings go over the repository's through `GIT_CONFIG_COUNT`, a
     canary says whether they hold, and every new question to git goes through `g`, or `told` if it reads from a pipe. The traps are in
     `tests/folders/hostile.rs`: add one for each new setting of git that can name a program.
-  - A tracked program like `secrets.rs` (`Named::AboutKeys`) comes by itself only if all of it was read and neither `keys::in_text` nor
-    `doubt::has_fixed_value` finds anything. Endings of data, settings, texts and shell scripts are not on that list, on purpose.
+  - **No file with a word of keys in its name is ticked from the start.** A tracked program like `secrets.rs` (`Named::AboutKeys`) in which neither
+    `secrets::in_text` nor `doubt::has_fixed_value` finds anything is only *doubtful*: listed apart, for one tick for all. The
+    search is a help and no promise, and the page has to say so.
+  - **What stays is said** (`shown.rs`: a line, a key, an `Obstacle`, `stays`, or `Aside`), with its folder. A history with a name of a key, or with a tracked
+    file that is a key or doubtful, needs its own yes, and only names are looked at in it. `tests/folders/random.rs` compares repositories by git itself.
+  - The look changes nothing in the container, not even a time: a repository with a split index is not asked. Each part of git's answer is counted
+    in bytes before it is kept (`keep` in `ask.rs`), and all questions about one repository share one time.
+  - Skills, agents and commands in a `.claude` of the project need the yes of `brings.rs` (`links::in_claude`; `in_claude` in `triple-c-files`).
   - `names.rs` and `links.rs` have the same rules as `web/server/src/moves/triple-c-files`. Change both:
     `tests/folders/program.rs` asks both the same, and `World::arrives` has the real program place what was chosen.
 - **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:
