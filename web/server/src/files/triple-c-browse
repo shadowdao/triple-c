@@ -597,8 +597,7 @@ def written(waiting, data, after):
     if not data:
         return descriptor
     has_room(descriptor, len(data))
-    # What a piece left there that did not come to its end.
-    os.ftruncate(descriptor, start)
+    # Over what a piece left there that did not come to its end.
     try:
         at = 0
         while at < len(data):
