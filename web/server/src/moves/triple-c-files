@@ -15,6 +15,7 @@ What must hold besides, whatever is sent, killed or cut off:
 # It has no names of its own to import from: they are those of the first part.
 # ruff: noqa: F821
 import gzip
+import itertools
 import resource
 import select
 import signal
@@ -33,6 +34,8 @@ MOST_HOPS = 40
 # How many parts of paths are looked at for all links together.
 MOST_STEPS = 20_000_000
 MOST_BESIDE = 99
+# A folder for what our damaged record does not name any more.
+LEFT_OVER = "left-over"
 MOST_SHOWN = 5
 # All folders together, not only what lies in the last one.
 MOST_INSIDE = 400_000
@@ -41,6 +44,7 @@ MOST_INSIDE_TEXT = 64 << 20
 GIT_SECONDS = 1_800
 GIT_MEMORY = 2 << 30
 WALK_SECONDS = 60
+MOST_LENDERS = 100_000
 
 HEX = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 IN_GIT = re.compile(
@@ -276,6 +280,44 @@ class Files:
         "module": {"module": is_ref, "of": is_place, "url": is_address},
     }
 
+    # The state. It has a sum, so that a damaged one is never followed: another word in it could block
+    # all later moves.
+
+    @staticmethod
+    def sealed(state):
+        state = without(state, "sum")
+        return {**state, "sum": zlib.crc32(json.dumps(state).encode())}
+
+    @staticmethod
+    def is_damaged(state):
+        # An older program cancels without a sum, and then nothing is left that it could be wrong about.
+        if not state or state["state"] == "cancelled" or (state["plan"].get("format") != 2 and "sum" not in state):
+            return False
+        return Files.sealed(state) != state
+
+    @staticmethod
+    def hides(name):
+        """Whether something that was in /workspace is in our own folder."""
+        return any(names_in(f"{outside()}/{name}/{one}") for one in ("back", "gone"))
+
+    @staticmethod
+    def rescue():
+        """Of a move whose state is damaged or gone, what was moved away goes back to where people
+        see it. It must not keep anybody from beginning another one."""
+        for name in filter(ID.fullmatch, names_in(outside())):
+            move = Move(name)
+            if move.state or os.path.islink(move.path) or not Files.hides(name):
+                continue
+            with contextlib.suppress(Exception):
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(move.path, 0o700)
+                move.state = {
+                    "plan": {"format": 2}, "files": 1, "bytes": 0, "memory": "beside", "project": "copy",
+                    "bundles": 1, "at": int(time.time()), "is_half": True,
+                }  # fmt: skip
+                removed, stayed = Files.give_up(move)
+                move.become("taken-back", back={"removed": removed, "stayed": stayed})
+
     # Beginning, and one bundle after another
 
     @staticmethod
@@ -424,7 +466,7 @@ class Files:
 
     @staticmethod
     def items(move):
-        hidden = ("step", "ino", "ties", "indexes", "tied", "sha256", "number", "mode", "sums", "is_left")
+        hidden = ("step", "ino", "ties", "indexes", "tied", "sha256", "number", "mode", "sums", "is_left", "is_rest")
         return [
             (name, {key: value for key, value in item.items() if key not in hidden})
             for name, item in Record(move).found.items()
@@ -500,14 +542,17 @@ class Files:
         # Else we would end if somebody opened a file that we just look at.
         signal.signal(signal.SIGIO, signal.SIG_IGN)
         Clock.start()
+        Lease.is_given = None
         mask = os.umask(0o022)
         try:
             with Record(move) as log:
-                unplaced = 0
-                if move.state.get("is_half"):
-                    settle_all(log)
-                    # Those that had not got their turn are only in our own folder.
-                    with contextlib.suppress(Stop, OSError):
+                unplaced, is_half = 0, move.state.get("is_half")
+                # Also if it was placed to its end: the last line of our record can be lost.
+                settle_all(log)
+                if is_half:
+                    # Those that had not got their turn are only in our own folder. If a list is damaged,
+                    # nobody can tell.
+                    with contextlib.suppress(Exception):
                         project = Project(move, move.state["bundles"])
                         unplaced = project.unplaced(log)
                         settle_ties(log, project)
@@ -515,7 +560,9 @@ class Files:
                 things = move.state.get("workspace_things", 0) - unplaced
                 # Saved when all is done: later the lists are gone.
                 move.state["workspace_things"] = things
-                return removed, stayed, max(0, things - len(log.found))
+                known = sum(not item.get("is_rest") and (is_half or item["step"] in ENDED) for item in log.found.values())
+                show_rest(log)
+                return removed, stayed + rests_of(log), max(0, things - known)
         finally:
             os.umask(mask)
 
@@ -530,38 +577,46 @@ class Files:
 
     @staticmethod
     def give_up(move):
-        """Whatever was moved away goes back to where people see it. Nothing more is looked at."""
-        with Record(move) as log:
-            # Also on a disk without any room.
-            log.may_fail = True
-            if move.state.get("is_half"):
+        """Whatever was moved away goes back to where people see it. Nothing more is looked at. This
+        is the last way out, so nothing that goes wrong with one thing may end it: not a full disk,
+        and not a damaged record."""
+        with Record(move, may_fail=True) as log:
+            with contextlib.suppress(Exception):
                 settle_all(log)
             removed = stayed = 0
             for name, item in list(log.found.items()):
                 if not is_placed(item):
                     continue
                 if item["step"] in ("ended", "removing"):
-                    more = {}
-                    if not os.path.islink(outside()):
-                        back = loose_back if item["kind"] == "file" else slots_back
-                        with contextlib.suppress(OSError):
-                            back(log, name)
-                        if slots_of(log, name):
-                            # It cannot be put back, so it has to be said where it is.
-                            more["rest"] = f"{outside(move)}/gone"[len(WORKSPACE) + 1 :]
-                        if item["kind"] == "folder":
-                            bring_back(log, name, is_last=True)
-                    if os.path.lexists(place_of(log, name)) or more:
-                        if item["step"] == "removing":
-                            more.update(what_is_left(log, name))
-                        note_back(log, name, "stayed", back_why="given-up", **more)
-                    elif item["step"] == "removing":
-                        note_back(log, name, "removed", removed=item["files"])
-                    else:
-                        note_back(log, name, "gone")
+                    try:
+                        Files.let_go(log, name, item)
+                    except Exception:
+                        note_back(log, name, "stayed", back_why="given-up", rest=outside(move)[len(WORKSPACE) + 1 :])
                 removed += log.found[name].get("removed", 0)
                 stayed += log.found[name]["step"] == "stayed"
-            return removed, stayed
+            show_rest(log)
+            return removed, stayed + rests_of(log)
+
+    @staticmethod
+    def let_go(log, name, item):
+        more = {}
+        if not os.path.islink(outside()):
+            back = loose_back if item["kind"] == "file" else slots_back
+            with contextlib.suppress(OSError):
+                back(log, name)
+            if slots_of(log, name):
+                # It cannot be put back, so it has to be said where it is.
+                more["rest"] = f"{outside(log.move)}/gone"[len(WORKSPACE) + 1 :]
+            if item["kind"] == "folder":
+                bring_back(log, name, is_last=True)
+        if os.path.lexists(place_of(log, name)) or more:
+            if item["step"] == "removing":
+                more.update(what_is_left(log, name))
+            note_back(log, name, "stayed", back_why="given-up", **more)
+        elif item["step"] == "removing":
+            note_back(log, name, "removed", removed=item["files"])
+        else:
+            note_back(log, name, "gone")
 
 
 def drop_waiting(path):
@@ -789,12 +844,14 @@ class Project:
     def follow_links(self):
         """Where each one leads: to a path without links in it, or None if nothing is there. One
         that leaves its folder, even for a moment, is refused: beside, or in another system, that
-        would be another place. So nobody gets out over one that leads to nothing yet."""
+        would be another place. So nobody gets out over one that leads to nothing yet. The kernel
+        follows 40 of them and no more; what comes after those is still looked at, as programs
+        that work out a path themselves go on."""
         leads, steps = {}, 0
         files = {path for files in self.files.values() for path in files}
         folders = set().union(*self.folders_of.values())
         for link, to in self.links.items():
-            at, todo, hops, is_there = link.split("/")[:-1], to.split("/")[::-1], 0, True
+            at, todo, hops, is_there = link.split("/")[:-1], to.split("/")[::-1], 1, True
             while todo:
                 steps += 1
                 if steps > MOST_STEPS:
@@ -810,11 +867,9 @@ class Project:
                 path = "/".join([*at, part])
                 if path in self.links:
                     hops += 1
-                    if hops > MOST_HOPS:
-                        is_there = False
-                        break
-                    todo += self.links[path].split("/")[::-1]
-                    continue
+                    if hops <= MOST_HOPS:
+                        todo += self.links[path].split("/")[::-1]
+                        continue
                 at.append(part)
                 is_there = is_there and (path in folders or (path in files and not todo))
             leads[link] = "/".join(at) if is_there else None
@@ -954,42 +1009,70 @@ def lines_in(path):
 
 class Record:
     """One line for each step, of which the last one counts. It is on the disk before we go on:
-    there are few of them, and only it tells what is ours."""
+    there are few of them, and only it tells what is ours. Each has a sum of its own, since one
+    with another number in it would be worse than none. What git said of a repository is in it
+    too, by `(question, place)`."""
 
-    def __init__(self, move):
-        self.move, self.found, self.size, self.descriptor = move, {}, 0, None
-        self.is_damaged, self.may_fail, self.lenders, self.used = False, False, None, None
-        with contextlib.suppress(FileNotFoundError), open(move.path + "/folders", "rb") as file:
-            for line in file:
-                if not line.endswith(b"\n"):
-                    # The last one, cut off. It goes, so that the next is a line of its own.
-                    break
-                self.size += len(line)
-                try:
-                    name, item = json.loads(line)
-                    is_ours = isinstance(name, str) and is_top(name) and has_all(item, THING)
-                except (ValueError, TypeError, RecursionError):
-                    is_ours = False
-                if is_ours:
-                    self.found[name] = item
-                else:
-                    # What comes after it still counts.
-                    self.is_damaged = True
+    def __init__(self, move, may_fail=False):
+        self.move, self.found, self.asked, self.size, self.descriptor = move, {}, {}, 0, None
+        self.is_damaged, self.may_fail, self.lenders, self.used = False, may_fail, None, None
+        try:
+            with contextlib.suppress(FileNotFoundError), open(move.path + "/folders", "rb") as file:
+                for line in file:
+                    if not line.endswith(b"\n"):
+                        # The last one, cut off. It goes, so that the next is a line of its own.
+                        break
+                    self.size += len(line)
+                    # What comes after a damaged one still counts.
+                    self.is_damaged = not self.read(line) or self.is_damaged
+        except OSError:
+            if not may_fail:
+                raise
+            self.is_damaged = True
+
+    def read(self, line):
+        try:
+            name, item, digits = json.loads(line)
+        except (ValueError, TypeError, RecursionError):
+            return False
+        if digits != sum_of_line(name, item):
+            return False
+        if isinstance(name, list):
+            self.asked[tuple(name)] = item
+        elif has_all(item, THING):
+            self.found[name] = item
+        else:
+            return False
+        return True
 
     def __enter__(self):
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
-        self.descriptor = os.open(self.move.path + "/folders", flags, 0o600)
-        os.ftruncate(self.descriptor, self.size)
-        sync_directory(self.move.path)
+        try:
+            self.descriptor = os.open(self.move.path + "/folders", flags, 0o600)
+            os.ftruncate(self.descriptor, self.size)
+            sync_directory(self.move.path)
+        except OSError:
+            if not self.may_fail:
+                raise
         return self
 
     def __exit__(self, *_):
-        os.close(self.descriptor)
+        if self.descriptor is not None:
+            os.close(self.descriptor)
 
     def note(self, name, item):
         self.found[name] = item
+        self.write(name, item)
+
+    def remember(self, key, said):
+        self.asked[key] = said
+        self.write(key, said)
+
+    def write(self, name, item):
+        if self.descriptor is None:
+            return
         try:
-            write_all(self.descriptor, json.dumps([name, item]).encode() + b"\n")
+            write_all(self.descriptor, json.dumps([name, item, sum_of_line(name, item)]).encode() + b"\n")
             os.fsync(self.descriptor)
         except OSError:
             if not self.may_fail:
@@ -1000,6 +1083,10 @@ class Record:
         if item and item["step"] == "moving":
             return settle(self, name, item)
         return bool(item) and item["step"] != "plain"
+
+
+def sum_of_line(name, item):
+    return zlib.crc32(json.dumps([name, item]).encode())
 
 
 def settle(log, name, item):
@@ -1296,13 +1383,14 @@ def said_of_all(differs, more=0):
 
 
 class Clock:
-    """One end for all that git is asked in one call of the program."""
+    """How long git may still take, for all that it is asked in one call of the program. What we do
+    ourselves does not count, or a large folder would leave nothing for it."""
 
-    end = 0
+    left, is_used = 0, False
 
     @classmethod
     def start(cls):
-        cls.end = time.monotonic() + GIT_SECONDS
+        cls.left, cls.is_used = GIT_SECONDS, False
 
 
 class NoGit(Exception):
@@ -1329,10 +1417,11 @@ def ask_git(git, place, *arguments, send=None):
     environment = {
         "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C", "GIT_DIR": git, "GIT_WORK_TREE": place,
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
-        "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0",
     }  # fmt: skip
-    if time.monotonic() >= Clock.end:
+    if Clock.left <= 0:
         raise NoGit("time")
+    Clock.is_used, end = True, time.monotonic() + Clock.left
     source = open(send, "rb") if send else subprocess.DEVNULL
     try:
         running = subprocess.Popen(
@@ -1348,7 +1437,7 @@ def ask_git(git, place, *arguments, send=None):
     complaint, both = b"", [running.stdout, running.stderr]
     try:
         while both:
-            ready = select.select(both, [], [], max(0, Clock.end - time.monotonic()))[0]
+            ready = select.select(both, [], [], max(0, end - time.monotonic()))[0]
             if not ready:
                 raise NoGit("time")
             for one in ready:
@@ -1359,7 +1448,7 @@ def ask_git(git, place, *arguments, send=None):
                     complaint = (complaint + data)[-MOST_LINE:]
                 else:
                     yield data
-        code = running.wait(max(1, Clock.end - time.monotonic()))
+        code = running.wait(max(1, end - time.monotonic()))
         if code:
             is_memory = code == -signal.SIGKILL or any(one in complaint for one in (b"ut of memory", b"Cannot allocate memory", b"unable to create thread"))
             raise NoGit("memory" if is_memory else "git")
@@ -1371,6 +1460,7 @@ def ask_git(git, place, *arguments, send=None):
         if running.poll() is None:
             running.kill()
             running.wait()
+        Clock.left = end - time.monotonic()
 
 
 def said_by_git(*arguments):
@@ -1456,6 +1546,46 @@ def index_of(git, place):
     return found.hexdigest()
 
 
+def ask_once(log, question, place, ask):
+    """What was found out about one repository. It is noted, so the next call goes on behind it. If
+    git's time runs out, that says something only about a repository that had all of it for
+    itself. Else the call ends, and the next one has fresh time."""
+    key = question, place
+    if key not in log.asked:
+        had_all = not Clock.is_used
+        found = ask()
+        if "time" in found["words"] and not had_all:
+            stop("failed", why="time")
+        log.remember(key, found)
+    return log.asked[key]
+
+
+REPLACES = re.compile(rb"\srefs/replace/")
+
+
+def replaces(path):
+    """Whether a `packed-refs` has a ref that shows another object in the place of one."""
+    rest = b""
+    with contextlib.suppress(FileNotFoundError), open(path, "rb") as file:
+        for data in iter(lambda: file.read(CHUNK), b""):
+            if REPLACES.search(rest + data):
+                return True
+            rest = data[-13:]
+    return False
+
+
+def look_at_index(git, place):
+    if replaces(git + "/packed-refs"):
+        return {"words": ["replace"]}
+    try:
+        index_of(git, place)
+    except BadIndex:
+        return {"words": ["index"]}
+    except NoGit as error:
+        return {"words": [error.word]}
+    return {"words": []}
+
+
 def history_lost(log, project, name, number):
     """Whether a repository in this folder must not come, and why. Also those of worktrees in
     other folders: their index is in here."""
@@ -1463,13 +1593,33 @@ def history_lost(log, project, name, number):
     write_ties(log.move, name, tree, project.ties(name, lambda top: tree if top == name else f"{WORKSPACE}/{top}"))
     for one in project.repositories.values():
         if top_of(one.git) == name:
-            try:
-                index_of(tree + one.git[len(name) :], tree)
-            except BadIndex:
-                return {"repository": one.place, "why": "index"}
-            except NoGit as error:
-                return {"repository": one.place, "why": error.word}
+            git = tree + one.git[len(name) :]
+            words = ask_once(log, "index", one.place, lambda git=git: look_at_index(git, tree))["words"]
+            if words:
+                return {"repository": one.place, "why": words[0]}
     return None
+
+
+def look_into(move, one, git, place):
+    """What git sees in one repository, and in which words that differs from what the app said."""
+    said = {"words": []}
+    words = said["words"]
+    try:
+        said["index"] = index_of(git, place)
+        said["found"], said["filtered"] = found_by_git(move, one, git, place)
+        for what in ("head", "branch", "branches", "stashes", "changed", "new"):
+            keys = [what, what + "_sha256"] if what in ("branches", "stashes") else [what]
+            if any(said["found"][key] != one.said[key] for key in keys):
+                words.append(what)
+    except (NoGit, BadIndex) as error:
+        return {**said, "words": [getattr(error, "word", "git")]}
+    if one.kind != "worktree":
+        try:
+            for _ in ask_git(git, place, "fsck", "--connectivity-only", "--no-dangling", "--no-progress"):
+                pass
+        except NoGit as error:
+            words.append("fsck" if error.word == "git" else error.word)
+    return said
 
 
 def check(log, project, name, number, item):
@@ -1487,25 +1637,14 @@ def check(log, project, name, number, item):
     for one in those:
         above = top_of(one.git)
         git, place = base(above) + one.git[len(above) :], tree + one.place[len(name) :]
-        words = []
-        try:
-            item["indexes"][one.place] = [one.git, index_of(git, place)]
-            found, more = found_by_git(move, one, git, place)
-            filtered += more
-            for what in ("head", "branch", "branches", "stashes", "changed", "new"):
-                keys = [what, what + "_sha256"] if what in ("branches", "stashes") else [what]
-                if any(found[key] != one.said[key] for key in keys):
-                    words.append(what)
+        said = ask_once(log, "check", one.place, lambda one=one, git=git, place=place: look_into(move, one, git, place))
+        words = said["words"]
+        if "index" in said:
+            item["indexes"][one.place] = [one.git, said["index"]]
+        if "found" in said:
+            filtered += said["filtered"]
             if one.place == name:
-                item["git"] = {key: value for key, value in found.items() if not key.endswith("_sha256")}
-            if one.kind != "worktree":
-                try:
-                    for _ in ask_git(git, place, "fsck", "--connectivity-only", "--no-dangling", "--no-progress"):
-                        pass
-                except NoGit as error:
-                    words.append("fsck" if error.word == "git" else error.word)
-        except (NoGit, BadIndex) as error:
-            words = [getattr(error, "word", "git")]
+                item["git"] = {key: value for key, value in said["found"].items() if not key.endswith("_sha256")}
         if words:
             differs.append({"repository": one.place, "what": words})
     if differs:
@@ -1558,18 +1697,19 @@ class Writes:
 
 
 def read_manifest(move, number):
-    """None if it cannot be read to its end."""
-    found = {}
+    """None if it cannot be read to its end. Only there gzip says whether all of it is right."""
+    found, is_whole = {}, False
     try:
         with gzip.open(f"{move.path}/folder-{number}", "rb") as file:
             for line in file:
                 kind, *rest = json.loads(line)
                 if kind == "end":
-                    return found
-                found[rest[0]] = (kind, *rest[1:])
-    except (OSError, EOFError, ValueError, TypeError, IndexError, zlib.error):
-        pass
-    return None
+                    is_whole = True
+                else:
+                    found[rest[0]] = (kind, *rest[1:])
+    except (OSError, EOFError, ValueError, TypeError, IndexError, RecursionError, zlib.error):
+        return None
+    return found if is_whole else None
 
 
 def wanted_in(log, name):
@@ -1699,12 +1839,21 @@ def used_paths():
 
 def lenders(log):
     """Repositories that read in another one, in /workspace and in the home folder: which, and
-    where they read. None if there is too much to look at."""
-    if log.lenders and time.monotonic() - log.lenders[0] < 10:
-        return log.lenders[1]
+    where they read. None if there is too much to look at. It is looked for once in a call, also if
+    that did not come to its end: a hundred repositories would else take a hundred minutes."""
+    if log.lenders:
+        return log.lenders[0]
+    log.lenders = (None,)
     found, todo, end = [], [WORKSPACE, os.path.dirname(CLAUDE)], time.monotonic() + WALK_SECONDS
+
+    def leads(path, those):
+        for one in those:
+            to = real(one)
+            if to:
+                found.append((path, to))
+
     while todo:
-        if time.monotonic() > end:
+        if time.monotonic() > end or len(found) > MOST_LENDERS:
             return None
         path = todo.pop()
         try:
@@ -1717,25 +1866,38 @@ def lenders(log):
                 if below != outside():
                     todo.append(below)
             elif name == "objects" and os.path.islink(below):
-                found.append((path, os.path.realpath(below)))
+                leads(path, [below])
             elif name == ".git":
-                found.append((path, os.path.realpath(below) if os.path.islink(below) else first_lines(below, path)[:1]))
+                leads(path, [below] if os.path.islink(below) else first_lines(below, path)[:1])
         if os.path.basename(path) == "objects":
-            found += [(path, to) for to in first_lines(path + "/info/alternates", path)]
-    found = [(path, one) for path, to in found for one in ([to] if isinstance(to, str) else to)]
-    log.lenders = time.monotonic(), found
+            leads(path, first_lines(path + "/info/alternates", path))
+    log.lenders = (found,)
     return found
 
 
-def first_lines(path, base):
-    """Each line as a place on the disk."""
+def real(path):
+    """The place on the disk, or None if it can be none. It is said by a file that anybody may have
+    written."""
     try:
-        with open(path, "rb") as file:
-            text = os.fsdecode(file.read(64 << 10))
+        return os.path.realpath(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def first_lines(path, base):
+    """Each line as a path."""
+    try:
+        # Whatever it is: a pipe would let us wait for ever.
+        file = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            text = os.fsdecode(os.read(file, 64 << 10)) if stat.S_ISREG(os.fstat(file).st_mode) else ""
+        finally:
+            os.close(file)
     except OSError:
         return []
-    those = [one[len("gitdir: ") :] if one.startswith("gitdir: ") else one.strip('"') for one in text.splitlines() if one.strip()]
-    return [os.path.realpath(os.path.join(base, one)) for one in those]
+    # Git ends a line only here. Other signs can be in a name.
+    those = [one.rstrip("\r") for one in text.split("\n") if one.strip()]
+    return [os.path.join(base, one[len("gitdir: ") :] if one.startswith("gitdir: ") else one.strip('"')) for one in those]
 
 
 def is_borrowed(log, names):
@@ -1803,6 +1965,8 @@ def make_our_own(move):
         with contextlib.suppress(FileExistsError):
             os.mkdir(path, 0o700)
     Files.is_ours(move)
+    if Lease.is_given is None:
+        Lease.look(outside(move) + "/lease")
 
 
 def away_of(log, name):
@@ -1820,8 +1984,9 @@ def take_group(log, names):
         # Killed before it was noted for all of them. Nothing was removed yet.
         if log.found[name]["step"] == "removing":
             log.note(name, {**log.found[name], "step": "ended"})
-    # Of one that was killed while it moved them.
+    # Of one that was killed while it moved them, or removed some and whose note of that is damaged.
     for name in names:
+        slots_back(log, name)
         bring_back(log, name)
     there = [name for name in names if os.path.lexists(place_of(log, name))]
     seen, why = {}, None
@@ -1905,7 +2070,9 @@ def finish_group(log, names):
 
 def what_is_left(log, name):
     """Of a folder that some of was removed from."""
-    left, mine = files_in(place_of(log, name)), wanted_in(log, name) or {}
+    left, mine = files_in(place_of(log, name)), wanted_in(log, name)
+    if mine is None:
+        return {"left": len(left), "removed": max(0, log.found[name]["files"] - len(left))}
     old = sum(mine.get(f"{name}/{path}", ("",))[0] == "file" for path in left)
     return {"left": len(left), "removed": max(0, log.found[name]["files"] - old)}
 
@@ -1920,9 +2087,12 @@ def remove_known(log, name, away):
     """Removes what was placed, and only what is still that at this moment. Somebody can have
     come in who is not to be seen from here, and what he writes stays."""
     item = log.found[name]
-    wanted = all_wanted(log, name)
+    wanted = {**(wanted_in(log, name) or {}), **item.get("sums", {})}
     gone = f"{outside(log.move)}/gone"
-    order = {path: number for number, path in enumerate(sorted(wanted))}
+    order = {path: number for number, path in enumerate(order_of(log, name))}
+    if not order:
+        # Nobody knows any more what was placed.
+        return
     inside = {}
     for path, what in wanted.items():
         if what[0] == "folder":
@@ -1945,13 +2115,15 @@ def remove_known(log, name, away):
 
 
 def slots_back(log, name):
-    """If its folder is gone, something goes to the top of what is left."""
+    """If its folder is gone, something goes to the top of what is left. If our record is damaged, it
+    does so under a name that we give it."""
     gone, away, slots = f"{outside(log.move)}/gone", away_of(log, name), slots_of(log, name)
     if not slots:
         return
-    order = sorted(all_wanted(log, name))
+    order = order_of(log, name)
     for slot in slots:
-        path = order[int(slot.partition("-")[2])]
+        number = slot.partition("-")[2]
+        path = order[int(number)] if int(number) < len(order) else f"{name}/{LEFT_OVER}-{number}"
         with contextlib.suppress(FileExistsError):
             os.mkdir(away, 0o755)
         above, last = os.path.split(path[len(name) + 1 :])
@@ -1962,8 +2134,47 @@ def slots_back(log, name):
             give_back(f"{gone}/{slot}", away, last)
 
 
-def all_wanted(log, name):
-    return {**(wanted_in(log, name) or {}), **log.found[name].get("sums", {})}
+def order_of(log, name):
+    """All paths that can be out of their place, each by the number that it has there. Those that git
+    has added come last: if that note is lost, the others keep their numbers."""
+    wanted = wanted_in(log, name)
+    return [] if wanted is None else [*sorted(wanted), *sorted(log.found[name].get("sums", {}).keys() - wanted.keys())]
+
+
+def show_rest(log):
+    """What still lies in our own folder, and our record does not say whose it is, goes together into
+    a folder that people see. That is noted like something that we placed."""
+    there, said = outside(log.move), set()
+    if os.path.islink(outside()):
+        return
+    for name, item in log.found.items():
+        # Of these it was said already where they lie.
+        if not item.get("is_rest") and ("rest" in item or item.get("to", "").startswith(OUTSIDE + "/")):
+            said |= {f"back/{item.get('number')}", *(f"gone/{slot}" for slot in slots_of(log, name))}
+    found = {f"{one}/{last}" for one in ("back", "gone") for last in names_in(f"{there}/{one}")} - said
+    if not found:
+        return
+    names = (LEFT_OVER + (f"-{number}" if number > 1 else "") for number in itertools.count(1))
+    name = next(one for one in names if one not in log.found and not os.path.lexists(f"{WORKSPACE}/{one}"))
+    item = {"kind": "folder", "step": "stayed", "status": "failed", "why": "unknown", "files": 0, "bytes": 0, "is_rest": True}
+    item.update(back="stayed", back_why="given-up")
+    log.note(name, item)
+    with contextlib.suppress(OSError):
+        os.mkdir(f"{WORKSPACE}/{name}", 0o755)
+    for one in sorted(found):
+        with contextlib.suppress(OSError):
+            move_folder(f"{there}/{one}", f"{WORKSPACE}/{name}/" + one.replace("back/", "folder-").replace("gone/", ""))
+    left = len(files_in(f"{WORKSPACE}/{name}"))
+    with contextlib.suppress(OSError):
+        # If nothing could be moved.
+        os.rmdir(f"{WORKSPACE}/{name}")
+    if any(os.path.lexists(f"{there}/{one}") for one in found):
+        item["rest"] = there[len(WORKSPACE) + 1 :]
+    log.note(name, {**item, "left": left})
+
+
+def rests_of(log):
+    return sum(bool(item.get("is_rest")) for item in log.found.values())
 
 
 def take(descriptor, last, slot, wanted):
@@ -1980,6 +2191,29 @@ def take(descriptor, last, slot, wanted):
     if not is_removed:
         give_back(slot, descriptor, last)
     return is_removed
+
+
+class Lease:
+    """Whether this disk tells who else has a file open. There are some that refuse to for every
+    file, and then that says nothing about anybody. None: nobody has looked yet."""
+
+    is_given = None
+
+    @classmethod
+    def look(cls, path):
+        """With a file that nobody else can have."""
+        cls.is_given = True
+        remove(path)
+        with contextlib.suppress(OSError):
+            os.close(os.open(path, NEW, 0o600))
+            file = os.open(path, READ)
+            try:
+                fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            except BlockingIOError:
+                cls.is_given = False
+            finally:
+                os.close(file)
+        remove(path)
 
 
 def remove_same_thing(slot, wanted):
@@ -1999,7 +2233,9 @@ def remove_same_thing(slot, wanted):
         try:
             fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_WRLCK)
         except BlockingIOError:
-            return False
+            if Lease.is_given:
+                return False
+            has_it = False
         except OSError:
             has_it = False
         if sum_of(file, wanted[1]) != wanted[2] or (has_it and fcntl.fcntl(file, fcntl.F_GETLEASE) != fcntl.F_WRLCK):
@@ -2019,7 +2255,9 @@ def give_back(slot, above, last):
             try:
                 os.link(slot, to, dst_dir_fd=descriptor, follow_symlinks=False)
             except FileExistsError:
-                continue
+                if not is_same(slot, descriptor, to):
+                    continue
+                # We were killed before the first name was removed.
             except OSError:
                 # Not every disk has a second name for a file.
                 if is_name_there(descriptor, to):
@@ -2031,6 +2269,13 @@ def give_back(slot, above, last):
     finally:
         if descriptor is not above:
             os.close(descriptor)
+
+
+def is_same(slot, descriptor, name):
+    try:
+        return os.path.samestat(os.lstat(slot), os.stat(name, dir_fd=descriptor, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
 
 
 def is_name_there(descriptor, name):

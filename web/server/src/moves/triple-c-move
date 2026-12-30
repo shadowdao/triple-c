@@ -635,6 +635,8 @@ class Move:
             self.state["state"] not in ("sending", "cancelled") and not has_all(self.state, PLACED_STATE)
         ):
             self.state = None
+        if any(form.is_damaged(self.state) for form in FORMS.values()):
+            self.state = None
 
     @property
     def form(self):
@@ -660,7 +662,7 @@ class Move:
 
     def become(self, state, **more):
         self.state = {**self.state, **more, "state": state}
-        save(self.path + "/state.json", self.state)
+        save(self.path + "/state.json", self.form.sealed(self.state) if self.form else self.state)
 
     def is_ours(self):
         if any(map(os.path.islink, (self.pieces, self.bundles))):
@@ -783,6 +785,8 @@ def all_moves():
 def clean_up():
     """Removes what nobody comes back for. Only whoever has the lock may."""
     now = time.time()
+    for form in FORMS.values():
+        form.rescue()
     for move in all_moves():
         signs = [move.path, move.pieces, move.bundles, move.path + "/state.json"]
         silent = now - max(os.lstat(path).st_mtime for path in signs if os.path.lexists(path))
@@ -1554,6 +1558,10 @@ def items_from(move, start):
 
 
 def cancel(name):
+    if not Move(name).state and any(form.hides(name) for form in FORMS.values()):
+        with locked():
+            for form in FORMS.values():
+                form.rescue()
     # A way out for what can neither be taken back to its end nor go on.
     more = ("taking-back", "taken-back") if Move(name).form else ()
     move = Move(name).found("sending", "cancelled", *more)

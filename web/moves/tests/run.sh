@@ -34,9 +34,9 @@ in_container() {
       --user 1000:1000 --tmpfs /t:mode=1777,size=600m --tmpfs /small:mode=1777,size=64m -e TMPDIR=/t "${IMAGES[$1]}" \
       sh -euc 'mkdir /t/web && tar -x -C /t/web && cd /t/web/web/moves/tests
         python3 -I -B test_move.py
-        python3 -I -B test_move.py --small-disk /small
+        FILL_SMALL_DISK=yes python3 -I -B test_move.py --small-disk /small
         python3 -I -B test_files.py
-        python3 -I -B test_files.py --small-disk /small'
+        FILL_SMALL_DISK=yes python3 -I -B test_files.py --small-disk /small'
 }
 declare -A RUNS
 python3 -I -B web/moves/tests/test_move.py >"$LOGS/here" 2>&1 &

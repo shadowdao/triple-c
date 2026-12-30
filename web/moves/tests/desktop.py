@@ -10,6 +10,7 @@ import subprocess
 ENVIRONMENT = {
     "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
     "GIT_AUTHOR_NAME": "Gardener", "GIT_AUTHOR_EMAIL": "gardener@example.invalid", "GIT_AUTHOR_DATE": "1796083200 +0000",
     "GIT_COMMITTER_NAME": "Gardener", "GIT_COMMITTER_EMAIL": "gardener@example.invalid", "GIT_COMMITTER_DATE": "1796083200 +0000",
 }  # fmt: skip
