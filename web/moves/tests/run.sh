@@ -1,7 +1,8 @@
 #!/bin/bash
-# Checks the program that puts a copied project into a system, web/server/src/moves/triple-c-move,
-# with the Python that is here, and in containers without a network with the oldest one that it
-# knows and with that of the workspace. There it also gets a disk that is really full.
+# Checks the program that puts a copied project into a system, web/server/src/moves/triple-c-move
+# and triple-c-files, with the Python and the git that are here, and in containers without a network
+# with the oldest Python that it knows and with that of the workspace. There it also gets a disk
+# that is really full, and has no git: what needs it is only tested here.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 
@@ -13,6 +14,7 @@ IMAGES=(
   python:3.9-slim@sha256:2d97f6910b16bd338d3060f261f53f144965f755599aab1acda1e13cf1731b1b
   python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 )
+git --version
 # What web/ci/leftovers.sh removes, if this is stopped before its end.
 NAME=tcw-ci-move-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')
 LOGS=$(mktemp -d)
@@ -27,16 +29,20 @@ clean() {
 trap clean EXIT
 
 in_container() {
-  tar -c web/moves web/server/src/moves docs/superpowers/specs/2026-12-28-web-move-format.md |
+  tar -c web/moves web/server/src/moves docs/superpowers/specs/2026-12-2[89]-web-move-format*.md |
     docker run --rm -i --init --name "$NAME-$1" --network none --cap-drop ALL --memory 1g --pids-limit 100 \
       --user 1000:1000 --tmpfs /t:mode=1777,size=600m --tmpfs /small:mode=1777,size=64m -e TMPDIR=/t "${IMAGES[$1]}" \
       sh -euc 'mkdir /t/web && tar -x -C /t/web && cd /t/web/web/moves/tests
         python3 -I -B test_move.py
-        python3 -I -B test_move.py --small-disk /small'
+        python3 -I -B test_move.py --small-disk /small
+        python3 -I -B test_files.py
+        python3 -I -B test_files.py --small-disk /small'
 }
 declare -A RUNS
 python3 -I -B web/moves/tests/test_move.py >"$LOGS/here" 2>&1 &
 RUNS[here]=$!
+python3 -I -B web/moves/tests/test_files.py >"$LOGS/files" 2>&1 &
+RUNS[files]=$!
 for part in "${!IMAGES[@]}"; do
   in_container "$part" >"$LOGS/container-$part" 2>&1 &
   RUNS[container-$part]=$!
