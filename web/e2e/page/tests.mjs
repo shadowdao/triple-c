@@ -1127,6 +1127,22 @@ const onPhone = async ({ context, way, problems }, at, [width, height] = [390, 8
   };
   return { page, touch, swipe, session };
 };
+// For a quick swipe: a look at the clock takes 1 ms and a frame 2 ms, however slow this computer is.
+// Drawing takes frames too, and with longer ones the swipe would no longer be quick. Gives back what
+// sets the real clock again.
+const withQuickClock = async (page) => {
+  await page.evaluate(() => {
+    const real = { now: performance.now, ask: window.requestAnimationFrame };
+    let clock = performance.now();
+    performance.now = () => (clock += 1);
+    window.requestAnimationFrame = (step) => real.ask.call(window, () => step((clock += 2)));
+    globalThis.realClock = () => {
+      performance.now = real.now;
+      window.requestAnimationFrame = real.ask;
+    };
+  });
+  return () => page.evaluate(() => realClock());
+};
 // What has scrolled away and where one is in it, and what else a swipe could have changed.
 const placeInOutput = (page) =>
   page.evaluate(() => {
@@ -14578,13 +14594,22 @@ const TESTS = {
     await page.evaluate(() => shown.term.scrollToBottom());
 
     // A quick one runs on, until a finger holds it. That is no click.
+    const setBack = await withQuickClock(page);
+    // Without an end of its own.
+    await page.evaluate(() => {
+      globalThis.realExp = Math.exp;
+      Math.exp = () => 1;
+      globalThis.sawAtEnd = null;
+      box.addEventListener("touchend", () => (sawAtEnd = shown.term.buffer.active.viewportY), { capture: true, once: true });
+    });
     await swipe([150, 300], [150, 500], 0);
-    const atEnd = (await placeInOutput(page)).at;
-    await until("it runs on", async () => (await placeInOutput(page)).at < atEnd);
+    await until("it runs on", () => page.evaluate(() => sawAtEnd !== null && shown.term.buffer.active.viewportY < sawAtEnd));
     await touch("touchStart", [150, 400]);
     const isRunning = await page.evaluate(() => running !== 0);
     check(!isRunning, "it runs on under the finger");
     await touch("touchEnd");
+    await page.evaluate(() => (Math.exp = realExp));
+    await setBack();
     await page.evaluate(() => (stopRunning(), shown.term.scrollToBottom()));
 
     // The program has the mouse: a turn of the wheel for each line, where the finger began.
@@ -14834,10 +14859,11 @@ const TESTS = {
       "what is pasted": () => gives(page, "paste", ".xterm-helper-textarea", [], "text"),
       "the connection": () => page.evaluate(() => shown.socket.close()),
     };
+    // So that it surely goes on until then, however slow this computer is.
+    await withQuickClock(page);
+    await page.evaluate(() => (Math.exp = () => 1));
     for (const [what, happens] of Object.entries(ways)) {
       await page.evaluate(() => shown.term.focus());
-      // So that it surely goes on until then, however slow this computer is.
-      await page.evaluate(() => (Math.exp = () => 1));
       const had = (await typed()).length;
       await swipe([150, 300], [150, 500], 0);
       await until("it runs on", async () => (await typed()).length > had && (await page.evaluate(() => running !== 0)));
