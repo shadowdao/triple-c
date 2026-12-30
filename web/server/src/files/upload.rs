@@ -130,8 +130,8 @@ impl Piece {
         if data.len() > MOST_PIECE {
             return Err(ApiError::TooLarge);
         }
-        let is_whole = length > 0 && length % BLOCK == 0;
-        if !(start % BLOCK == 0 || start == of.size) || !(is_whole || is_last) {
+        let is_whole = length > 0 && length.is_multiple_of(BLOCK);
+        if !(start.is_multiple_of(BLOCK) || start == of.size) || !(is_whole || is_last) {
             return invalid("a file is cut into pieces at multiples of 32768 bytes");
         }
         if version.as_deref().is_some_and(|text| !is_version(text)) {
