@@ -676,8 +676,9 @@ class Sending(Test):
     def test_a_file_comes_as_it_is(self):
         program = self.begun()
         program.stdin.write(b"100000\n200")
+        found = self.read(program, 100_000)
         program.stdin.write(b"000\n")
-        self.assertEqual(self.read(program, 1 << 20), self.content)
+        self.assertEqual(found + self.read(program, 1 << 20), self.content)
         self.assertEqual(program.wait(10), 0)
 
     def test_a_part_comes_alone(self):

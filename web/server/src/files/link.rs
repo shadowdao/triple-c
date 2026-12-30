@@ -186,6 +186,7 @@ mod tests {
         let mut other = link(now);
         other.file = RawPath::parse("/a/b").ok().unwrap();
         tags.push(other.etag());
+        tags.sort();
         tags.dedup();
         assert_eq!(tags.len(), 4);
         assert!(tags

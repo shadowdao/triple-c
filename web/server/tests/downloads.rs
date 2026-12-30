@@ -432,7 +432,8 @@ async fn what_cannot_be_downloaded_says_why() {
     says(&mut world.get(&link, &[]).await, 409, "gone").await;
     // What is not from the program.
     let link = world.link("large").await;
-    for said in ["", "{}\n", "[]\n", &"x".repeat(5000), "{\"ok\":false}\n"] {
+    let long = format!("{{\"ok\":true}}{}\n", " ".repeat(5000));
+    for said in ["", "{}\n", "[]\n", &long, "{\"ok\":false}\n"] {
         world.tree.knobs().says = Some((said.into(), 0));
         if !said.is_empty() {
             assert_eq!(world.get(&link, &[]).await.status, 503, "{said:.10}");
@@ -579,12 +580,17 @@ async fn a_download_ends_with_the_right_to_it() {
 async fn a_download_ends_with_the_service() {
     let world = World::new().await;
     let mut answer = world.begun().await;
+    // Until all buffers are full, so that it waits for nothing but the browser.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let close = timeout(Duration::from_secs(5), world.setup.state.close_sockets());
     close.await.expect("the service waits for the download");
+    // It is recorded by the time that the service ends.
+    let entries = triple_c_web::activity::list(&world.setup.pool, None, 200).await;
+    let mut entries = entries.unwrap().into_iter();
+    assert!(entries.any(|entry| entry.action == "download_file"));
+    assert_eq!(world.recorded(1).await[0].0, "failed");
     assert!((answer.rest().await as u64) < LARGE - 1000);
     world.has_ended(Duration::from_secs(2)).await;
-    // It is recorded by the time that the service ends.
-    assert_eq!(world.recorded(1).await[0].0, "failed");
     world.setup.finish().await;
 }
 
@@ -624,16 +630,7 @@ async fn a_person_has_two_downloads_at_once_and_all_have_twelve() {
     assert_eq!(world.tree.knobs().sending, MOST_DOWNLOADS);
     // One that has ended leaves its place.
     drop(running.remove(0));
-    world.recorded(1).await;
-    let begin = Instant::now();
-    loop {
-        let mut answer = world.get(&link, &[]).await;
-        if answer.status == 200 {
-            break;
-        }
-        says(&mut answer, 409, "two_running").await;
-        assert!(begin.elapsed() < Duration::from_secs(10));
-    }
+    assert_eq!(world.get(&link, &[]).await.status, 200);
     world.setup.finish().await;
 }
 
@@ -689,11 +686,8 @@ async fn a_download_that_is_over_takes_no_place() {
     let link = world.link("file").await;
     let mut open = Vec::new();
     for _ in 0..4 {
-        let begin = Instant::now();
         let mut answer = world.get(&link, &[]).await;
-        while answer.status == 409 && begin.elapsed() < Duration::from_secs(5) {
-            answer = world.get(&link, &[]).await;
-        }
+        assert_eq!(answer.status, 200);
         assert_eq!(answer.body().await, b"content");
         // The service closes it, whatever the browser does.
         assert_eq!(answer.rest().await, 0);
@@ -717,6 +711,11 @@ async fn an_empty_file_that_is_empty_no_more_is_another_one() {
 async fn a_download_makes_room_for_whoever_types() {
     let world = World::new().await;
     let hub = world.setup.state.hub.clone();
+    // So much that it does not come to its end here.
+    let large = fs::OpenOptions::new()
+        .write(true)
+        .open(world.tree.path("workspace/large"));
+    large.unwrap().set_len(8 << 30).unwrap();
     let mut answer = world.begun().await;
     let mut speed = async || {
         let (begin, mut size) = (Instant::now(), 0);
@@ -724,6 +723,7 @@ async fn a_download_makes_room_for_whoever_types() {
         while begin.elapsed() < Duration::from_secs(2) {
             size += answer.stream.read(&mut piece).await.unwrap();
         }
+        assert_eq!(world.tree.knobs().sending, 1);
         size
     };
     assert!(speed().await > 4 << 20);

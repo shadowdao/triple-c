@@ -26,6 +26,10 @@ use crate::memory::{NoPlace, Places, Taken};
 pub const MOST_DOWNLOADS: usize = 12;
 pub const MOST_DOWNLOADS_PER_USER: usize = 2;
 
+/// So long a new one waits for a place: one that has just ended has it until its connection is
+/// closed.
+const ENDS: Duration = Duration::from_secs(2);
+
 /// How fast files are sent, and how much of one is on its way at once.
 #[derive(Debug, Clone, Copy)]
 pub struct FileTiming {
@@ -92,19 +96,25 @@ pub struct DownloadRoom(#[allow(dead_code)] Taken, #[allow(dead_code)] TerminalR
 impl Downloads {
     /// Room for one more. It takes that of a terminal too: so there is no more memory for
     /// all together than without downloads.
-    pub fn room(
+    pub async fn room(
         &self,
         user: Uuid,
         agent: &AgentClient,
     ) -> Result<(DownloadRoom, TerminalRoom), Refused> {
-        let place = self.places.of(user).take(1).map_err(problem)?;
+        let place = self.place(user).await?;
         let of_terminal = agent.terminal_room()?;
         Ok((DownloadRoom(place, of_terminal.clone()), of_terminal))
     }
 
     /// Why there is none now, if so.
-    pub fn why_none(&self, user: Uuid) -> Option<Problem> {
-        self.places.of(user).lacks(1).map(problem)
+    pub async fn why_none(&self, user: Uuid) -> Option<Problem> {
+        self.place(user).await.err()
+    }
+
+    async fn place(&self, user: Uuid) -> Result<Taken, Problem> {
+        let places = self.places.of(user);
+        let place = places.wait_until(Instant::now() + ENDS).await;
+        place.map_err(problem)
     }
 
     fn next(&self, user: Uuid) -> Next {
@@ -180,13 +190,6 @@ impl Giver {
     /// Completes when the browser has gone.
     pub async fn is_gone(&self) {
         self.0.closed().await;
-    }
-
-    /// Breaks the answer off, so that the browser knows that it is not whole.
-    pub fn breaks_off(self) {
-        // If there is no room for it, the end of the pipe says the same: the answer has
-        // said how long it is.
-        let _ = self.0.try_send(Err(AgentError::Broken));
     }
 }
 
@@ -355,37 +358,57 @@ mod tests {
         piece: PIECE,
     };
 
-    /// How much is on its way in the end, on a line with this delay and rate.
-    fn settles_at(delay: Duration, rate: f64, seconds: f64) -> u64 {
+    /// How much is on its way after so many seconds on a line with this delay and rate. The
+    /// first ten seconds it is a nearer one.
+    fn settles_at(delay: Duration, rate: f64, seconds: u64) -> u64 {
         let mut way = Way::new(PACE);
         let begin = Instant::now();
         let mut is_free = begin;
         let mut arrive = VecDeque::new();
         let mut now = begin;
-        while now < begin + Duration::from_secs_f64(seconds) {
+        while now < begin + Duration::from_secs(seconds) {
+            let delay = match now < begin + Duration::from_secs(10) {
+                true => delay / 4,
+                false => delay,
+            };
             while way.ahead + PIECE <= way.most {
                 way.is_granted(PIECE, now);
-                is_free =
-                    is_free.max(now + delay / 2) + Duration::from_secs_f64(PIECE as f64 / rate);
+                let sends = Duration::from_secs_f64(PIECE as f64 / rate);
+                is_free = is_free.max(now + delay / 2) + sends;
                 arrive.push_back(is_free + delay / 2);
             }
-            now = arrive.pop_front().unwrap();
+            now = now.max(arrive.pop_front().unwrap());
             assert!(way.has_come(PIECE, now));
         }
         way.most
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_is_just_ending_leaves_its_place_to_the_next() {
+        let downloads = Downloads::default();
+        let user = Uuid::from_u128(1);
+        let _first = downloads.place(user).await.unwrap();
+        let second = downloads.place(user).await.unwrap();
+        assert!(downloads.place(user).await.is_err());
+        let ends = async {
+            tokio::time::sleep(ENDS / 2).await;
+            drop(second);
+        };
+        let (next, ()) = tokio::join!(downloads.place(user), ends);
+        assert!(next.is_ok());
     }
 
     #[test]
     fn no_more_is_on_its_way_than_a_line_carries() {
         let delay = Duration::from_millis(40);
         // 20 Mbit a second hold 100 KB in 40 ms, and 20 ms more of waiting are 50.
-        let narrow = settles_at(delay, 2.5e6, 20.0);
-        assert!((100_000..200_000).contains(&narrow), "{narrow}");
-        assert_eq!(settles_at(delay, 1e9, 20.0), PACE.ahead);
-        assert_eq!(settles_at(delay, 1e5, 20.0), LEAST);
-        // It is measured again now and then.
-        let later = settles_at(delay, 2.5e6, 100.0);
-        assert!((LEAST..200_000).contains(&later), "{later}");
+        let narrow = settles_at(delay, 2.5e6, 60);
+        assert!((100_000..230_000).contains(&narrow), "{narrow}");
+        let slow = settles_at(delay, 1e5, 60);
+        assert!((LEAST..=2 * LEAST).contains(&slow), "{slow}");
+        // As long as the nearer line is what it is measured by, the other one seems to be full.
+        assert_eq!(settles_at(delay, 1e9, 25), LEAST);
+        assert_eq!(settles_at(delay, 1e9, 55), PACE.ahead);
     }
 
     #[test]

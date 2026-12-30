@@ -109,7 +109,7 @@ pub async fn prepare(
     let agent = admit(&state, &user, system, Use::Read).await?;
     let file = RawPath::parse(&path)?;
     let found = files::look(&agent, &file).await?;
-    if let Some(problem) = state.downloads.why_none(user.id) {
+    if let Some(problem) = state.downloads.why_none(user.id).await {
         return Err(ApiError::File(problem));
     }
     let link = Link::new(file, found, Utc::now());
@@ -159,8 +159,7 @@ pub async fn content(
         // The length alone, for which no program has to run.
         true => Body::empty(),
         false => {
-            let rooms = state.downloads.room(user.id, &agent)?;
-            let (room, of_stream) = rooms;
+            let (room, of_stream) = state.downloads.room(user.id, &agent).await?;
             let download = Download::start(
                 &agent,
                 of_stream,
@@ -261,9 +260,8 @@ impl Sending {
             done = download.run(&giver, &mut sent) => done.is_ok(),
             () = giver.is_gone() => false,
         };
-        if !is_whole {
-            giver.breaks_off();
-        }
+        // If it is not whole the browser knows, since the answer has said how long it is.
+        drop(giver);
         let entry = Entry {
             actor: self.user.clone().into(),
             action: "download_file",

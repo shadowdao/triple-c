@@ -291,9 +291,7 @@ def sent(descriptor, state, at, end, out):
             waiting = memoryview(piece)
         if waiting:
             poll.register(out, select.POLLOUT)
-        ready = dict(poll.poll(GRANT_PATIENCE * 1000))
-        if not ready:
-            return False
+        ready = dict(poll.poll())
         if 0 in ready:
             read = os.read(0, 4096)
             if not read:
