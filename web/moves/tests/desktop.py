@@ -1,6 +1,7 @@
 """Stands for the app on the desktop: looks at folders with real git and says what the format
 wants to know. Only for tests; it leaves out what each test tells it to."""
 
+import hashlib
 import os
 import re
 import stat
@@ -27,7 +28,7 @@ def git(place, *arguments, **more):
     )  # fmt: skip
     if done.returncode:
         raise RuntimeError(f"git {arguments}: {done.stderr.decode()}")
-    return done.stdout.decode()
+    return os.fsdecode(done.stdout)
 
 
 def asks(place, *arguments):
@@ -40,12 +41,12 @@ def asks(place, *arguments):
 class Desktop:
     """What is in the folders of `root`, as files and as lines for the end of the list."""
 
-    def __init__(self, archives, root, left_out=(), without_git=()):
+    def __init__(self, archives, root, left_out=(), without_git=(), says=True):
         self.archives, self.root, self.left_out, self.without_git = archives, str(root), set(left_out), set(without_git)
         self.files, self.repositories, self.more, self.links = [], {}, [], []
         self.find(self.root)
         self.gits = {git_folder: place for place, git_folder in self.repositories.items()}
-        for place, git_folder in self.repositories.items():
+        for place, git_folder in self.repositories.items() if says else ():
             self.tell(place, git_folder)
         self.walk()
         for name in sorted(os.listdir(self.root)):
@@ -69,8 +70,11 @@ class Desktop:
     def tell(self, place, git_folder):
         here, archives = f"{self.root}/{place}", self.archives
         said = {"head": asks(here, "rev-parse", "--verify", "HEAD^{commit}"), "branch": asks(here, "symbolic-ref", "--short", "HEAD")}
-        said["branches"] = len(git(here, "for-each-ref", "refs/heads").splitlines())
-        said["stashes"] = len(git(here, "stash", "list").splitlines())
+        for what, command in (
+            ("branches", ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"]), ("stashes", ["stash", "list", "--format=%H"]),
+        ):  # fmt: skip
+            lines = git(here, *command)
+            said[what], said[what + "_sha256"] = lines.count("\n"), hashlib.sha256(os.fsencode(lines)).hexdigest()
         said.update(self.changes(place))
         for part, kind in (("modules", "module"), ("worktrees", "worktree")):
             above, found, name = git_folder.rpartition(f"/{part}/")

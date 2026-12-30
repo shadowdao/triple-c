@@ -973,7 +973,7 @@ def chunks(pieces):
 def take_apart(move, bundle, archive, part, heads):
     size = next_member(archive, "list")
     with contextlib.closing(Copy(part + "/list")) as kept:
-        read = move.form.read_list if move.form else read_list
+        read = move.form.reader(move) if move.form else read_list
         head, entries = read(lambda most: kept.write(archive.read(most)), size, move.name, bundle, part)[:2]
     skip_padding(archive, size)
     for what in ("files", "bytes"):
@@ -1554,16 +1554,36 @@ def items_from(move, start):
 
 
 def cancel(name):
-    move = Move(name).found("sending", "cancelled")
+    # A way out for what can neither be taken back to its end nor go on.
+    more = ("taking-back", "taken-back") if Move(name).form else ()
+    move = Move(name).found("sending", "cancelled", *more)
     if move.state["state"] == "sending":
         with contextlib.suppress(FileExistsError, OSError):
             os.close(os.open(move.stop, NEW, 0o600))
     with locked():
-        move = Move(name).found("sending", "cancelled")
+        move = Move(name).found("sending", "cancelled", *more)
+        if move.state["state"] == "taking-back":
+            give_up(move)
         if move.state["state"] == "sending":
             end(move)
         tidy(move)
         return move.answer()
+
+
+def give_up(move):
+    """Ends a take back where it is. What was not looked at yet stays."""
+    remove(MOVES + "/spare")
+    remove(move.failed)
+    log, _ = read_log(move)
+    removed = stayed = 0
+    for name, item in log["items"].items():
+        placed = sum(part[1] == "placed" for part in item["parts"])
+        if log["back"].get(name) == "removed":
+            removed += placed
+        else:
+            stayed += bool(placed)
+    more = move.form.give_up(move)
+    move.become("taken-back", back={"removed": removed + more[0], "stayed": stayed + more[1]})
 
 
 def take_back(name):
@@ -1576,6 +1596,8 @@ def take_back(name):
         if move.state["state"] in ("placing", "done"):
             # Before anything is noted: `place` would take what is noted now for whole.
             move.become("taking-back", is_half=move.state["state"] == "placing")
+        elif move.state["state"] == "taken-back" and move.form and move.form.can_go_back(move):
+            move.become("taking-back", is_half=False)
         remove(move.failed)
         if move.state["state"] != "taken-back":
             if move.state.get("is_half"):
@@ -1788,13 +1810,12 @@ def understood(arguments):
         stop("usage")
     if verb == "begin":
         said = rest[1].encode("utf-8", "replace")
-        number = format_of(said)
-        form = FORMS.get(number)
+        form = FORMS.get(format_of(said))
         plan = record(said, form.PLAN if form else PLAN)
-        if number is not None and number not in FORMATS:
-            stop("other-format", formats=FORMATS)
         if not plan:
             stop("usage", why="the plan is not as it has to be")
+        if plan["format"] not in FORMATS:
+            stop("other-format", formats=FORMATS)
         rest[1] = plan
     return verb, rest
 

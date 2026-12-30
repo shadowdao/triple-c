@@ -28,6 +28,7 @@ def load(name, path):
 archives = load("archives", HERE / "archives.py")
 MOVE, TIME = archives.MOVE, archives.TIME
 SHOP = "workspace/shop"
+NOTHING = hashlib.sha256(b"").hexdigest()
 
 
 class File(archives.File):
@@ -60,10 +61,15 @@ def link(path, to):
     return {"link": path, "to": to}
 
 
-def repository(place, **other):
+def repository(place, heads=None, **other):
+    """`heads`: its branches, which are all at `head`."""
+    if heads is not None:
+        text = "".join(f"{other['head']} refs/heads/{name}\n" for name in sorted(heads))
+        other = {"branches": len(heads), "branches_sha256": hashlib.sha256(text.encode()).hexdigest(), **other}
     said = {
         "repository": place, "kind": "own", "of": None, "name": None, "objects": "sha1", "filemode": True,
         "ignorecase": False, "autocrlf": None, "head": None, "branch": "main", "branches": 0, "stashes": 0, "changed": 0, "new": 0,
+        "branches_sha256": NOTHING, "stashes_sha256": NOTHING,
     }  # fmt: skip
     return {**said, **other}
 
@@ -86,27 +92,35 @@ def git_object(kind, data):
     return digits, File(f"{SHOP}/.git/objects/{digits[:2]}/{digits[2:]}", zlib.compress(whole, 0))
 
 
+def index_file(entries):
+    """`entries`: path, mode, digits, size and flags."""
+    data = b""
+    for path, mode, digits, size, flags in sorted((path.encode("latin-1"), *rest) for path, *rest in entries):
+        entry = bytes(24) + mode.to_bytes(4, "big") + bytes(8) + size.to_bytes(4, "big")
+        entry += bytes.fromhex(digits) + (len(path) | flags).to_bytes(2, "big") + path
+        data += entry + bytes(8 - len(entry) % 8)
+    data = b"DIRC" + (2).to_bytes(4, "big") + len(entries).to_bytes(4, "big") + data
+    return data + hashlib.sha1(data).digest()
+
+
 def small_repository(content):
     """One commit with these files, and its index."""
-    objects, tree, index = [], b"", b""
+    objects, tree, index = [], b"", []
     for name, data in sorted(content.items()):
         digits, file = git_object("blob", data)
         objects.append(file)
         tree += f"100644 {name}\0".encode() + bytes.fromhex(digits)
-        entry = bytes(24) + (0o100644).to_bytes(4, "big") + bytes(8) + len(data).to_bytes(4, "big")
-        entry += bytes.fromhex(digits) + len(name).to_bytes(2, "big") + name.encode()
-        index += entry + bytes(8 - len(entry) % 8)
+        index.append((name, 0o100644, digits, len(data), 0))
     top, file = git_object("tree", tree)
     objects.append(file)
     who = f"Gardener <gardener@example.invalid> {TIME} +0000"
     head, file = git_object("commit", f"tree {top}\nauthor {who}\ncommitter {who}\n\nFirst\n".encode())
     objects.append(file)
-    index = b"DIRC" + (2).to_bytes(4, "big") + len(content).to_bytes(4, "big") + index
     return head, [
         *objects,
         File(f"{SHOP}/.git/HEAD", b"ref: refs/heads/main\n"),
         File(f"{SHOP}/.git/refs/heads/main", head.encode() + b"\n"),
-        File(f"{SHOP}/.git/index", index + hashlib.sha1(index).digest()),
+        File(f"{SHOP}/.git/index", index_file(index)),
     ]
 
 
@@ -149,7 +163,7 @@ def second_more():
         link("shop/latest.sh", "bin/new.sh"),
         link("docs/nothing", "not-there"),
         # The first is changed and the second new. `run.sh` cannot be run in git either.
-        repository("shop", head=HEAD, branches=1, changed=1, new=2),
+        repository("shop", ["main"], head=HEAD, changed=1, new=2),
         remote(),
         follows(rebase=True),
     ]
@@ -204,6 +218,10 @@ def bad_paths():
         "git-hook": f"{SHOP}/.git/hooks/post-checkout",
         "git-attributes": f"{SHOP}/.git/info/attributes",
         "git-borrowed": f"{SHOP}/.git/objects/info/alternates",
+        "git-replaced": f"{SHOP}/.git/refs/replace/{'a' * 40}",
+        "head-of-the-workspace": "workspace/HEAD",
+        "head-of-the-workspace-in-small": "workspace/head",
+        "commondir-of-the-workspace": "workspace/commondir",
         "git-grafts": f"{SHOP}/.git/info/grafts",
         "git-promisor": f"{SHOP}/.git/objects/pack/pack-{'a' * 40}.promisor",
         "git-other-object": f"{SHOP}/.git/objects/aa/readme",
@@ -258,6 +276,7 @@ def bad_lines():
         "repository-other-objects": repository("shop", objects="md5"),
         "repository-autocrlf": repository("shop", autocrlf="true\n[core]\n\tfsmonitor = x"),
         "repository-head": repository("shop", head="HEAD"),
+        "repository-sum": repository("shop", branches_sha256="x"),
         "repository-branch": repository("shop", branch="../../config"),
         "repository-filemode": repository("shop", filemode="true"),
         "remote-name": remote('a"]\n[core]\n\tfsmonitor = x\n[a "'),
@@ -285,6 +304,7 @@ def bad_addresses():
     return {
         "program": "ext::sh -c touch% /tmp/x",
         "program-2": "fd::17/x",
+        "path-like-a-program": "git@git.example.com::a", "path-with-a-user": "git@git.example.com:a@b",
         "with-password": "https://gardener:made-up@git.example.com/a",
         "with-user": "https://made-up-token@git.example.com/a",
         "with-password-for-ssh": "ssh://gardener:made-up@git.example.com/a",
@@ -310,6 +330,7 @@ def good_addresses():
     return [
         "https://git.example.com/a/b.git", "http://192.0.2.7:3000/a", "git://git.example.com/a", "https://git.example.com",
         "ssh://git@git.example.com:2222/a/b", "ssh://git.example.com/a", "git@git.example.com:a/b.git",
+        "ssh://git@[2001:db8::1]/a", "https://[2001:db8::1]:8443/a",
         "git.example.com:a", "git@192.0.2.7:/srv/a.git", "https://git.example.com/@a/b%20c",
     ]  # fmt: skip
 
