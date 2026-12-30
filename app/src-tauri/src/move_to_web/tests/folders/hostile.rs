@@ -356,7 +356,14 @@ async fn an_answer_without_an_end_is_given_up() {
             script
         };
         world.instead(part, script);
-        let found = look(&world.inside()).await.unwrap_err();
+        // The first one has as much room as the app gives. Of git, less is enough to see the end.
+        let found = match part {
+            "diff-tree" => {
+                look_within(&world.inside(), || Budget::of(8 << 20, 32 << 20)).await
+            }
+            _ => look(&world.inside()).await,
+        };
+        let found = found.unwrap_err();
         match wanted {
             Some(wanted) => assert_eq!(found, wanted, "{script}"),
             None => assert!(matches!(found, MoveError::TooManyThings { .. }), "{found:?}"),
@@ -383,8 +390,8 @@ async fn long_names_from_git_take_no_memory_without_end() {
         assert!(done.status.success() && said.contains("1 passed"), "{said}");
         return;
     }
-    // 50 to 300 MB each, of which 8 may be held, and 32 may come.
-    let budget = || Budget::of(8 << 20, 32 << 20);
+    // 50 to 300 MB each, of which 2 may be held, and 8 may come.
+    let budget = || Budget::of(2 << 20, 8 << 20);
     for part in ["filtered", "tracked", "before", "config", "history", "refs"] {
         // Longer than this, no branch comes.
         let (count, long, front) = match part {
@@ -415,6 +422,7 @@ async fn long_names_from_git_take_no_memory_without_end() {
         index.set_len(16 << 20).unwrap();
         std::fs::write(git.join(format!("sharedindex.{}", "0".repeat(40))), "").unwrap();
     }
+    let budget = || Budget::of(8 << 20, 32 << 20);
     look_within(&world.inside(), budget).await.unwrap();
 }
 

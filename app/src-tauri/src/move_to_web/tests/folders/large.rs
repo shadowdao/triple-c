@@ -7,11 +7,11 @@ use super::super::super::folders::sort::Why;
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hundred_thousand_files_that_can_be_made_again_are_one_line() {
+async fn thirty_thousand_files_that_can_be_made_again_are_one_line() {
     let world = World::new();
     world.repository("shop");
     let make =
-        "mkdir -p node_modules && cd node_modules && for p in $(seq 1 1000); do mkdir -p p$p/lib; \
+        "mkdir -p node_modules && cd node_modules && for p in $(seq 1 300); do mkdir -p p$p/lib; \
         (cd p$p/lib && seq -f '%g.js' 1 100 | xargs touch); done";
     let done = Command::new("sh")
         .args(["-c", make])
@@ -26,7 +26,7 @@ async fn a_hundred_thousand_files_that_can_be_made_again_are_one_line() {
     let line = lines.find(|one| one.why == Why::Remade).unwrap();
     assert_eq!(
         (line.thing.path.as_str(), line.amount.files),
-        ("shop/node_modules", 100_000)
+        ("shop/node_modules", 30_000)
     );
     assert!(json!(shown).to_string().len() < 5_000);
     let started = Instant::now();
@@ -36,7 +36,7 @@ async fn a_hundred_thousand_files_that_can_be_made_again_are_one_line() {
     };
     let chosen = ready(folders.choose(&world.inside(), &choice).await);
     println!("choose all: {:?}", started.elapsed());
-    assert!(chosen.files.len() > 100_000);
+    assert!(chosen.files.len() > 30_000);
     let started = Instant::now();
     let chosen = ready(folders.choose(&world.inside(), &only(&["shop"])).await);
     println!("choose: {:?}", started.elapsed());

@@ -383,33 +383,44 @@ async fn nobody_waits_for_a_pipe_that_the_settings_name() {
 /// Whatever git starts is ended with it: else it keeps the output, and all folders wait.
 #[tokio::test]
 async fn the_time_of_a_repository_ends_what_git_has_started_too() {
-    // In the last one git does not hear that it shall end.
-    for (has_groups, is_deaf) in [(true, false), (false, false), (true, true)] {
-        let (world, pipe) = with_pipe();
-        let mut script = ask::ASK.replace(SLOW.0, SLOW.1).replace(
-            LIMIT,
-            &format!("  case $1 in shop*) T=4 L=4 ;; esac\n{LIMIT}"),
-        );
-        if !has_groups {
-            // As that of BusyBox is.
-            script = script.replace("\nF=--foreground\n", "\nF=--no-such-word\n");
-            assert!(script.contains("no-such-word"));
-        }
-        if is_deaf {
-            let runs = "\n  \"$@\" 3<&-";
-            assert_eq!(script.matches(runs).count(), 1);
-            script = script.replace(runs, &runs.replacen("  ", "  trap \"\" TERM; ", 1));
-        }
-        world.instead("diff-tree", &script);
-        let start = Instant::now();
-        let looked = tokio::time::timeout(Duration::from_secs(90), world.folders());
-        let shown = looked.await.unwrap().shown();
-        // Its clock knows whole seconds only.
-        assert!(start.elapsed().as_secs() >= 3, "nobody waited");
-        assert_eq!(repository(&shown, "shop").obstacles, [Obstacle::Git].into());
-        assert!(repository(&shown, "yard").obstacles.is_empty());
-        until_left(&pipe).await;
+    its_time_ends(true, false).await;
+}
+
+#[tokio::test]
+async fn the_time_ends_it_also_with_a_timeout_that_has_no_groups() {
+    its_time_ends(false, false).await;
+}
+
+#[tokio::test]
+async fn the_time_ends_it_also_if_git_does_not_hear_it() {
+    its_time_ends(true, true).await;
+}
+
+async fn its_time_ends(has_groups: bool, is_deaf: bool) {
+    let (world, pipe) = with_pipe();
+    let mut script = ask::ASK.replace(SLOW.0, SLOW.1).replace(
+        LIMIT,
+        &format!("  case $1 in shop*) T=4 L=4 ;; esac\n{LIMIT}"),
+    );
+    if !has_groups {
+        // As that of BusyBox is.
+        script = script.replace("\nF=--foreground\n", "\nF=--no-such-word\n");
+        assert!(script.contains("no-such-word"));
     }
+    if is_deaf {
+        let runs = "\n  \"$@\" 3<&-";
+        assert_eq!(script.matches(runs).count(), 1);
+        script = script.replace(runs, &runs.replacen("  ", "  trap \"\" TERM; ", 1));
+    }
+    world.instead("diff-tree", &script);
+    let start = Instant::now();
+    let looked = tokio::time::timeout(Duration::from_secs(90), world.folders());
+    let shown = looked.await.unwrap().shown();
+    // Its clock knows whole seconds only.
+    assert!(start.elapsed().as_secs() >= 3, "nobody waited");
+    assert_eq!(repository(&shown, "shop").obstacles, [Obstacle::Git].into());
+    assert!(repository(&shown, "yard").obstacles.is_empty());
+    until_left(&pipe).await;
 }
 
 #[tokio::test]
@@ -464,10 +475,10 @@ async fn what_is_held_of_all_repositories_is_counted_together() {
         for number in 0..COUNT {
             sh(&world, &format!("git init -q r{number}"));
         }
-        // A megabyte for each repository. Longer than this, no branch comes.
+        // Half a megabyte for each repository. Longer than this, no branch comes.
         let (count, long) = match part {
-            "before" | "after" => (4_000, 150),
-            _ => (1_100, 900),
+            "before" | "after" => (2_000, 150),
+            _ => (550, 900),
         };
         world.instead("diff-tree", &format!(
             "x=$(head -c {long} /dev/zero | tr '\\0' a); {{ for n in $(seq {COUNT}); do printf '=repository\\0=part {part}\\0'; seq 1 {count} | sed \"s|.*|{front}&$x{back}|\" | tr '\\n' '{}'; printf '\\0\\0=end 0\\0'; done; printf '=all\\0'; }} | gzip -1",
@@ -480,11 +491,11 @@ async fn what_is_held_of_all_repositories_is_counted_together() {
                 look_within(&world.inside(), budget).await
             }
         };
-        let few = within(5 << 20).await;
+        let few = within(5 << 19).await;
         if part == "filtered" {
             // That is only held as long as one repository is read.
             few.unwrap();
-            let less = within(700 << 10).await;
+            let less = within(350 << 10).await;
             assert!(
                 matches!(less, Err(MoveError::TooMuchOfGit { .. })),
                 "{less:?}"
@@ -496,7 +507,7 @@ async fn what_is_held_of_all_repositories_is_counted_together() {
             "{part}: {:?}",
             few.map(drop)
         );
-        within(40 << 20)
+        within(20 << 20)
             .await
             .unwrap_or_else(|error| panic!("{part}: {error:?}"));
     }
