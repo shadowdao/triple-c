@@ -648,15 +648,17 @@ async fn a_download_that_the_service_slows_down_goes_on() {
     let world = World::with(|state| {
         state.terminal_timing.stuck = Duration::from_secs(2);
         state.file_timing.most = Pace {
-            rate: 8 << 10,
-            ahead: 1 << 10,
+            rate: 4 << 10,
+            ahead: 16 << 10,
             piece: 1 << 10,
         };
     })
     .await;
-    world.write("some", &[7; 48 << 10]);
+    world.write("some", &[7; 32 << 10]);
     let link = world.link("some").await;
-    assert_eq!(world.get(&link, &[]).await.rest().await, 48 << 10);
+    // What was granted before comes while the next has to wait.
+    world.tree.knobs().instead = instead("os.write(1, bytes(1024)); time.sleep(0.28)");
+    assert_eq!(world.get(&link, &[]).await.rest().await, 32 << 10);
     world.setup.finish().await;
 }
 
