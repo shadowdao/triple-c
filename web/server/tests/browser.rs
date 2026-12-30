@@ -1358,6 +1358,10 @@ with_files! {
     what_is_done_stays_in_its_folder
     back_goes_up_the_folders_that_were_opened
     signing_out_elsewhere_leaves_no_names_behind
+    an_answer_after_signing_out_elsewhere_brings_no_names_back
+    an_answer_while_signing_out_brings_no_names_back
+    a_page_from_the_memory_of_the_browser_shows_no_names_after_signing_out
+    a_tab_that_was_away_forgets_names_when_it_comes_back
     an_upload_that_is_cancelled_too_late_says_so
     a_picture_that_would_need_too_much_is_not_unpacked
     signing_out_leaves_no_names_behind

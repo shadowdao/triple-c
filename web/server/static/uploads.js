@@ -74,11 +74,6 @@ function unfinishedUploads(id) {
   }
 }
 
-// Whoever signs out leaves no names behind: `shell.js` removes them. They are kept again once
-// somebody is signed in.
-let areUploadsNoted = true;
-window.addEventListener("forget", () => (areUploadsNoted = false));
-
 // Adds the place for them, which is seen once there are some. `isThere` is told of each folder
 // into which files have come.
 function addUploads(place, { id, files }, isThere) {
@@ -201,13 +196,11 @@ function addUploads(place, { id, files }, isThere) {
     lost.hidden = missing === 0;
     const areMissing = missing === 1 ? "1 file is" : `${missing} files are`;
     setText(lostText, missing > 0 ? `${areMissing} missing, since the page was closed. Choose ${missing === 1 ? "it" : "them"} again.` : "");
-    if (!areUploadsNoted) return;
     // Also those that had not begun, or they would be missing without a word.
     const kept = items.filter((item) => !isOver(item) && !item.isTooLarge);
     const notes = kept.map((item) => ({ ...aboutOf(item), folderShown: item.folderShown, received: item.at, at: item.since }));
     try {
-      if (notes.length > 0) sessionStorage.setItem(notesKey(id), JSON.stringify(notes));
-      else sessionStorage.removeItem(notesKey(id));
+      fileNames.keep(notesKey(id), notes.length > 0 ? JSON.stringify(notes) : null);
     } catch {
       // Then it does not go on by itself after a reload, and choosing the file again still does it.
     }
@@ -471,16 +464,18 @@ function addUploads(place, { id, files }, isThere) {
 
   // Nobody is signed in, or somebody else.
   const SIGNED_OUT = Object.assign(new Error("nobody is signed in"), { code: "signed_out" });
-  const answered = (answer) => {
+  const answered = async (asks) => {
+    const asked = fileNames.asking();
+    const answer = await asks();
     if (!answer) throw SIGNED_OUT;
     isTyping = answer.typing;
-    areUploadsNoted = true;
+    fileNames.allow(asked);
     return answer;
   };
 
   // Asks what of it is there, and what has its name.
   const lookAt = async (item) => {
-    const begun = answered(await change("POST", `${files}/uploads`, aboutOf(item)));
+    const begun = await answered(() => change("POST", `${files}/uploads`, aboutOf(item)));
     if (!isGoing(item)) return;
     if (begun.received !== item.at || begun.sum !== item.sum) {
       if (begun.received > 0 && (await sumUpTo(item, begun.received)) !== begun.sum) {
@@ -570,7 +565,7 @@ function addUploads(place, { id, files }, isThere) {
     [item.hasSent, item.isEnding] = [true, isLast];
     let answer = null;
     try {
-      answer = answered(await ask(`${files}/uploads`, { method: "PUT", headers, body: new Blob([`${line}\n`, bytes]), signal }));
+      answer = await answered(() => ask(`${files}/uploads`, { method: "PUT", headers, body: new Blob([`${line}\n`, bytes]), signal }));
     } catch (error) {
       if (error.status === 408 || (error.isUnknown && performance.now() - began > SLOW)) goSlower();
       const { code, status, isUnknown } = error;
@@ -710,7 +705,6 @@ function addUploads(place, { id, files }, isThere) {
 
   // Files that somebody has chosen for the folder that is shown.
   const add = (some, { path, shown }) => {
-    areUploadsNoted = true;
     problem.textContent = "";
     if (!globalThis.crypto?.subtle) {
       problem.textContent = "Files can only be uploaded over HTTPS. Ask an administrator.";

@@ -290,7 +290,7 @@ function addFiles(place, first, base) {
         else history.replaceState(stepOfFiles(), "");
       }
     }
-    sessionStorage.setItem(folderKey(id), JSON.stringify(known));
+    fileNames.keep(folderKey(id), JSON.stringify(known));
   };
   here.goBack = () => {
     const question = [...document.querySelectorAll("dialog[open]")].at(-1);
@@ -335,6 +335,7 @@ function addFiles(place, first, base) {
     whole.ariaBusy = "true";
     let failure = null;
     let found = null;
+    const asked = fileNames.asking();
     try {
       found = await askList(path);
       while (found && found.next !== null && found.entries.length < least && number === loads && listing === mine) {
@@ -357,6 +358,7 @@ function addFiles(place, first, base) {
     endLoad();
     if (found) {
       const had = section.contains(document.activeElement) ? nameOf(document.activeElement) : null;
+      fileNames.allow(asked);
       noteFolder(found.path);
       listed = found;
       wanted = found.path;

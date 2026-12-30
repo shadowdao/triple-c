@@ -517,6 +517,114 @@ const TESTS = {
     check(count > 0 && id.length > 0, "nothing was on its way");
   },
 
+  // What the service has done before the sign-out is answered all the same.
+  async an_answer_after_signing_out_elsewhere_brings_no_names_back(world) {
+    const { page } = await begin(world, () => mkdirSync(at("workspace/secret-plans")));
+    const kept = () => page.evaluate(() => JSON.stringify({ ...sessionStorage }));
+    const hasNone = async (when) => check(!/salaries|secret-plans|workspace/.test(await kept()), `${when}: there is ${await kept()}`);
+    const held = { piece: null, list: null };
+    const hold = (what) => (text) => new Promise((done) => (held[what] = () => done(text)));
+    world.way.meddle = (asked) => {
+      if (isPiece(asked) && !held.piece) return hold("piece");
+      if (asked.path.endsWith("/list") && asked.body.includes("secret") && !held.list) return hold("list");
+      return undefined;
+    };
+    await choose(page, file("salaries.bin", randomBytes(900 * KIB)));
+    await press(page, "secret-plans");
+    await until("both are on their way back", () => held.piece !== null && held.list !== null);
+    check((await kept()).includes("salaries"), "nothing was remembered");
+    const other = await page.context().newPage();
+    await other.goto(`${world.way.origin}/terminal`);
+    await other.locator("#account summary").click();
+    await button(other, "Sign out").click();
+    await other.waitForURL((url) => url.pathname === "/");
+    await until("this tab has heard it", async () => !(await kept()).includes("salaries"));
+    held.list();
+    await isIn(page, "secret-plans");
+    await hasNone("after the list");
+    held.piece();
+    await says(page, "salaries.bin", "It goes on once you have signed in again.");
+    await hasNone("after the piece");
+    // Nor does a file that is chosen now.
+    await choose(page, file("salaries2.bin", Buffer.from("x")));
+    await upload(page, "salaries2.bin").waitFor();
+    await hasNone("after another choice");
+  },
+
+  async an_answer_while_signing_out_brings_no_names_back(world) {
+    const { page } = await begin(world);
+    let release = null;
+    world.way.meddle = (asked) => (isPiece(asked) && !release ? (text) => new Promise((done) => (release = () => done(text))) : undefined);
+    // Ending the notifications goes over the network.
+    await page.evaluate(() => {
+      navigator.serviceWorker.getRegistration = () => new Promise((done) => (globalThis.endThem = done));
+    });
+    await choose(page, file("salaries.bin", randomBytes(900 * KIB)));
+    await until("a piece is on its way back", () => release !== null);
+    // It is as long as the page takes at most.
+    await page.evaluate(() => {
+      const own = setTimeout;
+      globalThis.setTimeout = (act, wait, ...all) => own(act, wait === 3000 ? 60_000 : wait, ...all);
+    });
+    await page.locator("#account summary").click();
+    await button(page, "Sign out").click();
+    await button(dialog(page), "Leave").click();
+    await until("they are being ended", () => page.evaluate(() => typeof endThem === "function"));
+    release();
+    await says(page, "salaries.bin", "It goes on once you have signed in again.");
+    await page.evaluate(() => endThem());
+    await page.waitForURL((url) => url.pathname === "/");
+    const after = await page.evaluate(() => JSON.stringify({ ...sessionStorage }));
+    check(!/salaries|workspace/.test(after), `there is still ${after}`);
+  },
+
+  // The browser of these tests keeps no pages in its memory, so it is only told that it did.
+  async a_page_from_the_memory_of_the_browser_shows_no_names_after_signing_out(world) {
+    const { id } = await begin(world, () => mkdirSync(at("workspace/secret-plans")));
+    const page = await world.context.newPage();
+    // Nobody can tell a page that is only kept.
+    await page.addInitScript(() => (globalThis.BroadcastChannel = class { postMessage() {} }));
+    await page.goto(`${world.way.origin}/terminal#files=${id}`);
+    await press(page, "secret-plans");
+    await isIn(page, "secret-plans");
+    const kept = () => page.evaluate(() => JSON.stringify({ ...sessionStorage }));
+    const comeBack = () =>
+      page.evaluate(() => {
+        globalThis.isTheSame = true;
+        dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+    await comeBack();
+    check(await page.evaluate(() => globalThis.isTheSame === true && document.documentElement.style.visibility === ""), "it was loaded again for nothing");
+    const other = await world.context.newPage();
+    await other.goto(`${world.way.origin}/terminal`);
+    await other.locator("#account summary").click();
+    await button(other, "Sign out").click();
+    await other.waitForURL((url) => url.pathname === "/");
+    check((await kept()).includes("secret-plans"), "it was told");
+    await comeBack().catch(() => {});
+    await sees(page, "You are not signed in.");
+    check(await page.evaluate(() => globalThis.isTheSame !== true), "it is the page from before");
+    check(!(await page.locator("body").innerText()).includes("secret-plans"), "a name is seen");
+    check(!/secret-plans|workspace/.test(await kept()), `there is still ${await kept()}`);
+  },
+
+  // Such as one that was at the page of another service meanwhile.
+  async a_tab_that_was_away_forgets_names_when_it_comes_back(world) {
+    const { id, page } = await begin(world, () => mkdirSync(at("workspace/secret-plans")));
+    await press(page, "secret-plans");
+    await isIn(page, "secret-plans");
+    await page.goto(`${world.way.origin}/logo.svg`);
+    const other = await world.context.newPage();
+    await other.goto(`${world.way.origin}/terminal`);
+    await other.locator("#account summary").click();
+    await button(other, "Sign out").click();
+    await other.waitForURL((url) => url.pathname === "/");
+    await page.goto(`${world.way.origin}/terminal#files=${id}`);
+    await sees(page, "You are not signed in.");
+    const after = await page.evaluate(() => JSON.stringify({ ...sessionStorage }));
+    check(!/secret-plans|workspace/.test(after), `there is still ${after}`);
+  },
+
   async an_upload_that_is_cancelled_too_late_says_so(world) {
     const { page } = await begin(world, () => put("workspace/b.txt", "old"));
     let release = null;
