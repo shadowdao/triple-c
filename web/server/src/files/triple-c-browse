@@ -75,7 +75,7 @@ def opened(folder, how):
     if is_deleted or not place.startswith(b"/"):
         raise Stop("gone")
     # Of a folder that other programs see elsewhere, the kernel tells the place that they see.
-    there = os.stat(place, follow_symlinks=False)
+    there = os.stat(place)
     if (there.st_dev, there.st_ino) != (here.st_dev, here.st_ino):
         raise Stop("gone")
     return descriptor, place
