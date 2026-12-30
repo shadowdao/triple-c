@@ -106,6 +106,10 @@ impl std::fmt::Display for OverLimit {
     }
 }
 
+/// What can be done about too many files, whoever has counted them.
+const LESS: &str =
+    "Folders that can be made again, such as node_modules, count too: remove them, then look again.";
+
 impl std::fmt::Display for MoveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -129,16 +133,15 @@ impl std::fmt::Display for MoveError {
             MoveError::TooManyThings { name } => {
                 return write!(
                     f,
-                    "This project has more than 2,000,000 files and folders, so its folders cannot be looked through. \
-                     The most are in {name}. Folders that can be made again, such as node_modules, count too: \
-                     remove them, then look again."
+                    "This project has more files and folders than can be looked through, or very long names, so its \
+                     folders cannot be copied. The most are in {name}. {LESS}"
                 )
             }
             MoveError::TooMuchOfGit { name } => {
                 return write!(
                     f,
                     "Git has more to say about the repository {name} than can be looked through, \
-                     so the project's folders cannot be copied."
+                     so the project's folders cannot be copied. Move it out of them if it does not have to come. {LESS}"
                 )
             }
             MoveError::OverLimit(over) => return over.fmt(f),

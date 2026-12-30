@@ -1195,12 +1195,12 @@ never a "move".
   - **What stays is said** (`shown.rs`: a line, a key, an `Obstacle`, `stays`, or `Aside`), with its folder. Where git was not asked, a number is
     `None` and never 0. `tests/folders/random.rs` compares repositories by git itself.
   - **A history needs a yes unless `history::weigh` proves it clean.** It is the only place that decides that, for `shown()` and `choose()` alike. Each
-    point (names in all commits, the index, grafts and `shallow`, refs to something that is no commit, all worktrees, every tracked file looked at) counts as open
+    point (names in all commits, the index, grafts and `shallow`, refs to something that is no commit or that git passes over, all worktrees, every tracked file looked at) counts as open
     until something says that it is settled. A new way to know less is a new `Open` there and a line in the tables of `tests/folders/history.rs`. In
     older versions only names are looked at, and the page has to say so.
   - The look changes nothing in the container, not even a time: a repository with a split index is not asked.
   - **Everything that a look holds comes from one `Budget`** (`budget.rs`), for all repositories together, and is taken before it is kept. What is only
-    held for a while is lent (`Lent`).
+    held for a while is lent (`Lent`), also what `settle` works out of it, which holds each path several times.
   - **Each call of git has a session of its own** (`ALONE` in `ask.rs`), which ends with its time and with the app, with all that git has started: a child
     that is left keeps the output open. GNU and BusyBox `timeout` differ in this; the live test is in `tests/folders/live.rs`. All questions about one repository
     share one time, and all repositories another.

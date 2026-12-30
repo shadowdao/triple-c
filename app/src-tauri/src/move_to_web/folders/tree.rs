@@ -280,7 +280,7 @@ impl Tree {
     }
 
     /// With the folder that has the most of them.
-    fn too_many(&self) -> MoveError {
+    pub fn too_many(&self) -> MoveError {
         let (mut count, mut top): (HashMap<Id, usize>, Id) = (HashMap::new(), ROOT);
         for id in self.ids() {
             if self[id].above == ROOT {

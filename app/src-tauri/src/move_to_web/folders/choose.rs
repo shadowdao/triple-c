@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::budget::Lent;
 use super::config::{values, Follows, Lost, Module, Remote};
 use super::links::{self, Word};
 use super::names::{is_place, Stage, IN_WORKSPACE};
@@ -88,6 +89,10 @@ pub struct Said {
     pub new: u64,
 }
 
+/// So often `settle` holds a path, and what it needs for each besides, in bytes.
+const HELD: usize = 5;
+const FOR_EACH: usize = 256;
+
 #[derive(Debug, Default)]
 pub struct Chosen {
     /// In the order in which they are to be read.
@@ -109,6 +114,8 @@ pub struct Chosen {
     pub left_links: BTreeSet<String>,
     /// Absolute links that became relative ones.
     pub turned_links: BTreeSet<String>,
+    /// For as long as all this is held.
+    pub(in crate::move_to_web) room: Lent,
 }
 
 #[derive(Debug)]
@@ -128,9 +135,10 @@ impl Folders {
         self.search(inside, &ticks).await?;
 
         let is_chosen = |name: &str| choice.folders.contains(name);
-        let mut chosen = self.settle(is_chosen, choice, &ticks);
+        let mut chosen = self.settle(is_chosen, choice, &ticks)?;
         if self.read_unread(inside, &chosen).await? {
-            chosen = self.settle(is_chosen, choice, &ticks);
+            drop(chosen);
+            chosen = self.settle(is_chosen, choice, &ticks)?;
         }
         if chosen.files.is_empty() && chosen.links.is_empty() {
             return Err(MoveError::NothingChosen);
@@ -258,7 +266,18 @@ impl Folders {
         is_chosen: impl Fn(&str) -> bool,
         choice: &Choice,
         ticks: &HashSet<Id>,
-    ) -> Chosen {
+    ) -> Result<Chosen, MoveError> {
+        self.settle_with(is_chosen, choice, ticks, self.budget.lend())
+            .map_err(|_| self.tree.too_many())
+    }
+
+    pub(super) fn settle_with(
+        &self,
+        is_chosen: impl Fn(&str) -> bool,
+        choice: &Choice,
+        ticks: &HashSet<Id>,
+        mut room: Lent,
+    ) -> Result<Chosen, MoveError> {
         let tree = &self.tree;
         let (comes, obstacles) = self.with_history(&is_chosen, choice);
         let mut chosen = Chosen::default();
@@ -295,6 +314,12 @@ impl Folders {
                 _ => continue,
             };
             let path = tree.path(id);
+            let leads_to = match node.kind {
+                Kind::Link => tree.target(id).len(),
+                _ => 0,
+            };
+            // Below there is a copy in each of the lists.
+            room.take(HELD * (path.len() + leads_to) + FOR_EACH)?;
             if node.kind == Kind::Link {
                 match links::relative(&path, tree.target(id), &self.workspace) {
                     Some(to) if super::names::is_target(&to) => {
@@ -388,7 +413,8 @@ impl Folders {
             .map(|(link, (_, to))| (link, to))
             .collect();
         self.say(&mut chosen, &comes);
-        chosen
+        chosen.room = room;
+        Ok(chosen)
     }
 
     /// What of the skills, agents and commands needs a yes, as far as it was read.

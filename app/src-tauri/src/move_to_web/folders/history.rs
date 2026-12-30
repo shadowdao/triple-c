@@ -162,6 +162,7 @@ fn open(tree: &Tree, all: &[Repository], one: &Repository) -> BTreeSet<Open> {
         settled.extend([
             (Open::Names, is(|known| known.names.has_history)),
             (Open::Hidden, is(|known| known.points_to_commits)),
+            (Open::Hidden, is(|known| !known.has_unread_refs)),
             (Open::Hidden, hides_nothing(tree, one)),
             (Open::Worktree, has_all_worktrees(tree, all, one)),
         ]);
@@ -180,6 +181,18 @@ fn hides_nothing(tree: &Tree, one: &Repository) -> bool {
         && ["info/grafts", "shallow"]
             .iter()
             .all(|path| tree.find(git, path).is_none_or(is_empty))
+        && !has_own_refs(tree, git)
+}
+
+/// A worktree can have refs of its own, of which git tells nobody else.
+fn has_own_refs(tree: &Tree, git: Id) -> bool {
+    let worktrees = tree.child(git, "worktrees").into_iter();
+    let mut refs = worktrees
+        .flat_map(|id| tree.children(id))
+        .filter_map(|id| tree.child(*id, "refs"));
+    refs.any(|refs| {
+        ask::could_be_ref(tree, refs) || tree.all_in(refs).any(|id| ask::could_be_ref(tree, id))
+    })
 }
 
 /// Git was asked in each, or there is nothing that could be staged.

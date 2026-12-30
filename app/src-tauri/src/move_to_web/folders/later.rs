@@ -73,11 +73,13 @@ impl Folders {
         ticks: &HashSet<Id>,
     ) -> Result<Chosen, MoveError> {
         let is_chosen = |name: &str| choice.folders.contains(name);
-        let chosen = self.settle(is_chosen, choice, ticks);
-        Ok(match self.read_unread(inside, &chosen).await? {
-            true => self.settle(is_chosen, choice, ticks),
-            false => chosen,
-        })
+        let chosen = self.settle(is_chosen, choice, ticks)?;
+        if !self.read_unread(inside, &chosen).await? {
+            return Ok(chosen);
+        }
+        // There is not room for both.
+        drop(chosen);
+        self.settle(is_chosen, choice, ticks)
     }
 
     pub async fn choose_again(
@@ -127,6 +129,7 @@ impl Folders {
                     left.push(stayed(&path, StayedWhy::Runs));
                 }
             }
+            drop(chosen);
             chosen = self.settled(inside, &choice, &ticks).await?;
             if self.withheld.len() == before {
                 break;

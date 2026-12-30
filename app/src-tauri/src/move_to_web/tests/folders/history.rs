@@ -231,6 +231,21 @@ async fn whatever_git_or_a_folder_hides_asks() {
             vec![Open::Hidden],
         ),
         (
+            "a branch with a name that git passes over",
+            format!("git checkout -qb x; {env}; git commit -qm key; git checkout -q main; mv .git/refs/heads/x .git/refs/heads/x.lock; mv .git/logs $HOME/logs"),
+            vec![Open::Hidden],
+        ),
+        (
+            "a folder of refs of a worktree that nobody can list",
+            "git worktree add -q ../fix; mkdir -p .git/worktrees/fix/refs/closed; chmod 311 .git/worktrees/fix/refs/closed".into(),
+            vec![Open::Hidden],
+        ),
+        (
+            "a ref that only a worktree knows",
+            "git worktree add -q ../fix; cd ../fix; git update-ref refs/worktree/keep HEAD".into(),
+            vec![Open::Hidden],
+        ),
+        (
             "a tag of a file",
             "git tag loose $(echo x | git hash-object -w --stdin)".into(),
             vec![Open::Hidden],
@@ -543,4 +558,15 @@ fn what_was_only_lent_goes_back() {
     lent.take(400).unwrap();
     lent.stay();
     assert_eq!(budget.left(), 600);
+}
+
+/// It leads nowhere once the main branch there has another name, and hides nothing.
+#[tokio::test]
+async fn the_main_branch_of_a_remote_that_is_gone_is_no_reason_to_ask() {
+    let world = World::new();
+    sh(&world, &format!("{CLEAN} git remote add origin https://example.com/a.git; git update-ref refs/remotes/origin/main HEAD; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/old"));
+    let history = repository(&world.folders().await.shown(), "shop")
+        .history
+        .clone();
+    assert!(history.open.is_empty(), "{:?}", history.open);
 }

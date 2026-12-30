@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::move_to_web::error::MoveError;
 
-const MOST: usize = 512 << 20;
+const MOST: usize = 1 << 30;
 /// What one part of an answer may have, whether it is kept or not.
 const MOST_PART: u64 = 1 << 30;
 /// What a thing takes besides its own text.
@@ -15,6 +15,7 @@ const FOR_EACH: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct Budget {
+    all: usize,
     left: Arc<AtomicUsize>,
     pub of_part: u64,
 }
@@ -28,6 +29,7 @@ impl Default for Budget {
 impl Budget {
     pub fn of(bytes: usize, of_part: u64) -> Budget {
         Budget {
+            all: bytes,
             left: Arc::new(AtomicUsize::new(bytes)),
             of_part,
         }
@@ -46,6 +48,10 @@ impl Budget {
         self.take(length + FOR_EACH)
     }
 
+    pub fn is_half_gone(&self) -> bool {
+        self.left.load(Ordering::Relaxed) < self.all / 2
+    }
+
     /// For what is only held for a while.
     pub fn lend(&self) -> Lent {
         Lent {
@@ -61,7 +67,7 @@ impl Budget {
 }
 
 /// Goes back when this is dropped.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Lent {
     of: Budget,
     taken: usize,

@@ -66,6 +66,8 @@ pub struct Folders {
     brings: HashMap<Id, [bool; 2]>,
     /// They would come, but must not: `later.rs`.
     withheld: HashSet<Id>,
+    /// What is left of it after the look, for what is worked out of it.
+    budget: Budget,
     /// By repository: what is held against its history, by all that was read until now.
     pub against: Vec<Against>,
 }
@@ -81,7 +83,7 @@ pub async fn look_within(
     budget: impl Fn() -> Budget,
 ) -> Result<Folders, MoveError> {
     let mut round = 1;
-    let (tree, mut repositories) = loop {
+    let (tree, mut repositories, budget) = loop {
         let budget = budget();
         let tree = Tree::read(inside, &budget).await?;
         let found = repositories::find(inside, &tree, &budget).await?;
@@ -95,7 +97,7 @@ pub async fn look_within(
             {
                 one.obstacles.insert(Obstacle::Busy);
             }
-            break (tree, found);
+            break (tree, found, budget);
         }
         round += 1;
     };
@@ -116,10 +118,12 @@ pub async fn look_within(
         without_rights,
         brings: HashMap::new(),
         withheld: HashSet::new(),
+        budget,
         against: Vec::new(),
     };
     folders.search(inside, &none).await?;
-    let all = folders.settle(|_| true, &choose::Choice::default(), &none);
+    // `shown` holds no more than this.
+    let all = folders.settle(|_| true, &choose::Choice::default(), &none)?;
     folders.read_unread(inside, &all).await?;
     Ok(folders)
 }

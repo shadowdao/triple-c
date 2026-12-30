@@ -42,6 +42,10 @@ use crate::move_to_web::keys;
 /// would wait. `timeout` alone does not do that: with `--foreground` it ends only git, as that
 /// of BusyBox always does, and without it git is in a group that nobody ends when the app is gone.
 /// Here the first line of `ALONE` does: the input of the script ends then (`inside.rs`).
+///
+/// Each question leaves that line to process 1, so the container needs an init that clears away
+/// what has ended, or the number of processes grows with each one. Ours have it: `init` in
+/// Docker, `init_process_enabled` on AWS.
 pub const ASK: &str = r#"
 command -v timeout >/dev/null && command -v sed >/dev/null && command -v setsid >/dev/null || exit 3
 input "$3"
@@ -321,6 +325,8 @@ pub struct Known {
     /// The name of a branch or a tag is no text.
     pub has_odd_ref: bool,
     pub names: Names,
+    /// There are files among the refs that git passes over without a word.
+    pub has_unread_refs: bool,
     /// Each branch, tag and so on leads to a commit.
     pub points_to_commits: bool,
     /// Things in the index that are gone.
@@ -371,6 +377,7 @@ pub async fn ask(
     let (input, mut arguments) = inside::names(names.iter().map(String::as_str));
     arguments.extend([FOR_ONE, FOR_HISTORY, FOR_ALL].map(|seconds| seconds.to_string()));
     let budget = budget.clone();
+    let is_full = budget.is_half_gone();
     let read = move |from: &mut dyn Read| {
         let mut from = Parts::new(from, budget);
         from.places = all.iter().map(|one| one.place).collect();
@@ -380,8 +387,10 @@ pub async fn ask(
                 return Ok((tree, all));
             }
             let place = all[number].place;
-            let known = from.known(&mut tree, place);
+            let known = from.known(&mut tree, place, all[number].git);
             all[number].known = known.map_err(|error| match error {
+                // The list of all files has left it no room.
+                MoveError::TooManyProjectFiles if is_full => tree.too_many(),
                 MoveError::TooManyProjectFiles => MoveError::TooMuchOfGit {
                     name: shown::name(&tree.path(place)),
                 },
@@ -528,7 +537,12 @@ impl<'a> Parts<'a> {
     }
 
     /// None if git could not say all of it.
-    fn known(&mut self, tree: &mut Tree, place: Id) -> Result<Option<Known>, MoveError> {
+    fn known(
+        &mut self,
+        tree: &mut Tree,
+        place: Id,
+        git: Option<Id>,
+    ) -> Result<Option<Known>, MoveError> {
         let mut known = Known {
             settings: Vec::new(),
             filemode: true,
@@ -549,6 +563,7 @@ impl<'a> Parts<'a> {
             unwatched: 0,
             has_odd_ref: false,
             names: Names::default(),
+            has_unread_refs: false,
             points_to_commits: false,
             not_there: 0,
             not_seen: 0,
@@ -617,7 +632,7 @@ impl<'a> Parts<'a> {
                     known.stashes = Sum::of(lines);
                     is_good
                 }
-                "refs" => self.refs(&mut known)?,
+                "refs" => self.refs(tree, git, &mut known)?,
                 "tracked" => {
                     let mut seen = Index {
                         names: &mut names,
@@ -712,13 +727,17 @@ impl<'a> Parts<'a> {
         Ok(is_good && is_known)
     }
 
-    fn refs(&mut self, known: &mut Known) -> Result<bool, MoveError> {
+    fn refs(&mut self, tree: &Tree, git: Option<Id>, known: &mut Known) -> Result<bool, MoveError> {
         let budget = self.budget.clone();
+        let mut unread = git.map_or_else(HashSet::new, |git| ref_files(tree, git));
         let remotes = values(&known.settings, "").remotes;
         known.has_lost_remote |= remotes.is_empty();
-        self.lines(|line| {
+        let is_good = self.lines(|line| {
             known.has_odd_ref |= std::str::from_utf8(line).is_err();
             let name = String::from_utf8_lossy(line);
+            if let Some(id) = git.and_then(|git| tree.find(git, &name)) {
+                unread.remove(&id);
+            }
             if let Some(name) = name.strip_prefix("refs/remotes/") {
                 let is_of = |one: &Remote| {
                     let rest = name.strip_prefix(one.remote.as_str());
@@ -737,7 +756,9 @@ impl<'a> Parts<'a> {
                 known.more_left_refs += 1;
             }
             Ok(())
-        })
+        })?;
+        known.has_unread_refs = !unread.is_empty();
+        Ok(is_good)
     }
 
     /// `H 100644 0123… 0<tab>PATH`
@@ -866,6 +887,27 @@ impl Remembered {
         }
         true
     }
+}
+
+/// A file, or a folder of which nobody knows what is in it.
+pub fn could_be_ref(tree: &Tree, id: Id) -> bool {
+    tree[id].kind != Kind::Folder || tree[id].has(mark::UNREADABLE | mark::TOO_DEEP)
+}
+
+/// All files that a ref could be in. Git passes over some names, such as `x.lock`, and does not
+/// tell of the commits that they lead to.
+fn ref_files(tree: &Tree, git: Id) -> HashSet<Id> {
+    let refs = tree.child(git, "refs").into_iter();
+    let files = refs.flat_map(|refs| std::iter::once(refs).chain(tree.all_in(refs)));
+    files
+        .filter(|id| could_be_ref(tree, *id))
+        // That of a remote whose main branch has another name now leads nowhere, and is not told
+        // either. Git does read it.
+        .filter(|id| {
+            let path = tree.path_in(*id, git);
+            !(path.starts_with("refs/remotes/") && path.ends_with("/HEAD"))
+        })
+        .collect()
 }
 
 /// Whether it is in a folder that nobody of ours could list to its end.
