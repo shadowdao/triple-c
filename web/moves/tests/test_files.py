@@ -3007,14 +3007,114 @@ class Damaged(Test):
         self.assertEqual(self.there(), {})
 
     def test_what_cannot_be_moved_is_named_where_it_lies(self):
-        self.cut_off()
+        hidden = self.cut_off()
         (self.claude / ".triple-c-moves" / MOVE / "folders").write_bytes(b"?\n")
         self.fresh()
         self.kit.move_folder = lambda *_: self.kit.os.rename("/nowhere", "/nowhere")
         self.works("cancel", MOVE)
-        self.assertEqual((self.items()["left-over"]["left"], self.items()["left-over"]["rest"]), (0, f".triple-c-moves/{MOVE}"))
+        self.assertEqual((self.items()["left-over"]["left"], self.items()["left-over"]["rest"]), (len(hidden), f".triple-c-moves/{MOVE}"))
         self.assertNotIn("left-over", self.there())
         self.begin(OTHER_MOVE)
+        self.works("cancel", OTHER_MOVE)
+
+    def test_what_could_not_be_moved_is_tried_again(self):
+        hidden = self.cut_off()
+        (self.claude / ".triple-c-moves" / MOVE / "folders").write_bytes(b"?\n")
+        self.fresh()
+        self.kit.move_folder = lambda *_: self.kit.os.rename("/nowhere", "/nowhere")
+        self.assertEqual(self.works("cancel", MOVE)["back"]["stayed"], 1)
+        record = self.claude / ".triple-c-moves" / MOVE / "folders"
+        size = record.stat().st_size
+        self.works("cancel", MOVE)
+        self.assertEqual(record.stat().st_size, size)
+        kept = self.root / "kept"
+        kept.mkdir()
+        subprocess.run(["cp", "-a", str(self.root / "claude"), str(self.root / "workspace"), str(kept)], check=True)
+        for verb in ("cancel", "take-back", "state", "begin"):
+            with self.subTest(verb):
+                self.base = self.root / verb
+                self.base.mkdir()
+                subprocess.run(["cp", "-a", *map(str, kept.iterdir()), str(self.base)], check=True)
+                self.fresh()
+                if verb == "begin":
+                    self.begin(OTHER_MOVE)
+                else:
+                    self.works(verb, *[MOVE] * (verb != "state"))
+                self.assertEqual(self.works("state", MOVE)["back"]["stayed"], 1)
+                items = self.items()
+                self.assertEqual(list(items), ["left-over"])
+                self.assertEqual(items["left-over"]["left"], len(hidden))
+                self.assertNotIn("rest", items["left-over"])
+                self.assertEqual({data for name, data in self.there().items() if data and name.startswith("left-over/")}, hidden)
+
+    def test_if_only_a_part_could_be_moved_the_rest_gets_another_name(self):
+        hidden = self.cut_off()
+        (self.claude / ".triple-c-moves" / MOVE / "folders").write_bytes(b"?\n")
+        self.fresh()
+        move_folder, count = self.kit.move_folder, []
+
+        def once(*paths):
+            count.append(1)
+            if len(count) > 1:
+                raise PermissionError
+            move_folder(*paths)
+
+        self.kit.move_folder = once
+        self.works("cancel", MOVE)
+        self.assertEqual(self.items()["left-over"]["left"], len(hidden))
+        self.fresh()
+        self.assertEqual(self.works("cancel", MOVE)["back"]["stayed"], 2)
+        items = self.items()
+        self.assertEqual(set(items), {"left-over", "left-over-2"})
+        self.assertEqual(sum(item["left"] for item in items.values()), len(hidden))
+        self.assertEqual([item for item in items.values() if "rest" in item], [])
+        self.nothing_waits()
+
+    def test_what_is_hidden_is_found_also_if_the_record_forgets_it_after_the_end(self):
+        hidden = self.cut_off()
+        folder = self.claude / ".triple-c-moves" / MOVE
+        (folder / "folders").write_bytes(b"?\n")
+        self.fresh()
+        self.kit.move_folder = lambda *_: self.kit.os.rename("/nowhere", "/nowhere")
+        self.works("cancel", MOVE)
+        (folder / "folders").write_bytes(b"?\n")
+        self.fresh()
+        self.begin(OTHER_MOVE)
+        self.assertEqual({data for name, data in self.there().items() if data and name.startswith("left-over/")}, hidden)
+        self.assertEqual(self.works("state", MOVE)["back"]["stayed"], 2)
+
+    def test_a_folder_that_somebody_makes_meanwhile_is_not_used(self):
+        hidden = self.cut_off()
+        (self.claude / ".triple-c-moves" / MOVE / "folders").write_bytes(b"?\n")
+        self.fresh()
+        mine, real = self.root / "mine", os.mkdir
+        mine.mkdir()
+
+        def late(path, *more, **others):
+            if str(path).endswith("/left-over"):
+                os.symlink(mine, path)
+            return real(path, *more, **others)
+
+        self.kit.os.mkdir = late
+        self.works("cancel", MOVE)
+        self.assertEqual(content(mine), {})
+        self.assertEqual(self.items()["left-over-2"]["left"], len(hidden))
+
+    def test_a_link_in_the_place_of_the_folder_of_a_move_is_not_followed(self):
+        private = self.root / "private"
+        for one in ("back/work", "gone", "pieces"):
+            (private / one).mkdir(parents=True)
+        for one in ("back/work/thesis", "gone/x", "pieces/y"):
+            (private / one).write_bytes(b"mine")
+        os.utime(private, (1, 1))
+        before = content(private)
+        self.waiting.parent.mkdir()
+        self.waiting.symlink_to(private)
+        os.utime(self.waiting, (1, 1), follow_symlinks=False)
+        self.works("state")
+        self.begin(OTHER_MOVE)
+        self.assertEqual(content(private), before)
+        self.assertNotIn("left-over", self.there())
 
     def test_nothing_that_was_damaged_while_it_placed_blocks_the_next_one(self):
         (self.workspace / "docs").mkdir()

@@ -1558,7 +1558,7 @@ def items_from(move, start):
 
 
 def cancel(name):
-    if not Move(name).state and any(form.hides(name) for form in FORMS.values()):
+    if (Move(name).state or {}).get("state") in (None, "taken-back") and any(form.hides(name) for form in FORMS.values()):
         with locked():
             for form in FORMS.values():
                 form.rescue()

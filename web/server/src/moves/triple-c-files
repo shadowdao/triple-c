@@ -200,10 +200,12 @@ def is_address(text):
 
 
 def is_rule(text):
-    """`+refs/heads/*:refs/remotes/origin/*`"""
+    """`+refs/heads/*:refs/remotes/origin/*`, but nothing that could fetch into `refs/replace`."""
     if not isinstance(text, str) or len(text) > 1_000:
         return False
     sides = text[text.startswith("+") :].split(":")
+    if len(sides) == 2 and re.match(r"refs/(replace|\*)(/|\Z)", sides[1]):
+        return False
     return len(sides) <= 2 and all(
         side.startswith("refs/") and side.count("*") <= 1 and is_ref(re.sub(r"(?<=/)\*(?=/|\Z)", "x", side)) for side in sides
     )
@@ -298,17 +300,22 @@ class Files:
     @staticmethod
     def hides(name):
         """Whether something that was in /workspace is in our own folder."""
-        return any(names_in(f"{outside()}/{name}/{one}") for one in ("back", "gone"))
+        return not leads_away(name) and any(names_in(f"{outside()}/{name}/{one}") for one in ("back", "gone"))
 
     @staticmethod
     def rescue():
         """Of a move whose state is damaged or gone, what was moved away goes back to where people
-        see it. It must not keep anybody from beginning another one."""
+        see it. It must not keep anybody from beginning another one. The same for one that was taken
+        back, if something is still hidden that its record does not name, or that could not come out."""
         for name in filter(ID.fullmatch, names_in(outside())):
             move = Move(name)
-            if move.state or os.path.islink(move.path) or not Files.hides(name):
+            if os.path.islink(move.path) or not Files.hides(name):
                 continue
             with contextlib.suppress(Exception):
+                if move.state:
+                    if move.state["state"] == "taken-back":
+                        Files.look_again(move)
+                    continue
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(move.path, 0o700)
                 move.state = {
@@ -317,6 +324,16 @@ class Files:
                 }  # fmt: skip
                 removed, stayed = Files.give_up(move)
                 move.become("taken-back", back={"removed": removed, "stayed": stayed})
+
+    @staticmethod
+    def look_again(move):
+        with Record(move, may_fail=True) as log:
+            before = rests_of(log)
+            show_rest(log)
+            more = rests_of(log) - before
+        if more:
+            back = move.state["back"]
+            move.become("taken-back", back={**back, "stayed": back["stayed"] + more})
 
     # Beginning, and one bundle after another
 
@@ -514,7 +531,7 @@ class Files:
 
     @staticmethod
     def make_room(move):
-        if not os.path.islink(outside()):
+        if not leads_away(move.name):
             drop_waiting(outside(move))
 
     @staticmethod
@@ -531,7 +548,7 @@ class Files:
         """What is left in /workspace of a move that nobody knows here any more."""
         for name in names_in(outside()):
             path = f"{outside()}/{name}"
-            if ID.fullmatch(name) and not Move(name).state and now - os.lstat(path).st_mtime > DAY:
+            if ID.fullmatch(name) and not leads_away(name) and not Move(name).state and now - os.lstat(path).st_mtime > DAY:
                 drop_waiting(path)
         with contextlib.suppress(OSError):
             os.rmdir(outside())
@@ -573,7 +590,7 @@ class Files:
             again = [name for name, item in log.found.items() if is_placed(item) and item["step"] not in ("removed", "gone")]
             for name in again:
                 log.note(name, {**without(log.found[name], "back", "back_why", "left", "rest"), "step": "ended"})
-        return bool(again)
+        return bool(again) or Files.hides(move.name)
 
     @staticmethod
     def give_up(move):
@@ -600,7 +617,7 @@ class Files:
     @staticmethod
     def let_go(log, name, item):
         more = {}
-        if not os.path.islink(outside()):
+        if not leads_away(log.move.name):
             back = loose_back if item["kind"] == "file" else slots_back
             with contextlib.suppress(OSError):
                 back(log, name)
@@ -644,6 +661,11 @@ def one_more(line):
 def outside(move=None):
     path = f"{WORKSPACE}/{OUTSIDE}"
     return f"{path}/{move.name}" if move else path
+
+
+def leads_away(name):
+    """Whether somebody has put a link where our own folder for this move is to be."""
+    return os.path.islink(outside()) or os.path.islink(f"{outside()}/{name}")
 
 
 def look(names):
@@ -2143,9 +2165,10 @@ def order_of(log, name):
 
 def show_rest(log):
     """What still lies in our own folder, and our record does not say whose it is, goes together into
-    a folder that people see. That is noted like something that we placed."""
+    a folder that people see. That is noted like something that we placed. If it cannot come out, it
+    is named where it lies, and the next time this is tried again."""
     there, said = outside(log.move), set()
-    if os.path.islink(outside()):
+    if leads_away(log.move.name):
         return
     for name, item in log.found.items():
         # Of these it was said already where they lie.
@@ -2154,23 +2177,49 @@ def show_rest(log):
     found = {f"{one}/{last}" for one in ("back", "gone") for last in names_in(f"{there}/{one}")} - said
     if not found:
         return
-    names = (LEFT_OVER + (f"-{number}" if number > 1 else "") for number in itertools.count(1))
-    name = next(one for one in names if one not in log.found and not os.path.lexists(f"{WORKSPACE}/{one}"))
+    earlier = [name for name, item in log.found.items() if item.get("is_rest") and "rest" in item]
+    name = make_left_over(log, earlier)
+    folder = f"{WORKSPACE}/{name}"
     item = {"kind": "folder", "step": "stayed", "status": "failed", "why": "unknown", "files": 0, "bytes": 0, "is_rest": True}
-    item.update(back="stayed", back_why="given-up")
-    log.note(name, item)
-    with contextlib.suppress(OSError):
-        os.mkdir(f"{WORKSPACE}/{name}", 0o755)
-    for one in sorted(found):
+    item.update(back="stayed", back_why="given-up", rest=there[len(WORKSPACE) + 1 :], left=count_in(there, found))
+    if log.found.get(name) != item:
+        log.note(name, item)
+    if os.path.isdir(folder):
+        for one in sorted(found):
+            with contextlib.suppress(OSError):
+                move_folder(f"{there}/{one}", f"{folder}/" + one.replace("back/", "folder-").replace("gone/", ""))
         with contextlib.suppress(OSError):
-            move_folder(f"{there}/{one}", f"{WORKSPACE}/{name}/" + one.replace("back/", "folder-").replace("gone/", ""))
-    left = len(files_in(f"{WORKSPACE}/{name}"))
-    with contextlib.suppress(OSError):
-        # If nothing could be moved.
-        os.rmdir(f"{WORKSPACE}/{name}")
-    if any(os.path.lexists(f"{there}/{one}") for one in found):
-        item["rest"] = there[len(WORKSPACE) + 1 :]
-    log.note(name, {**item, "left": left})
+            # If nothing could be moved.
+            os.rmdir(folder)
+    hidden = {one for one in found if os.path.lexists(f"{there}/{one}")}
+    now = {**(item if hidden else without(item, "rest")), "left": len(files_in(folder)) + count_in(there, hidden)}
+    if now != item:
+        log.note(name, now)
+    for other in earlier:
+        # The new one says where the rest is.
+        if other != name:
+            log.note(other, {**without(log.found[other], "rest"), "left": len(files_in(f"{WORKSPACE}/{other}"))})
+
+
+def make_left_over(log, earlier):
+    """A new folder, and its name. Never one that is there, whoever made it, and be it just now. If
+    none can be made, only the name."""
+    fresh = (LEFT_OVER + (f"-{number}" if number > 1 else "") for number in itertools.count(1))
+    for name in itertools.chain(earlier, (one for one in fresh if one not in log.found)):
+        try:
+            os.mkdir(f"{WORKSPACE}/{name}", 0o755)
+        except FileExistsError:
+            continue
+        except OSError:
+            if os.path.lexists(f"{WORKSPACE}/{name}"):
+                continue
+        return name
+
+
+def count_in(there, found):
+    """How many files these are."""
+    paths = [f"{there}/{one}" for one in found]
+    return sum(len(files_in(path)) if os.path.isdir(path) and not os.path.islink(path) else 1 for path in paths)
 
 
 def rests_of(log):

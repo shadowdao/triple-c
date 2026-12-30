@@ -245,7 +245,9 @@ value is that, in any case of letters, null if there is none, and else what `git
 its like, which are programs. **One address that is not so is enough for the whole bundle to be refused**, so the app checks
 each of them by these rules and leaves out and names what does not fit. The user of `ssh` is needed (`git@…`) and is no secret; that of `https` is often a token.
 
-A rule in `fetch` is `refs/…` or `refs/…:refs/…`, with or without `+` before it, whose parts are as above or `*`.
+A rule in `fetch` is `refs/…` or `refs/…:refs/…`, with or without `+` before it, whose parts are as above or `*`. The right side never begins
+with `refs/replace` or `refs/*`: what is fetched there would stand in the place of other commits. The app leaves such a rule out and
+names it, and the list may be empty.
 
 ## The order of reading
 
@@ -427,6 +429,7 @@ folder and `state.json` have a sum, so a wrong one is noticed.
   of its place gets the name `left-over-NUMBER` in that folder.
 - What lies in our own folder, and nobody knows any more whose it is, goes together into **`/workspace/left-over`** (or `left-over-2` and so
   on). It is an item of its own: `kind` `folder`, `status` `failed`, `why` `unknown`, `back` `stayed`, `left`. Tell people its name.
+  If something could not come out, `rest` says where it lies and `left` counts it too. The next `take-back`, `cancel` or `begin` tries that again.
 - A damaged `state.json` counts as no move, as in format 1. If something had been moved away, the next `begin`, `cancel` or `state` without a
   move brings it back, and the move is there again as `taken-back`, with its items. What was not moved away stays where it is and
   cannot be taken back.
