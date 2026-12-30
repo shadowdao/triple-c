@@ -21,6 +21,8 @@ pub struct Before {
     /// Each file and link that came, and the folders that these are in: the beginning of the
     /// SHA-256 of each, since there can be some hundred thousand.
     came: BTreeSet<u64>,
+    /// Those of them that nobody could search for keys, which was said then.
+    unsearched: BTreeSet<u64>,
     /// Repositories of which git said what it ignores.
     asked: BTreeSet<String>,
     /// The chosen folders, and the repositories in them.
@@ -57,6 +59,10 @@ impl Before {
         self.came.contains(&mark_of(path, false))
     }
 
+    pub fn was_unsearched(&self, path: &str) -> bool {
+        self.unsearched.contains(&mark_of(path, false))
+    }
+
     pub fn was_folder(&self, path: &str) -> bool {
         self.came.contains(&mark_of(path, true))
     }
@@ -77,6 +83,9 @@ impl Folders {
                 }
             }
         }
+        let unsearched = chosen.files.iter();
+        let unsearched = unsearched.filter(|file| self.tree[file.id].has(mark::NOT_SEARCHED));
+        before.unsearched = unsearched.map(|file| mark_of(&file.path, false)).collect();
         for (path, identity) in self.identities(choice) {
             before.places.insert(path, identity);
         }

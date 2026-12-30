@@ -94,6 +94,8 @@ const STAYED_OF_PROJECT: Record<string, string> = {
   unlisted:
     "could not be looked through, so what is new or changed in it, its links and its Git history are not copied. Files that had come before stay there",
   "no-room": "was changed after it had been sent, or is new, and there is no room to send it",
+  unsearched:
+    "is new or has grown since you chose, and could not be searched for keys, mostly because it is too large",
   "key-sent":
     "has a key or a token in it, which was found only after it had been sent. It is taken out of the system again, but change that key",
   "history-key-sent":

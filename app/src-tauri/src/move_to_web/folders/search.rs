@@ -164,10 +164,12 @@ fn marks_of(data: &[u8], size: u64, named: Named) -> u16 {
         }
     } else if is_binary {
         marks |= mark::NOT_SEARCHED | mark::NO_WORDS;
-    } else if size != data.len() as u64 || is_wide && data.len() > keys::MOST_READ {
+    } else if is_wide && data.len() > keys::MOST_READ {
         marks |= mark::NOT_SEARCHED;
     } else if secrets::in_long_text(data) {
         marks |= mark::HAS_KEY;
+    } else if size != data.len() as u64 {
+        marks |= mark::NOT_SEARCHED;
     }
     marks
 }
@@ -180,9 +182,12 @@ pub fn until(named: Named) -> u64 {
     }
 }
 
-/// The same question about bytes that are about to go.
-pub fn has_key(data: &[u8], size: u64, named: Named) -> bool {
-    marks_of(data, size, named) & mark::HAS_KEY != 0
+/// The same question about bytes that are about to go. The second answer is whether it can be
+/// a text of which not all was searched.
+pub fn has_key(data: &[u8], size: u64, named: Named) -> (bool, bool) {
+    let marks = marks_of(data, size, named);
+    let is_open = marks & (mark::NOT_SEARCHED | mark::NO_WORDS) == mark::NOT_SEARCHED;
+    (marks & mark::HAS_KEY != 0, is_open)
 }
 
 /// Looks into these and marks them in the tree. The second of each is what its name says.

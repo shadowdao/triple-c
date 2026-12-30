@@ -661,9 +661,8 @@ impl Came {
             (&self.raw.file).seek(SeekFrom::Start(self.end))?;
             let most = size.min(judge.needs());
             (&self.raw.file).take(most).read_to_end(&mut beginning)?;
-            if !judge.is_fine(&beginning, size) {
+            if let Some(why) = judge.refuses(&beginning, size) {
                 if is_same {
-                    let why = StayedWhy::HasKey;
                     let seen = file.seen;
                     self.held.insert(file.path.clone(), Held { seen, why });
                 }

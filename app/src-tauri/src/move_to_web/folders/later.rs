@@ -66,7 +66,8 @@ pub enum Judge {
     Nothing,
     /// A log of git, or its list of what it ignores.
     Log,
-    Keys(Named),
+    /// `is_told`: whoever chose it was told that nobody could search it.
+    Keys { named: Named, is_told: bool },
 }
 
 impl Folders {
@@ -137,6 +138,10 @@ impl Folders {
         for id in large {
             self.withheld.insert(id);
             left.push(stayed(&self.tree.path(id), StayedWhy::Grown));
+        }
+        for id in self.unsearched(&chosen, told, limits.most) {
+            self.withheld.insert(id);
+            left.push(stayed(&self.tree.path(id), StayedWhy::Unsearched));
         }
         if let Some((room, sent)) = limits.room {
             for id in self.over_room(&chosen, room, sent) {
@@ -390,6 +395,18 @@ impl Folders {
         }
     }
 
+    /// Files that are too large to be searched for keys, of which nobody was told so: they are
+    /// new, or have grown since. All others are searched when they are read ([`Judge`]).
+    fn unsearched(&self, chosen: &Chosen, told: &Told, most: u64) -> Vec<Id> {
+        let is_so = |file: &&File| {
+            (search::MOST_WHOLE + 1..=most).contains(&file.size)
+                && self.fate(file.id) == Fate::Comes
+                && !told.before.was_unsearched(&file.path)
+        };
+        let those = chosen.files.iter().filter(is_so);
+        those.map(|file| file.id).collect()
+    }
+
     /// Files for which there is no room any more, of all that would be sent now: first those that
     /// the system does not have, then the small ones.
     fn over_room(&self, chosen: &Chosen, room: u64, sent: &BTreeMap<String, Was>) -> Vec<Id> {
@@ -541,7 +558,10 @@ impl Folders {
             return match choice.keys.contains(&file.path) {
                 // One in which nothing was found has to stay so.
                 true if !told.doubtful.contains(&file.path) => Judge::Nothing,
-                _ => Judge::Keys(name_of(&self.tree, file.id)),
+                _ => Judge::Keys {
+                    named: name_of(&self.tree, file.id),
+                    is_told: told.before.was_unsearched(&file.path),
+                },
             };
         };
         let rest = file.path.split_once("/.git/").map_or("", |(_, rest)| rest);
@@ -586,16 +606,25 @@ impl Folders {
 }
 
 impl Judge {
-    /// Whether these bytes may go. `size` is that of the whole file, `data` how it begins.
-    pub fn is_fine(self, data: &[u8], size: u64) -> bool {
-        match self {
-            Judge::Nothing => true,
+    /// Why these bytes may not go. `size` is that of the whole file, `data` how it begins.
+    pub fn refuses(self, data: &[u8], size: u64) -> Option<StayedWhy> {
+        let (has_key, is_unsearched) = match self {
+            Judge::Nothing => (false, false),
             Judge::Log => {
-                size <= super::MOST_LOG
+                let is_fine = size <= super::MOST_LOG
                     && !search::has_login(data)
-                    && !super::secrets::in_long_text(data)
+                    && !super::secrets::in_long_text(data);
+                (!is_fine, false)
             }
-            Judge::Keys(named) => !search::has_key(data, size, named),
+            Judge::Keys { named, is_told } => {
+                let (has_key, is_unsearched) = search::has_key(data, size, named);
+                (has_key, is_unsearched && !is_told)
+            }
+        };
+        match (has_key, is_unsearched) {
+            (true, _) => Some(StayedWhy::HasKey),
+            (_, true) => Some(StayedWhy::Unsearched),
+            _ => None,
         }
     }
 
@@ -604,7 +633,7 @@ impl Judge {
         match self {
             Judge::Nothing => 0,
             Judge::Log => super::MOST_LOG,
-            Judge::Keys(named) => search::until(named),
+            Judge::Keys { named, .. } => search::until(named),
         }
     }
 }

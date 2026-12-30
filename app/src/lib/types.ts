@@ -2011,6 +2011,7 @@ export type WebCopyBehindWhy =
   | "not-chosen"
   | "unlisted"
   | "no-room"
+  | "unsearched"
   | "key-sent"
   | "history-key-sent";
 

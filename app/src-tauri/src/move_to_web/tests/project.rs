@@ -1244,6 +1244,97 @@ async fn a_key_in_a_large_file_that_was_changed_meanwhile_is_never_sent() {
     }
 }
 
+/// A log grows, and nobody was told that it cannot be searched any more.
+#[tokio::test]
+async fn a_file_that_grew_too_large_to_be_searched_stays_and_is_named() {
+    let most = super::super::folders::search::MOST_WHOLE as usize;
+    for is_first in [true, false] {
+        for name in ["app.log", "new.log"] {
+            let world = project();
+            world.work("shed/app.log", "a line\n");
+            let mut copying = world.begin_files(&choice()).await;
+            let mut sent = Sent::default();
+            if !is_first {
+                assert!(sent.next(&world, &mut copying).await);
+            }
+            let path = format!("shed/{name}");
+            let text = "a line\n".repeat(most / 7 + 10);
+            world.work(&path, format!("{text}token: {}\n", a_key()));
+            sent.rest(&world, &mut copying).await;
+            let files =
+                (1..=sent.0.len()).flat_map(|number| unpacked(&sent.0[number - 1], number as u32));
+            let end = a_key();
+            for file in files {
+                assert!(
+                    !file.data.ends_with(format!("{end}\n").as_bytes()),
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                why_of(&copying, &path),
+                Some(StayedWhy::Unsearched),
+                "{is_first}"
+            );
+            assert_eq!(copying.missing().files, 1);
+            if let Some(root) = sent.arrives_well(&told(&copying)) {
+                // The old one would be taken for what is here.
+                assert!(!is_there(&root, &path));
+            }
+        }
+    }
+}
+
+/// It grows after the look, so only the reading can see it, and each time once more.
+#[tokio::test]
+async fn a_file_that_grows_too_large_to_be_searched_while_it_is_read_stays() {
+    let world = project();
+    let most = super::super::folders::search::MOST_WHOLE as usize;
+    let text = "a line\n".repeat(most / 7 + 10);
+    let (file, long) = (
+        world.work("shed/app.log", "a line\n"),
+        put(&world.home, "long", &text),
+    );
+    let grows = format!(
+        "case \"$names\" in *./shed/app.log*) cp '{0}' '{0}.old'; sleep 1.1; cat '{1}' >'{0}'; \
+         trap \"cat '{0}.old' >'{0}'\" EXIT;; esac",
+        file.display(),
+        long.display()
+    );
+    let mut copying = world.begin_files(&choice()).await;
+    world.before_tar(&grows, false);
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(!sent.has("shed/app.log"));
+    assert_eq!(copying.missing().files, 1);
+    sent.arrives_well(&told(&copying));
+}
+
+/// Whoever chose it was told so, and said yes. It goes on, whatever it grows to, until
+/// something is found in what can be searched of it.
+#[tokio::test]
+async fn a_file_of_which_was_said_that_nobody_can_search_it_goes_on() {
+    let world = project();
+    let most = super::super::folders::search::MOST_WHOLE as usize;
+    let text = "a line\n".repeat(most / 7 + 10);
+    world.work("shed/app.log", &text);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    world.work("shed/app.log", format!("{text}more\n"));
+    assert!(sent.next(&world, &mut copying).await);
+    assert!(sent.files(2).contains(&"shed/app.log".to_string()));
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(copying.missing().files, 0);
+    let before = sent.0.len();
+    assert!(copying.look_again().unwrap());
+    world.work("shed/app.log", format!("token: {}\n{text}", a_key()));
+    sent.rest(&world, &mut copying).await;
+    for at in before..sent.0.len() {
+        assert!(!sent.files(at + 1).contains(&"shed/app.log".to_string()));
+    }
+    assert_eq!(why_of(&copying, "shed/app.log"), Some(StayedWhy::KeySent));
+}
+
 // ── another one of the same name ─────────────────────────────────────────────
 
 #[tokio::test]

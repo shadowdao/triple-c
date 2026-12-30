@@ -117,6 +117,8 @@ pub enum StayedWhy {
     Unlisted,
     /// It was changed after it was sent, or is new, and what was announced has no room for it.
     NoRoom,
+    /// It could not be searched for keys, mostly since it is too large, and nobody was told so.
+    Unsearched,
     /// It can run something by itself, and nobody said yes to it.
     Runs,
     CannotCome(Why),
