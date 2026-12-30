@@ -1,8 +1,10 @@
-// The address of the service, which is all that is stored, and what the browser
-// allows.
+// The addresses of the services, which are stored with the one that was used last,
+// and what the browser allows.
 
 export const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
 const PAGE = "page";
+// As many as somebody can still look through.
+export const MOST_SERVICES = 10;
 export const LOCAL_ORIGINS = LOCAL_HOSTS.map((host) => `http://${host}/*`);
 
 // The origin of what somebody typed or pasted, or null if it cannot be the
@@ -27,10 +29,50 @@ const permissionFor = (service) => {
   return `${protocol}//${hostname}/*`;
 };
 
-export async function getService() {
-  const { service } = await chrome.storage.local.get("service");
-  return service ?? null;
+// Origins, in the order in which they were added. Version 1.1 had one, as `service`: until that
+// is moved it counts as the list.
+export async function getServices() {
+  const { services, service } = await chrome.storage.local.get(["services", "service"]);
+  return services ?? (service ? [service] : []);
 }
+
+// Changes the list, one after the other: `to` gets it, and returns the new one.
+const changeServices = (to) =>
+  navigator.locks.request("services", async () => {
+    const services = await to(await getServices());
+    // First what is new: if this ends in between, the list is what counts.
+    await chrome.storage.local.set({ services });
+    await chrome.storage.local.remove("service");
+    const { last } = await chrome.storage.local.get("last");
+    // With one there is nothing to choose.
+    if (last && (services.length < 2 || !services.includes(last))) await chrome.storage.local.remove("last");
+  });
+
+// Moves what version 1.1 has stored, if it is there.
+async function takeOver() {
+  if ("service" in (await chrome.storage.local.get("service"))) await changeServices((services) => services);
+}
+
+export const addService = (service) =>
+  changeServices((services) => {
+    if (services.includes(service)) return services;
+    if (services.length >= MOST_SERVICES) throw new Error(`there are ${MOST_SERVICES} services already`);
+    return [...services, service];
+  });
+
+export const removeService = (service) => changeServices((services) => services.filter((one) => one !== service));
+
+// For which one a sign-in was opened last, or the button pressed.
+export async function getLast() {
+  const { last } = await chrome.storage.local.get("last");
+  return last ?? null;
+}
+export async function noteLast(service) {
+  if ((await getServices()).length > 1 && (await getLast()) !== service) await chrome.storage.local.set({ last: service });
+}
+
+// As people know it. An address without the encryption says so.
+export const nameOf = (service) => service.replace(/^https:\/\//, "");
 
 // What a redirect needs. Firefox lets people take it away.
 export const isAllowed = () => chrome.permissions.contains({ origins: LOCAL_ORIGINS });
@@ -43,10 +85,15 @@ export const askFor = (service) => chrome.permissions.request({ origins: [...LOC
 // permission back, and people can take it away.
 export const isLinked = (service) => chrome.permissions.contains({ origins: [permissionFor(service)] });
 
-// For an address that is not the service, or not any more.
+// Whether this is one of the permissions that were taken away.
+export const isAmong = (service, origins = []) => origins.includes(permissionFor(service));
+
+// For an address that is not a service, or not any more. Another one on the same host still needs it.
 export async function giveBack(service) {
   const permission = permissionFor(service);
-  if (!LOCAL_ORIGINS.includes(permission)) await chrome.permissions.remove({ origins: [permission] }).catch(() => {});
+  const others = (await getServices()).filter((one) => one !== service);
+  if (LOCAL_ORIGINS.includes(permission) || others.some((one) => permissionFor(one) === permission)) return;
+  await chrome.permissions.remove({ origins: [permission] }).catch(() => {});
 }
 
 // Why this cannot be the service, or null if it can. A browser takes what is
@@ -76,20 +123,19 @@ export async function whyNot(service) {
   return answer.ok ? null : "It has no page to finish a sign-in. Is this the address of your Triple-C service?";
 }
 
-export const setService = (service) => chrome.storage.local.set({ service });
-
-// Puts `page.js` into the pages of the service, those that are open too, or takes
+// Puts `page.js` into the pages of the services, those that are open too, or takes
 // it out where there is no permission. An update of the extension ends it, so the
 // background does this again. One after the other: the browser refuses an ID that
 // is there.
 export const link = () =>
   navigator.locks.request("link", async () => {
-    const service = await getService();
-    const isAllowedThere = service !== null && (await isLinked(service));
-    const matches = isAllowedThere ? [permissionFor(service)] : [];
+    await takeOver();
+    const services = await getServices();
+    const linked = await Promise.all(services.map(isLinked));
+    const matches = [...new Set(services.filter((_, at) => linked[at]).map(permissionFor))];
     const [there] = await chrome.scripting.getRegisteredContentScripts({ ids: [PAGE] });
     if (there) await chrome.scripting.unregisterContentScripts({ ids: [PAGE] });
-    if (!isAllowedThere) return;
+    if (matches.length === 0) return;
     await chrome.scripting.registerContentScripts([{ id: PAGE, js: ["page.js"], matches, runAt: "document_start" }]);
     const open = await chrome.tabs.query({ url: matches });
     // One may be closed by now, or be an error of the browser's.

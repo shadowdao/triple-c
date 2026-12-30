@@ -28,6 +28,12 @@ class Packages(unittest.TestCase):
     def made(self, to="out"):
         return sorted((self.directory / to).glob("*"))
 
+    def test_an_update_from_1_1_asks_for_nothing_new(self):
+        # A browser switches an extension that asks for more off, until the person agrees.
+        before, now = (json.loads((EXTENSION / path / "manifest.json").read_text()) for path in ("tests/1.1.0", "src"))
+        self.assertEqual((before.pop("version"), now.pop("version")), ("1.1.0", "1.2.0"))
+        self.assertEqual(before, now)
+
     def test_a_file_that_does_not_belong_there_is_refused_by_name(self):
         for name in ("popup.js~", "icons/.DS_Store"):
             stray = self.directory / "src" / name

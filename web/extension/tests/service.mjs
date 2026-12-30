@@ -85,8 +85,8 @@ try {
   const has = (tab, text) => until(`"${text}" is seen`, async () => (await tab.text()).includes(text), SLOWEST);
   const setUp = await browser.openOwn("setup.html");
   await setUp.fill("Address of the service", service);
-  await setUp.click("Save");
-  await has(setUp, "Saved.");
+  await setUp.click("Add");
+  await has(setUp, "Added.");
   const popup = await browser.openOwn("popup.html");
   await has(popup, "Wait for a sign-in");
   await popup.click("Wait for a sign-in");

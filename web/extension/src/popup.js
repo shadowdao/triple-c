@@ -1,6 +1,6 @@
 // What a click on the icon opens.
 
-import { getService, isAllowed, isLinked } from "./service.js";
+import { getLast, getServices, isAllowed, isLinked, nameOf } from "./service.js";
 import { settle, stop, wait } from "./waiting.js";
 
 const element = (id) => document.getElementById(id);
@@ -21,15 +21,16 @@ const TEXTS = {
   ],
 };
 const timeOf = (until) => new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-const expecting = ({ at, until }) => [
-  "Waiting for the sign-in that you have opened in Triple-C.",
-  `It ends at ${at}. Only that one goes to your service. This stops when you have signed in, or at ${timeOf(until)}.`,
+// `name` is that of the service if there are several.
+const expecting = ({ at, until, name }) => [
+  `Waiting for the sign-in that you have opened in ${name ?? "Triple-C"}.`,
+  `It ends at ${at}. Only that one goes to ${name ?? "your service"}. This stops when you have signed in, or at ${timeOf(until)}.`,
 ];
-const waiting = (until) => {
+const waiting = ({ until, name }) => {
   const time = timeOf(until);
   return [
-    "Waiting for any sign-in.",
-    `Sign in now, as the program asks. The next page that opens on localhost goes to your service, whichever program it is for. This stops after one, or at ${time}.`,
+    `Waiting for any sign-in${name ? `, for ${name}` : ""}.`,
+    `Sign in now, as the program asks. The next page that opens on localhost goes to ${name ?? "your service"}, whichever program it is for. This stops after one, or at ${time}.`,
   ];
 };
 
@@ -38,35 +39,60 @@ function openSetup() {
   window.close();
 }
 
+const choice = element("for");
+// For which one the button is: that of the tab in front if it is one, or else the one that was
+// used last. The browser says the address only of tabs that this may use.
+async function likely(services) {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const front = tab?.url ? new URL(tab.url).origin : null;
+  const last = await getLast();
+  return [front, last].find((one) => services.includes(one)) ?? services[0];
+}
+let offered = "";
+async function offer(services) {
+  if (offered === services.join()) return;
+  const chosen = services.includes(choice.value) ? choice.value : await likely(services);
+  choice.replaceChildren(...services.map((service) => new Option(nameOf(service), service)));
+  choice.value = chosen;
+  offered = services.join();
+}
+
 async function show() {
-  const service = await getService();
-  const isSetUp = service !== null && (await isAllowed());
-  const hasPages = isSetUp && (await isLinked(service));
+  const services = await getServices();
+  const isSetUp = services.length > 0 && (await isAllowed());
+  if (isSetUp) await offer(services);
+  const linked = await Promise.all(services.map(isLinked));
   const { waits, expects } = isSetUp ? await settle() : { waits: null, expects: [] };
   const isWaiting = waits !== null || expects.length > 0;
-  const now = JSON.stringify([service, isSetUp, hasPages, waits, expects]);
+  const now = JSON.stringify([services, isSetUp, linked, waits, expects, choice.value]);
   // What has not changed is not said again by a screen reader.
   if (now === shown) return;
   shown = now;
+  const areSeveral = services.length > 1;
+  const named = (one) => ({ ...one, name: areSeveral ? nameOf(one.service) : undefined });
+  const hasPages = linked[services.indexOf(choice.value)];
   const [texts, name, does] = !isSetUp
     ? [TEXTS.missing, "Set it up", openSetup]
     : !isWaiting
-      ? [hasPages ? TEXTS.ready : TEXTS.byHand, "Wait for a sign-in", wait]
-      : [[...(waits === null ? [] : waiting(waits)), ...expects.flatMap(expecting)], "Stop waiting", stop];
+      ? [hasPages ? TEXTS.ready : TEXTS.byHand, "Wait for a sign-in", () => wait(choice.value)]
+      : [[...(waits === null ? [] : waiting(named(waits))), ...expects.map(named).flatMap(expecting)], "Stop waiting", stop];
   element("state").replaceChildren(
     ...texts.map((text) => Object.assign(document.createElement("p"), { textContent: text })),
   );
   element("state").classList.toggle("waiting", isWaiting);
+  element("which").hidden = !isSetUp || !areSeveral || isWaiting;
   element("act").textContent = name;
   element("act").classList.toggle("quiet", isWaiting);
   element("act").hidden = false;
   act = does;
-  element("allow").hidden = !isSetUp || hasPages;
-  element("service").hidden = !isSetUp;
-  element("service").querySelector("span").textContent = service ?? "";
+  element("allow").hidden = !isSetUp || linked.every(Boolean);
+  element("service").hidden = !isSetUp || areSeveral;
+  element("service").querySelector("span").textContent = `Service: ${services[0] ?? ""}`;
+  element("change").textContent = areSeveral ? "Change the services" : "Change or add a service";
   element("change").hidden = !isSetUp;
 }
 
+choice.addEventListener("change", show);
 element("act").addEventListener("click", async () => {
   element("error").textContent = "";
   try {

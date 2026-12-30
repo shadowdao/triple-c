@@ -21,7 +21,7 @@ const freePort = () =>
     });
   });
 
-export async function startFirefox({ package: file, directory }) {
+export async function startFirefox({ package: file, directory, before }) {
   const { FIREFOX, GECKODRIVER } = process.env;
   const id = JSON.parse(fs.readFileSync(new URL("../src/manifest.json", import.meta.url))).browser_specific_settings.gecko.id;
   const port = await freePort();
@@ -84,8 +84,9 @@ export async function startFirefox({ package: file, directory }) {
       await session("POST", "/moz/context", { context: "content" });
     }
   };
-  const update = () => session("POST", "/moz/addon/install", { path: file, temporary: true });
-  await update();
+  const install = (path) => session("POST", "/moz/addon/install", { path, temporary: true });
+  const update = () => install(file);
+  await install(before ?? file);
 
   // One tab is driven at a time, so each step first goes to its own.
   const open = async () => tabOf((await session("POST", "/window/new", { type: "tab" })).handle);
@@ -101,7 +102,7 @@ export async function startFirefox({ package: file, directory }) {
     return {
       go,
       reload: inTab(() => session("POST", "/refresh", {}).catch((error) => error)),
-      click: inTab(async (name) => session("POST", `/element/${await find(`//button[normalize-space()="${name}"]`)}/click`, {})),
+      click: inTab(async (name) => session("POST", `/element/${await find(`//button[(normalize-space()="${name}" and not(@aria-label)) or @aria-label="${name}"]`)}/click`, {})),
       fill: inTab(async (label, text) => {
         const field = await find(`//input[@id=//label[normalize-space()="${label}"]/@for]`);
         await session("POST", `/element/${field}/clear`, {});
@@ -135,6 +136,22 @@ export async function startFirefox({ package: file, directory }) {
       // It has closed the extension's own pages, maybe the one that was driven last.
       const [handle] = await session("GET", "/window/handles");
       await session("POST", "/window", { handle });
+    },
+    // From the version of `before` to the one that is tested, while pages are open. Returns
+    // what the browser would ask for before it installs that.
+    async updateFrom() {
+      const permissions = () =>
+        inBrowser(async (name) => {
+          const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
+          return JSON.parse(JSON.stringify((await AddonManager.getAddonByID(name)).userPermissions));
+        }, id);
+      const had = await permissions();
+      await this.update();
+      return inBrowser(([one, other]) => {
+        const { ExtensionData } = ChromeUtils.importESModule("resource://gre/modules/Extension.sys.mjs");
+        const more = ExtensionData.comparePermissions(one, other);
+        return ExtensionData.formatPermissionStrings({ permissions: more, appName: "Firefox" }).msgs;
+      }, [had, await permissions()]);
     },
     // Does something with the page at `path`, which something else has opened.
     async inWindow(path, run) {

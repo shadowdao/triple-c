@@ -99,8 +99,9 @@ export async function startServers(directory) {
   const local6 = http.createServer(onLocal);
   const service = https.createServer(tls, onService);
   const localService = http.createServer(onService);
+  const twin = https.createServer(tls, onService);
   const provider = https.createServer(tls, onProvider);
-  const servers = [local4, local6, service, localService, provider];
+  const servers = [local4, local6, service, localService, twin, provider];
 
   const localPort = await listen(local4, 0, "127.0.0.1");
   // `localhost` is both. A machine without IPv6 has only the first.
@@ -109,6 +110,7 @@ export async function startServers(directory) {
   });
   const servicePort = await listen(service, 0, "127.0.0.1");
   const providerPort = await listen(provider, 0, "127.0.0.1");
+  const twinPort = await listen(twin, 0, "127.0.0.1");
   const localServicePort = await listen(localService, 0, "127.0.0.1");
   return {
     asked,
@@ -116,6 +118,8 @@ export async function startServers(directory) {
     localPort,
     service: `https://service.example:${servicePort}`,
     other: `https://other.example:${servicePort}`,
+    // Another service on the same host.
+    twin: `https://service.example:${twinPort}`,
     // Another program on the host of the service.
     neighbour: `https://service.example:${providerPort}/`,
     localService: `http://localhost:${localServicePort}`,
