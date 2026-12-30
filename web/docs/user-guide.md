@@ -131,6 +131,16 @@ On a Mac, take Cmd instead of Ctrl to copy, to paste and to send.
 | get from the terminal to the buttons above it | Ctrl+Shift+Up |
 | get into the box for writing | Ctrl+Shift+Down |
 
+### On a phone or a tablet
+
+- **Scroll** with one finger, up or down in the terminal. In a shell that shows the lines that have scrolled away, and in Claude its
+  conversation. In a program such as `less` a finger does nothing useful, and neither does the wheel of a mouse: use **Page up** and **Page down** there.
+- **Zoom** with two fingers.
+- **The row under the terminal** has the keys that a phone lacks: the arrows, Enter, Esc, Tab, Shift+Tab, Ctrl+C, Page up and
+  Page down. Move the row sideways for those that do not fit. Hold an arrow to repeat it.
+- **Answer a menu**, as at the first start of Claude, with ↑, ↓ and **Enter**. The keyboard can stay closed.
+- **Type:** tap the terminal, and the keyboard opens. For a long message [the box](#write-in-a-box) is better.
+
 ### Write in a box
 
 A long message is easier to write in a box. Press **Write** above a terminal with Claude.
