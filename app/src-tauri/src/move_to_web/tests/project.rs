@@ -793,8 +793,89 @@ async fn more_than_was_announced_is_never_sent() {
     let mut sent = Sent::default();
     assert!(sent.next(&world, &mut copying).await);
     world.work("shed/new.txt", "much more than ten bytes\n");
+    sent.rest(&world, &mut copying).await;
+    assert!(!sent.has("shed/new.txt"));
+    assert_eq!(why_of(&copying, "shed/new.txt"), Some(StayedWhy::NoRoom));
+    assert_eq!(copying.missing().files, 1);
+    sent.arrives_well(&told(&copying));
+}
+
+#[tokio::test]
+async fn more_files_than_were_announced_are_never_sent() {
+    let world = project();
+    let mut plan = world.plan_files(&choice(), false).await.unwrap();
+    let project = plan.project.as_mut().unwrap();
+    project.files = project.seen_files + 20;
+    let mut copying = Copying::begin(&world.store, PROJECT, MOVE, plan).unwrap();
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    for number in 0..30 {
+        world.work(&format!("shed/new{number}.txt"), "n\n");
+    }
     let error = copying.bundle(&world.inside(), 2).await.unwrap_err();
     assert_eq!(error, MoveError::Outgrown);
+}
+
+/// A database, or the image of a disk. Sparse, so nobody has to write it.
+fn large(world: &World, path: &str, megabytes: u64) {
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(world.workspace.join(path))
+        .unwrap();
+    file.set_len(megabytes << 20).unwrap();
+}
+
+fn touch(world: &World, path: &str) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::options()
+        .write(true)
+        .open(world.workspace.join(path))
+        .unwrap();
+    file.write_at(b"1", 5).unwrap();
+}
+
+#[tokio::test]
+async fn a_large_file_that_was_changed_is_sent_once_more() {
+    let world = project();
+    large(&world, "shed/big.img", 300);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    touch(&world, "shed/big.img");
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(copying.missing().files, 0);
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        let there = root.path().join("there/workspace/shed/big.img");
+        assert_eq!(std::fs::read(there).unwrap()[5], b'1');
+    }
+}
+
+#[tokio::test]
+async fn a_large_file_without_room_is_left_out_and_the_rest_goes_on() {
+    let world = project();
+    large(&world, "shed/big.img", 300);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    for _ in 0..4 {
+        // It is changed after each bundle, and there is room for one more time only.
+        if !sent.next(&world, &mut copying).await {
+            break;
+        }
+        touch(&world, "shed/big.img");
+        world.work("shed/a.txt", format!("after {}\n", sent.0.len()));
+    }
+    sent.rest(&world, &mut copying).await;
+    assert!(copying.look_again().unwrap());
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(why_of(&copying, "shed/big.img"), Some(StayedWhy::NoRoom));
+    assert_eq!(copying.missing().files, 1);
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        // The old one would be taken for what is here.
+        assert!(!is_there(&root, "shed/big.img"));
+        assert!(there(&root, "shed/a.txt").starts_with("after"));
+    }
 }
 
 // ── a yes and a no, until the end ────────────────────────────────────────────

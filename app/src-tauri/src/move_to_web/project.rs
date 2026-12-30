@@ -43,7 +43,8 @@ const MOST_IDLE: u32 = 20;
 const A_MOMENT: Duration = Duration::from_secs(2);
 /// Room for what is changed until the end.
 const LEAST_MORE: u64 = 256 << 20;
-/// Git may pack a repository anew: then all of it comes again. Not everybody has room for that.
+/// Git may pack a repository anew: then all of it comes again, as a large file that is changed.
+/// Not everybody has room for that.
 const MOST_REPACKED: u64 = 2 << 30;
 /// Of `packed-refs`, which has to be read as a whole.
 const MOST_REFS: u64 = 256 << 20;
@@ -101,12 +102,16 @@ impl Project {
         if size > MOST_SAID {
             return over(Limit::Names, size as u64, MOST_SAID as u64);
         }
+        let sizes = chosen.files.iter().map(|file| file.size);
+        // It may be changed once more, as a database or the image of a disk.
+        let largest_file = sizes.max().unwrap_or(0);
         let more = LEAST_MORE
             .max(bytes / 10)
-            .max(folders.largest_objects().min(MOST_REPACKED));
-        let largest = chosen.files.iter().map(|file| file.size).max();
-        let largest = largest.unwrap_or(0);
-        let most = BUNDLE_BYTES.max(largest + largest / 10).min(MOST_FILE);
+            .max(folders.largest_objects().min(MOST_REPACKED))
+            .max(largest_file.min(MOST_REPACKED));
+        let most = BUNDLE_BYTES
+            .max(largest_file + largest_file / 10)
+            .min(MOST_FILE);
         Ok(Project {
             choice: choice.clone(),
             told,
@@ -324,6 +329,7 @@ async fn look(inside: &Inside, at: &At<'_>, state: &State) -> Result<Round, Move
         held: Some(&state.held),
         busy: Some(&state.busy),
         most: at.project.most,
+        room: Some((at.project.bytes.saturating_sub(state.used.1), &state.files)),
     };
     let Later { chosen, mut left } = folders.choose_again(inside, choice, told, limits).await?;
     let mut exposed = state.exposed.clone();
@@ -384,7 +390,8 @@ async fn step(
     }
     let is_only = !std::mem::replace(&mut round.is_begun, true) && round.rest.is_empty();
     let is_over = round.rest.is_empty();
-    let mut came = read(inside, at, wanted).await?;
+    let room = at.project.bytes.saturating_sub(state.used.1);
+    let mut came = read(inside, at, wanted, room).await?;
 
     let mut sent = Sent {
         gone: std::mem::take(&mut round.gone),
@@ -515,6 +522,8 @@ struct Came {
     raw: Part,
     end: u64,
     most: u64,
+    /// Of what was announced.
+    room: u64,
     entries: Vec<Entry>,
     /// Of each entry.
     was: Vec<Was>,
@@ -524,13 +533,19 @@ struct Came {
     held: BTreeMap<String, Held>,
 }
 
-async fn read(inside: &Inside, at: &At<'_>, wanted: Vec<Wanted>) -> Result<Came, MoveError> {
+async fn read(
+    inside: &Inside,
+    at: &At<'_>,
+    wanted: Vec<Wanted>,
+    room: u64,
+) -> Result<Came, MoveError> {
     let (mut tries, mut is_again) = (0, false);
     loop {
         let came = Came {
             raw: at.folder.part()?,
             end: 0,
             most: at.project.most,
+            room,
             entries: Vec::new(),
             was: Vec::new(),
             others: Vec::new(),
@@ -620,7 +635,8 @@ impl Came {
         }
         // Older than what was there: something else has its name now, perhaps over a link.
         let is_older = !is_same && head.time < file.time;
-        if is_older || self.end + head.size > self.most {
+        // The next look works out what has room, if it has grown since this one.
+        if is_older || self.end + head.size > self.most.min(self.room) {
             self.unsent.push(file.path);
             return Ok(());
         }

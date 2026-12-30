@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::again::Was;
+use super::again::{compare, Was};
 use super::before::Before;
 use super::choose::{over, Choice, Chosen, File};
 use super::history;
@@ -48,6 +48,8 @@ pub struct Limits<'a> {
     pub busy: Option<&'a BTreeSet<String>>,
     /// Of one file.
     pub most: u64,
+    /// How many bytes may still go, and what is in the system.
+    pub room: Option<(u64, &'a BTreeMap<String, Was>)>,
 }
 
 #[derive(Debug)]
@@ -135,6 +137,18 @@ impl Folders {
         for id in large {
             self.withheld.insert(id);
             left.push(stayed(&self.tree.path(id), StayedWhy::Grown));
+        }
+        if let Some((room, sent)) = limits.room {
+            for id in self.over_room(&chosen, room, sent) {
+                self.withheld.insert(id);
+                match self.fate(id) {
+                    // Without it git would find nothing there.
+                    Fate::Git(number, _) => {
+                        self.repositories[number].obstacles.insert(Obstacle::Busy);
+                    }
+                    _ => left.push(stayed(&self.tree.path(id), StayedWhy::NoRoom)),
+                }
+            }
         }
         // What one of these brings can be what another needs.
         loop {
@@ -374,6 +388,27 @@ impl Folders {
             StayedWhy::CannotCome(Why::TooLarge) if told.before.came(path) => StayedWhy::Grown,
             why => why,
         }
+    }
+
+    /// Files for which there is no room any more, of all that would be sent now: first those that
+    /// the system does not have, then the small ones.
+    fn over_room(&self, chosen: &Chosen, room: u64, sent: &BTreeMap<String, Was>) -> Vec<Id> {
+        let anew = compare(sent, chosen).anew;
+        let anew: HashSet<&str> = anew.iter().map(String::as_str).collect();
+        let files = chosen.files.iter();
+        let mut files: Vec<&File> = files
+            .filter(|file| anew.contains(file.path.as_str()))
+            .collect();
+        files.sort_by_key(|file| (sent.contains_key(&file.path), file.size));
+        let mut room = room;
+        let mut over = Vec::new();
+        for file in files {
+            match room.checked_sub(file.size) {
+                Some(rest) => room = rest,
+                None => over.push(file.id),
+            }
+        }
+        over
     }
 
     /// What was sent of it is as it is here, or nobody can say that it is not.

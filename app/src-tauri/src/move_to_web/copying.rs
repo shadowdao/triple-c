@@ -115,6 +115,8 @@ pub enum StayedWhy {
     NotChosen,
     /// A folder that nobody could look through: what is new or changed in it is not known.
     Unlisted,
+    /// It was changed after it was sent, or is new, and what was announced has no room for it.
+    NoRoom,
     /// It can run something by itself, and nobody said yes to it.
     Runs,
     CannotCome(Why),
