@@ -185,9 +185,17 @@ What belongs to a submodule lies in `.git/modules/NAME/` of the repository `of`,
 `.git/worktrees/NAME/`, one below the other as git does it. So for `shop/vendor/lib` a path is
 `workspace/shop/.git/modules/vendor/lib/HEAD`.
 
-**`refs/replace/…` does not come.** Git would show other content for a commit that has the right number. The app names it.
+**`refs/replace/…` does not come**, also not in `packed-refs`. Git would show other content for a commit that has the right number. As
+a file it is refused. If `packed-refs` has one, the program lets the folder come without its history, with `why` `replace`. So the app
+takes these lines out of `packed-refs` before it sends it, and names them.
 
-The program does not look into these files, only git does. **`logs` can hold an address with a password**, which an older git wrote there when
+**A branch, tag or remote branch whose name does not fit** (git allows `fix/-x`, for example) is left out alone, and named: its file, its log,
+its line in `packed-refs`, and what it `follows`. The history of all others comes. `branches` and `branches_sha256` are then those of what
+the call prints **without the lines of the branches that were left out**. If it is the current branch, the history stays.
+
+Whoever takes a line out of `packed-refs` also takes the one behind it that begins with `^`, if there is one. All else stays as it is.
+
+The program looks into none of these files but `packed-refs`, only git does. **`logs` can hold an address with a password**, which an older git wrote there when
 it cloned. The app searches them and leaves such a log out; if it is that of the stashes, the history stays too.
 
 **Everything else stays**, also what git makes again by itself: `commit-graph`, `multi-pack-index`, bitmaps, `.rev`, `.keep`,
@@ -212,6 +220,9 @@ follow, and submodules. It writes the ties too: `.git` of a submodule or worktre
 `filemode`, `ignorecase` and `autocrlf` are **the values that are in effect**, as `git config --get` says them in the repository
 with the person's own settings, not only those of its config: with `autocrlf` in `~/.gitconfig` alone, every file with such
 line ends would else be changed in the system. The numbers of "The check" are asked with these values too: `-c core.autocrlf=…`.
+A config can say the same in other words (`1`, `yes`, `True`). **Only `true`, `false`, `input` and null may come:** the app sends `input` if the
+value is that, in any case of letters, null if there is none, and else what `git config --type=bool --get core.autocrlf` prints.
+`filemode` and `ignorecase` are asked with `--type=bool` too.
 
 **What is lost of a config has to be named by the app, before sending**, if it is there:
 
@@ -263,7 +274,8 @@ git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.excludesFile=/de
     -c core.untrackedCache=false status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=all
 ```
 
-with the environment `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1`.
+with the environment `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1
+GIT_NO_REPLACE_OBJECTS=1`. Without the last one, the numbers of a repository with `refs/replace` would be those of other commits, and differ.
 
 - `new`: lines that begin with `??`, less the files that are left out. A repository in it is one line if it comes with its
   `.git`; otherwise each of its files is one.
@@ -290,8 +302,9 @@ Before any of this, and before a folder gets its name, git reads out **the index
 folder**, also of worktrees that lie in other folders. Git looks at a name when it adds it to an index, and not when it reads the
 file: an entry `.git/hooks/post-checkout` would be written, and run, by the next `git checkout -- .`, and one that begins with
 `../` outside of the folder. Refused are paths that are absolute, or have an empty part, `.`, `..`, or a form of `.git`; a link that
-is called like `.gitmodules`; and entries that are no file, link or submodule. (The trees of commits need no such look: git refuses
-such paths itself when it checks them out, merges, or puts them into an index. That was tried with each of these commands.)
+is called like `.gitmodules`; and entries that are no file, link or submodule. (The trees of commits need no such look: the ordinary
+commands of git refuse such paths themselves when they check them out, merge, or put them into an index. That was tried with each of
+them. Somebody who takes a patch out of a foreign commit and gives it to `git apply --unsafe-paths` or to `patch` is not protected.)
 
 If there is one, or git cannot read an index, or there is no git, **the files of the folder come without any `.git`**, also without that
 of its submodules, as `NAME-desktop` with `why` `differs`. `history` says so: `{"repository", "why"}`, the first repository for
@@ -300,13 +313,29 @@ which it is so and one of these words. The worktrees of its repositories in othe
 | `why` in `history` | |
 |---|---|
 | `index` | there is a path in it that git would never have written there |
+| `replace` | its `packed-refs` has a `refs/replace/…` |
 | `git` | there is no git, or it cannot read the index |
-| `memory`, `time` | git needed more than there is for it |
+| `memory` | git needed more than there is for it |
+| `time` | git needed more than 30 minutes for this one alone |
 | `no-repository` | it is a worktree, and the history of its repository did not come |
 
 **Memory and time.** Each git may take 2 GiB of memory. All that git is asked in one call of `place` or `take-back` has 30
-minutes together. If that is over, the folders that are left come as files, or with `time` in `differs` if their index was
-read already. Nothing is ever called good that git did not look at.
+minutes together; what the program does itself does not count. Nothing is ever called good that git did not look at.
+
+**If the time runs out in `place`, the call ends without deciding anything**: `failed` with `error` `failed` and `why` `time`, and the state
+stays `placing`. What git said of each repository until then is noted, so the next call goes on behind it, with fresh time.
+Only a repository that uses up a whole call alone is given up, and named: its folder comes without history (`why` `time`), or, if its index was
+read and the rest took too long, with its history as `NAME-desktop` and `time` in `differs`.
+
+**What the service does then:** it calls `place` again, at once and without asking anybody. `steps` has grown after each such call, so it is
+no "call without progress", and there is no limit for how often. People see that it is still at work, and not an error. A move with
+many large repositories can take hours in this way; it always ends.
+
+In `take-back` nothing is lost if the time runs out: what could not be looked at stays, `unsure`, and another call looks again.
+
+**Not found by the check:** a folder in `.git/refs` that is itself made like a repository, `refs/x/HEAD`, `refs/x/config` and so on. These are
+allowed names of refs. `fsck` is in `differs` then, and only a git that is called in that very folder would follow its config. Nobody
+works there, so this stays as it is.
 
 ## What the program does
 
@@ -343,7 +372,16 @@ folder that is called so goes beside, and `look` says so before; a loose file is
 **How long, and what is progress.** `place` can be called again after any end. What has its place is not done again; a folder that
 was cut off is checked from its beginning. `steps` in the answer to `state` grows with everything that is done, while `place` or
 `take-back` is still at work too. **A call without progress is one after which `steps` is as before**, and only those count for "not
-more than three times" of format 1. One folder can take as long as git needs for it, at most the 30 minutes, without a new step.
+more than three times" of format 1. One repository can take as long as git needs for it, at most the 30 minutes, without a new step.
+
+**The way out of `placing`**, if `place` was called three times without progress:
+
+1. `cancel` is `wrong-state` here. Call **`take-back`**. It removes what was placed, and all that waits. Then it has ended.
+2. If that fails three times without progress, call **`cancel`**, which is allowed from `taking-back` on.
+
+Only one thing stops both: a link in place of `/workspace/.triple-c-moves` or of a folder in there. Then `place` and `take-back` say `failed`
+with `why` `our own folder is a link`, and no other move can begin. The program does not touch it, since it is not ours. Only somebody
+who works in the system can have made it. Say so, with the path; when it is removed, the same call works.
 
 ### Taking back
 
@@ -357,8 +395,9 @@ more than three times" of format 1. One folder can take as long as git needs for
    (any of the mode), and what git adds by itself, such as `FETCH_HEAD`: `changed`. Only `index` may be another
    file, because `git status` writes it anew, but git has to read the same in it.
 4. Does another repository in `/workspace` or in the home folder read in it: `objects/info/alternates` (`git clone -s`), or a `.git` or `objects`
-   that leads there? Then it stays: `borrowed`. This look has one minute; if that is not enough, or git
-   cannot say what is in an index, it stays too: `unsure`. A repository elsewhere, such as on another disk, is not found.
+   that leads there? Then it stays: `borrowed`. This look is done once in a call, for all folders, and has one minute; if that is not
+   enough, or git cannot say what is in an index, it stays too: `unsure`. A repository elsewhere, such as on another disk, or one that
+   is cloned after the look, is not found.
 5. It is moved away with one `rename`, and 2 and 3 are looked at again. If somebody came at that moment, it goes back.
 6. Then it is removed **one thing after another, and only what the program placed and what is still that at this moment**:
    each one is taken out of its place first, compared, and only then removed. A folder is only removed when it is empty. **What is
@@ -373,10 +412,24 @@ The words of `back_why`: `in-use`, `changed`, `borrowed`, `unsure`, `left`, and 
 
 **If it fails**, the state stays `taking-back`, and no other move can begin, of either format. The folder that it was at may lie in
 `/workspace/.triple-c-moves/MOVE/back/`, which nobody clears by himself. Call it again, at most three times without progress. Then call **`cancel`,
-which ends it in every case**: everything that was moved away gets a visible place, nothing more is looked at or removed, and the
+which ends it in every case** in which the home folder can still be written: everything that was moved away gets a visible place, nothing more is looked at or removed, and the
 state is `taken-back`. If even that is impossible, for instance because `/workspace` cannot be written, the move
 ends all the same, and `to` is where it lies, below `.triple-c-moves`, with `why` `in-the-way`; `rest` is the same for single files that could not go back into their folder. Tell people the path; it is
 theirs, and stays there. With `given-up` a part of the folder may be removed already: then `left` says how many files are still there. In format 1 `cancel` is `wrong-state` here, as before.
+
+**`cancel` waits for nobody.** While `take-back` is still at work it is `busy`, after 10 seconds. Whoever wants to end it then ends that process
+first, or waits for it. It can be killed at any moment.
+
+**If our own record is damaged**, by a disk or by somebody, nothing of it is guessed and nobody is blocked. Each line of `folders`, each list of a
+folder and `state.json` have a sum, so a wrong one is noticed.
+
+- A folder whose list is damaged is `unsure` and stays. If some of it was removed already, the rest comes back, and a file that was out
+  of its place gets the name `left-over-NUMBER` in that folder.
+- What lies in our own folder, and nobody knows any more whose it is, goes together into **`/workspace/left-over`** (or `left-over-2` and so
+  on). It is an item of its own: `kind` `folder`, `status` `failed`, `why` `unknown`, `back` `stayed`, `left`. Tell people its name.
+- A damaged `state.json` counts as no move, as in format 1. If something had been moved away, the next `begin`, `cancel` or `state` without a
+  move brings it back, and the move is there again as `taken-back`, with its items. What was not moved away stays where it is and
+  cannot be taken back.
 
 **Older programs.** A program that knows format 1 only leaves such a move alone, but can cancel it while it is `sending`, or do that
 after seven silent days. It answers `other-format` otherwise. To a plan of format 2 it says `usage` if a key is one that it does
