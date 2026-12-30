@@ -1488,7 +1488,7 @@ const TESTS = {
     check((await page.evaluate(() => document.documentElement.scrollWidth)) <= 360, "the bar is too wide");
     check(await page.locator("#files").isVisible(), "its files are not offered");
     const wide = await page.locator("#title").evaluate((one) => one.getBoundingClientRect().width);
-    check(wide >= 40, `the name has ${wide} beside all buttons`);
+    check(wide >= 48, `the name has ${wide} beside all buttons`);
     check(await page.getByRole("button", { name: "All systems", exact: true }).isVisible(), "the way back has no name");
     await shot("terminal-full");
     await page.setViewportSize({ width, height });

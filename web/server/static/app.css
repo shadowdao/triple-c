@@ -2521,7 +2521,7 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
     white-space: nowrap;
   }
 
-  main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
+  main:has(#terminal:not([hidden])) #write:not([hidden]) ~ #finish {
     margin-right: 0;
   }
 }
