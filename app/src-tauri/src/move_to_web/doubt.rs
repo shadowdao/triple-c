@@ -31,7 +31,11 @@ pub fn is_text(data: &[u8]) -> bool {
 /// but spaces or a comma, as in `#define PASSWORD "VALUE"` and `setenv("PASSWORD", "VALUE", 1)`.
 /// [`keys::in_text`] only finds one that is made by chance.
 pub fn has_fixed_value(text: &str) -> bool {
+    let names = Names::of(text);
     let has_sign = text.match_indices([':', '=']).any(|(at, sign)| {
+        if !names.is_near(at) {
+            return false;
+        }
         // No further than this, or a file of nothing but signs would take for ever.
         let between: usize = text[at + 1..]
             .chars()
@@ -42,18 +46,63 @@ pub fn has_fixed_value(text: &str) -> bool {
         let behind = &text[at + 1 + between..];
         // The names of PHP's own quotes for more than one line.
         if sign == "=" && behind.starts_with("<<<") {
-            return is_named(window(text, at));
+            return is_named(&names, text, at);
         }
         let start = behind.chars().take(3).take_while(|c| is_mark(*c)).count();
         behind[start..].starts_with(is_quote)
             && !is_harmless(quoted(&behind[start..]))
-            && (is_named(window(text, at)) || (sign == "=" && is_assigned(window(text, at))))
+            && (is_named(&names, text, at) || (sign == "=" && is_assigned(&names, text, at)))
     });
     has_sign
         || text.match_indices(is_quote).any(|(at, _)| {
+            if !names.is_near(at) {
+                return false;
+            }
             let value = quoted(&text[at..]);
-            is_beside(window(text, at), &text[at..at + 1], value) && !is_harmless(value)
+            is_beside(&names, text, at, value) && !is_harmless(value)
         })
+}
+
+/// Where the names of secrets end in a text. All of them are found once, in one go, and not
+/// anew for each sign: a text of nothing but signs would take minutes else.
+struct Names {
+    /// With what is before a `-` in them.
+    whole: Vec<usize>,
+    /// Each part between two `-` by itself.
+    parts: Vec<usize>,
+}
+
+impl Names {
+    fn of(text: &str) -> Names {
+        let ends = |is_part: fn(u8) -> bool| {
+            let bytes = text.as_bytes();
+            let mut found = Vec::new();
+            let mut start = 0;
+            for end in 0..=bytes.len() {
+                if bytes.get(end).is_some_and(|byte| is_part(*byte)) {
+                    continue;
+                }
+                if start < end && is_name(&text[start..end]) {
+                    found.push(end);
+                }
+                start = end + 1;
+            }
+            found
+        };
+        Names {
+            whole: ends(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+            parts: ends(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+        }
+    }
+
+    /// Whether one is as near before this as anything here looks for it.
+    fn is_near(&self, at: usize) -> bool {
+        let is_in = |ends: &[usize]| {
+            let next = ends.partition_point(|end| *end <= at);
+            next > 0 && at - ends[next - 1] <= LONGEST
+        };
+        is_in(&self.whole) || is_in(&self.parts)
+    }
 }
 
 fn is_quote(c: char) -> bool {
@@ -85,16 +134,20 @@ fn quoted(text: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Whether this ends with the name of a secret, bare, in quotes, or in brackets.
-fn is_named(before: &str) -> bool {
-    is_name(before.trim_end_matches(|c: char| c.is_whitespace() || is_quote(c) || c == ']'))
+/// Whether the name of a secret is right before this, bare, in quotes, or in brackets.
+fn is_named(names: &Names, text: &str, at: usize) -> bool {
+    let before = window(text, at);
+    let bare = before.trim_end_matches(|c: char| c.is_whitespace() || is_quote(c) || c == ']');
+    let end = at - before.len() + bare.len();
+    !bare.is_empty() && names.whole.binary_search(&end).is_ok()
 }
 
 /// Whether the left side of an assignment names a secret anywhere, as in
 /// `const PASSWORD: &str`, `var Password string`, `char password[32]` and
 /// `string Password { get; set; }`.
-fn is_assigned(before: &str) -> bool {
-    let before = before.trim_end();
+fn is_assigned(names: &Names, text: &str, at: usize) -> bool {
+    let from = at - window(text, at).len();
+    let before = text[from..at].trim_end();
     // `a.token != "b"` and the like.
     if before.ends_with(['!', '<', '>', '=']) {
         return false;
@@ -107,24 +160,27 @@ fn is_assigned(before: &str) -> bool {
         .rfind(['\n', ';', ',', '(', '{'])
         .map_or(0, |at| at + 1);
     let line = &before[start..];
+    let from = from + start;
     let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut from = 0;
-    line.split(|c| !is_part(c)).any(|word| {
-        let (at, end) = (from, from + word.len());
-        from = end + line[end..].chars().next().map_or(0, char::len_utf8);
-        let (left, right) = (&line[..at], &line[end..]);
+    let first = names.parts.partition_point(|end| *end <= from);
+    let ends = names.parts[first..].iter().map(|end| end - from);
+    ends.take_while(|end| *end <= line.len()).any(|end| {
+        let left = line[..end].trim_end_matches(is_part);
+        let right = &line[end..];
         // What has the value is a part of it; and `<Password label="VALUE">`, `type="password"`.
         let is_other = right.starts_with(['.', '-'])
             || right.starts_with("::")
             || left.ends_with(['<', '/'])
             || (left.ends_with(is_quote) && !left.trim_end_matches(is_quote).ends_with('['));
-        !is_other && is_name(word)
+        !is_other
     })
 }
 
 /// Whether what is before a quote ends with the name of a secret and then only with spaces
 /// or a comma. So do Kotlin's `to` and the `<-` of R.
-fn is_beside(before: &str, quote: &str, value: &str) -> bool {
+fn is_beside(names: &Names, text: &str, at: usize, value: &str) -> bool {
+    let (before, quote) = (window(text, at), &text[at..at + 1]);
+    let from = at - before.len();
     let end = before.len()
         - before
             .chars()
@@ -160,7 +216,7 @@ fn is_beside(before: &str, quote: &str, value: &str) -> bool {
     let is_message = value
         .split_once(' ')
         .is_some_and(|(first, _)| bare.ends_with(first) && first.len() > 3 && is_name(first));
-    if is_message || !is_name(bare) {
+    if is_message || bare.is_empty() || names.whole.binary_search(&(from + bare.len())).is_err() {
         return false;
     }
     // In `"The password "` this quote is the end of a text that the name is in.
