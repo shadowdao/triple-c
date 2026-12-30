@@ -357,10 +357,10 @@ class Files:
         needed_there, needed_here = (size + size // 10 + files * BLOCK + LEAST_FREE for size, files in (there, here))
         needed_there += plan["largest"]
         if os.stat(WORKSPACE).st_dev == os.stat(CLAUDE).st_dev:
-            fits(needed_there + needed_here - LEAST_FREE, plan["files"], WORKSPACE, at="workspace")
+            fits(needed_there + needed_here - LEAST_FREE, plan["files"], WORKSPACE, disk="workspace")
         else:
-            fits(needed_there, there[1], WORKSPACE, at="workspace")
-            fits(needed_here, here[1], CLAUDE, at="home")
+            fits(needed_there, there[1], WORKSPACE, disk="workspace")
+            fits(needed_here, here[1], CLAUDE, disk="home")
 
     @staticmethod
     def open(move):
@@ -391,11 +391,11 @@ class Files:
 
     @staticmethod
     def fits(entries):
-        for path, at, those in (
+        for path, disk, those in (
             (WORKSPACE, "workspace", [entry for entry in entries if isinstance(entry, Mine)]),
             (CLAUDE, "home", [entry for entry in entries if not isinstance(entry, Mine)]),
         ):
-            fits(sum(entry.size for entry in those) + len(those) * BLOCK + LEAST_FREE, len(those), path, at=at)
+            fits(sum(entry.size for entry in those) + len(those) * BLOCK + LEAST_FREE, len(those), path, disk=disk)
 
     @staticmethod
     def reader(move):
@@ -497,7 +497,7 @@ class Files:
         """Looks at everything before anything is placed."""
         project = Project(move, bundles)
         inside = sum(map(len, project.folders_of.values())) + len(project.links)
-        fits(inside * BLOCK + LEAST_FREE, inside, WORKSPACE, at="workspace")
+        fits(inside * BLOCK + LEAST_FREE, inside, WORKSPACE, disk="workspace")
         # Saved with the next state: if our record is lost, it is known of how much.
         move.state["workspace_things"] = len(project.loose) + len(project.order)
 

@@ -28,7 +28,7 @@ below `/workspace`, such as `shop` or `shop/vendor/lib`.
 
 **Room.** For `/workspace`: `workspace_bytes` and 10 % more, `largest`, 4 KiB for each file, and 256 MiB that stay free. For
 the home folder: the same for the rest, without `largest`. If both are on one disk, the two are added, with the 256 MiB
-only once. `no-room` has `at`: `home` or `workspace`. Before it places, the program asks once more for 4 KiB for each folder
+only once. `no-room` has `disk`: `home` or `workspace`. Before it places, the program asks once more for 4 KiB for each folder
 and link; the move is still `sending` then, and can go on.
 
 **`too-much`** is the answer to a bundle that goes over one of the four numbers, as soon as its first line says so.

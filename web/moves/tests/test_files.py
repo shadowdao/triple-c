@@ -1560,22 +1560,26 @@ class NoRoom(Test):
                 self.fake(home, workspace, is_one=is_one)
                 if wanted:
                     answer = self.fails("no-room", "begin", MOVE, plan)
-                    self.assertEqual((answer["at"], answer["needed"]), wanted)
+                    self.assertEqual((answer["disk"], answer["needed"]), wanted)
                     self.assertFalse((self.workspace / ".triple-c-moves").exists())
                 else:
                     self.works("begin", MOVE, plan)
 
     def test_without_room_for_more_files_it_does_not_begin(self):
         self.fake(1 << 60, 1 << 60, files=1500)
-        self.assertEqual(self.fails("no-room", "begin", MOVE, self.plan())["at"], "workspace")
+        self.assertEqual(self.fails("no-room", "begin", MOVE, self.plan())["disk"], "workspace")
 
     def test_each_bundle_asks_again(self):
         self.begin()
-        for home, workspace, at in ((1 << 60, 1 << 20, "workspace"), (1 << 20, 1 << 60, "home")):
+        for home, workspace, disk in ((1 << 60, 1 << 20, "workspace"), (1 << 20, 1 << 60, "home")):
             self.fresh()
             self.fake(home, workspace)
             sent = self.send(archives.bundle(archives.first_bundle()))
-            self.assertEqual(self.fails("no-room", "unpack", MOVE, *sent)["at"], at)
+            self.assertEqual(self.fails("no-room", "unpack", MOVE, *sent)["disk"], disk)
+            # Whoever comes later hears the disk, and when it was.
+            failed = self.works("state", MOVE)["failed"]
+            self.assertEqual(failed["disk"], disk)
+            self.assertAlmostEqual(failed["at"], time.time(), delta=600)
             self.assertEqual(self.there(), {})
         self.fresh()
         self.works("unpack", MOVE, *sent)
