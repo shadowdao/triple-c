@@ -147,9 +147,8 @@ impl Tree {
         assert_eq!(command[..7], begin);
         let program = env[0].strip_prefix("BROWSE=").unwrap();
         assert!(program.contains(PLACES) && env.len() == 1);
-        for word in &mut command[9..] {
-            *word = self.real(word);
-        }
+        // Each verb has its path first. A sum can look like one.
+        command[9] = self.real(&command[9]);
         let places = self.places.map(|place| self.path(place));
         let [work, home, tmp] = places.map(|place| place.display().to_string());
         let here = format!(r#"PLACES = (b"{work}", b"{home}", b"{tmp}")"#);

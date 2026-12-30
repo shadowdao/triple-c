@@ -7,10 +7,12 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 
 import { devices } from "playwright-core";
 
-import { button, check, dialog, focused, LONGEST, sees, start, until } from "./browser.mjs";
+import { button, check, dialog, focused, LONGEST, pause, sees, start, until } from "./browser.mjs";
 
 const MOST = 240_000;
 const KIB = 1024;
+// How long a question has to be there before an answer counts, and a little more.
+const TOO_SOON = 600;
 const at = (path) => `${process.env.ROOT.replace(/\/$/, "")}/${path}`;
 const put = (path, content = "x") => writeFileSync(at(path), content);
 const read = (path) => readFileSync(at(path));
@@ -36,6 +38,12 @@ const menu = async (page, name) => {
   await page.getByRole("button", { name: `More for ${name}`, exact: true }).click();
   return dialog(page);
 };
+// A program that is not real draws nothing by itself.
+const attach = async (page) => {
+  await until("the connection is there", () => page.evaluate(() => isOpen(shown?.socket)));
+  await page.evaluate(() => shown.socket.send(encoder.encode("x")));
+  await sees(page, "Attached.");
+};
 const hasFocus = (page, text) => until(`the focus is on "${text}"`, async () => (await focused(page)) === text);
 const closed = (page) => until("no question is open", async () => (await dialog(page).count()) === 0);
 
@@ -50,7 +58,10 @@ const answer = async (page, name, text) => {
     const wasThere = await asked.isVisible();
     if (wasThere) await asked.click();
     await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
-    return !(await page.locator(".too-soon").isVisible());
+    if (!(await page.locator(".too-soon").isVisible())) return true;
+    // One that comes too soon begins the wait again.
+    await pause(TOO_SOON);
+    return false;
   });
 };
 const file = (name, buffer) => ({ name, mimeType: "application/octet-stream", buffer });
@@ -60,15 +71,18 @@ const choose = async (page, files) => {
   await (await chooser).setFiles(files);
 };
 // Files that have the times they are given, unlike those of `setFiles`. Each has a name, a
-// content of so many `x`, and maybe a size that only the page believes.
+// content of so many `x`, and maybe a size that only the page believes. One with `later` has that in
+// it once `hasChanged` is set, as in a browser that does not say when a file changes.
 const drop = (page, files) =>
   page.evaluate((all) => {
     const dataTransfer = new DataTransfer();
     for (const { name, text = "x", time = 1_790_000_000_000 } of all) dataTransfer.items.add(new File([text], name, { lastModified: time }));
     // What a browser makes of it would have the real sizes.
-    const items = all.map(({ size }, at) => {
+    const items = all.map(({ size, later }, at) => {
       const item = dataTransfer.items[at];
       const file = item.getAsFile();
+      const before = file.slice.bind(file);
+      if (later !== undefined) file.slice = (from, to) => (globalThis.hasChanged ? new Blob([later]).slice(from, to) : before(from, to));
       if (size) Object.defineProperty(file, "size", { value: size });
       return { kind: "file", getAsFile: () => file, webkitGetAsEntry: () => ({ isDirectory: all[at].isFolder ?? false }) };
     });
@@ -340,6 +354,7 @@ const TESTS = {
     await until("somebody has read it", async () => {
       const again = secret.getByRole("button", { name: "View all the same" });
       if (await again.isVisible()) await again.click();
+      await pause(TOO_SOON);
       return (await content.count()) === 1;
     });
     check((await content.textContent()) === "KEY=x", "it is not shown");
@@ -417,11 +432,10 @@ const TESTS = {
     await page.reload();
     await page.locator(".crumb").first().waitFor();
     let takes = 6000;
-    let refused = 0;
+    let refuses = false;
     world.way.meddle = async (asked) => {
       if (!isPiece(asked)) return undefined;
-      if (refused > 0) {
-        refused -= 1;
+      if (refuses && pieces({ asked: [asked] })[0].length > 32 * KIB) {
         return { status: 408, body: { error: "the request took too long" } };
       }
       await page.clock.runFor(takes);
@@ -442,16 +456,17 @@ const TESTS = {
     await until("it has come too", () => existsSync(at("workspace/b.bin")));
     const later = pieces(world.way).slice(before).map(({ length }) => length / KIB);
     check(later.slice(0, 10).every((size) => size === 32) && later[10] === 128, later.join());
-    // One that is refused for its time is sent as a smaller one.
+    // One that is refused for its time is sent as a smaller one. (Chromium itself sends it once
+    // more as it was.)
     await until("both are there", async () => (await page.locator('.upload[data-state="done"]').count()) === 2);
-    refused = 1;
+    refuses = true;
     const third = pieces(world.way).length;
     await drop(page, [{ name: "c.bin", text: "x".repeat(300 * KIB) }]);
     await says(page, "c.bin", "It goes on by itself.");
     await page.clock.runFor(2000);
     await until("it has come at last", () => existsSync(at("workspace/c.bin")));
     const last = pieces(world.way).slice(third).map(({ length }) => length / KIB);
-    check(last[0] === 128 && last[1] === 32, last.join());
+    check(last[0] === 128 && last.slice(last.lastIndexOf(128) + 1, -1).every((size) => size === 32), last.join());
   },
 
   async a_file_that_is_there_is_asked_about(world) {
@@ -525,6 +540,72 @@ const TESTS = {
     const arrived = world.way.asked.filter((asked) => isPiece(asked) && asked.status === 200);
     const all = arrived.map(({ bytes }) => bytes.length - bytes.indexOf(10) - 1).reduce((sum, one) => sum + one, 0);
     check(all === content.length, `${all} bytes arrived`);
+  },
+
+  async a_file_whose_last_answer_was_lost_is_there(world) {
+    const { page } = await begin(world);
+    const content = randomBytes(300 * KIB);
+    const sizeOf = { "a.bin": content.length, "b.txt": 5, "c.bin": content.length };
+    let isLost = () => true;
+    const lost = [];
+    world.way.meddle = (asked) => {
+      if (!isPiece(asked)) return undefined;
+      const { from, length, name } = pieces({ asked: [asked] })[0];
+      if (from + length !== sizeOf[name] || !isLost(name)) return undefined;
+      lost.push(name);
+      return "lose";
+    };
+    // Chromium itself sends it once more, if it had kept the connection. So that is lost too.
+    isLost = (name) => pieces(world.way).filter((piece) => piece.name === name).at(-1).length > 0;
+    await choose(page, [file("a.bin", content), file("b.txt", Buffer.from("hello"))]);
+    await sees(page, "2 of 2 files are there.");
+    check(new Set(lost).size === 2, "no answer was lost");
+    check(read("workspace/a.bin").equals(content) && read("workspace/b.txt").toString() === "hello", "they are others");
+    // What was asked then had nothing in it, and no question was before it.
+    check(asks(world.way, "uploads") === 1, `it asked ${asks(world.way, "uploads")} times`);
+    const empty = pieces(world.way).filter(({ length }) => length === 0);
+    check(JSON.stringify(empty) === JSON.stringify([{ from: content.length, length: 0, name: "a.bin" }, { from: 5, length: 0, name: "b.txt" }]), JSON.stringify(empty));
+
+    // The page was closed before it could ask again.
+    isLost = () => true;
+    await choose(page, file("c.bin", content));
+    await until("it is there", () => existsSync(at("workspace/c.bin")));
+    await says(page, "c.bin", "It goes on by itself.");
+    page.on("dialog", (one) => one.accept());
+    await page.reload();
+    await says(page, "c.bin", "Choose the same file again");
+    isLost = () => false;
+    const chooser = page.waitForEvent("filechooser");
+    await button(page, "Choose the file: c.bin").click();
+    await (await chooser).setFiles(file("c.bin", content));
+    await says(page, "c.bin", "Uploaded.");
+    check(readdirSync(at("workspace")).length === 3, "there are more");
+  },
+
+  async a_file_that_changes_on_the_device_is_not_mixed(world) {
+    const { page } = await begin(world);
+    // More than one piece, however large.
+    const size = 1200 * KIB;
+    let count = 0;
+    world.way.meddle = async (asked) => {
+      if (isPiece(asked) && (count += 1) === 2) await page.evaluate(() => void (globalThis.hasChanged = true));
+      return undefined;
+    };
+    // It is as long as before, or it is shorter.
+    const others = { "a.bin": ["y".repeat(size), "this file was changed on your device while it was uploaded"], "b.bin": ["y", "this file cannot be read any more"] };
+    for (const [name, [later, why]] of Object.entries(others)) {
+      count = 0;
+      await page.evaluate(() => void (globalThis.hasChanged = false));
+      await drop(page, [{ name, text: "x".repeat(size), later }]);
+      await until(`"${why}" is said`, async () => (await upload(page, name).locator(".seen").textContent()).toLowerCase().includes(why));
+      check(!existsSync(at(`workspace/${name}`)), "a mixed file is there");
+      check(!(await button(page, `Try again: ${name}`).isVisible()), "the same can be tried again");
+      await button(page, `Remove: ${name}`).click();
+    }
+    await until("nothing is left", () => readdirSync(at("workspace")).length === 0);
+    await drop(page, [{ name: "a.bin", text: "y".repeat(size) }]);
+    await until("the new one is there", () => existsSync(at("workspace/a.bin")));
+    check(read("workspace/a.bin").toString() === "y".repeat(size), "it is another file");
   },
 
   async an_upload_goes_on_after_a_reload(world) {
@@ -698,8 +779,8 @@ const TESTS = {
   async only_what_the_settings_allow_is_offered(world) {
     const { id, page } = await begin(world, () => put("workspace/a.txt"));
     const set = async (value) => {
-      const { version } = await world.api("GET", `/api/systems/${id}/settings`);
-      await world.api("PUT", `/api/systems/${id}/settings`, { version, settings: { files: value } });
+      const { version, settings } = await world.api("GET", `/api/systems/${id}/settings`);
+      await world.api("PUT", `/api/systems/${id}/settings`, { version, settings: { ...settings, files: value } });
       await button(page, "Refresh").click();
     };
     const can = async (name, place = page) => place.getByRole("button", { name, exact: true }).isVisible();
@@ -735,7 +816,7 @@ const TESTS = {
     await shows(tab, "a.txt");
     await tab.close();
     await page.goto(`${world.way.origin}/terminal#terminal=${id}/${terminal.id}`);
-    await sees(page, "Attached.");
+    await attach(page);
     const [other] = await Promise.all([world.context.waitForEvent("page"), page.getByRole("link", { name: "Files of box" }).click()]);
     await shows(other, "a.txt");
     check(await page.locator("#terminal").isVisible(), "the terminal was left");
@@ -777,7 +858,7 @@ const TESTS = {
       }
     };
     await page.goto(`${world.way.origin}/terminal#terminal=${id}/${terminal.id}`);
-    await sees(page, "Attached.");
+    await attach(page);
     await fits("the terminal");
     await shot("terminal");
     await page.getByRole("link", { name: "Files of box" }).tap();
@@ -815,7 +896,7 @@ const TESTS = {
     await press(page, "shop");
     await isIn(page, "shop");
     await page.goBack();
-    await sees(page, "Attached.");
+    await attach(page);
     check(await page.locator("#terminal").isVisible(), "it does not lead to the terminal");
     await phone.close();
   },
@@ -837,6 +918,10 @@ try {
 } catch (error) {
   console.error(error.stack);
   process.exitCode = 1;
+  if (process.env.SHOTS) {
+    const pages = world.context.browser().contexts().flatMap((context) => context.pages());
+    for (const [number, page] of pages.entries()) await page.screenshot({ path: `${process.env.SHOTS}/failed-${name}-${number}.png` }).catch(() => {});
+  }
 } finally {
   await world.stop();
 }

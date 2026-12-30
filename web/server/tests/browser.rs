@@ -1364,6 +1364,8 @@ with_files! {
     a_file_that_is_there_is_asked_about
     the_same_answer_goes_for_the_others
     an_upload_goes_on_after_a_cut
+    a_file_whose_last_answer_was_lost_is_there
+    a_file_that_changes_on_the_device_is_not_mixed
     an_upload_goes_on_after_a_reload
     an_upload_waits_and_is_cancelled
     leaving_ends_uploads_only_if_somebody_wants_that

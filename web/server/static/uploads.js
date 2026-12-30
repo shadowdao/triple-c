@@ -178,7 +178,7 @@ function addUploads(place, { id, files }, isThere) {
         return at > 0 ? `${much}. It waits for its turn.` : `${amount(size)}. It waits for its turn.`;
       case "works":
         if (why) return `${much}. ${why}`;
-        return isChecking ? "Looking what of it is there already." : `${much}.`;
+        return isChecking ? `${much}. Comparing it with the file on your device.` : `${much}.`;
       case "asks":
         return whatIsThere(there, size, changed);
       case "paused":
@@ -283,7 +283,7 @@ function addUploads(place, { id, files }, isThere) {
 
   const takeUp = (item, file) => {
     problem.textContent = "";
-    item.file = file;
+    [item.file, item.wasLost] = [file, true];
     start(item);
   };
 
@@ -390,7 +390,7 @@ function addUploads(place, { id, files }, isThere) {
     let isAtOnce = item.isNew && isTyping !== null && item.size <= pieceNow();
     item.isNew = false;
     while (isGoing(item)) {
-      const next = item.isKnown || isAtOnce ? sendPiece : lookAt;
+      const next = item.isKnown || item.unsure || isAtOnce ? sendPiece : lookAt;
       isAtOnce = false;
       try {
         await next(item);
@@ -425,6 +425,14 @@ function addUploads(place, { id, files }, isThere) {
     if (!isGoing(item)) return;
     item.isKnown = true;
     item.there = begun.there;
+    const { wasLost } = item;
+    item.wasLost = false;
+    if (wasLost && item.at === 0 && begun.there?.kind === "file" && begun.there.size === item.size) {
+      // It may have arrived whole just before the page was closed.
+      const whole = await sumUpTo(item, item.size);
+      if (isGoing(item)) item.unsure = whole;
+      return;
+    }
     if (!begun.there || (item.replaces && item.replaces === begun.there.version)) return showAll();
     item.replaces = null;
     if (item.keepsBoth && item.number < MOST_NAMES) return void apply(item, "both");
@@ -454,19 +462,37 @@ function addUploads(place, { id, files }, isThere) {
 
   const read = async ({ file }, from, to) => {
     try {
-      return new Uint8Array(await file.slice(from, to).arrayBuffer());
+      const bytes = new Uint8Array(await file.slice(from, to).arrayBuffer());
+      if (bytes.length === to - from) return bytes;
+      throw new Error("shorter");
     } catch {
       throw Object.assign(new Error("this file cannot be read any more. It was changed or moved on your device. Choose it again"), { code: "unreadable" });
     }
   };
 
+  // A file can change while it is on its way, and not every browser says so. What came of both
+  // together never gets the name.
+  const isStillTheSame = async (item) => {
+    if (item.at === 0 || (await sumUpTo(item, item.at)) === item.sum) return true;
+    if (!isGoing(item)) return false;
+    if (!(await change("POST", `${files}/uploads/give-up`, aboutOf(item)))) throw SIGNED_OUT;
+    [item.at, item.sum, item.hasSent] = [0, EMPTY_SUM, false];
+    throw Object.assign(new Error("this file was changed on your device while it was uploaded, so nothing of it was kept. Choose it again"), { code: "mixed" });
+  };
+
   const sendPiece = async (item) => {
-    const from = item.at;
+    // Whether the last piece has arrived, if its answer was lost, is asked with one behind the
+    // end: that is good only if just this file is there.
+    const { unsure } = item;
+    const from = unsure ? item.size : item.at;
     const to = Math.min(item.size, from + pieceNow());
+    const isLast = to === item.size;
+    if (isLast && !unsure && !(await isStillTheSame(item))) return;
     const bytes = await read(item, from, to);
-    const after = await sumWith(item.sum, bytes);
+    const before = unsure ?? item.sum;
+    const after = await sumWith(before, bytes);
     if (!isGoing(item)) return;
-    const line = JSON.stringify({ upload: aboutOf(item), from, before: item.sum, after, replaces: item.replaces ?? null });
+    const line = JSON.stringify({ upload: aboutOf(item), from, before, after, replaces: item.replaces ?? null });
     item.sending = new AbortController();
     const signal = AbortSignal.any([item.sending.signal, AbortSignal.timeout(LONGEST_CHANGE)]);
     const headers = { "content-type": "application/octet-stream" };
@@ -477,8 +503,13 @@ function addUploads(place, { id, files }, isThere) {
       answer = answered(await ask(`${files}/uploads`, { method: "PUT", headers, body: new Blob([`${line}\n`, bytes]), signal }));
     } catch (error) {
       if (error.status === 408 || (error.isUnknown && performance.now() - began > SLOW)) goSlower();
+      const { code, status, isUnknown } = error;
+      if (isLast && (isUnknown || status === 408 || (status >= 500 && code !== "no_room"))) item.unsure = after;
+      // Not one that only had to wait.
+      else if (!mayPass(error) && code !== "signed_out") item.unsure = null;
       throw error;
     }
+    item.unsure = null;
     const took = performance.now() - began;
     if (took > SLOW) goSlower();
     else if (took < QUICK && !isTyping) goQuicker();
@@ -549,6 +580,8 @@ function addUploads(place, { id, files }, isThere) {
     const isFull = code === "no_room" && error.needed;
     const why = isFull ? `The system has ${amount(error.free ?? 0)} free, and this needs ${amount(error.needed)}.` : sentence(error.message);
     said.textContent = `${item.name} was not uploaded. ${why}`;
+    // It cannot be read any more, or is another one.
+    if (code === "mixed" || code === "unreadable") item.file = null;
     setState(item, "failed", why);
   };
 
