@@ -632,7 +632,20 @@ async fn a_gap_that_is_never_filled_holds_nothing_and_ends_nothing() {
     let far = app.ahead(1, &large, PIECE + 1, &large[..10]).await;
     refused(&far, 409, "wrong_offset");
     ok(app.ahead(1, &large, PIECE, &large[..10]).await);
+    // Of another bundle in its place nothing is there, and nothing is ahead.
+    ok(app.announce(1, FIRST).await);
+    assert_eq!(world.one("ahead_from").await, Value::Null);
+    ok(app.piece(1, FIRST, 0, &FIRST[..400]).await);
+    ok(app.ahead(1, FIRST, 500, &FIRST[500..]).await);
+    assert_eq!(world.one("ahead_from").await, 500);
+    // And if the system has less than it had, that is gone too, as far as anybody knows.
+    let pieces = waiting(&world).join("pieces");
+    std::fs::rename(&pieces, world.mover.claude().join("pieces")).unwrap();
+    std::fs::create_dir(&pieces).unwrap();
+    assert_eq!(ok(app.announce(1, FIRST).await)["received"], 0);
+    assert_eq!(world.one("ahead_from").await, Value::Null);
     // What ends with a gap leaves nothing.
+    ok(app.ahead(1, FIRST, 500, &FIRST[500..]).await);
     assert_eq!(app.give_up().await, StatusCode::NO_CONTENT);
     world.until("NOT left_over").await;
     assert!(!waiting(&world).exists());
@@ -842,6 +855,45 @@ async fn placing_that_cannot_go_on_is_taken_back_and_not_cancelled() {
     world.finish().await;
 }
 
+/// Until it is seen at work, the system still says what came of the time before.
+#[tokio::test]
+async fn the_answer_of_the_first_time_is_not_taken_for_that_of_the_second() {
+    let timing = MoveTiming {
+        grace: Duration::from_secs(60),
+        ..quick()
+    };
+    let world = World::of(timing, true).await;
+    let app = placed(&world).await;
+    assert_eq!(app.finish().await, StatusCode::NO_CONTENT);
+    let new = world.mover.workspace().join("docs/new");
+    std::fs::write(&new, "new").unwrap();
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("back IS NOT NULL").await;
+    assert_eq!(world.one("back->'stayed'").await, 1);
+
+    std::fs::rename(&new, world.mover.workspace().join("elsewhere")).unwrap();
+    world.mover.knobs().cut_off = usize::MAX;
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("tries = 1").await;
+    let before = asked_for(&world, "state");
+    soon(async {
+        while asked_for(&world, "state") < before + 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(world.one("work").await, "take-back");
+    // Now it has come to its end.
+    world.mover.knobs().cut_off = 0;
+    world.mover.run(&["take-back", MOVE]).await;
+    world
+        .run("UPDATE moves SET begun_at = now() - interval '2 minutes'")
+        .await;
+    world.until("work IS NULL").await;
+    assert_eq!(world.one("back->'stayed'").await, 0);
+    world.finish().await;
+}
+
 /// Three times more, and then it is given up: that leaves everything where people see it.
 #[tokio::test]
 async fn taking_back_that_fails_again_and_again_is_given_up_in_the_end() {
@@ -899,10 +951,9 @@ async fn if_even_that_does_not_work_it_is_said_and_asked_for_only_so_often() {
 /// Nobody can ask for anything then, and whatever is in the way would keep everybody out.
 #[tokio::test]
 async fn one_that_nobody_knows_and_that_cannot_be_taken_back_is_given_up() {
-    let timing = MoveTiming {
-        grace: Duration::from_secs(2),
-        ..quick()
-    };
+    let begin = std::time::Instant::now();
+    let grace = Duration::from_secs(2);
+    let timing = MoveTiming { grace, ..quick() };
     let mut world = World::of(timing, true).await;
     placed(&world).await;
     world.stop_working().await;
@@ -926,6 +977,8 @@ async fn one_that_nobody_knows_and_that_cannot_be_taken_back_is_given_up() {
     })
     .await;
     assert!(said.contains(&"other_copy_failed".into()), "{said:?}");
+    // Not as soon as it failed once: what was in the way may go.
+    assert!(begin.elapsed() > grace);
     assert_eq!(asked_for(&world, "cancel"), 1);
     assert_eq!(projects(&world), BROUGHT);
     world.setup.finish().await;

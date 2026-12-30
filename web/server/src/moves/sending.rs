@@ -526,7 +526,7 @@ pub async fn system(state: &AppState, current: &CurrentMove) -> Result<Value, Ap
         "memory": has_memory,
         "formats": formats,
     });
-    if let Some(free) = answer.workspace_free.filter(|_| state.copies_files) {
+    if let Some(free) = answer.workspace_free {
         said["workspace_free"] = free.into();
     }
     Ok(said)
