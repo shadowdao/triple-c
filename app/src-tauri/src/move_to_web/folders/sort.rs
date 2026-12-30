@@ -38,6 +38,8 @@ pub enum Why {
     Key,
     /// There is a key in it, or nobody can say that there is none.
     HasKey,
+    /// Only a word in the name of a program says it, and nothing was found in all of it.
+    Doubtful,
     /// The system would not take its name, or its path is too long.
     Name,
     /// There is a token in its name.
@@ -326,6 +328,7 @@ fn key(tree: &Tree, id: Id) -> Option<Why> {
     match name_of(tree, id) {
         Named::Key | Named::IsToken => Some(Why::Key),
         _ if tree[id].has(mark::HAS_KEY) => Some(Why::HasKey),
+        Named::AboutKeys => Some(Why::Doubtful),
         _ => None,
     }
 }
@@ -341,14 +344,14 @@ pub fn name_of(tree: &Tree, id: Id) -> Named {
     }
 }
 
-/// What has to be searched before this can be said: everything that comes and
-/// what git ignores. The second is what its name says.
+/// What has to be searched before this can be said: everything that comes, what may only
+/// be doubtful, and what git ignores. The second is what its name says.
 pub fn to_search(tree: &Tree, found: &Sorted) -> Vec<(Id, Named)> {
     let is_asked = |id: &Id| {
         tree[*id].kind == Kind::File
             && !tree[*id].has(mark::SEARCHED)
             && match found.fates[*id as usize] {
-                Fate::Comes => true,
+                Fate::Comes | Fate::Key(Why::Doubtful) => true,
                 Fate::Off(line) => found.lines.get(&line) == Some(&Why::Ignored),
                 _ => false,
             }

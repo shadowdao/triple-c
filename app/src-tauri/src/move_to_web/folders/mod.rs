@@ -11,7 +11,7 @@
 //! - `tree.rs`: everything that is there, as one list.
 //! - `repositories.rs`: which repositories, and how they belong together.
 //! - `ask.rs`, `config.rs`: what git says of them, and which settings come.
-//! - `sort.rs`, `search.rs`: what comes, what is off, and what looks like a key.
+//! - `sort.rs`, `search.rs`, `secrets.rs`: what comes, what is off, and what looks like a key.
 //! - `choose.rs`, `links.rs`: what comes of the ticks of somebody.
 //! - `again.rs`: a repository that changes while it is read.
 //! - `shown.rs`: what a page is told, never more than it can show.
@@ -26,6 +26,7 @@ pub mod links;
 pub mod names;
 pub mod repositories;
 pub mod search;
+pub mod secrets;
 pub mod shown;
 pub mod sort;
 pub mod tree;
@@ -140,7 +141,7 @@ async fn leave_logs(inside: &Inside, tree: &Tree, all: &mut [Repository]) -> Res
     let is_clean = |data: &[u8], size| {
         size <= MOST_LOG
             && !search::has_login(data)
-            && !data.chunks(keys::MOST_READ).any(keys::in_text)
+            && !data.chunks(keys::MOST_READ).any(secrets::in_text)
     };
     let read = search::read(inside, tree, small, MOST_LOG, is_clean).await?;
     let clean: HashSet<Id> = read

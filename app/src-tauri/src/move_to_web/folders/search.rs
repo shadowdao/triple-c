@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::Read;
 
 use super::names::MOST_INSIDE;
+use super::secrets;
 use super::tree::{mark, Id, Tree};
 use crate::move_to_web::error::MoveError;
 use crate::move_to_web::inside::{self, broken, Inside};
@@ -79,6 +80,7 @@ const SETTINGS: &[&str] = &[
     "settings.local.json",
     ".mcp.json",
     "mcp.json",
+    ".envrc",
 ];
 
 /// What the name of something says, below the folder of the project that it is in.
@@ -87,8 +89,8 @@ pub enum Named {
     Fine,
     /// It goes only if the stricter search finds nothing in it.
     Doubtful,
-    /// A program of which only a word in its name is one of keys. If git tracks it, it goes
-    /// if nothing is found in all of it, else it is a key.
+    /// A program of which only a word in its name is one of keys. If git tracks it and nothing
+    /// is found in all of it, it is doubtful for people too; else it is a key.
     AboutKeys,
     Key,
     /// The name itself has a token in it, so it is never shown as it is.
@@ -111,6 +113,9 @@ pub fn named(parts: &[&str]) -> Named {
     let is_by_itself = |at| at + 1 == parts.len();
     if SETTINGS.contains(&file) && keys::in_path(parts).is_none_or(is_by_itself) {
         return Named::Doubtful;
+    }
+    if secrets::is_name_of_key(file) {
+        return Named::Key;
     }
     let Some(at) = keys::in_path(parts) else {
         return Named::Fine;
@@ -138,18 +143,18 @@ fn marks_of(data: &[u8], size: u64, named: Named) -> u16 {
     let is_binary = !is_wide && data[..data.len().min(8_000)].contains(&0);
     // Its name is one of keys, so it goes only if somebody has looked at all of it.
     if named == Named::Doubtful {
-        if size > keys::MOST_DOUBTED || !doubt::is_clear(data) {
+        if size > keys::MOST_DOUBTED || !doubt::is_clear(data) || secrets::in_text(data) {
             marks |= mark::HAS_KEY;
         }
     } else if named == Named::AboutKeys {
         let is_whole = size == data.len() as u64 && doubt::is_text(data);
         let has_fixed = || std::str::from_utf8(data).is_ok_and(doubt::has_fixed_value);
-        if !is_whole || keys::in_text(data) || has_fixed() {
+        if !is_whole || secrets::in_text(data) || has_fixed() {
             marks |= mark::HAS_KEY;
         }
     } else if is_binary || size > keys::MOST_READ as u64 {
         marks |= mark::NOT_SEARCHED;
-    } else if keys::in_text(data) {
+    } else if secrets::in_text(data) {
         marks |= mark::HAS_KEY;
     }
     marks

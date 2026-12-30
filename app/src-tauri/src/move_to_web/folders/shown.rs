@@ -59,7 +59,7 @@ pub struct Line {
 pub struct Key {
     #[serde(flatten)]
     pub thing: Thing,
-    /// `key` by its name, `has-key` by what is in it.
+    /// `key` by its name, `has-key` by what is in it, or `doubtful`.
     pub why: Why,
     /// Without it, git will say that it is gone.
     pub is_tracked: bool,
@@ -124,6 +124,10 @@ pub struct Folder {
     pub more_lines: u64,
     pub keys: Vec<Key>,
     pub more_keys: u64,
+    /// Programs with a word of keys in their name, in which nothing was found. They are not
+    /// ticked, and can be ticked all at once.
+    pub doubtful: Vec<Key>,
+    pub more_doubtful: u64,
     pub repositories: Vec<Repository>,
     pub stays: BTreeMap<Why, Named>,
     /// Too large to be searched for keys, or no text.
@@ -281,12 +285,21 @@ impl Folders {
             };
             let path = || tree.path(id);
             match fate {
-                Fate::Key(_) if folder.keys.len() >= MOST_KEYS => folder.more_keys += 1,
-                Fate::Key(why) => folder.keys.push(Key {
-                    thing: thing(path()),
-                    why,
-                    is_tracked: tree[id].has(mark::TRACKED),
-                }),
+                Fate::Key(why) => {
+                    let (list, more) = match why {
+                        Why::Doubtful => (&mut folder.doubtful, &mut folder.more_doubtful),
+                        _ => (&mut folder.keys, &mut folder.more_keys),
+                    };
+                    if list.len() < MOST_KEYS {
+                        list.push(Key {
+                            thing: thing(path()),
+                            why,
+                            is_tracked: tree[id].has(mark::TRACKED),
+                        });
+                    } else {
+                        *more += 1;
+                    }
+                }
                 Fate::Stays(why) => folder.stays.entry(why).or_default().add(|| name(&path())),
                 _ => folder.not_searched.add(|| name(&path())),
             }

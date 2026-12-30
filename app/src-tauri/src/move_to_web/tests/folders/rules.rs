@@ -6,6 +6,7 @@ use super::super::super::folders::choose::File;
 use super::super::super::folders::config::{values, Lost, Setting};
 use super::super::super::folders::links::relative;
 use super::super::super::folders::search::{has_login, named, Named};
+use super::super::super::folders::secrets;
 use super::super::super::folders::tree::Seen;
 use super::*;
 
@@ -202,12 +203,134 @@ fn a_part_of_a_program_about_keys_is_no_key() {
         ("secrets.sh", Named::Key),
         ("secrets.sql", Named::Key),
         ("secrets", Named::Key),
+        // Each password that was typed on a line is in these.
+        (".bash_history", Named::Key),
+        ("home/.zsh_history", Named::Key),
+        (".psql_history.bak", Named::Key),
+        ("src/order_history.rs", Named::Fine),
+        (".dev.vars", Named::Key),
+        ("worker/.dev.vars.production", Named::Key),
+        (".vault_pass", Named::Key),
+        (".vault_pass.txt", Named::Key),
+        (".my.cnf", Named::Key),
+        // It runs, and people write passwords into it.
+        (".envrc", Named::Doubtful),
         // The folder says it too.
         ("secrets/credentials.py", Named::Key),
     ] {
         let parts: Vec<&str> = path.split('/').collect();
         assert_eq!(named(&parts), wanted, "{path}");
     }
+}
+
+/// All made up. A `¦` is taken out: others search this file too.
+#[test]
+fn a_password_in_a_file_with_an_innocent_name_is_found() {
+    let hits = [
+        // Brackets in quotes are no code.
+        "SECRET_KEY = 'django-insecure-7$k(2)x!v9#q&w3e*r5(t6^y8=u1@i0-o4_p+a'",
+        "SECRET_KEY = \"q8(z3)m$1&v7^k*x5!b2#n9@c4=d6+f0_g-h\"",
+        "\"password\": \"aB3(dE5)gH7[k\"",
+        "password: '$aB3dE5gH7kL9'",
+        // Names that a skill seldom has.
+        "DB_PASS=aB3dE5gH7k",
+        "MYSQL_PWD=aB3dE5gH7k",
+        "passwort: aB3dE5gH7k",
+        "encryption_key: \"aB3dE5gH7kM2\"",
+        "jwt_key = 'aB3dE5gH7kM2'",
+        "signing_key = aB3dE5gH7kM2",
+        "  secret_key_base: 0a1b2c3d4e5f60718293a4b5c6d7e8f901a2b3c4",
+        "'key' => 'base64:aB3dE5gH7kM2nP4qR6sT8vW0xY1zA2bC3dE4fG5hJ6k=',",
+        "client-key-data: LS0taB3dE5gH7kM2nP4qR6sT8v",
+        "\"auth\": \"Z2FyZGVuZXI6c29tbWVyd2llc2U=\"",
+        // No name before it.
+        "curl -H 'Authorization: Bearer aB3dE5gH7kM2nP4qR6sT8v' x",
+        "{\"Authorization\": \"bearer aB3dE5gH7kM2nP4qR6sT8v\"}",
+        "Authorization: Basic Z2FyZGVuZXI6c29tbWVyd2llc2U=",
+        "curl -u gardener:aB3dE5gH7k https://git.example.com",
+        "curl --user 'gardener:aB3dE5gH7k' x",
+        "mysqldump -u gardener -paB3dE5gH7k shop",
+        "https://hooks.slack¦.com/services/T0AB1CD2E/B0AB1CD2E/aB3dE5gH7kM2nP4qR6sT8vW0",
+        "x = \"https://discord¦.com/api/webhooks/123456789012345678/aB3dE5gH7kM2nP4qR6sT8vW0aB3dE5gH7kM2nP4qR6sT8vW0-_aB3d\"",
+        "bot = 123456789¦:AAaB3dE5gH7kM2nP4qR6sT8vW0aB3dE5gH7",
+        "gardener:aB3dE5gH7k@tcp(192.0.2.1:3306)/shop",
+    ];
+    for text in hits {
+        let text = text.replace('¦', "");
+        assert!(secrets::in_text(text.as_bytes()), "{text}");
+        // As Windows writes it.
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(
+            secrets::in_text(&[b"\xff\xfe", &wide[..]].concat()),
+            "{text}"
+        );
+    }
+    for text in [
+        "SECRET_KEY = os.environ['SECRET_KEY']",
+        "SECRET_KEY = 'django-insecure-change-me'",
+        "password = \"$(cat /run/secrets/password1A)\"",
+        "password = \"%(DB_PASSWORD_2)s\"",
+        "password = \"{password}-{number}\"",
+        "password: \"${DB_PASSWORD_1a2B}\"",
+        "password = get(\"aB3dE5gH7k\")",
+        "password: '^(?=.*[A-Z])(?=.*[0-9]{2,})(?=.*[!@#$%]).{12,64}$'",
+        "password = \"Please enter 1 Password (8 to 12 signs)!\"",
+        "db_pass = db_password",
+        "\"key\": \"aB3dE5gH7kM2\"",
+        "Authorization: Bearer <your token>",
+        "Authorization: Bearer ${TOKEN}",
+        "Authorization: Bearer YOUR_TOKEN_1234567890",
+        "Authorization: Basic Z2FyZGVuZXI6cGFzc3dvcmQ=",
+        "a basic introduction, and the bearer of this",
+        "forbearer aB3dE5gH7kM2nP4qR6sT8v",
+        "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+        "https://discord.com/api/webhooks/ID/TOKEN",
+        "curl -u gardener:password x",
+        "mkdir -paB3dE5gH7k",
+        "gardener:password@tcp(192.0.2.1:3306)/shop",
+        "at 12:30 and 1234567890:12",
+        "",
+    ] {
+        assert!(!secrets::in_text(text.as_bytes()), "{text}");
+    }
+    for text in [
+        "=",
+        "password=\"",
+        "bearer ",
+        "basic ",
+        "h",
+        "@tcp(",
+        " -u ",
+        " -p",
+        "mysql -p",
+        "password=\"(",
+        "password=\"{a",
+        "discord.com/api/",
+    ] {
+        let start = std::time::Instant::now();
+        secrets::in_text(text.repeat((256 << 10) / text.len()).as_bytes());
+        assert!(start.elapsed().as_secs() < 30, "{text}");
+    }
+}
+
+/// Django makes such a key for each new project.
+#[test]
+fn a_key_of_django_is_found_whatever_signs_it_has() {
+    const SIGNS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*(-_=+)";
+    let mut state = 20_261_230u64;
+    let mut missed = 0;
+    for _ in 0..2_000 {
+        let mut key = String::from("SECRET_KEY = 'django-insecure-");
+        for _ in 0..50 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            key.push(SIGNS[(state >> 33) as usize % SIGNS.len()].into());
+        }
+        key.push('\'');
+        missed += u32::from(!secrets::in_text(key.as_bytes()));
+    }
+    assert!(missed <= 40, "{missed}");
 }
 
 #[test]

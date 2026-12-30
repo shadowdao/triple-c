@@ -1,5 +1,6 @@
 //! Keys in the names, the contents and the history of a project.
 
+use super::super::super::folders::shown::Key;
 use super::super::super::folders::sort::Why;
 use super::*;
 
@@ -9,7 +10,10 @@ fn token() -> String {
 }
 
 fn keys_of(shown: &Shown, name: &str) -> Vec<(String, Why, bool)> {
-    let keys = &folder(shown, name).keys;
+    listed(&folder(shown, name).keys)
+}
+
+fn listed(keys: &[Key]) -> Vec<(String, Why, bool)> {
     let mut all: Vec<_> = keys
         .iter()
         .map(|key| (key.thing.path.clone(), key.why, key.is_tracked))
@@ -104,10 +108,10 @@ async fn what_looks_like_a_key_is_never_ticked_also_if_git_tracks_it() {
     assert!(files_of(&chosen).contains(&"shop/node_modules/a/key.pem"));
 }
 
-/// `secrets.rs` is most often a part of a program. It comes if git tracks it and somebody has
-/// looked at all of it and found nothing.
+/// `secrets.rs` is most often a part of a program. If git tracks it and nothing was found in
+/// all of it, it is listed apart. **It is not ticked either.**
 #[tokio::test]
-async fn a_program_about_keys_comes_if_nothing_is_found_in_all_of_it() {
+async fn a_program_about_keys_is_doubtful_if_nothing_is_found_in_all_of_it() {
     let world = World::new();
     world.repository("shop");
     let harmless = "pub fn read(name: &str) -> String { std::env::var(name).unwrap() }\n";
@@ -136,6 +140,13 @@ async fn a_program_about_keys_comes_if_nothing_is_found_in_all_of_it() {
     world.work("shop/ignored/secrets.rs", harmless);
     world.work("docs/secrets.rs", harmless);
     let shown = world.folders().await.shown();
+    let doubtful = [
+        "shop/credentials.py",
+        "shop/src/secrets.rs",
+        "shop/src/ssh_keys.rs",
+    ];
+    let wanted_doubtful = doubtful.map(|path| (path.to_string(), Why::Doubtful, true));
+    assert_eq!(listed(&folder(&shown, "shop").doubtful), wanted_doubtful);
     let wanted = [
         ("shop/binary/secrets.py", Why::HasKey, true),
         ("shop/data/credentials.json", Why::Key, true),
@@ -152,17 +163,19 @@ async fn a_program_about_keys_comes_if_nothing_is_found_in_all_of_it() {
     let of_docs = [("docs/secrets.rs".to_string(), Why::Key, false)];
     assert_eq!(keys_of(&shown, "docs"), of_docs);
 
-    let choice = Choice {
+    let mut choice = Choice {
         history: strings(&["shop"]),
         ..only(&["shop", "docs"])
     };
     let chosen = world.chosen(&choice).await;
     let sent = files_of(&chosen);
-    for path in [
-        "shop/src/secrets.rs",
-        "shop/src/ssh_keys.rs",
-        "shop/credentials.py",
-    ] {
+    assert!(doubtful.iter().all(|path| !sent.contains(path)), "{sent:?}");
+    world.arrives(&choice).await;
+    // One yes for all of them.
+    choice.keys = strings(&doubtful);
+    let chosen = world.chosen(&choice).await;
+    let sent = files_of(&chosen);
+    for path in doubtful {
         let one = chosen.files.iter().find(|file| file.path == path);
         assert!(!one.unwrap().private, "{path}");
     }

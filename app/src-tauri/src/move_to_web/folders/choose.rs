@@ -32,7 +32,8 @@ pub struct Choice {
     pub loose: BTreeSet<String>,
     /// Lines of what is off otherwise: ignored, or can be made again.
     pub more: BTreeSet<String>,
-    /// Files that look like keys, each by itself.
+    /// Files that look like keys, each by itself, and those that are only doubtful: a page can
+    /// have one tick for all of these, and sends each that it has shown.
     pub keys: BTreeSet<String>,
     /// Repositories whose history has names of keys, and comes all the same.
     pub history: BTreeSet<String>,

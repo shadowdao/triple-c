@@ -283,7 +283,7 @@ fn words(name: &str) -> Vec<String> {
 }
 
 /// `mcp.json` of `mcp.json.bak~`, `mcp (1).json`, `#mcp.json#` and so on.
-fn without_copy(name: &str) -> String {
+pub fn without_copy(name: &str) -> String {
     let name = without_ending(name);
     match name.rsplit_once('.') {
         Some((stem, end)) if !stem.is_empty() => format!("{}.{end}", without_ending(stem)),
