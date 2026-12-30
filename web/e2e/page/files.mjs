@@ -1678,13 +1678,155 @@ const TESTS = {
     await tab.close();
     await page.goto(`${world.way.origin}/terminal#terminal=${id}/${terminal.id}`);
     await attach(page);
-    const [other] = await Promise.all([world.context.waitForEvent("page"), page.getByRole("link", { name: "Files of box" }).click()]);
+    await button(page, "Files of box").click();
+    const [other] = await Promise.all([world.context.waitForEvent("page"), page.getByRole("link", { name: "In a tab of its own" }).click()]);
+    await title(other, "Files of box");
     await shows(other, "a.txt");
     check(await page.locator("#terminal").isVisible(), "the terminal was left");
     await world.api("POST", `/api/systems/${id}/stop`);
     const list = await world.open();
     await until("it is seen as off", async () => (await list.locator(".state").first().textContent()) === "Stopped");
     check(!(await list.getByRole("link", { name: "Files of box" }).isVisible()), "it leads to the files of one that is off");
+  },
+
+  async files_are_beside_a_terminal(world) {
+    const id = await world.create("box");
+    mkdirSync(at("workspace/my shop"));
+    put("workspace/line\nend");
+    put("workspace/a.txt");
+    const terminal = await world.api("POST", `/api/systems/${id}/terminals`, { name: "work", kind: "bash" });
+    const page = await world.open();
+    await page.getByRole("link", { name: "Files of box" }).waitFor();
+    await page.goto(`${world.way.origin}/terminal#terminal=${id}/${terminal.id}`);
+    await attach(page);
+    // What the terminal gets from here on.
+    await page.evaluate(() => {
+      globalThis.typed = "";
+      const { socket } = shown;
+      const send = socket.send.bind(socket);
+      socket.send = (what) => {
+        if (typeof what !== "string") globalThis.typed += new TextDecoder().decode(what);
+        send(what);
+      };
+    });
+    const typed = async (text) => {
+      await until(`"${text}" is typed`, async () => (await page.evaluate(() => globalThis.typed)) === text);
+      check(await page.evaluate(() => document.querySelector("#terminal").contains(document.activeElement)), "the terminal has not got the focus");
+      await page.evaluate(() => (globalThis.typed = ""));
+    };
+    const steps = await page.evaluate(() => history.length);
+    const colsBefore = await page.evaluate(() => shown.term.cols);
+    const asked = asks(world.way, "list");
+    const opens = button(page, "Files of box");
+    check((await opens.getAttribute("aria-expanded")) === "false" && asked === 0, "it is open already");
+    await opens.click();
+    await shows(page, "my shop", "a.txt", "line\ufffdend");
+    check((await opens.getAttribute("aria-expanded")) === "true", "it is not said that it is open");
+    check((await focused(page)) === "beside-title", `the focus is on ${await focused(page)}`);
+    await until("the terminal has less room", async () => (await page.evaluate(() => shown.term.cols)) < colsBefore);
+    const [left, right] = [await page.locator("#terminal").boundingBox(), await page.locator("#beside").boundingBox()];
+    check(left.x + left.width <= right.x + 1 && right.x + right.width <= 1281, "one is over the other");
+    check((await page.evaluate(() => shown.term.cols)) >= 80, "the terminal is too narrow");
+    await shoot(page, "beside", [["desktop", 1280, 800], ["wide", 1920, 1080]]);
+
+    // The way back does not go through the folders.
+    await press(page, "my shop");
+    await isIn(page, "my shop");
+    await sees(page, "This folder is empty.");
+    check((await page.evaluate(() => history.length)) === steps, "each folder is a step back");
+
+    // What is dropped on the list, and not on the terminal.
+    await page.evaluate(() => {
+      const drop = (on) => {
+        const dataTransfer = new DataTransfer();
+        dataTransfer.items.add(new File(["x"], "it's.txt"));
+        return document.querySelector(on).dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }));
+      };
+      globalThis.wasFree = drop("#terminal");
+      drop("#beside .entries");
+    });
+    check(!(await page.evaluate(() => globalThis.wasFree)), "the browser would show it in place of the terminal");
+    await until("it is uploaded", () => existsSync(at("workspace/my shop/it's.txt")));
+    const put1 = button(page, "Put the path into the terminal");
+    await put1.waitFor();
+    check(readdirSync(at("workspace/my shop")).length === 1, "both were uploaded");
+    await shoot(page, "beside-uploaded", [["desktop", 1280, 800]]);
+    await put1.click();
+    await typed("'/workspace/my shop/it'\\''s.txt' ");
+    await choose(page, [file("100%.txt", Buffer.from("x"))]);
+    await button(page, "Put the paths into the terminal").click();
+    await typed("'/workspace/my shop/it'\\''s.txt' '/workspace/my shop/100%.txt' ");
+    await button(page, "Go to /workspace").click();
+    await isIn(page, "workspace");
+    const one = await menu(page, "a.txt");
+    await button(one, "Put the path into the terminal").click();
+    await typed("/workspace/a.txt ");
+    // One with a line's end in it would be Enter.
+    const odd = await menu(page, "line\ufffdend");
+    check(!(await odd.getByRole("button", { name: "Put the path into the terminal" }).isVisible()), "it would type Enter");
+    await button(odd, "Close").click();
+
+    // Closed, uploads go on, and leaving asks.
+    world.way.meddle = (asked) => (isPiece(asked) ? "hang" : undefined);
+    await choose(page, [file("b.bin", randomBytes(100 * KIB))]);
+    await says(page, "b.bin", "0 bytes of");
+    await button(page, "Close the files").click();
+    check(!(await page.locator("#beside").isVisible()), "it is not closed");
+    await until("the button says so", async () => (await page.locator("#files-beside").textContent()) === "Files(uploading)");
+    await button(page, "Files of box, uploading").waitFor();
+    check(await page.evaluate(() => document.querySelector("#terminal").contains(document.activeElement)), "the terminal has not got the focus");
+    await button(page, "All systems").click();
+    await sees(page, "Leave while files are uploaded?");
+    await dialog(page).getByRole("button", { name: "Cancel" }).click();
+    await closed(page);
+    await button(page, "Files of box, uploading").click();
+    await upload(page, "b.bin").waitFor();
+    check(asks(world.way, "list") > asked, "it was not asked for");
+    // With little room it has all of it, and can be closed.
+    await page.setViewportSize({ width: 700, height: 800 });
+    const all = await page.locator("#beside").boundingBox();
+    check(all.x === 0 && all.width === 700, "it does not have all of the room");
+    await button(page, "Close the files").click();
+    await page.getByRole("link", { name: "Files of box" }).waitFor();
+    check(!(await page.locator("#files-beside").isVisible()), "there are two buttons");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await button(page, "All systems").click();
+    await dialog(page).getByRole("button", { name: "Leave", exact: true }).waitFor();
+    await until("somebody has read it", async () => {
+      await pause(TOO_SOON);
+      const leaves = dialog(page).getByRole("button", { name: "Leave", exact: true });
+      if (await leaves.isVisible()) await leaves.click();
+      return (await dialog(page).count()) === 0;
+    });
+    await title(page, "Systems");
+    check((await page.locator("#beside").count()) === 1 && (await page.locator("#beside > *").count()) === 0, "something of it is left");
+    check(!(await page.locator("#files-beside").isVisible()), "its button is left");
+  },
+
+  async files_beside_a_terminal_say_what_is_wrong(world) {
+    const id = await world.create("box");
+    put("workspace/a.txt");
+    const terminal = await world.api("POST", `/api/systems/${id}/terminals`, { name: "work", kind: "bash" });
+    const page = await world.open(`#terminal=${id}/${terminal.id}`);
+    await attach(page);
+    const isSystem = ({ method, path }) => method === "GET" && path === `/api/systems/${id}`;
+    world.way.meddle = (asked) => (isSystem(asked) ? { status: 503, body: { error: "the service is busy" } } : undefined);
+    await button(page, "Files of box").click();
+    await sees(page, "The files cannot be shown: the service is busy.");
+    check((await page.locator("#status").textContent()) === "Attached.", "the terminal says something else");
+    world.way.meddle = () => undefined;
+    await button(page, "Try again").click();
+    await shows(page, "a.txt");
+    // Looking again says nothing of its own.
+    world.way.meddle = (asked) => (isSystem(asked) ? { status: 503, body: { error: "the service is busy" } } : undefined);
+    await page.evaluate(() => lookAgain());
+    check((await page.locator("#status").textContent()) === "Attached.", "the terminal says something else");
+    world.way.meddle = () => undefined;
+    await page.evaluate(() => shown.socket.close());
+    const one = await menu(page, "a.txt");
+    await page.evaluate(() => Object.defineProperty(shown, "socket", { value: null, writable: true }));
+    await button(one, "Put the path into the terminal").click();
+    await sees(page, "The terminal is not connected. Try again once it is.");
   },
 
   async a_phone_has_all_of_it(world) {
@@ -1724,7 +1866,7 @@ const TESTS = {
     await shot("terminal");
     // The narrowest phones, with all that can be in the bar at once.
     await page.evaluate(() => {
-      for (const id of ["aloud", "write", "files", "finish"]) document.getElementById(id).hidden = false;
+      for (const id of ["aloud", "write", "files", "files-beside", "finish"]) document.getElementById(id).hidden = false;
       document.querySelector("#aloud .whole").textContent = "Read aloud";
     });
     await page.setViewportSize({ width: 360, height: 740 });

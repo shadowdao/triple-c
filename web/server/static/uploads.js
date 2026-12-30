@@ -78,8 +78,9 @@ function unfinishedUploads(id) {
 }
 
 // Adds the place for them, which is seen once there are some. `isThere` is told of each folder
-// into which files have come.
-function addUploads(place, { id, files }, isThere) {
+// into which files have come. Beside a terminal `putPaths` puts paths into that, and `note` is told
+// in a word how it goes, for when the place is closed.
+function addUploads(place, { id, files, putPaths, note }, isThere) {
   const mine = listing;
   const isHere = () => listing === mine;
   const items = [];
@@ -133,6 +134,9 @@ function addUploads(place, { id, files }, isThere) {
     isShown = !isShown;
     showAll();
   });
+  const pathsOfDone = () => items.filter(({ state }) => state === "done").map(({ folder, name }) => typedPath(inFolder(folder, writtenName(name))));
+  const put = addedButton(buttons, "", "", () => putPaths(pathsOfDone().filter(Boolean)));
+  put.hidden = true;
   const drop = addedButton(buttons, "Remove finished", "", () => {
     for (const item of items.filter(isOver)) forget(item);
     if (items.length === 0) problem.textContent = "";
@@ -194,6 +198,11 @@ function addUploads(place, { id, files }, isThere) {
     setText(drop, closes ? "Close" : "Remove finished");
     drop.ariaLabel = closes ? "Close the uploads" : null;
     keep.hidden = !isUnderWay();
+    const paths = putPaths ? pathsOfDone().filter(Boolean).length : 0;
+    put.hidden = paths === 0;
+    setText(put, paths === 1 ? "Put the path into the terminal" : "Put the paths into the terminal");
+    const has = (state) => items.some((one) => one.state === state);
+    note?.(has("asks") ? "a question" : isUnderWay() ? "uploading" : has("failed") ? "not uploaded" : "");
     cancelAll.hidden = items.filter((item) => !isOver(item)).length < 2;
     drop.hidden = !closes && !items.some(isOver);
     const missing = items.filter(({ state }) => state === "lost").length;
