@@ -1376,6 +1376,51 @@ async fn another_repository_of_the_same_name_does_not_come() {
     }
 }
 
+/// A folder that cannot be removed itself, such as a mount: its number stays the same.
+#[tokio::test]
+async fn another_repository_in_the_same_folder_does_not_come() {
+    let world = project();
+    world.init("yard");
+    world.work("yard/x", "x\n");
+    world.commit("yard", "one");
+    let mut copying = world
+        .begin_files(&agreed(&["yard", "shed"], &["yard"]))
+        .await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    let (yard, old) = (world.workspace.join("yard"), world.home.join("old"));
+    std::fs::create_dir(&old).unwrap();
+    std::fs::rename(yard.join(".git"), old.join(".git")).unwrap();
+    world.init("yard");
+    world.work("yard/payroll.csv", "SALARIES\n");
+    world.commit("yard", "of somebody else");
+    sent.rest(&world, &mut copying).await;
+    assert!(!sent.has("yard/payroll.csv"));
+    assert_eq!(why_of(&copying, "yard"), Some(StayedWhy::Changed));
+    assert!(copying.missing().files > 0);
+    if let Some((root, _)) = sent.arrive(&told(&copying)) {
+        assert!(is_there(&root, "shed/a.txt") && !is_there(&root, "yard"));
+    }
+}
+
+/// Nothing says any more that it was the same, not even the log of git.
+#[tokio::test]
+async fn a_repository_of_which_all_was_rewritten_is_another_one() {
+    let world = project();
+    world.init("yard");
+    world.work("yard/a", "a\n");
+    world.commit("yard", "one");
+    let mut copying = world
+        .begin_files(&agreed(&["yard", "shed"], &["yard"]))
+        .await;
+    world.git("yard", &["commit", "-q", "--amend", "-m", "anew"]);
+    world.git("yard", &["reflog", "expire", "--expire=now", "--all"]);
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(!sent.has("yard/a") && sent.has("shed/a.txt"));
+    assert_eq!(why_of(&copying, "yard"), Some(StayedWhy::Changed));
+}
+
 /// Without git it is another one if nothing is left of what was in it.
 #[tokio::test]
 async fn another_folder_of_the_same_name_does_not_come() {
@@ -1398,7 +1443,6 @@ async fn the_same_repository_goes_on() {
     for how in [
         "cloned",
         "amended",
-        "all rewritten",
         "amended and copied",
         "not cut off any more",
     ] {
@@ -1429,9 +1473,6 @@ async fn the_same_repository_goes_on() {
                 clone("--no-tags");
             }
             _ => drop(world.git("yard", &["commit", "-q", "--amend", "-m", "anew"])),
-        }
-        if how == "all rewritten" {
-            world.git("yard", &["reflog", "expire", "--expire=now", "--all"]);
         }
         if how == "amended and copied" {
             std::fs::rename(&yard, &old).unwrap();

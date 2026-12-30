@@ -1,8 +1,11 @@
 //! What there was when somebody chose, for the looks that come later. **A no holds for the path
 //! and for all below it as long as the copy goes on, whatever git says by then**: a branch without
 //! that `.gitignore`, a `.git` that is gone or that git cannot read, or a `git add -f` make
-//! nothing come that was shown as staying. And where git does not answer any more, nothing new
-//! comes, since nobody can say whether it is ignored.
+//! nothing come at that path that was shown as staying. And where git does not answer any more,
+//! nothing new comes, since nobody can say whether it is ignored.
+//!
+//! It does not hold for the same thing under another name: `mv dumps dumps-old` makes a new
+//! folder, which comes like all that is new and that git does not ignore.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -122,9 +125,10 @@ impl Folders {
         found
     }
 
-    /// Those that have only the name of what was chosen. It has to be a folder that was made
-    /// since, with commits that have nothing to do with those of before. Without commits it is
-    /// another one if nothing is there of all that was.
+    /// Those that have only the name of what was chosen: their commits have nothing to do with
+    /// those of before, also if somebody emptied the folder and made another repository in it.
+    /// Where the commits say nothing it has to be a folder that was made since, in which nothing
+    /// is there of all that was.
     pub(super) fn others(&self, told: &Told, choice: &Choice) -> Vec<Id> {
         let mut found = Vec::new();
         for (path, now) in self.identities(choice) {
@@ -134,12 +138,13 @@ impl Folders {
             let Some(id) = self.tree.find(ROOT, &path) else {
                 continue;
             };
-            if now.folder == before.folder || self.is_unlisted_in(id) {
+            if self.is_unlisted_in(id) {
                 continue;
             }
             let is_other = if before.first.is_empty() || now.first.is_empty() {
                 let mut all = self.tree.all_in(id);
-                told.before.was_folder(&path)
+                now.folder != before.folder
+                    && told.before.was_folder(&path)
                     && !all.any(|id| {
                         self.tree[id].kind != Kind::Folder && told.before.came(&self.tree.path(id))
                     })
