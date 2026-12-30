@@ -1956,6 +1956,15 @@ pub fn table() -> Vec<Route> {
             body_limit: JSON_BODY,
             ..route(
                 Method::POST,
+                "/api/move/look",
+                Access::Move,
+                post(moves::look),
+            )
+        },
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
                 "/api/move/bundles/{bundle}",
                 Access::Move,
                 post(moves::announce),

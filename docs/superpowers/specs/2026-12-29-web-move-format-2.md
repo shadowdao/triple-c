@@ -1,7 +1,8 @@
 # Copy to Triple-C Web: format 2, with the files of the project
 
 Date: 2026-12-29
-Status: version 2. The program knows it; no service offers it yet.
+Status: version 2. The program and the service know it. The service offers it to nobody yet, see
+[Whether a service offers it](#whether-a-service-offers-it).
 
 Format 2 brings everything that [format 1](2026-12-28-web-move-format.md) brings, and the files of the project in
 `/workspace`. This document says what is different. **All that it does not name is as in format 1**, word for word: pieces,
@@ -28,7 +29,7 @@ below `/workspace`, such as `shop` or `shop/vendor/lib`.
 
 **Room.** For `/workspace`: `workspace_bytes` and 10 % more, `largest`, 4 KiB for each file, and 256 MiB that stay free. For
 the home folder: the same for the rest, without `largest`. If both are on one disk, the two are added, with the 256 MiB
-only once. `no-room` has `at`: `home` or `workspace`. Before it places, the program asks once more for 4 KiB for each folder
+only once. `no-room` has `disk`: `home` or `workspace`. Before it places, the program asks once more for 4 KiB for each folder
 and link; the move is still `sending` then, and can go on.
 
 **`too-much`** is the answer to a bundle that goes over one of the four numbers, as soon as its first line says so.
@@ -245,7 +246,9 @@ value is that, in any case of letters, null if there is none, and else what `git
 its like, which are programs. **One address that is not so is enough for the whole bundle to be refused**, so the app checks
 each of them by these rules and leaves out and names what does not fit. The user of `ssh` is needed (`git@…`) and is no secret; that of `https` is often a token.
 
-A rule in `fetch` is `refs/…` or `refs/…:refs/…`, with or without `+` before it, whose parts are as above or `*`.
+A rule in `fetch` is `refs/…` or `refs/…:refs/…`, with or without `+` before it, whose parts are as above or `*`. The right side never begins
+with `refs/replace` or `refs/*`: what is fetched there would stand in the place of other commits. The app leaves such a rule out and
+names it, and the list may be empty.
 
 ## The order of reading
 
@@ -328,8 +331,10 @@ Only a repository that uses up a whole call alone is given up, and named: its fo
 read and the rest took too long, with its history as `NAME-desktop` and `time` in `differs`.
 
 **What the service does then:** it calls `place` again, at once and without asking anybody. `steps` has grown after each such call, so it is
-no "call without progress", and there is no limit for how often. People see that it is still at work, and not an error. A move with
-many large repositories can take hours in this way; it always ends.
+no "call without progress". (A program that says `time` without more `steps` is called three times more,
+as with any other end.) People see that it is still at work, and not an error. A move with
+many large repositories can take hours in this way. After 200 calls in all it is an error like any other, see "What the service does by
+itself": with half an hour of git in each of them, that is more than four days.
 
 In `take-back` nothing is lost if the time runs out: what could not be looked at stays, `unsure`, and another call looks again.
 
@@ -371,7 +376,8 @@ folder that is called so goes beside, and `look` says so before; a loose file is
 
 **How long, and what is progress.** `place` can be called again after any end. What has its place is not done again; a folder that
 was cut off is checked from its beginning. `steps` in the answer to `state` grows with everything that is done, while `place` or
-`take-back` is still at work too. **A call without progress is one after which `steps` is as before**, and only those count for "not
+`take-back` is still at work too. A `take-back` that comes to its end adds one even if there was nothing left to do, so
+that its answer can be told from that of the time before. **A call without progress is one after which `steps` is as before**, and only those count for "not
 more than three times" of format 1. One repository can take as long as git needs for it, at most the 30 minutes, without a new step.
 
 **The way out of `placing`**, if `place` was called three times without progress:
@@ -408,7 +414,10 @@ Loose files are looked at in the same way, without 4.
 
 The words of `back_why`: `in-use`, `changed`, `borrowed`, `unsure`, `left`, and `given-up` after a `cancel`.
 
-**Called again** in the state `taken-back`, it looks again at everything that stayed. So "close the terminal and try again" works.
+**Called again** in the state `taken-back`, it looks again at everything in `/workspace` that stayed, also of a move that was only half
+placed, and after `given-up`. What the program had removed itself before it was given up is then no change; what somebody has changed or added
+since still keeps the rest. So "close the terminal and try again" works. What stayed in `~/.claude` is not looked at again, as in format 1, but after
+`given-up`.
 
 **If it fails**, the state stays `taking-back`, and no other move can begin, of either format. The folder that it was at may lie in
 `/workspace/.triple-c-moves/MOVE/back/`, which nobody clears by himself. Call it again, at most three times without progress. Then call **`cancel`,
@@ -427,6 +436,7 @@ folder and `state.json` have a sum, so a wrong one is noticed.
   of its place gets the name `left-over-NUMBER` in that folder.
 - What lies in our own folder, and nobody knows any more whose it is, goes together into **`/workspace/left-over`** (or `left-over-2` and so
   on). It is an item of its own: `kind` `folder`, `status` `failed`, `why` `unknown`, `back` `stayed`, `left`. Tell people its name.
+  If something could not come out, `rest` says where it lies and `left` counts it too. The next `take-back`, `cancel` or `begin` tries that again.
 - A damaged `state.json` counts as no move, as in format 1. If something had been moved away, the next `begin`, `cancel` or `state` without a
   move brings it back, and the move is there again as `taken-back`, with its items. What was not moved away stays where it is and
   cannot be taken back.
@@ -499,5 +509,118 @@ same ones, so this is the definition, for both:
 | `bare-repository` | a repository as said above. Git takes it for a repository if it is called in there, with all that its config says |
 
 As with `brings`, nothing there does not mean harmless: a `Makefile` or a `package.json` can run anything when it is used.
+
+## Whether a service offers it
+
+**It does not, until all parts are there.** `TCW_COPY_FILES=true` in the environment of the service switches it on. It is off by default,
+in no guide and on no page, and is there for tests only. When the app and the page can do their part, it goes away, and every service offers
+format 2.
+
+While it is off, the service is as it was: it sends the program without its second part, so `formats` is `[1]`, a plan of format 2 and
+`look` are `409` `other_format`, pieces come one after another, and no answer has a key that it did not have. A move of format 2 that has
+begun is brought to its end all the same, and can be taken back. Its app is still offered both formats, and can send its plan again. One that is not in the
+database (it may be older than the system) is in nobody's way either.
+
+**An app asks `GET /api/move/system` and reads `formats`.** The version of the service says nothing. An app that knows format 1 only notices
+nothing in either case: it finds the 1 in `formats`, does not look at keys that it does not know, and sends its pieces one after another.
+
+### What the app calls
+
+As for format 1, with the pass of the move. New or different:
+
+| Call | |
+|---|---|
+| `GET /api/move/system` | also `workspace_free`, in bytes |
+| `POST /api/move/look` | `{"names": [...]}`, 1 to 200 names of folders and loose files, 4,096 characters together as JSON. The answer has `places`, as in [`look`](#calling-the-program). `400` if one is no possible name. It changes nothing, and can be asked before the plan |
+| `PUT /api/move/plan` | `format` 2, and `workspace_files`, `workspace_bytes` and `largest`. The project's name comes as it is. A bundle over `largest` is `413` `too_much` |
+| `PUT /api/move/bundles/N/OFFSET` | also `&ahead=yes`, see below |
+| `507` `no_room`, and `failure` with `no-room` | also `disk`: `home` or `workspace` |
+| `GET /api/move` | also `steps`, see below |
+| `POST /api/systems/ID/moves/MOVE/take-back` | for the owner on the page: allowed again as long as something has `stayed`, also if the move was only half placed |
+
+**While it is placed.** From the moment that the system begins with `place`, nobody can cancel the move or take it back (`409` `placing`), until everything
+has its place or it has failed. Mostly that is seconds. Git may need up to half an hour for each time that it is begun, and it is begun
+at most 200 times, so in the worst case it is days. There is no limit for one that is at work without an end: then only a
+restart of the system helps, after which it is begun again and counted. Once it has failed, the owner can have it placed again or taken back, on the
+page.
+
+Meanwhile, `steps` in `GET /api/move`, and in the list of the page, says how much the system has done: a number that grows, as long as `work` is
+`place` or `take-back` and once the system has said it. Nobody knows how large it will get, so show no share of a whole, but that it goes on.
+One large repository can take long without a new step. It is not there in format 1.
+
+### Two pieces at once
+
+The answer to announcing a bundle and to each piece has `at_once`: how many pieces may be on their way, 2, or 1 while somebody types in the
+system. If the key is not there, it is 1.
+
+- The piece behind the one that is on its way is sent with **`&ahead=yes`**. Without that, everything but the next piece is `wrong_offset`, as before.
+- **`received` is always how far the bundle is there without a gap.** After the second piece it may be as before, and grows by both when the first has
+  come. So the app goes on from the largest `received` that it has heard of this bundle since it announced it.
+- Only one piece can wait behind a gap, and the gap is at most one piece (524,288 bytes). A second one is `wrong_offset`; the app fills the gap first.
+- A piece that is there already is answered at once and not passed on.
+- After a break the app announces the bundle again and goes on from `received`. What waits behind the gap is still counted. If the system
+  has lost it, `unpack` ends with `incomplete`, and announcing the bundle again says what is there.
+- **While two pieces are on their way, everything else has to wait:** a third is `429`, and so can be a question with a body, since a copy has room for
+  1 MiB. Other questions wait until both are done.
+
+**Two at once ends with each bundle.** Nothing of the next one is taken before this one is unpacked (`unpacked` in `GET /api/move`) and the next is
+announced. So a few large bundles are faster than many small ones.
+
+The service keeps no piece. It notes from where to where the one behind the gap goes, so a restart loses nothing.
+
+### What it answers if it does not do it
+
+Every answer that is no success has `error`, a sentence for people, and mostly `code`. With `Retry-After` the same may be sent again after so many seconds. These
+are the codes of both formats:
+
+| | `code` | What it means, and what the app does |
+|---|---|---|
+| 400 | `wrong_plan` | more files or bytes than one move can have (`most_files`, `most_bytes`), or no name of a project |
+| 400 | `wrong_checksum` | the piece came damaged: send it again |
+| 401 | `copy_pass_ended` | the move has ended, or was cancelled on the page |
+| 409 | `other_format` | not offered, see `formats` |
+| 409 | `other_plan` | the system has this move with another plan, or in another state |
+| 409 | `begin_again` | the system does not know the move any more: send the plan, and everything from bundle 1 on |
+| 409 | `wrong_bundle` | another one comes next, or this one was not announced. `unpacked` says how many are unpacked, `bundle` which one is announced |
+| 409 | `wrong_offset` | go on at `received` |
+| 409 | `incomplete` | not all of the bundle has come: go on at `received` |
+| 409 | `at_work` | the system is at `work`: ask `GET /api/move` until it is done |
+| 409 | `placing`, `placed` | it is too late for that: it is being placed, or is in its place |
+| 409 | `not_placed` | on the page: there is nothing to place again or to take back |
+| 409 | `other_copy_failed` | an earlier move cannot be brought to its end, `reason` and `why` say why. Its owner has to do something on the page. If the service does not know it, it is tried again with each plan |
+| 413 | `too_much` | the bundle is larger than all that was announced can be, or than `largest`; or the piece goes over its end |
+| 502 | `failed` | the program says no, `reason` and `why` say why |
+| 502, 504 | `unexpected`, `no_answer` | the system answers wrongly, or not in time |
+| 503 | `not_connected`, `starting`, `absent`, `shut` | the system is not there now |
+| 503 | `busy`, `full` | too much is going on in the system or in the service |
+| 503 | `one_at_a_time` | another request of the same copy is not answered yet |
+| 503 | `other_copy` | an earlier move is brought to its end first |
+| 507 | `no_room` | `needed` and `free`, in bytes, and `disk` |
+
+`400`, `409` and `429` can also come without a code: the call itself is wrong, something was changed at the same moment (look again), or there were too many
+calls.
+
+**`failure`** in `GET /api/move` and in the list has `work` and `error`, and maybe `why`, `needed`, `free` and `disk`. `error` is a word of the program, or one of these, which
+only the service says:
+
+| `error` | |
+|---|---|
+| `cut-off` | it ended before its end each time: four times without progress, or 200 times in all |
+| `gone` | the system knows nothing of the move any more. It is at bundle 0, and the app sends the plan again |
+| `went-back` | the system has another number of bundles than before, such as after going back to a snapshot. `unpacked` is right again: the app goes on from there |
+| `unexpected` | the system did not answer in a way that can be understood, four times |
+
+### What the service does by itself
+
+- `place` that ended because the time ran out is begun again at once, and is no failure for anybody.
+- What was cut off is begun again. It counts as one of the three times only if `steps` is not larger than it ever was before.
+- **Nothing is begun more than 200 times in all**, however often `steps` grows: only the system says that it got further. After that `place` has failed, and
+  `take-back` goes on with `cancel`. If the owner asks for it once more, this is counted anew. So it is each hour for a copy that has ended and
+  cannot come to its place, for instance because the disk is full: it is tried once an hour until it can, and the reason can be seen all the time.
+- `take-back` that fails is begun again after a pause, three times. After that it calls `cancel`, also up to three times, which ends it.
+- A second `take-back` counts as done when `steps` has grown since it was begun. The state is `taken-back` before too.
+- What the program says of its end counts when it is not `working` any more: it removes the bundles after it has said so.
+- It never calls `cancel` for a move that is `taking-back` for any other reason, for instance to make way for a new one. It calls `take-back` for
+  it. Only for a move that is not in its database, whose `take-back` keeps failing, does it call `cancel` in the end.
 
 The samples are in `web/moves/samples-2`, as in format 1. `web/moves/tests/archives_2.py` makes them.

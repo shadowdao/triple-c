@@ -93,6 +93,11 @@ uuid = { version = "1", features = ["serde", "v4"] }
 whatlang = "0.18"
 zeroize = { version = "1", features = ["serde"] }
 
+[build-dependencies]
+# Packs the program that puts copied projects into systems: see `build.rs`.
+base64 = "0.22"
+miniz_oxide = "0.8"
+
 [dev-dependencies]
 # For a request body that a test sends when it likes.
 http-body = "1"

@@ -2,6 +2,10 @@
 //! As with the updater, its text goes along with each call. So it is always the one that
 //! belongs to this service, and nothing of it lies in the system for others to change.
 //!
+//! It has a second part, `triple-c-files`, for the files of a project, which are only in
+//! format 2: `docs/superpowers/specs/2026-12-29-web-move-format-2.md`. Without that one it is
+//! the program of format 1.
+//!
 //! Whoever has the system can answer whatever they like. An answer is only good if it is in
 //! the form that is read here: numbers, words that are known, and texts that are cut and
 //! cleaned. None of it goes into a log.
@@ -15,13 +19,19 @@ use super::MoveId;
 use crate::agent::{AgentClient, AgentError, ExecSpec};
 use crate::memory::REQUEST;
 
-const PROGRAM: &str = include_str!("triple-c-move");
-const STARTER: &str =
-    r#"import os; exec(compile(os.environ.pop("MOVE"), "triple-c-move", "exec"))"#;
+/// Both parts, packed by `build.rs`.
+const PROGRAM: &str = include_str!(concat!(env!("OUT_DIR"), "/triple-c-move"));
+const FILES: &str = include_str!(concat!(env!("OUT_DIR"), "/triple-c-files"));
+const STARTER: &str = r#"import base64, os, zlib; exec(compile(zlib.decompress(base64.b64decode(os.environ.pop("MOVE"))), "triple-c-move", "exec"))"#;
 /// Whose files they are: `claude`.
 pub(super) const OWNER: (u32, u32) = (1000, 1000);
-/// Where pieces go, below which nobody else puts anything.
+/// Where pieces go, below which nobody else puts anything. Files of a project cannot be
+/// renamed from the first to where they belong, so theirs go into the second.
 const MOVES: &str = "/home/claude/.claude/.triple-c-moves";
+const MOVES_WITH_FILES: &str = "/workspace/.triple-c-moves";
+/// The format with the files of the project, and the one before.
+pub(super) const WITH_FILES: i32 = 2;
+pub(super) const WITHOUT_FILES: i32 = 1;
 
 /// The largest answer, and that of a list of what was placed.
 const ANSWER: usize = 8 * 1024;
@@ -31,9 +41,9 @@ const TEXT: usize = 200;
 const NAME: usize = 1000;
 
 // The kernel takes no longer text for a variable, and the command and its answer have to fit
-// into what a request to a system may take. In JSON the program is a little longer.
-const _: () = assert!(PROGRAM.len() + 5 < 128 * 1024);
-const _: () = assert!(3 * PROGRAM.len() + 8 * LIST + 16 * 1024 <= REQUEST);
+// into what a request to a system may take.
+const _: () = assert!(PROGRAM.len() < 100 * 1024 && FILES.len() < 100 * 1024);
+const _: () = assert!(3 * (PROGRAM.len() + FILES.len()) + 8 * LIST + 16 * 1024 <= REQUEST);
 
 /// What was asked of the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
@@ -100,6 +110,10 @@ pub(super) enum Kind {
     Agent,
     Command,
     Instructions,
+    /// One directly in `/workspace`.
+    Folder,
+    /// The same for a file.
+    File,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -116,6 +130,56 @@ pub(super) enum Status {
 pub(super) enum Back {
     Removed,
     Stayed,
+    /// Somebody else has moved or removed it.
+    Gone,
+}
+
+/// Why something stayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum BackWhy {
+    InUse,
+    Changed,
+    Borrowed,
+    Unsure,
+    Left,
+    GivenUp,
+}
+
+/// The disk that has no room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Disk {
+    Home,
+    Workspace,
+}
+
+/// What of a folder can run something by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Runs {
+    ClaudeSettings,
+    Mcp,
+    VscodeTasks,
+    Envrc,
+    BareRepository,
+}
+
+/// What of a repository is not as it was, or why nobody could look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Differs {
+    Head,
+    Branch,
+    Branches,
+    Stashes,
+    Changed,
+    New,
+    Fsck,
+    Tie,
+    Git,
+    Memory,
+    Time,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +229,17 @@ pub(super) struct Failed {
     pub why: Option<String>,
     pub needed: Option<u64>,
     pub free: Option<u64>,
+    pub disk: Option<Disk>,
+}
+
+impl Failed {
+    /// git needed longer than one call may take. What was done until then counts, and the next
+    /// call goes on: nothing is wrong.
+    pub fn is_only_time(&self) -> bool {
+        self.verb == Work::Place
+            && self.error == Fault::Failed
+            && self.why.as_deref() == Some("time")
+    }
 }
 
 /// Whatever the program can say, but for a list. What is not there was not said.
@@ -175,6 +250,13 @@ pub(super) struct Answer {
     pub why: Option<String>,
     pub needed: Option<u64>,
     pub free: Option<u64>,
+    pub disk: Option<Disk>,
+    /// How much room there is for the files of a project.
+    pub workspace_free: Option<u64>,
+    /// How much was done, while it is placed or taken back.
+    pub steps: Option<u64>,
+    /// For each name that was asked for: how many are in the way before one is free.
+    pub places: Option<Vec<Option<u32>>>,
     #[serde(rename = "move")]
     pub of: Option<uuid::Uuid>,
     pub state: Option<Stage>,
@@ -225,6 +307,53 @@ struct Item {
     about: Option<About>,
     #[serde(skip_serializing_if = "Option::is_none")]
     back: Option<Back>,
+    // The rest is only of what has its place in `/workspace`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    back_why: Option<BackWhy>,
+    /// How many files are still there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left: Option<u64>,
+    /// Where files lie that could not go back into their folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repositories: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<Git>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filtered: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    differs: Vec<Different>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    differs_more: Option<u64>,
+    /// Why the files came without their history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<Runs>,
+}
+
+/// What git found in the repository that a folder is.
+#[derive(Debug, Serialize, Deserialize)]
+struct Git {
+    head: Option<String>,
+    branch: Option<String>,
+    #[serde(default)]
+    branches: u64,
+    #[serde(default)]
+    stashes: u64,
+    #[serde(default)]
+    changed: u64,
+    #[serde(default)]
+    new: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Different {
+    repository: String,
+    what: Vec<Differs>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -260,6 +389,18 @@ impl Items {
             item.brings.truncate(8);
             cleaned(&mut item.to, NAME);
             cleaned(&mut item.why, TEXT);
+            cleaned(&mut item.rest, NAME);
+            cleaned(&mut item.history, TEXT);
+            item.runs.truncate(8);
+            item.differs.truncate(8);
+            for one in &mut item.differs {
+                one.repository = clean(&one.repository, NAME);
+                one.what.truncate(12);
+            }
+            if let Some(git) = &mut item.git {
+                cleaned(&mut git.head, 80);
+                cleaned(&mut git.branch, NAME);
+            }
             if let Some(about) = &mut item.about {
                 cleaned(&mut about.cwd, NAME);
                 cleaned(&mut about.title, TEXT);
@@ -270,20 +411,6 @@ impl Items {
     }
 }
 
-fn spec(arguments: &[&str]) -> ExecSpec {
-    let command = ["/usr/bin/python3", "-I", "-c", STARTER];
-    ExecSpec {
-        cmd: command
-            .iter()
-            .chain(arguments)
-            .map(|&one| one.into())
-            .collect(),
-        user: "claude".into(),
-        working_dir: Some("/".into()),
-        env: vec![format!("MOVE={PROGRAM}")],
-    }
-}
-
 /// Whether the system counts what is done as use.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum By {
@@ -291,74 +418,97 @@ pub(super) enum By {
     Service,
 }
 
-/// What the program answers. That it refuses is an answer too.
-pub(super) async fn ask(
-    client: &AgentClient,
-    by: By,
-    arguments: &[&str],
-) -> Result<Answer, AgentError> {
-    let mut answer: Answer = said(client, by, arguments, ANSWER).await?;
-    // Each says why, or has no reason to.
-    if answer.ok == answer.error.is_some() {
-        return Err(AgentError::Broken);
-    }
-    cleaned(&mut answer.why, TEXT);
-    if let Some(failed) = &mut answer.failed {
-        cleaned(&mut failed.why, TEXT);
-    }
-    Ok(answer)
+/// The way to the program in a system.
+#[derive(Clone)]
+pub(super) struct Program {
+    pub client: AgentClient,
+    /// Whether its second part goes along.
+    pub has_files: bool,
 }
 
-/// `None` if the system knows no such move.
-pub(super) async fn items(
-    client: &AgentClient,
-    id: MoveId,
-    from: u32,
-) -> Result<Option<Items>, AgentError> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Said {
-        Items(Items),
-        Not { error: Fault },
+impl Program {
+    fn spec(&self, arguments: &[&str]) -> ExecSpec {
+        let command = ["/usr/bin/python3", "-I", "-c", STARTER];
+        let mut env = vec![format!("MOVE={PROGRAM}")];
+        if self.has_files {
+            env.push(format!("MOVE_FILES={FILES}"));
+        }
+        ExecSpec {
+            cmd: command
+                .iter()
+                .chain(arguments)
+                .map(|&one| one.into())
+                .collect(),
+            user: "claude".into(),
+            working_dir: Some("/".into()),
+            env,
+        }
     }
-    let (id, start) = (id.0.to_string(), from.to_string());
-    let arguments = ["state", &id, "items", &start];
-    match said(client, By::People, &arguments, LIST).await? {
-        // Else whoever goes on with `next` would never come to an end.
-        Said::Items(list) if list.next.is_some_and(|next| next <= from) => Err(AgentError::Broken),
-        Said::Items(list) => Ok(Some(list.clean())),
-        Said::Not {
-            error: Fault::NoMove,
-        } => Ok(None),
-        Said::Not { .. } => Err(AgentError::Broken),
-    }
-}
 
-async fn said<T: for<'de> Deserialize<'de>>(
-    client: &AgentClient,
-    by: By,
-    arguments: &[&str],
-    limit: usize,
-) -> Result<T, AgentError> {
-    let spec = spec(arguments);
-    let done = match by {
-        By::People => client.exec(&spec, limit).await?,
-        By::Service => client.exec_in_background(&spec, limit).await?,
-    };
-    if !matches!(done.exit_code, 0..=2) {
-        return Err(AgentError::Broken);
+    /// What the program answers. That it refuses is an answer too.
+    pub async fn ask(&self, by: By, arguments: &[&str]) -> Result<Answer, AgentError> {
+        let mut answer: Answer = self.said(by, arguments, ANSWER).await?;
+        // Each says why, or has no reason to.
+        if answer.ok == answer.error.is_some() {
+            return Err(AgentError::Broken);
+        }
+        cleaned(&mut answer.why, TEXT);
+        if let Some(failed) = &mut answer.failed {
+            cleaned(&mut failed.why, TEXT);
+        }
+        Ok(answer)
     }
-    // Not why: that would quote what the system said.
-    serde_json::from_slice(&done.stdout).map_err(|_| AgentError::Broken)
-}
 
-/// Begins what takes longer than a command may. What comes of it is in the state.
-pub(super) async fn begin(client: &AgentClient, arguments: &[&str]) -> Result<(), AgentError> {
-    client.exec_detached(&spec(arguments)).await
+    /// `None` if the system knows no such move.
+    pub async fn items(&self, id: MoveId, from: u32) -> Result<Option<Items>, AgentError> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Said {
+            Items(Items),
+            Not { error: Fault },
+        }
+        let (id, start) = (id.0.to_string(), from.to_string());
+        let arguments = ["state", &id, "items", &start];
+        match self.said(By::People, &arguments, LIST).await? {
+            // Else whoever goes on with `next` would never come to an end.
+            Said::Items(list) if list.next.is_some_and(|next| next <= from) => {
+                Err(AgentError::Broken)
+            }
+            Said::Items(list) => Ok(Some(list.clean())),
+            Said::Not {
+                error: Fault::NoMove,
+            } => Ok(None),
+            Said::Not { .. } => Err(AgentError::Broken),
+        }
+    }
+
+    async fn said<T: for<'de> Deserialize<'de>>(
+        &self,
+        by: By,
+        arguments: &[&str],
+        limit: usize,
+    ) -> Result<T, AgentError> {
+        let spec = self.spec(arguments);
+        let done = match by {
+            By::People => self.client.exec(&spec, limit).await?,
+            By::Service => self.client.exec_in_background(&spec, limit).await?,
+        };
+        if !matches!(done.exit_code, 0..=2) {
+            return Err(AgentError::Broken);
+        }
+        // Not why: that would quote what the system said.
+        serde_json::from_slice(&done.stdout).map_err(|_| AgentError::Broken)
+    }
+
+    /// Begins what takes longer than a command may. What comes of it is in the state.
+    pub async fn begin(&self, arguments: &[&str]) -> Result<(), AgentError> {
+        self.client.exec_detached(&self.spec(arguments)).await
+    }
 }
 
 /// Where a piece goes: a folder and a name of numbers and digits only.
 pub(super) fn place_of(
+    format: i32,
     id: MoveId,
     bundle: u32,
     sha256: &Digest,
@@ -366,7 +516,12 @@ pub(super) fn place_of(
     size: usize,
 ) -> [String; 2] {
     let name = format!("{bundle}.{}.{at}.{size}", sha256.as_str());
-    [format!("{MOVES}/{}/pieces", id.0), name]
+    let moves = if format == WITH_FILES {
+        MOVES_WITH_FILES
+    } else {
+        MOVES
+    };
+    [format!("{moves}/{}/pieces", id.0), name]
 }
 
 /// A SHA-256 in small hexadecimal digits.
@@ -414,12 +569,19 @@ mod tests {
     fn a_piece_lies_in_the_folder_of_its_move_under_numbers() {
         let digest = Digest::parse(&"0a".repeat(32)).unwrap();
         let id = MoveId(uuid::Uuid::nil());
-        let [folder, name] = place_of(id, 3, &digest, 524288, 7);
+        let [folder, name] = place_of(WITHOUT_FILES, id, 3, &digest, 524288, 7);
         assert_eq!(
             folder,
             "/home/claude/.claude/.triple-c-moves/00000000-0000-0000-0000-000000000000/pieces"
         );
         assert_eq!(name, format!("3.{}.524288.7", "0a".repeat(32)));
+        // What becomes a project waits where it can be renamed to its place.
+        let [folder, same] = place_of(WITH_FILES, id, 3, &digest, 524288, 7);
+        assert_eq!(
+            folder,
+            "/workspace/.triple-c-moves/00000000-0000-0000-0000-000000000000/pieces"
+        );
+        assert_eq!(same, name);
     }
 
     #[test]

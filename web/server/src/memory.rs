@@ -101,9 +101,13 @@ pub const MOST_OF_BODIES_OF_NOBODY: usize = 64 * KIB;
 /// the stream that carries it. The room is counted for the move: see [`Bodies::take_of_move`].
 pub const MOVE_PIECE: usize = 512 * KIB;
 const _: () = assert!(2 * MOVE_PIECE <= MOST_OF_BODIES_PER_USER);
-/// How many of the moves can talk to their systems at once, for what their apps ask. Each
-/// takes a [`REQUEST`] on a [`STREAM`] for that, as everything that is asked of a system.
+/// How many of the moves can talk to their systems at once, for what their apps ask.
 const MOST_MOVES: usize = 4;
+/// How many pieces of one user can be on their way to systems at once, and so how many of a
+/// bundle: with the second, a line of 40 ms carries twice as much. Each takes a [`REQUEST`] on
+/// a [`STREAM`], which are among those of everything that is asked of systems.
+pub const PIECES_AT_ONCE: usize = 2;
+const _: () = assert!(PIECES_AT_ONCE * MOVE_PIECE <= MOST_OF_BODIES_PER_USER);
 /// How many times its size a body takes at most, with what is made of it.
 pub const BODY: usize = 4;
 
@@ -343,8 +347,13 @@ impl UserPlaces {
     /// The same, and why there was none within `time`. Each of the two is waited for
     /// so long.
     pub(crate) async fn wait_for(&self, time: Duration) -> Result<Taken, NoPlace> {
+        self.wait_for_many(1, time).await
+    }
+
+    /// The same for so many places together.
+    pub(crate) async fn wait_for_many(&self, count: u32, time: Duration) -> Result<Taken, NoPlace> {
         let wait = async |places: &Arc<Semaphore>| {
-            let place = tokio::time::timeout(time, places.clone().acquire_owned());
+            let place = tokio::time::timeout(time, places.clone().acquire_many_owned(count));
             place.await.ok()?.ok()
         };
         let of_user = wait(&self.of_user).await.ok_or(NoPlace::OfUser)?;
@@ -357,18 +366,30 @@ impl UserPlaces {
     }
 }
 
-/// The room for what the apps of moves ask of systems: one at a time for each user.
+/// The room for what the apps of moves ask of systems: for each user one question at a time,
+/// or [`PIECES_AT_ONCE`] pieces.
 pub struct Moves(Places);
 
 impl Default for Moves {
     fn default() -> Moves {
-        Moves(Places::new(MOST_MOVES, 1))
+        Moves(Places::new(MOST_MOVES * PIECES_AT_ONCE, PIECES_AT_ONCE))
     }
 }
 
 impl Moves {
-    pub(crate) fn of(&self, user: Uuid) -> UserPlaces {
-        self.0.of(user)
+    /// All the room that one user has, so that nothing else of theirs goes on meanwhile.
+    pub(crate) async fn alone(&self, user: Uuid, wait: Duration) -> Result<Taken, NoPlace> {
+        self.0
+            .of(user)
+            .wait_for_many(PIECES_AT_ONCE as u32, wait)
+            .await
+    }
+
+    /// For a piece, which waits for nobody: it is in memory. `is_alone` as [`Moves::alone`].
+    pub(crate) fn for_piece(&self, user: Uuid, is_alone: bool) -> Result<Taken, NoPlace> {
+        self.0
+            .of(user)
+            .take(if is_alone { PIECES_AT_ONCE as u32 } else { 1 })
     }
 }
 
