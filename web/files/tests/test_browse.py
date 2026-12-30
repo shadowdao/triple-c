@@ -1752,6 +1752,39 @@ class Packing(Test):
         said = self.weighed(change=lambda text: text.replace("COUNTS = 7", "COUNTS = 0"))
         self.assertEqual((said["fits"], said["are_all"]), (False, False))
 
+    def test_what_is_left_out_counts_too_and_is_named_only_so_often(self):
+        for number in range(5):
+            os.symlink("x", self.shop / f"link{number}")
+        self.packed(code=1, change=lambda text: text.replace("MOST_COUNTED = 500_000", "MOST_COUNTED = 5"))
+        found = self.packed(change=lambda text: text.replace("MOST_LISTED = 1_000", "MOST_LISTED = 2"))
+        lines = found.read(NOT_HERE).decode().split("\r\n")
+        self.assertEqual(lines[1:], ["  shop/link0  ->  x", "  shop/link1  ->  x", "  and 3 more", ""])
+
+    def test_it_goes_behind_what_works_in_the_system(self):
+        program = self.began("zip", digits(self.shop), "all")
+        program.stdout.readline()
+        child = Path(f"/proc/{program.pid}/task/{program.pid}/children").read_text().split()
+        self.assertEqual(os.getpriority(os.PRIO_PROCESS, int(child[0])), min(os.getpriority(os.PRIO_PROCESS, 0) + 10, 19))
+
+    def test_a_file_that_always_grows_has_an_end(self):
+        (self.shop / "log").write_bytes(b"x" * 10)
+        names, counts = self.whole(), []
+
+        def grows(descriptor, count):
+            counts.append(count)
+            self.assertLess(len(counts), 100)
+            return b"x" * 7
+
+        out = io.BytesIO()
+        whole = names["Zip"](types.SimpleNamespace(write=out.write, flush=out.flush), b"top")
+        whole.add_folder((), os.stat(self.shop))
+        folder = os.open(self.shop, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        with unittest.mock.patch("os.read", grows):
+            whole.add_file(names["Found"]((b"log",), "file", os.stat(self.shop / "log"), folder))
+        whole.end()
+        self.assertEqual(self.files(zipfile.ZipFile(out)), {"top/log": b"x" * 10})
+
     def test_by_bytes_the_largest_is_another_one(self):
         (self.shop / "many").mkdir()
         for number in range(9):
@@ -1802,7 +1835,12 @@ class Packing(Test):
 
     def test_a_link_that_takes_the_place_of_something_is_not_followed(self):
         (self.outside / "file").write_text("outside")
-        for what in ("file", "folder"):
+        # A pipe in which something waits. One without that would hold it up.
+        os.mkfifo(self.outside / "pipe")
+        pipe = os.open(self.outside / "pipe", os.O_RDWR)
+        self.addCleanup(os.close, pipe)
+        os.write(pipe, b"outside")
+        for what in ("file", "folder", "pipe"):
             shop = self.work / what
             shop.mkdir()
             (shop / "a").mkdir()
@@ -1813,13 +1851,16 @@ class Packing(Test):
             def swaps(path, how, **where):
                 if path == (b"a" if what == "folder" else b"file") and "dir_fd" in where:
                     place = shop / "a" if what == "folder" else shop / "a/file"
-                    if not place.is_symlink():
+                    if not (self.root / f"away-{what}").exists():
                         place.rename(self.root / f"away-{what}")
-                        os.symlink(self.outside if what == "folder" else self.outside / "file", place)
+                        if what == "pipe":
+                            os.link(self.outside / "pipe", place)
+                        else:
+                            os.symlink(self.outside if what == "folder" else self.outside / "file", place)
                 return real(path, how, **where)
 
             out = io.BytesIO()
-            whole = names["Zip"](types.SimpleNamespace(write=out.write, flush=out.flush, look=lambda: None), b"top")
+            whole = names["Zip"](types.SimpleNamespace(write=out.write, flush=out.flush), b"top")
             whole.add_folder((), os.stat(shop))
             with unittest.mock.patch("os.open", swaps):
                 for one in names["everything"](real(shop, os.O_RDONLY), set()):

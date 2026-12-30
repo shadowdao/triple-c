@@ -191,13 +191,13 @@ class Granted:
         self.out = sys.stdout.fileno()
         os.set_blocking(self.out, False)
 
-    def look(self, wait=0, writes=False):
-        """Whether something can be written now. Takes note of what is granted."""
+    def look(self, writes):
+        """Waits for one of them: that more is granted, or that something can be written."""
         poll = select.poll()
         poll.register(0, select.POLLIN)
         if writes:
             poll.register(self.out, select.POLLOUT)
-        ready = dict(poll.poll(wait))
+        ready = dict(poll.poll())
         if 0 in ready:
             told = os.read(0, 4096)
             *lines, self.begun = (self.begun + told).split(b"\n")
@@ -213,7 +213,7 @@ class Granted:
             raise Unheard
         rest = memoryview(data)
         while rest:
-            if self.look(None, self.granted > 0):
+            if self.look(self.granted > 0):
                 done = os.write(self.out, rest[: self.granted])
                 rest, self.granted = rest[done:], self.granted - done
         return len(data)
@@ -321,7 +321,6 @@ class Zip:
             while piece and left:
                 to.write(piece[:left])
                 left -= min(left, len(piece))
-                self.out.look()
                 try:
                     piece = os.read(descriptor, PIECE)
                 except OSError:
@@ -364,7 +363,6 @@ def packed(folder, which):
         count, seen = 0, 0
         whole.add_folder((), os.fstat(descriptor))
         for one in everything(descriptor, are_none):
-            out.look()
             count, seen = count + (one.kind in ("file", "folder")), seen + 1
             if count > MOST_PACKED or seen >= MOST_COUNTED:
                 raise Stop("too-large")
