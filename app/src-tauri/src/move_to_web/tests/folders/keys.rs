@@ -104,6 +104,111 @@ async fn what_looks_like_a_key_is_never_ticked_also_if_git_tracks_it() {
     assert!(files_of(&chosen).contains(&"shop/node_modules/a/key.pem"));
 }
 
+/// `secrets.rs` is most often a part of a program. It comes if git tracks it and somebody has
+/// looked at all of it and found nothing.
+#[tokio::test]
+async fn a_program_about_keys_comes_if_nothing_is_found_in_all_of_it() {
+    let world = World::new();
+    world.repository("shop");
+    let harmless = "pub fn read(name: &str) -> String { std::env::var(name).unwrap() }\n";
+    world.work("shop/src/secrets.rs", harmless);
+    world.work("shop/src/ssh_keys.rs", harmless);
+    world.work(
+        "shop/credentials.py",
+        "import os\npassword = os.environ['A']\n",
+    );
+    // Each of these stays marked.
+    world.work("shop/secrets.py", format!("TOKEN = \"{}\"\n", token()));
+    world.work(
+        "shop/late/secrets.py",
+        format!("{}T = \"{}\"\n", "# a line\n".repeat(50_000), token()),
+    );
+    world.work(
+        "shop/wifi/secrets.py",
+        "secrets = {\"password\": \"sommerwiese\"}\n",
+    );
+    world.work("shop/large/secrets.py", "# a line\n".repeat(200_000));
+    world.work("shop/binary/secrets.py", b"a = 1\n\0\0");
+    world.work("shop/data/credentials.json", "{}\n");
+    world.work("shop/ssh/id_rsa.py", harmless);
+    world.commit("shop", "a program about keys");
+    world.work("shop/new/secrets.rs", harmless);
+    world.work("shop/ignored/secrets.rs", harmless);
+    world.work("docs/secrets.rs", harmless);
+    let shown = world.folders().await.shown();
+    let wanted = [
+        ("shop/binary/secrets.py", Why::HasKey, true),
+        ("shop/data/credentials.json", Why::Key, true),
+        ("shop/ignored/secrets.rs", Why::Key, false),
+        ("shop/large/secrets.py", Why::HasKey, true),
+        ("shop/late/secrets.py", Why::HasKey, true),
+        ("shop/new/secrets.rs", Why::Key, false),
+        ("shop/secrets.py", Why::HasKey, true),
+        ("shop/ssh/id_rsa.py", Why::Key, true),
+        ("shop/wifi/secrets.py", Why::HasKey, true),
+    ]
+    .map(|(path, why, is_tracked)| (path.to_string(), why, is_tracked));
+    assert_eq!(keys_of(&shown, "shop"), wanted);
+    let of_docs = [("docs/secrets.rs".to_string(), Why::Key, false)];
+    assert_eq!(keys_of(&shown, "docs"), of_docs);
+
+    let choice = Choice {
+        history: strings(&["shop"]),
+        ..only(&["shop", "docs"])
+    };
+    let chosen = world.chosen(&choice).await;
+    let sent = files_of(&chosen);
+    for path in [
+        "shop/src/secrets.rs",
+        "shop/src/ssh_keys.rs",
+        "shop/credentials.py",
+    ] {
+        let one = chosen.files.iter().find(|file| file.path == path);
+        assert!(!one.unwrap().private, "{path}");
+    }
+    let kept = wanted.iter().chain(&of_docs);
+    let kept = kept.filter(|(path, ..)| sent.contains(&path.as_str()));
+    assert_eq!(kept.count(), 0, "{sent:?}");
+    world.arrives(&choice).await;
+
+    // Of the history only the names are known, so it needs a yes for each of them. Those of
+    // keys themselves come first.
+    let history = &repository(&shown, "shop").history;
+    assert!(history.needs_yes);
+    assert_eq!(
+        history.keys.names,
+        [
+            "data/credentials.json",
+            "ssh/id_rsa.py",
+            "binary/secrets.py",
+            "credentials.py",
+            "large/secrets.py",
+            "late/secrets.py",
+            "secrets.py",
+            "src/secrets.rs",
+            "src/ssh_keys.rs",
+            "wifi/secrets.py",
+        ]
+    );
+}
+
+/// Also if there are more than are kept.
+#[tokio::test]
+async fn names_of_keys_themselves_are_not_lost_among_programs_about_keys() {
+    let world = World::new();
+    world.repository("shop");
+    for number in 0..1_500 {
+        world.work(&format!("shop/a{number:04}/secrets.rs"), "");
+    }
+    world.work("shop/z/server.pem", "x");
+    world.commit("shop", "many");
+    let shown = world.folders().await.shown();
+    let history = &repository(&shown, "shop").history;
+    assert_eq!(history.keys.names[0], "z/server.pem");
+    assert_eq!(history.keys.names[1], "a0000/secrets.rs");
+    assert_eq!(history.keys.count, 1_501);
+}
+
 /// When a folder is ticked that can be made again, the keys in it are asked about too.
 #[tokio::test]
 async fn keys_in_what_is_ticked_besides_stay_until_they_are_ticked() {

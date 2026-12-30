@@ -337,7 +337,7 @@ impl Folders {
                             .keys
                             .iter()
                             .take(MOST_NAMES)
-                            .map(|one| name(one))
+                            .map(|(_, one)| name(one))
                             .collect(),
                     }),
                     is_unsure: known.is_some_and(|known| known.history.is_unsure),

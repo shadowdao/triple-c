@@ -25,6 +25,56 @@ pub fn is_text(data: &[u8]) -> bool {
     })
 }
 
+/// For a program about keys, in which [`is_clear`] always finds something: a fixed text in
+/// quotes behind the name of a secret, as in `password = "VALUE"`, `"password": "VALUE"` and
+/// `const PASSWORD: &str = "VALUE"`. [`keys::in_text`] only finds one that is made by chance.
+pub fn has_fixed_value(text: &str) -> bool {
+    let is_quote = |c: char| matches!(c, '"' | '\'' | '`');
+    let named = |before: &str| {
+        is_name(before.trim_end_matches(|c: char| c.is_whitespace() || is_quote(c) || c == ']'))
+    };
+    text.match_indices([':', '=']).any(|(at, sign)| {
+        // No further than this, or a file of nothing but signs would take for ever.
+        let between: usize = text[at + 1..]
+            .chars()
+            .take(LONGEST)
+            .take_while(|c| c.is_whitespace() || "=>".contains(*c))
+            .map(char::len_utf8)
+            .sum();
+        let behind = &text[at + 1 + between..];
+        // `b"VALUE"`, `f"VALUE"`, `r#"VALUE"#`
+        let start: usize = behind
+            .chars()
+            .take(3)
+            .take_while(|c| c.is_ascii_alphabetic() || *c == '#')
+            .count();
+        let Some(quote) = behind[start..].chars().next().filter(|c| is_quote(*c)) else {
+            return false;
+        };
+        // Of `""` nothing is left, and `"""` begins a longer one.
+        let value = &behind[start + 1..];
+        let value = value
+            .strip_prefix(&format!("{quote}{quote}"))
+            .unwrap_or(value);
+        let value = value.split([quote, '\n']).next().unwrap_or("");
+        if is_harmless(value) {
+            return false;
+        }
+        let from = (at.saturating_sub(LONGEST)..=at)
+            .find(|from| text.is_char_boundary(*from))
+            .unwrap_or(at);
+        let before = &text[from..at];
+        let line = before
+            .rfind(['\n', ';', ',', '(', '{'])
+            .map_or(0, |at| at + 1);
+        named(before)
+            || (sign == "="
+                && before[line..]
+                    .split_once(':')
+                    .is_some_and(|(before, _)| named(before)))
+    })
+}
+
 fn has_value(text: &str) -> bool {
     let lines: Vec<&str> = text
         .split(['\n', '\r'])

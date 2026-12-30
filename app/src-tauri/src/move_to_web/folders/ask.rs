@@ -192,7 +192,9 @@ impl Sum {
 /// Names of keys in the history.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct History {
-    pub keys: BTreeSet<String>,
+    /// Names that are those of a key themselves come before those of programs about keys
+    /// (`true`). Only the names are known, so all of them need a yes.
+    pub keys: BTreeSet<(bool, String)>,
     /// More than are kept.
     pub more: u64,
     /// Not all of it was looked through.
@@ -594,13 +596,15 @@ impl<'a> Parts<'a> {
             }
             let path = String::from_utf8_lossy(record);
             let parts: Vec<&str> = path.split('/').collect();
-            if matches!(named(&parts), Named::Key | Named::IsToken) {
-                let shown = keys::blanked_path(&path);
-                if found.keys.len() < MOST_NAMED {
-                    found.keys.insert(shown);
-                } else if !found.keys.contains(&shown) {
-                    found.more += 1;
-                }
+            let is_about = match named(&parts) {
+                Named::Key | Named::IsToken => false,
+                Named::AboutKeys => true,
+                Named::Fine | Named::Doubtful => return Ok(()),
+            };
+            found.keys.insert((is_about, keys::blanked_path(&path)));
+            if found.keys.len() > MOST_NAMED {
+                found.keys.pop_last();
+                found.more += 1;
             }
             Ok(())
         })?;

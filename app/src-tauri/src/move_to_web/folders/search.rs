@@ -87,6 +87,9 @@ pub enum Named {
     Fine,
     /// It goes only if the stricter search finds nothing in it.
     Doubtful,
+    /// A program of which only a word in its name is one of keys. If git tracks it, it goes
+    /// if nothing is found in all of it, else it is a key.
+    AboutKeys,
     Key,
     /// The name itself has a token in it, so it is never shown as it is.
     IsToken,
@@ -118,13 +121,15 @@ pub fn named(parts: &[&str]) -> Named {
         && !file.starts_with('.');
     if is_of_program {
         Named::Doubtful
+    } else if is_by_itself(at) && keys::is_program_about_keys(file) {
+        Named::AboutKeys
     } else {
         Named::Key
     }
 }
 
 /// What is in a file, as marks for the tree.
-fn marks_of(data: &[u8], size: u64, is_doubtful: bool) -> u16 {
+fn marks_of(data: &[u8], size: u64, named: Named) -> u16 {
     let mut marks = mark::SEARCHED;
     if data.starts_with(b"#!") || data.starts_with(b"\x7fELF") {
         marks |= mark::IS_PROGRAM;
@@ -132,8 +137,14 @@ fn marks_of(data: &[u8], size: u64, is_doubtful: bool) -> u16 {
     let is_wide = data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff");
     let is_binary = !is_wide && data[..data.len().min(8_000)].contains(&0);
     // Its name is one of keys, so it goes only if somebody has looked at all of it.
-    if is_doubtful {
+    if named == Named::Doubtful {
         if size > keys::MOST_DOUBTED || !doubt::is_clear(data) {
+            marks |= mark::HAS_KEY;
+        }
+    } else if named == Named::AboutKeys {
+        let is_whole = size == data.len() as u64 && doubt::is_text(data);
+        let has_fixed = || std::str::from_utf8(data).is_ok_and(doubt::has_fixed_value);
+        if !is_whole || keys::in_text(data) || has_fixed() {
             marks |= mark::HAS_KEY;
         }
     } else if is_binary || size > keys::MOST_READ as u64 {
@@ -144,37 +155,35 @@ fn marks_of(data: &[u8], size: u64, is_doubtful: bool) -> u16 {
     marks
 }
 
-/// Looks into these and marks them in the tree. The second of each says whether
-/// it is doubtful.
+/// Looks into these and marks them in the tree. The second of each is what its name says.
 pub async fn look_into(
     inside: &Inside,
     tree: &mut Tree,
-    those: Vec<(Id, bool)>,
+    those: Vec<(Id, Named)>,
 ) -> Result<(), MoveError> {
-    let (mut plain, mut doubtful) = (Vec::new(), Vec::new());
+    let (mut plain, mut doubtful, mut about) = (Vec::new(), Vec::new(), Vec::new());
     let mut size = 0;
-    for (id, is_doubtful) in those {
-        // Until it was read.
-        tree[id].marks |= mark::SEARCHED
-            | if is_doubtful {
-                mark::HAS_KEY
-            } else {
-                mark::NOT_SEARCHED
-            };
+    for (id, named) in those {
+        let (list, until_read) = match named {
+            Named::Doubtful => (&mut doubtful, mark::HAS_KEY),
+            Named::AboutKeys => (&mut about, mark::HAS_KEY),
+            _ => (&mut plain, mark::NOT_SEARCHED),
+        };
+        tree[id].marks |= mark::SEARCHED | until_read;
         let is_small = tree[id].size <= keys::MOST_READ as u64;
         if !is_small || size + tree[id].size > MOST_LOOKED {
             continue;
         }
         size += tree[id].size;
-        if is_doubtful {
-            doubtful.push(id);
-        } else {
-            plain.push(id);
-        }
+        list.push(id);
     }
-    for (ids, is_doubtful) in [(plain, false), (doubtful, true)] {
+    for (ids, named) in [
+        (plain, Named::Fine),
+        (doubtful, Named::Doubtful),
+        (about, Named::AboutKeys),
+    ] {
         let most = keys::MOST_READ as u64;
-        let look = move |data: &[u8], size| marks_of(data, size, is_doubtful);
+        let look = move |data: &[u8], size| marks_of(data, size, named);
         for (id, marks) in read(inside, tree, ids, most, look).await? {
             tree[id].marks &= !(mark::HAS_KEY | mark::NOT_SEARCHED);
             tree[id].marks |= marks;

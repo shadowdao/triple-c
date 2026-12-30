@@ -1188,6 +1188,8 @@ never a "move".
   - **Git must not run what a repository names** (`ask.rs`): our settings go over the repository's through `GIT_CONFIG_COUNT`, a
     canary says whether they hold, and every new question to git goes through `g`, or `told` if it reads from a pipe. The traps are in
     `tests/folders/hostile.rs`: add one for each new setting of git that can name a program.
+  - A tracked program like `secrets.rs` (`Named::AboutKeys`) comes by itself only if all of it was read and neither `keys::in_text` nor
+    `doubt::has_fixed_value` finds anything. Endings of data, settings, texts and shell scripts are not on that list, on purpose.
   - `names.rs` and `links.rs` have the same rules as `web/server/src/moves/triple-c-files`. Change both:
     `tests/folders/program.rs` asks both the same, and `World::arrives` has the real program place what was chosen.
 - **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:

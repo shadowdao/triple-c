@@ -330,16 +330,20 @@ fn key(tree: &Tree, id: Id) -> Option<Why> {
     }
 }
 
-/// What the name says, without that of the folder of the project.
+/// What the name says, without that of the folder of the project. What git does not track is
+/// no part of a program.
 pub fn name_of(tree: &Tree, id: Id) -> Named {
     let path = tree.path(id);
     let parts: Vec<&str> = path.split('/').collect();
-    named(&parts[usize::from(parts.len() > 1)..])
+    match named(&parts[usize::from(parts.len() > 1)..]) {
+        Named::AboutKeys if !tree[id].has(mark::TRACKED) => Named::Key,
+        named => named,
+    }
 }
 
 /// What has to be searched before this can be said: everything that comes and
-/// what git ignores. The second says whether it is doubtful.
-pub fn to_search(tree: &Tree, found: &Sorted) -> Vec<(Id, bool)> {
+/// what git ignores. The second is what its name says.
+pub fn to_search(tree: &Tree, found: &Sorted) -> Vec<(Id, Named)> {
     let is_asked = |id: &Id| {
         tree[*id].kind == Kind::File
             && !tree[*id].has(mark::SEARCHED)
@@ -354,7 +358,7 @@ pub fn to_search(tree: &Tree, found: &Sorted) -> Vec<(Id, bool)> {
     those.sort_by_key(|id| found.fates[*id as usize] != Fate::Comes);
     those
         .into_iter()
-        .map(|id| (id, name_of(tree, id) == Named::Doubtful))
+        .map(|id| (id, name_of(tree, id)))
         .collect()
 }
 

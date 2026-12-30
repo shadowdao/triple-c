@@ -1,5 +1,6 @@
 //! What is worked out without a container.
 
+use super::super::super::doubt::has_fixed_value;
 use super::super::super::folders::again::{compare, packed_refs};
 use super::super::super::folders::choose::File;
 use super::super::super::folders::config::{values, Lost, Setting};
@@ -172,9 +173,72 @@ fn a_part_of_a_program_about_keys_is_no_key() {
         ("secrets/settings.json", Named::Key),
         (".aws/settings.json", Named::Doubtful),
         ("deploy/.env.production", Named::Key),
+        // Only a word in the name of a program.
+        ("src/secrets.rs", Named::AboutKeys),
+        ("src/ssh_keys.rs", Named::AboutKeys),
+        ("credentials.py", Named::AboutKeys),
+        ("src/apiKeys.TS", Named::AboutKeys),
+        // The name of a key itself, whatever is behind it.
+        ("src/id_rsa.rs", Named::Key),
+        ("src/id_ed25519.py", Named::Key),
+        ("src/server.key.py", Named::Key),
+        (".env.js", Named::Key),
+        (".secrets.py", Named::Key),
+        // No program: a copy, a text, data, settings, a list for the shell.
+        ("src/secrets.py.bak", Named::Key),
+        ("passwords.md", Named::Key),
+        ("credentials.json", Named::Key),
+        ("secrets.yaml", Named::Key),
+        ("secrets.toml", Named::Key),
+        ("secrets.ini", Named::Key),
+        ("secrets.txt", Named::Key),
+        ("secrets.tfvars", Named::Key),
+        ("secrets.sh", Named::Key),
+        ("secrets.sql", Named::Key),
+        ("secrets", Named::Key),
+        // The folder says it too.
+        ("secrets/credentials.py", Named::Key),
     ] {
         let parts: Vec<&str> = path.split('/').collect();
         assert_eq!(named(&parts), wanted, "{path}");
+    }
+}
+
+#[test]
+fn a_fixed_value_behind_the_name_of_a_secret_is_found() {
+    for text in [
+        "password = \"sommerwiese\"",
+        "secrets = {\"ssid\": \"garden\", \"password\": \"sommerwiese\"}",
+        "const DB_PASSWORD: &str = \"sommerwiese\";",
+        "static TOKEN: &[u8] = b\"sommerwiese\";",
+        "let apiKey = `sommerwiese`;",
+        "'secret' => 'sommerwiese',",
+        "PASSWORD =\n    'sommerwiese'",
+        "PASSWORD = \"\"\"sommerwiese\"\"\"",
+        "config[\"password\"] = \"sommerwiese\"",
+        "password := \"sommerwiese\"",
+        "ü password = r#\"sommerwiese\"#",
+    ] {
+        assert!(has_fixed_value(text), "{text}");
+    }
+    for text in [
+        "password = input()",
+        "password = os.environ[\"DB_PASSWORD\"]",
+        "password = \"\"",
+        "password = \"\", \"garden\"",
+        "password: String,\n    name: \"garden\"",
+        "password = \"changeme\"",
+        "fn password(name: &str) -> String { let name = \"garden\"; }",
+        "let name = \"password\";",
+        "",
+    ] {
+        assert!(!has_fixed_value(text), "{text}");
+    }
+    // The largest file that is looked at, made to take as long as it can.
+    for text in ["=", "=\"", " =", "password: ", "a:\""] {
+        let start = std::time::Instant::now();
+        has_fixed_value(&text.repeat((1 << 20) / text.len()));
+        assert!(start.elapsed().as_secs() < 30, "{text}");
     }
 }
 

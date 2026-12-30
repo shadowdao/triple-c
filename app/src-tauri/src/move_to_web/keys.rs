@@ -58,6 +58,14 @@ const TEXTS: &[&str] = &[
     "hpp", "cs", "php", "pl", "lua", "swift", "r", "sql", "css", "scss", "vue", "svelte",
 ];
 
+/// Programs only: no text for people, no data or settings, and no script for a
+/// shell, which is often just a list of values.
+#[rustfmt::skip]
+const PROGRAMS: &[&str] = &[
+    "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "rb", "go", "rs", "java", "kt", "c", "h", "cpp",
+    "hpp", "cs", "php", "pl", "lua", "swift", "r", "vue", "svelte",
+];
+
 #[rustfmt::skip]
 const FOLDERS: &[&str] = &[
     "secret", "secrets", "credential", "credentials", "creds", "password", "passwords", "token",
@@ -192,6 +200,20 @@ fn like_a_key(parts: &[&str]) -> Option<usize> {
 /// A text for people or a program, by its ending.
 pub fn is_source(name: &str) -> bool {
     is_text(&name.to_lowercase())
+}
+
+/// `secrets.rs`: a program by its ending, of which a word says what it is about.
+/// `id_rsa.rs` and `server.key.rs` have the name of a key itself.
+pub fn is_program_about_keys(name: &str) -> bool {
+    let small = name.to_lowercase();
+    let is_program = small
+        .rsplit_once('.')
+        .is_some_and(|(stem, end)| !stem.is_empty() && PROGRAMS.contains(&end));
+    let whole = without_copy(&small);
+    let has_ending = whole.split('.').skip(1).any(|part| ENDINGS.contains(&part));
+    let stem = whole.split('.').next().unwrap_or("");
+    let is_key_of_ssh = words(stem).first().is_some_and(|word| word == "id");
+    is_program && !small.starts_with('.') && !has_ending && !is_key_of_ssh && is_a_key(name)
 }
 
 fn is_text(name: &str) -> bool {
