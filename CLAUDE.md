@@ -1184,7 +1184,8 @@ never a "move".
   no value either. Change a
   rule only with tests in both directions, and try it with many real skills. A skill whose set of files is another one than at the choice stays as a whole.
 - **`folders/` looks through `/workspace` for the files of a project** (format 2, `docs/superpowers/specs/2026-12-29-web-move-format-2.md`).
-  Nothing calls it yet. `Folders::look`, `shown()` for a page, `choose()` for what somebody has ticked.
+  `folders::look`, `shown()` for a page, `choose()` for what somebody has ticked. The commands are there (`web_copy_look_files`, `web_copy_check_files`,
+  `files` of `web_copy_sign_in`, `web_copy_without_files`), but no page calls them yet.
   - **Git must not run what a repository names** (`ask.rs`): our settings go over the repository's through `GIT_CONFIG_COUNT`, a
     canary says whether they hold, and every new question to git goes through `g`, or `told` if it reads from a pipe. The traps are in
     `tests/folders/hostile.rs`: add one for each new setting of git that can name a program.
@@ -1206,6 +1207,14 @@ never a "move".
   - Skills, agents and commands in a `.claude` of the project need the yes of `brings.rs` (`links::in_claude`; `in_claude` in `triple-c-files`).
   - `names.rs` and `links.rs` have the same rules as `web/server/src/moves/triple-c-files`. Change both:
     `tests/folders/program.rs` asks both the same, and `World::arrives` has the real program place what was chosen.
+- **`project.rs` sends the files of a project in rounds**, since people go on working in it: each round looks at everything anew (`folders/later.rs`) and sends
+  what is not in the system as it is now; the last one is a single bundle in which all came exactly as the look had it. Whoever never rests comes as he is after
+  a few rounds, and a repository then without its history.
+  - **What `tar` brings is not what was looked at** until size and time are compared. A changed file is searched for keys again before it goes.
+  - **Nothing that nobody saw at the choice comes in silence, and nothing that was agreed stays away in silence**: `Told` keeps what was shown, and
+    `StayedWhy` has a reason for each difference. `history::Against::is_within` says whether the yes to a history still holds.
+  - Two pieces at once only if the service says so (`at_once`) and only if that is a quarter faster (`lanes.rs`). Before any question with a body both have to be over.
+  - A copy without files of the project stays format 1, to the byte, and its `plan.json` version 1. With them it is version 2, so an older app does not go on with it.
 - **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:
   the container can lie about both. What is over a limit is an error or a number that is shown, never cut in silence.
   The same for what goes to the page: `Inventory.unlisted` says how much is not in its lists.
@@ -1245,7 +1254,7 @@ never a "move".
 - `run.rs` asks the service at each turn where the copy is and goes on from there, so a break, a lost answer and a
   restart are the same case. Whatever repeats must have an end if nothing moves on, or wait visibly.
 - Tests: `tests/sending.rs` against a small service in the process (`tests/service.rs`); `tests/whole.rs` (ignored) from
-  a container through the app's code and the **real** service into another container. Run it after changes to
+  a container through the app's code and the **real** service into another container, with files of a project and without. Run it after changes to
   `client.rs`, `run.rs` or the service's `moves`; how is written at its top. `tests/live_copy.rs` is the app as
   a program for the service's live test into a VM (`a_copy_from_first_to_last` in `web/server/tests/live_proxmox.rs`).
 
