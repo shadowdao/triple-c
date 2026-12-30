@@ -317,6 +317,7 @@ impl<S: Source> Run<S> {
     /// Before anything was asked.
     pub fn progress(&self, copying: &Copying) -> Progress {
         Progress {
+            // What is sent twice comes to it as it is known: "330 MB of 301 MB" says nothing.
             all: copying.plan().seen(),
             ..self.now.clone()
         }
@@ -419,6 +420,7 @@ impl<S: Source> Run<S> {
             open.has_arrived(number)?;
         }
         self.now.done = open.bytes_of(shown.unpacked);
+        self.now.all = self.now.all.max(self.now.done);
         self.unpacked = self.now.done;
         // Whoever goes on may have brought back what was missing.
         let looks_again = self.is_first
@@ -533,6 +535,7 @@ impl<S: Source> Run<S> {
     async fn send(&mut self, copying: &Copying, bundle: &Bundle) -> Result<Next, Halt> {
         let client = self.job.client.clone();
         let before = self.now.done;
+        self.now.all = self.now.all.max(before + bundle.bytes);
         self.now.stage = Stage::Sending;
         self.report(None);
         let (mut there, mut takes_two) =

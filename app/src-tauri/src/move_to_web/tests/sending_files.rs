@@ -388,6 +388,27 @@ async fn closed_in_the_middle_it_goes_on_and_brings_what_was_changed_since() {
 // ── what passes, and what does not ───────────────────────────────────────────
 
 #[tokio::test]
+async fn it_never_says_that_more_is_done_than_there_is() {
+    let service = Service::start().await;
+    service.takes_files();
+    let world = project();
+    // It never rests, so it is sent more than once.
+    let log = world.workspace.join("shed/a.txt");
+    world.before_tar(&format!("echo more >> '{}'", log.display()), false);
+    let app = App::of(world, memory());
+    app.begun_with(&service, &choice()).await;
+    app.done().await;
+    let seen = app.seen.lock().unwrap();
+    let steps = seen.iter().filter_map(|view| match view {
+        View::Going { progress, .. } => Some((progress.done, progress.all)),
+        _ => None,
+    });
+    let steps: Vec<(u64, u64)> = steps.collect();
+    assert!(steps.iter().all(|(done, all)| done <= all), "{steps:?}");
+    assert!(steps.last().unwrap().1 > steps[0].1, "{steps:?}");
+}
+
+#[tokio::test]
 async fn a_full_system_is_waited_for_until_there_is_room() {
     let service = Service::start().await;
     service.takes_files();
