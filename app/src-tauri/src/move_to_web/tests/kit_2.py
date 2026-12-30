@@ -3,8 +3,9 @@
   kit_2.py MOVES names       [[kind, text]]                   -> whether each may come
   kit_2.py MOVES links       [{links, files, folders}]        -> {leads, runs} for each, or null if one leads out
   kit_2.py MOVES place ROOT  {files: [{path, from, time, run, private}], more} -> {items, state}
+  kit_2.py MOVES bundles ROOT {plan, bundles: [path]}         -> {items, state}: the same of what the app has made
 
-MOVES is the folder of the program. `place` makes ROOT/claude and puts all into ROOT/workspace. What comes and what is
+MOVES is the folder of the program. The last two make ROOT/claude and put all into ROOT/workspace. What comes and what is
 answered is JSON.
 """
 
@@ -73,11 +74,34 @@ def call(*arguments):
     return answer
 
 
-def place(root, copy):
+def begin_in(root, plan):
     os.umask(0o022)
     kit.CLAUDE, kit.WORKSPACE = f"{root}/claude", f"{root}/workspace"
     kit.MOVES, kit.LEAST_FREE = kit.CLAUDE + "/.triple-c-moves", 1 << 20
-    os.makedirs(kit.WORKSPACE)
+    os.makedirs(kit.WORKSPACE, exist_ok=True)
+    call("begin", MOVE, json.dumps(plan))
+
+
+def unpack(number, data):
+    digest = hashlib.sha256(data).hexdigest()
+    Path(f"{kit.WORKSPACE}/.triple-c-moves/{MOVE}/pieces/{number}.{digest}.0.{len(data)}").write_bytes(data)
+    call("unpack", MOVE, number, len(data), digest)
+
+
+def placed(bundles):
+    state = call("place", MOVE, bundles)
+    return {"items": call("state", MOVE, "items", 0)["items"], "state": state}
+
+
+def place_bundles(root, copy):
+    plan = {"format": 2, "from": "desktop", "project": "Garden", "memory": "beside", **copy["plan"]}
+    begin_in(root, plan)
+    for number, path in enumerate(copy["bundles"], 1):
+        unpack(number, Path(path).read_bytes())
+    return placed(len(copy["bundles"]))
+
+
+def place(root, copy):
     files = [
         archives.File(f"workspace/{one['path']}", Path(one["from"]).read_bytes(), one["time"], one["run"], private=one["private"])
         for one in copy["files"]
@@ -87,13 +111,9 @@ def place(root, copy):
         "format": 2, "from": "desktop", "project": "Garden", "files": lines, "bytes": size, "memory": "beside",
         "workspace_files": lines, "workspace_bytes": size, "largest": 1 << 30,
     }  # fmt: skip
-    call("begin", MOVE, json.dumps(plan))
-    data = archives.bundle(files, copy["more"], move=MOVE)
-    digest = hashlib.sha256(data).hexdigest()
-    Path(f"{kit.WORKSPACE}/.triple-c-moves/{MOVE}/pieces/1.{digest}.0.{len(data)}").write_bytes(data)
-    call("unpack", MOVE, 1, len(data), digest)
-    state = call("place", MOVE, 1)
-    return {"items": call("state", MOVE, "items", 0)["items"], "state": state}
+    begin_in(root, plan)
+    unpack(1, archives.bundle(files, copy["more"], move=MOVE))
+    return placed(1)
 
 
 given = json.load(sys.stdin)
@@ -101,6 +121,8 @@ if VERB == "names":
     answer = [KINDS[kind](text) for kind, text in given]
 elif VERB == "links":
     answer = [follow(one) for one in given]
+elif VERB == "bundles":
+    answer = place_bundles(sys.argv[3], given)
 else:
     answer = place(sys.argv[3], given)
 json.dump(answer, sys.stdout)

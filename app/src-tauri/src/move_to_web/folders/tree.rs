@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 
+use serde::{Deserialize, Serialize};
+
 use super::shown;
 use crate::move_to_web::error::MoveError;
 use crate::move_to_web::inside::{broken, Inside};
@@ -98,7 +100,7 @@ pub struct Node {
 
 /// Which file it was, and as it was then. Another one means that it has to be
 /// read again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Seen {
     pub size: u64,
     pub time: (u64, u32),

@@ -33,6 +33,8 @@ pub enum MoveError {
     },
     /// What is chosen of the project is more than a copy can hold.
     OverLimit(OverLimit),
+    /// So much was changed in the project since it was announced that it does not fit any more.
+    Outgrown,
     NothingChosen,
     /// The person has not said yes to what conversations can contain.
     NotAgreed,
@@ -140,6 +142,9 @@ impl std::fmt::Display for MoveError {
                 )
             }
             MoveError::OverLimit(over) => return over.fmt(f),
+            MoveError::Outgrown => {
+                "Much more was changed in the project's folders than was left for that. Cancel the copy and begin again with a new code."
+            }
             MoveError::NothingChosen => "Nothing is chosen that could be copied.",
             MoveError::NotAgreed => "What you have chosen can contain passwords and keys. Confirm that first.",
             MoveError::Changed { name } => {

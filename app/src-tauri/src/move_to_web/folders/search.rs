@@ -160,6 +160,11 @@ fn marks_of(data: &[u8], size: u64, named: Named) -> u16 {
     marks
 }
 
+/// The same question about bytes that are about to go.
+pub fn has_key(data: &[u8], size: u64, named: Named) -> bool {
+    marks_of(data, size, named) & mark::HAS_KEY != 0
+}
+
 /// Looks into these and marks them in the tree. The second of each is what its name says.
 pub async fn look_into(
     inside: &Inside,

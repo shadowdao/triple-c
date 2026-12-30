@@ -1,9 +1,9 @@
 //! A repository that somebody works in while it is looked at, or between two looks.
 
-use super::super::super::folders::again::compare;
+use super::super::super::folders::again::{compare, Was};
 use super::super::super::folders::ask;
+use super::super::super::folders::choose::File;
 use super::super::super::folders::repositories::Obstacle;
-use super::super::super::folders::tree::Seen;
 use super::*;
 
 /// Runs this in `shop` whenever git was asked and before it is looked at again.
@@ -53,12 +53,15 @@ async fn one_that_never_rests_comes_without_its_history() {
     assert!(chosen.repositories.is_empty() && files_of(&chosen).contains(&"shop/a.txt"));
 }
 
-fn seen(chosen: &Chosen) -> BTreeMap<String, Seen> {
-    chosen
-        .files
-        .iter()
-        .map(|file| (file.path.clone(), file.seen))
-        .collect()
+fn seen(chosen: &Chosen) -> BTreeMap<String, Was> {
+    let was = |file: &File| Was {
+        seen: Some(file.seen),
+        size: file.size,
+        run: file.run,
+        private: file.private,
+    };
+    let files = chosen.files.iter();
+    files.map(|file| (file.path.clone(), was(file))).collect()
 }
 
 /// What was sent before and what the second look adds are together what is there now.

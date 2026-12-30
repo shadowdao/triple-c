@@ -11,7 +11,7 @@ use super::links::{self, Word};
 use super::names::{is_place, Stage, IN_WORKSPACE};
 use super::repositories::{coming, Belongs, Obstacle, Repository};
 use super::search::{self, look_into};
-use super::sort::{sort, to_search, Fate, Sorted, Why};
+use super::sort::{sort, to_search, Fate, Sorted};
 use super::tree::{mark, Id, Kind, Seen, ROOT};
 use super::Folders;
 use crate::move_to_web::brings;
@@ -20,7 +20,7 @@ use crate::move_to_web::inside::Inside;
 use crate::move_to_web::rules;
 
 /// Of a copy, by the format.
-const MOST_BYTES: u64 = 64 << 30;
+pub const MOST_BYTES: u64 = 64 << 30;
 const MOST_FOLDERS: usize = 1_000;
 /// Of all skills, agents and commands of a project, so much is read.
 const MOST_BROUGHT: u64 = 256 << 20;
@@ -150,7 +150,7 @@ impl Folders {
         })
     }
 
-    fn ticks(&self, choice: &Choice) -> Result<HashSet<Id>, MoveError> {
+    pub(super) fn ticks(&self, choice: &Choice) -> Result<HashSet<Id>, MoveError> {
         let changed = |path: &String| MoveError::Changed {
             name: rules::shown(&crate::move_to_web::keys::blanked_path(path), 300),
         };
@@ -269,7 +269,7 @@ impl Folders {
                     _ => choice.loose.contains(name),
                 };
             }
-            if !is_wanted {
+            if !is_wanted || self.withheld.contains(&id) {
                 continue;
             }
             let place = match self.fate(id) {
@@ -689,6 +689,10 @@ impl Chosen {
     pub fn in_list(path: &str) -> String {
         format!("{IN_WORKSPACE}{path}")
     }
+
+    pub fn out_of_list(path: &str) -> &str {
+        path.strip_prefix(IN_WORKSPACE).unwrap_or(path)
+    }
 }
 
 /// Never sent: what of the settings, hooks and refs stays with a repository.
@@ -764,12 +768,4 @@ pub fn amounts(folders: &Folders, sorted: &Sorted) -> HashMap<Id, Amount> {
         }
     }
     found
-}
-
-/// Why something stays, as it is counted for the page.
-pub fn why_of(fate: Fate) -> Option<Why> {
-    match fate {
-        Fate::Stays(why) => Some(why),
-        _ => None,
-    }
 }

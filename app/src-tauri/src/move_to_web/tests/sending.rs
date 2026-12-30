@@ -50,6 +50,7 @@ const FAST: Timing = Timing {
     again: Duration::from_millis(20),
     longest: Duration::from_millis(100),
     felt: Duration::from_secs(20),
+    measure: 8 << 20,
 };
 
 pub(super) fn memory() -> Keep {
@@ -97,7 +98,7 @@ impl App {
     pub async fn sign_in(&self, line: &str) -> Result<View, String> {
         let choice = self.choice().await;
         self.copies
-            .sign_in(&self.project, self.source(), line, &choice)
+            .sign_in(&self.project, self.source(), line, &choice, None)
             .await
     }
 
@@ -331,6 +332,7 @@ async fn everything_that_was_chosen_arrives_and_nothing_stays_here() {
         conversations,
         has_memory,
         trouble,
+        files: None,
     } = app.sign_in(&service.line()).await.unwrap()
     else {
         panic!("not signed in");
@@ -382,7 +384,7 @@ async fn a_code_is_not_used_up_for_nothing() {
     let line = service.line();
     let refused = app
         .copies
-        .sign_in(&app.project, app.source(), &line, &choice)
+        .sign_in(&app.project, app.source(), &line, &choice, None)
         .await;
     assert!(refused.unwrap_err().contains("Confirm that first"));
     let closed = App::with(Keep::Broken);
@@ -1155,7 +1157,7 @@ async fn two_copies_of_one_project_do_not_mix() {
     app.sign_in(&service.line()).await.unwrap();
     let again = app
         .copies
-        .sign_in(&app.project, app.source(), &line, &choice);
+        .sign_in(&app.project, app.source(), &line, &choice, None);
     let error = again.await.unwrap_err();
     assert!(error.contains("not finished"), "{error}");
     assert_eq!(other.count(""), 0);
@@ -1170,7 +1172,7 @@ async fn a_dialog_that_is_closed_ends_looking_but_not_signing_in() {
     // The code would be used up, and nobody would have the pass.
     let signing = app
         .copies
-        .sign_in(&app.project, app.source(), &line, &choice);
+        .sign_in(&app.project, app.source(), &line, &choice, None);
     let closing = async {
         while app.view() == View::None {
             app.copies.stop_looking(&app.project);

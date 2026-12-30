@@ -1,6 +1,7 @@
 //! A copy under way: makes its bundles, one after another.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -11,11 +12,14 @@ use super::about::{is_doubtful, is_main, is_read};
 use super::brings::{self, Word, Words};
 use super::doubt;
 use super::error::MoveError;
+use super::folders::repositories::Obstacle;
+use super::folders::sort::Why;
 use super::inside::{self, broken, Inside};
 use super::keys;
 use super::listing::Listing;
 use super::pack::{self, hex, Entry};
 use super::plan::{is_cut, Plan, Planned, GROWTH};
+use super::project::{At, Bundled, Next, Sender};
 use super::rules::{self, Kind, INSTRUCTIONS};
 use super::store::Folder;
 
@@ -25,6 +29,8 @@ pub const MOST_PIECE: usize = 512 << 10;
 const PLAN: &str = "plan.json";
 const MADE: &str = "made.json";
 const VERSION: u32 = 1;
+/// With files of the project. An app that knows none of them must not go on with it.
+const VERSION_OF_FILES: u32 = 2;
 /// How often a bundle is begun again because a file became shorter meanwhile.
 const TRIES: usize = 4;
 
@@ -42,11 +48,28 @@ struct Record {
     made: Vec<Made>,
     /// What stayed behind after the last bundle, once there is nothing more.
     end: Option<Vec<Stayed>>,
+    /// Of the bundles before this one nobody asks any more how often it was looked again
+    /// ([`Copying::look_again`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    looks_from: usize,
+    /// What stayed of the last parts of `~/.claude`, if they have no bundle and files of the
+    /// project come after them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    home_left: Vec<Stayed>,
 }
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
+}
+
+/// So often what was changed is sent once more at the end. Whoever works on and on would
+/// wait forever otherwise.
+const MOST_ENDS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Made {
-    /// Which part of the plan it is. One of which nothing is left has no bundle.
+    /// Which part of the plan it is. One of which nothing is left has no bundle. With files of
+    /// the project it is behind the last of them.
     batch: usize,
     size: u64,
     sha256: String,
@@ -55,6 +78,9 @@ struct Made {
     /// How much of [`GROWTH`] it took.
     growth: u64,
     stayed: Vec<Stayed>,
+    /// [`Bundled::said`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<String>,
 }
 
 /// Something that was chosen and could not be copied.
@@ -78,6 +104,20 @@ pub enum StayedWhy {
     Changed,
     /// A key or a token is in it since it was chosen.
     HasKey,
+    // The rest is only of the project, whose paths begin with `workspace/`.
+    /// Something that was ticked by itself is not there any more. Nobody would miss it.
+    Removed,
+    /// New since, and off as others of its kind: git ignores it, or it can be made again.
+    Off,
+    /// It can run something by itself, and nobody said yes to it.
+    Runs,
+    CannotCome(Why),
+    /// Something of a `.git` that has no place in the system.
+    OfGit,
+    /// The files of this repository come, but not its history.
+    History(Obstacle),
+    /// The same, since something in it looks like a key.
+    HistoryHasKey,
 }
 
 /// A bundle that lies on this computer.
@@ -110,9 +150,10 @@ pub struct Copying {
     created: u64,
     plan: Plan,
     record: Record,
+    sender: Sender,
 }
 
-fn bundle_name(number: u32) -> String {
+pub fn bundle_name(number: u32) -> String {
     format!("bundle-{number}.tar.gz")
 }
 
@@ -146,7 +187,10 @@ impl Copying {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |now| now.as_secs());
         let saved = Saved {
-            version: VERSION,
+            version: match plan.project {
+                Some(_) => VERSION_OF_FILES,
+                None => VERSION,
+            },
             move_id: move_id.to_string(),
             created,
             plan,
@@ -158,6 +202,7 @@ impl Copying {
             created,
             plan: saved.plan,
             record: Record::default(),
+            sender: Sender::default(),
         })
     }
 
@@ -167,7 +212,7 @@ impl Copying {
         let folder = Folder::of(root, project_id)?;
         let Some(saved) = folder
             .load::<Saved>(PLAN)?
-            .filter(|saved| saved.version == VERSION)
+            .filter(|saved| matches!(saved.version, VERSION | VERSION_OF_FILES))
         else {
             return Ok(None);
         };
@@ -189,6 +234,7 @@ impl Copying {
             created,
             plan,
             record,
+            sender: Sender::default(),
         }))
     }
 
@@ -235,11 +281,53 @@ impl Copying {
 
     /// What of the plan could not be copied, as far as bundles are made.
     pub fn stayed(&self) -> impl Iterator<Item = &Stayed> {
-        self.record
-            .made
-            .iter()
+        let made = &self.record.made;
+        let of_home = made.iter().take(self.of_home());
+        // Of the project only what the last look has found: before, it was another one.
+        let last = made.iter().skip(self.of_home()).last();
+        let last = last.filter(|_| self.record.end.is_none());
+        of_home
+            .chain(last)
             .flat_map(|made| &made.stayed)
+            .chain(&self.record.home_left)
             .chain(self.record.end.iter().flatten())
+    }
+
+    /// How many bundles are of `~/.claude`. They are the first.
+    fn of_home(&self) -> usize {
+        let batches = self.plan.batches.len();
+        let made = self.record.made.iter();
+        made.take_while(|made| made.batch < batches).count()
+    }
+
+    /// The service takes no files. Only as long as nothing of it was sent.
+    pub fn leave_files(&mut self) -> Result<(), MoveError> {
+        if !self.record.made.is_empty() {
+            return Err(MoveError::Unexpected);
+        }
+        if self.plan.seen_files_at_home() == 0 {
+            return Err(MoveError::NothingChosen);
+        }
+        self.plan.project = None;
+        let saved = Saved {
+            version: VERSION,
+            move_id: self.move_id.clone(),
+            created: self.created,
+            plan: self.plan.clone(),
+        };
+        self.folder.save(PLAN, &saved)
+    }
+
+    /// Somebody has seen that something is missing, and has perhaps brought it back. So
+    /// the end is not the end: the next bundle is looked for once more.
+    pub fn look_again(&mut self) -> Result<bool, MoveError> {
+        if self.plan.project.is_none() || self.record.end.is_none() {
+            return Ok(false);
+        }
+        self.record.end = None;
+        self.record.looks_from = self.record.made.len();
+        self.folder.save(MADE, &self.record)?;
+        Ok(true)
     }
 
     /// The conversations that were chosen, without their work.
@@ -257,15 +345,20 @@ impl Copying {
     /// line had none when it was chosen, too, and nobody would miss it.
     pub fn lacking(&self) -> impl Iterator<Item = &Stayed> {
         let conversations = self.conversations();
-        self.stayed().filter(move |one| {
-            one.why != StayedWhy::Empty || conversations.contains(one.path.as_str())
+        self.stayed().filter(move |one| match one.why {
+            StayedWhy::Empty => conversations.contains(one.path.as_str()),
+            // New since, or such as the person has seen others of. It is only named.
+            StayedWhy::Removed | StayedWhy::Off | StayedWhy::OfGit | StayedWhy::CannotCome(_) => {
+                false
+            }
+            _ => true,
         })
     }
 
     pub fn missing(&self) -> Missing {
         let conversations = self.conversations();
         let mut missing = Missing {
-            of_files: self.plan.files,
+            of_files: self.plan.seen_files(),
             of_conversations: conversations.len() as u64,
             ..Missing::default()
         };
@@ -321,9 +414,85 @@ impl Copying {
             return Ok(Some(bundle));
         }
         self.record.made.truncate(number as usize - 1);
+        if self.plan.project.is_some() {
+            return self.of_project(inside, number, stayed).await;
+        }
         self.record.end = Some(stayed);
         self.folder.save(MADE, &self.record)?;
         Ok(None)
+    }
+
+    /// The same for files of the project. `stayed` is what the last parts of `~/.claude`
+    /// have left behind without a bundle of their own.
+    async fn of_project(
+        &mut self,
+        inside: &Inside,
+        number: u32,
+        stayed: Vec<Stayed>,
+    ) -> Result<Option<Bundle>, MoveError> {
+        let Some(project) = &self.plan.project else {
+            return Err(MoveError::Unexpected);
+        };
+        if number > rules::MOST_BUNDLES {
+            return Err(MoveError::Outgrown);
+        }
+        let batches = self.plan.batches.len();
+        let home = self.of_home();
+        let made = &self.record.made;
+        let last = made.last().filter(|made| made.batch == batches);
+        let ends = made.iter().skip(self.record.looks_from);
+        let ends = ends.filter(|made| made.said.is_some()).count();
+        let next = match last {
+            Some(last) if last.said.is_some() && ends >= MOST_ENDS => {
+                Next::End(last.stayed.clone())
+            }
+            _ => {
+                let at = At {
+                    folder: &self.folder,
+                    project,
+                    move_id: &self.move_id,
+                    number,
+                    home: home as u32,
+                    said: last.and_then(|last| last.said.as_deref()),
+                };
+                self.sender.next(inside, at).await?
+            }
+        };
+        let bundle = match next {
+            Next::Bundle(bundle) => {
+                let Bundled {
+                    size,
+                    sha256,
+                    files,
+                    bytes,
+                    said,
+                    left,
+                } = *bundle;
+                let made = Made {
+                    batch: batches,
+                    size,
+                    sha256,
+                    files,
+                    bytes,
+                    growth: 0,
+                    stayed: left,
+                    said,
+                };
+                let bundle = made.bundle(number);
+                self.record.made.push(made);
+                self.record.end = None;
+                Some(bundle)
+            }
+            Next::End(left) => {
+                self.record.end = Some(left);
+                None
+            }
+        };
+        if !stayed.is_empty() {
+            self.record.home_left = stayed;
+        }
+        self.folder.save(MADE, &self.record)?;
+        Ok(bundle)
     }
 
     async fn on_disk(&self, number: u32) -> Result<Option<Bundle>, MoveError> {
@@ -397,10 +566,11 @@ impl Copying {
             self.move_id.clone(),
             self.plan.agreed.clone(),
         );
+        let with_files = self.plan.project.is_some();
         let (packed, more) = blocking(move || {
-            let more = read.leave_what_changed(&agreed)?;
+            let left = read.leave_what_changed(&agreed)?;
             if read.entries.is_empty() {
-                return Ok((None, more));
+                return Ok((None, left));
             }
             let Taken {
                 raw,
@@ -409,13 +579,9 @@ impl Copying {
                 ..
             } = read;
             let part = folder.part()?;
-            let (size, sha256) = pack::write(
-                part.file.try_clone()?,
-                &move_id,
-                number,
-                &entries,
-                &raw.file,
-            )?;
+            let into = part.file.try_clone()?;
+            let more: Option<&[_]> = with_files.then_some(&[]);
+            let (size, sha256) = pack::write(into, &move_id, number, &entries, more, &raw.file)?;
             let bytes = entries.iter().map(|entry| entry.size).sum();
             let files = entries.len() as u64;
             let made = Made {
@@ -426,8 +592,9 @@ impl Copying {
                 bytes,
                 growth,
                 stayed: Vec::new(),
+                said: None,
             };
-            Ok((Some((made, part)), more))
+            Ok((Some((made, part)), left))
         })
         .await?;
         stayed.extend(more);
@@ -615,48 +782,20 @@ impl Taken {
             size,
             time: head.time,
             run,
+            private: false,
             sha256,
         });
         self.end += size;
         Ok(())
     }
 
-    /// Puts so many bytes behind the others, or as many of them as there are
-    /// whole lines.
     fn write(
         &mut self,
         from: &mut dyn Read,
         size: u64,
         lines: bool,
     ) -> Result<(u64, String), MoveError> {
-        self.raw.file.seek(SeekFrom::Start(self.end))?;
-        let mut into = BufWriter::with_capacity(1 << 20, &self.raw.file);
-        let mut sum = Sha256::new();
-        let mut until_line = (0, Sha256::new());
-        let mut buffer = vec![0; 256 << 10];
-        let mut done = 0;
-        while done < size {
-            let most = buffer.len().min((size - done) as usize);
-            let count = from.read(&mut buffer[..most]).map_err(broken)?;
-            if count == 0 {
-                return Err(MoveError::Interrupted);
-            }
-            let data = &buffer[..count];
-            into.write_all(data)?;
-            let line_end = data
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-                .map_or(0, |at| at + 1);
-            sum.update(&data[..line_end]);
-            if line_end > 0 {
-                until_line = (done + line_end as u64, sum.clone());
-            }
-            sum.update(&data[line_end..]);
-            done += count as u64;
-        }
-        into.flush()?;
-        let (size, sum) = if lines { until_line } else { (size, sum) };
-        Ok((size, hex(&sum.finalize())))
+        write_into(&self.raw.file, self.end, from, size, lines)
     }
 
     fn add(&mut self, path: &str, time: u64, content: &[u8]) -> Result<(), MoveError> {
@@ -667,6 +806,7 @@ impl Taken {
             size,
             time,
             run: false,
+            private: false,
             sha256,
         });
         self.end += size;
@@ -759,8 +899,46 @@ impl Taken {
     }
 }
 
+/// Puts so many bytes to that place in `raw`, or as many of them as there are whole lines.
+pub fn write_into(
+    mut raw: &File,
+    start: u64,
+    from: &mut dyn Read,
+    size: u64,
+    lines: bool,
+) -> Result<(u64, String), MoveError> {
+    raw.seek(SeekFrom::Start(start))?;
+    let mut into = BufWriter::with_capacity(1 << 20, raw);
+    let mut sum = Sha256::new();
+    let mut until_line = (0, Sha256::new());
+    let mut buffer = vec![0; 256 << 10];
+    let mut done = 0;
+    while done < size {
+        let most = buffer.len().min((size - done) as usize);
+        let count = from.read(&mut buffer[..most]).map_err(broken)?;
+        if count == 0 {
+            return Err(MoveError::Interrupted);
+        }
+        let data = &buffer[..count];
+        into.write_all(data)?;
+        let line_end = data
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        sum.update(&data[..line_end]);
+        if line_end > 0 {
+            until_line = (done + line_end as u64, sum.clone());
+        }
+        sum.update(&data[line_end..]);
+        done += count as u64;
+    }
+    into.flush()?;
+    let (size, sum) = if lines { until_line } else { (size, sum) };
+    Ok((size, hex(&sum.finalize())))
+}
+
 /// Work with files, on a thread that may wait.
-async fn blocking<T: Send + 'static>(
+pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, MoveError> + Send + 'static,
 ) -> Result<T, MoveError> {
     tokio::task::spawn_blocking(work)

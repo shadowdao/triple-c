@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::ask::Known;
 use super::names::{in_git, is_ref, is_sum, MOST_INSIDE};
@@ -22,7 +22,7 @@ const MOST_TIES: usize = 5 * MOST;
 const MOST_INDEX: u64 = 16 << 20;
 
 /// Why only the files of a repository can come, and not its history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Obstacle {
     /// A merge, rebase, cherry-pick, revert or bisect. Finish it first, or end it.

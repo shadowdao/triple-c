@@ -1,0 +1,454 @@
+//! What was chosen, looked at again later: when the copy begins, after a break, and once more
+//! at the end. People and Claude go on working meanwhile, so nothing of it is an
+//! error here. What is not there any more is left out, and **what is new and does not come is
+//! named**: nobody was shown it.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::choose::{over, Choice, Chosen, File};
+use super::repositories::Obstacle;
+use super::search::{self, Named};
+use super::sort::{key, name_of, sort, to_search, Fate, Why};
+use super::tree::{Id, Kind, Seen, ROOT};
+use super::Folders;
+use crate::move_to_web::copying::{Stayed, StayedWhy};
+use crate::move_to_web::error::MoveError;
+use crate::move_to_web::inside::Inside;
+
+/// What somebody could see of what does not come when they chose. All are paths below
+/// `/workspace`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Told {
+    pub out: BTreeSet<String>,
+    pub without_history: BTreeSet<String>,
+    /// What looked like a key in a history that comes all the same.
+    pub reasons: BTreeMap<String, BTreeSet<String>>,
+    /// Those of the ticked keys in which nothing was found: a page has one tick for all of them.
+    pub doubtful: BTreeSet<String>,
+}
+
+/// A file that was read, and must not come as long as it is as it was then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub seen: Seen,
+    pub why: StayedWhy,
+}
+
+/// What of it is different from the first time.
+#[derive(Debug, Default)]
+pub struct Limits<'a> {
+    pub held: Option<&'a BTreeMap<String, Held>>,
+    /// Repositories that never rest: their files come alone.
+    pub busy: Option<&'a BTreeSet<String>>,
+    /// Of one file.
+    pub most: u64,
+}
+
+#[derive(Debug)]
+pub struct Later {
+    pub chosen: Chosen,
+    /// What was agreed and does not come, or is new and does not.
+    pub left: Vec<Stayed>,
+}
+
+/// How the bytes of a file are looked at once more when they come: it may be another one by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judge {
+    /// Somebody said yes to it, or it is one of git without any words of people.
+    Nothing,
+    /// A log of git, or its list of what it ignores.
+    Log,
+    Keys(Named),
+}
+
+impl Folders {
+    /// Reads what the ticks need, and works out what comes of them.
+    async fn settled(
+        &mut self,
+        inside: &Inside,
+        choice: &Choice,
+        ticks: &HashSet<Id>,
+    ) -> Result<Chosen, MoveError> {
+        let is_chosen = |name: &str| choice.folders.contains(name);
+        let chosen = self.settle(is_chosen, choice, ticks);
+        Ok(match self.read_unread(inside, &chosen).await? {
+            true => self.settle(is_chosen, choice, ticks),
+            false => chosen,
+        })
+    }
+
+    pub async fn choose_again(
+        &mut self,
+        inside: &Inside,
+        choice: &Choice,
+        told: &Told,
+        limits: Limits<'_>,
+    ) -> Result<Later, MoveError> {
+        let mut left = Vec::new();
+        for number in 0..self.repositories.len() {
+            let place = self.tree.path(self.repositories[number].place);
+            if limits.busy.is_some_and(|busy| busy.contains(&place)) {
+                self.repositories[number].obstacles.insert(Obstacle::Busy);
+            }
+        }
+        let choice = self.still_there(inside, choice, told, &mut left).await?;
+        let ticks = self.ticks(&choice)?;
+        self.sorted = sort(&self.tree, &self.repositories, &ticks);
+
+        let held = limits.held.into_iter().flatten();
+        for (path, held) in held {
+            let id = self.tree.find(ROOT, path);
+            if let Some(id) = id.filter(|id| self.tree[*id].seen() == held.seen) {
+                self.withheld.insert(id);
+                left.push(stayed(path, held.why));
+            }
+        }
+        let mut chosen = self.settled(inside, &choice, &ticks).await?;
+        let large = chosen.files.iter().filter(|file| file.size > limits.most);
+        let large: Vec<Id> = large.map(|file| file.id).collect();
+        for id in large {
+            self.withheld.insert(id);
+            left.push(stayed(&self.tree.path(id), StayedWhy::Grown));
+        }
+        // What one of these brings can be what another needs.
+        loop {
+            let before = self.withheld.len();
+            let open = chosen.runs.iter();
+            let open: Vec<String> = open
+                .filter(|(_, path)| !choice.runs.contains(path))
+                .map(|(_, path)| path.clone())
+                .collect();
+            for path in open {
+                if let Some(id) = self.first_link(&path) {
+                    self.withheld.insert(id);
+                    left.push(stayed(&path, StayedWhy::Runs));
+                }
+            }
+            chosen = self.settled(inside, &choice, &ticks).await?;
+            if self.withheld.len() == before {
+                break;
+            }
+        }
+        // One that nobody can keep back must not come either.
+        if chosen
+            .runs
+            .iter()
+            .any(|(_, path)| !choice.runs.contains(path))
+        {
+            return Err(MoveError::Unexpected);
+        }
+        if over(&chosen).is_some() {
+            return Err(MoveError::Outgrown);
+        }
+        let now = self.out(&chosen, &choice);
+        for (path, why) in now {
+            if !told.out.contains(&path) {
+                left.push(stayed(&path, why));
+            }
+        }
+        for (place, why) in self.without_history(&choice) {
+            if !told.without_history.contains(&place) {
+                left.push(stayed(&place, why));
+            }
+        }
+        // The first reason of each is the one that it was found by.
+        let mut named = HashSet::new();
+        left.retain(|one| named.insert(one.path.clone()));
+        Ok(Later { chosen, left })
+    }
+
+    /// The choice without what is gone, or is not what it was. That is named, unless it is new
+    /// and therefore found with all that is ([`Folders::out`]).
+    async fn still_there(
+        &mut self,
+        inside: &Inside,
+        choice: &Choice,
+        told: &Told,
+        left: &mut Vec<Stayed>,
+    ) -> Result<Choice, MoveError> {
+        let mut choice = choice.clone();
+        let mut gone = |path: &str, why| left.push(stayed(path, why));
+        let there = |folders: &Folders, path: &str| folders.tree.find(ROOT, path);
+
+        let none = sort(&self.tree, &self.repositories, &HashSet::new());
+        let lines = none.fates.iter().filter_map(|fate| match fate {
+            Fate::Off(line) => Some(*line),
+            _ => None,
+        });
+        let lines: HashSet<Id> = lines.collect();
+        choice.more.retain(|path| match there(self, path) {
+            // If it comes by itself now, or looks like a key, the line is not needed.
+            Some(id) => lines.contains(&id),
+            None => {
+                gone(path, StayedWhy::Removed);
+                false
+            }
+        });
+        let ticks = choice.more.iter().filter_map(|path| there(self, path));
+        let ticks: HashSet<Id> = ticks.collect();
+        // There can be keys in it that nobody has looked for yet.
+        self.sorted = sort(&self.tree, &self.repositories, &ticks);
+        let more = to_search(&self.tree, &self.sorted);
+        search::look_into(inside, &mut self.tree, more).await?;
+        self.sorted = sort(&self.tree, &self.repositories, &ticks);
+
+        choice.keys.retain(|path| match there(self, path) {
+            Some(id) => matches!(self.fate(id), Fate::Key(_)),
+            None => {
+                gone(path, StayedWhy::Removed);
+                false
+            }
+        });
+        // Nothing was found in these when somebody said yes to all of them at once.
+        let worse: Vec<String> = choice
+            .keys
+            .iter()
+            .filter(|path| told.doubtful.contains(*path))
+            .filter(|path| {
+                there(self, path).is_some_and(|id| self.fate(id) != Fate::Key(Why::Doubtful))
+            })
+            .cloned()
+            .collect();
+        for path in worse {
+            choice.keys.remove(&path);
+            gone(&path, StayedWhy::HasKey);
+        }
+        choice.folders.retain(|path| {
+            let id = there(self, path);
+            let is_there = id.is_some_and(|id| {
+                self.tree[id].kind == Kind::Folder && self.fate(id) == Fate::Folder
+            });
+            if !is_there {
+                gone(path, StayedWhy::Gone);
+            }
+            is_there
+        });
+        choice.loose.retain(|path| {
+            let is_fine = |id: Id| match self.fate(id) {
+                Fate::Comes => true,
+                Fate::Key(_) => choice.keys.contains(path),
+                _ => false,
+            };
+            let id = there(self, path);
+            if !id.is_some_and(is_fine) {
+                let is_key = id.is_some_and(|id| matches!(self.fate(id), Fate::Key(_)));
+                gone(
+                    path,
+                    if is_key {
+                        StayedWhy::HasKey
+                    } else {
+                        StayedWhy::Gone
+                    },
+                );
+                return false;
+            }
+            true
+        });
+        choice.history.retain(|path| {
+            let place = there(self, path);
+            let mut all = self.repositories.iter();
+            let Some(one) = all.find(|one| Some(one.place) == place) else {
+                return false;
+            };
+            let known = one.known.as_ref().map(|known| &known.history);
+            let before = told.reasons.get(path);
+            let is_new = known.into_iter().flat_map(|known| &known.keys);
+            let mut is_new =
+                is_new.filter(|(_, name)| !before.is_some_and(|before| before.contains(name)));
+            if is_new.next().is_some() {
+                gone(&format!("{path}/.git"), StayedWhy::HasKey);
+                return false;
+            }
+            true
+        });
+        Ok(choice)
+    }
+
+    /// The first link on the way to it, or itself: without that it is not there.
+    fn first_link(&self, path: &str) -> Option<Id> {
+        let mut at = ROOT;
+        for part in path.split('/') {
+            at = self.tree.child(at, part)?;
+            if self.tree[at].kind == Kind::Link {
+                break;
+            }
+        }
+        Some(at)
+    }
+
+    /// What does not come of what was chosen, and why.
+    fn out(&self, chosen: &Chosen, choice: &Choice) -> BTreeMap<String, StayedWhy> {
+        let tree = &self.tree;
+        let mut found = BTreeMap::new();
+        let mut is_wanted = false;
+        for id in tree.ids() {
+            let above = tree[id].above;
+            if above == ROOT {
+                is_wanted = choice.folders.contains(tree.name(id));
+            }
+            if !is_wanted {
+                continue;
+            }
+            let why = match self.fate(id) {
+                Fate::Key(_) => StayedWhy::HasKey,
+                // Of a folder that stays, it is enough to name the folder.
+                Fate::Stays(why)
+                    if above == ROOT || !matches!(self.fate(above), Fate::Stays(_)) =>
+                {
+                    StayedWhy::CannotCome(why)
+                }
+                _ if self.sorted.lines.contains_key(&id)
+                    && !choice.more.contains(&tree.path(id)) =>
+                {
+                    StayedWhy::Off
+                }
+                _ => continue,
+            };
+            found.insert(tree.path(id), why);
+        }
+        let links = chosen.left_links.iter();
+        found.extend(links.map(|path| (path.clone(), StayedWhy::CannotCome(Why::Link))));
+        for one in &self.repositories {
+            if !choice.folders.contains(tree.name(tree.top(one.place))) {
+                continue;
+            }
+            let logs = one.logs.iter().map(|id| (*id, StayedWhy::HasKey));
+            let parts = one.left_modules.iter().chain(&one.left_worktrees);
+            let parts = parts.map(|id| (*id, StayedWhy::OfGit));
+            found.extend(logs.chain(parts).map(|(id, why)| (tree.path(id), why)));
+            let refs = one.known.iter().flat_map(|known| &known.left_refs);
+            let place = tree.path(one.place);
+            found.extend(refs.map(|name| (format!("{place}/.git/{name}"), StayedWhy::OfGit)));
+        }
+        found
+    }
+
+    /// Repositories of the chosen folders whose files come alone.
+    fn without_history(&self, choice: &Choice) -> BTreeMap<String, StayedWhy> {
+        let is_chosen = |name: &str| choice.folders.contains(name);
+        let (comes, obstacles) = self.with_history(is_chosen, choice);
+        let all = self.repositories.iter().zip(comes).zip(obstacles);
+        all.filter(|((one, comes), _)| {
+            !comes && is_chosen(self.tree.name(self.tree.top(one.place)))
+        })
+        // That is said with the line that it is in.
+        .filter(|(_, obstacles)| !obstacles.contains(&Obstacle::Off))
+        .map(|((one, _), obstacles)| {
+            let why = match obstacles.first() {
+                Some(obstacle) => StayedWhy::History(*obstacle),
+                None => StayedWhy::HistoryHasKey,
+            };
+            (self.tree.path(one.place), why)
+        })
+        .collect()
+    }
+
+    /// What was shown of all this to whoever made the choice.
+    pub fn told(&self, chosen: &Chosen, choice: &Choice) -> Told {
+        let reasons = choice.history.iter().filter_map(|path| {
+            let place = self.tree.find(ROOT, path)?;
+            let one = self.repositories.iter().find(|one| one.place == place)?;
+            let keys = &one.known.as_ref()?.history.keys;
+            Some((
+                path.clone(),
+                keys.iter().map(|(_, name)| name.clone()).collect(),
+            ))
+        });
+        Told {
+            out: self.out(chosen, choice).into_keys().collect(),
+            without_history: self.without_history(choice).into_keys().collect(),
+            reasons: reasons.collect(),
+            doubtful: self.doubtful_of(choice),
+        }
+    }
+
+    /// Those of the ticks to which somebody said yes because nothing was found in them.
+    fn doubtful_of(&self, choice: &Choice) -> BTreeSet<String> {
+        let is_doubtful = |path: &&String| {
+            let id = self.tree.find(ROOT, path);
+            id.is_some_and(|id| key(&self.tree, id) == Some(Why::Doubtful))
+        };
+        choice.keys.iter().filter(is_doubtful).cloned().collect()
+    }
+
+    pub fn judge(&self, file: &File, choice: &Choice, told: &Told) -> Judge {
+        let Fate::Git(..) = self.fate(file.id) else {
+            return match choice.keys.contains(&file.path) {
+                // One in which nothing was found has to stay so.
+                true if !told.doubtful.contains(&file.path) => Judge::Nothing,
+                _ => Judge::Keys(name_of(&self.tree, file.id)),
+            };
+        };
+        let rest = file.path.split_once("/.git/").map_or("", |(_, rest)| rest);
+        let is_log = rest.starts_with("logs/")
+            || rest.contains("/logs/")
+            || rest == "info/exclude"
+            || rest.ends_with("/info/exclude");
+        match is_log {
+            true => Judge::Log,
+            false => Judge::Nothing,
+        }
+    }
+
+    /// The place of the repository that a file of a `.git` belongs to.
+    pub fn repository_of(&self, file: &File) -> Option<String> {
+        match self.fate(file.id) {
+            Fate::Git(number, _) => Some(self.tree.path(self.repositories[number].place)),
+            _ => None,
+        }
+    }
+
+    /// Somebody is at work in one of these right now, so that git gave no answer that holds.
+    pub fn is_busy(&self, choice: &Choice) -> bool {
+        self.repositories.iter().any(|one| {
+            one.obstacles.contains(&Obstacle::Busy)
+                && choice
+                    .folders
+                    .contains(self.tree.name(self.tree.top(one.place)))
+        })
+    }
+
+    /// The largest `objects` of a repository: so much comes again if git packs them anew.
+    pub fn largest_objects(&self) -> u64 {
+        let mut all: BTreeMap<usize, u64> = BTreeMap::new();
+        for id in self.tree.ids() {
+            if let Fate::Git(number, super::names::Stage::Objects) = self.fate(id) {
+                *all.entry(number).or_default() += self.tree[id].size;
+            }
+        }
+        all.into_values().max().unwrap_or(0)
+    }
+}
+
+impl Judge {
+    /// Whether these bytes may go. `size` is that of the whole file, `data` how it begins.
+    pub fn is_fine(self, data: &[u8], size: u64) -> bool {
+        match self {
+            Judge::Nothing => true,
+            Judge::Log => {
+                size <= super::MOST_LOG
+                    && !search::has_login(data)
+                    && !super::secrets::in_long_text(data)
+            }
+            Judge::Keys(named) => !search::has_key(data, size, named),
+        }
+    }
+
+    /// So much of the file has to be looked at.
+    pub fn needs(self) -> u64 {
+        match self {
+            Judge::Nothing => 0,
+            Judge::Log => super::MOST_LOG,
+            Judge::Keys(_) => crate::move_to_web::keys::MOST_READ as u64,
+        }
+    }
+}
+
+fn stayed(path: &str, why: StayedWhy) -> Stayed {
+    Stayed {
+        path: Chosen::in_list(path),
+        why,
+    }
+}

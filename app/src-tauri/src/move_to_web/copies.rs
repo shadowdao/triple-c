@@ -6,6 +6,7 @@
 //! itself then: the person may have started the app for something else.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -14,13 +15,16 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::client::{self, Address, Client, Refusal, Secret};
+use super::client::{self, Address, Client, Refusal, Room, Secret};
 use super::copying::Copying;
-use super::error::MoveError;
+use super::error::{MoveError, OverLimit};
+use super::folders::choose::{Amount, Answer, Choice as FolderChoice};
+use super::folders::shown::{self, Runs, Shown};
+use super::folders::{self, Folders};
 use super::inside::Inside;
 use super::inventory::{self, Inventory, Known};
-use super::plan::{self, Choice};
-use super::problem::Problem;
+use super::plan::{self, Choice, OfProject, Plan};
+use super::problem::{Problem, NO_FILES};
 use super::rules;
 use super::run::{Halt, Job, Lack, Notes, Outcome, Progress, Run, Source, Timing};
 use super::store::{self, Folder, Hold};
@@ -135,6 +139,9 @@ pub enum View {
         conversations: Option<u64>,
         has_memory: bool,
         trouble: Option<Problem>,
+        /// Only with files of the project.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files: Option<Box<OfFiles>>,
     },
     Going {
         to: To,
@@ -160,6 +167,58 @@ pub enum View {
         /// back at that moment.
         is_unseen: bool,
     },
+}
+
+/// Whether files of the project can go there, and under which names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct OfFiles {
+    /// None if the system could not be asked. Nothing begins before it is known.
+    pub is_possible: Option<bool>,
+    /// On the disk with the projects of the system.
+    pub needed: u64,
+    pub free: Option<u64>,
+    /// Folders and loose files that are there already.
+    pub taken: Vec<Taken>,
+    /// It could be copied without the files.
+    pub has_more: bool,
+}
+
+/// Ours goes beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Taken {
+    pub name: String,
+    pub is_folder: bool,
+    /// How ours will be called. None: no name is free, or it is a loose file, which stays out.
+    pub to: Option<String>,
+}
+
+impl OfFiles {
+    fn of(plan: &Plan) -> Option<OfFiles> {
+        let needed = plan.project.as_ref()?.needed();
+        Some(OfFiles {
+            needed,
+            has_more: plan.seen_files_at_home() > 0,
+            ..OfFiles::default()
+        })
+    }
+}
+
+/// What the page asks before anybody signs in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Checked {
+    pub folders: Vec<CheckedFolder>,
+    pub files: u64,
+    pub bytes: u64,
+    /// Nobody said yes to these, and they can run something by themselves.
+    pub runs: Vec<Runs>,
+    pub over: Option<OverLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckedFolder {
+    pub path: String,
+    #[serde(flatten)]
+    pub amount: Amount,
 }
 
 /// [`store::DONE`]: the pass is gone by then, and with it the address in the keychain.
@@ -216,6 +275,8 @@ struct Entry {
     stop: CancellationToken,
     doing: Doing,
     run: Option<JoinHandle<()>>,
+    /// What was found in the project's folders, as long as the page asks about it.
+    folders: Option<Box<Folders>>,
     /// Commands for one project come one after another.
     turn: Arc<tokio::sync::Mutex<()>>,
 }
@@ -474,6 +535,7 @@ impl Copies {
                     conversations: None,
                     has_memory: true,
                     trouble: None,
+                    files: OfFiles::of(copying.plan()).map(Box::new),
                 },
                 (to, _) => stopped(
                     to,
@@ -499,6 +561,89 @@ impl Copies {
     }
 
     pub async fn look(&self, project_id: &str, source: impl Source) -> Result<Inventory, String> {
+        self.looking(project_id, async {
+            let inside = source.inside().await?;
+            inventory::look(&inside, &source.known()).await
+        })
+        .await
+    }
+
+    /// The same for the folders of the project. It is kept: whatever is chosen is chosen of
+    /// just that.
+    pub async fn look_files(&self, project_id: &str, source: impl Source) -> Result<Shown, String> {
+        self.with(project_id, |entry| entry.folders = None);
+        let look = async {
+            let inside = source.inside().await?;
+            folders::look(&inside).await
+        };
+        let found = self.looking(project_id, look).await?;
+        let shown = found.shown();
+        self.with(project_id, |entry| entry.folders = Some(Box::new(found)));
+        Ok(shown)
+    }
+
+    /// How much these ticks are, and what needs a yes.
+    pub async fn check_files(
+        &self,
+        project_id: &str,
+        source: impl Source,
+        choice: &FolderChoice,
+    ) -> Result<Checked, String> {
+        let mut found = self.kept_folders(project_id)?;
+        let checked = self.looking(project_id, async {
+            let inside = source.inside().await?;
+            Ok(found.choose(&inside, choice).await)
+        });
+        let checked = checked.await;
+        self.with(project_id, |entry| {
+            // Unless it was looked through anew.
+            entry.folders.get_or_insert(found);
+        });
+        let chosen = match checked? {
+            Ok(Answer::Ready(chosen)) => chosen,
+            Ok(Answer::Ask(runs)) => {
+                let runs = runs.into_iter().map(|(word, path)| Runs {
+                    thing: shown::thing(path),
+                    word,
+                });
+                return Ok(Checked {
+                    runs: runs.collect(),
+                    ..Checked::default()
+                });
+            }
+            Err(MoveError::OverLimit(over)) => {
+                return Ok(Checked {
+                    over: Some(over),
+                    ..Checked::default()
+                })
+            }
+            // Nothing is ticked yet, or not any more.
+            Err(MoveError::NothingChosen) => return Ok(Checked::default()),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Checked {
+            files: chosen.files.len() as u64,
+            bytes: chosen.files.iter().map(|file| file.size).sum(),
+            folders: chosen
+                .folders
+                .into_iter()
+                .map(|(path, amount)| CheckedFolder { path, amount })
+                .collect(),
+            ..Checked::default()
+        })
+    }
+
+    /// Taken out, so that nobody else changes it meanwhile.
+    fn kept_folders(&self, project_id: &str) -> Result<Box<Folders>, String> {
+        let kept = self.with(project_id, |entry| entry.folders.take());
+        kept.ok_or_else(|| "Look through the project's folders again.".to_string())
+    }
+
+    async fn looking<T>(
+        &self,
+        project_id: &str,
+        look: impl Future<Output = Result<T, MoveError>>,
+    ) -> Result<T, String> {
         let under_way = || "A copy of this project is under way already.".to_string();
         // The dialog was closed meanwhile, and opened again. That ends nothing.
         let is_free = || {
@@ -515,10 +660,6 @@ impl Copies {
         }
         self.with(project_id, |entry| entry.doing = Doing::Looking);
         let _claim = super::claim(project_id)?;
-        let look = async {
-            let inside = source.inside().await?;
-            inventory::look(&inside, &source.known()).await
-        };
         let found = stop.run_until_cancelled(look).await;
         found
             .unwrap_or(Err(MoveError::Interrupted))
@@ -531,6 +672,7 @@ impl Copies {
             if entry.doing == Doing::Looking {
                 entry.stop.cancel();
             }
+            entry.folders = None;
         });
     }
 
@@ -542,18 +684,35 @@ impl Copies {
         source: impl Source,
         line: &str,
         choice: &Choice,
+        files: Option<&FolderChoice>,
     ) -> Result<View, String> {
         let (address, code) = client::read_line(line).map_err(|bad| Problem::from(bad).text)?;
+        let mut folders = match files {
+            Some(_) => Some(self.kept_folders(project_id)?),
+            None => None,
+        };
+        let of_project = folders.as_deref_mut().zip(files);
         let (_turn, stop) = self.turn(project_id).await;
         self.with(project_id, |entry| entry.doing = Doing::SigningIn);
         let signed = self
-            .signed_in(project_id, source, address, code, choice, &stop)
+            .signed_in(
+                project_id,
+                source,
+                address,
+                code,
+                (choice, of_project),
+                &stop,
+            )
             .await;
-        self.with(project_id, |entry| entry.doing = Doing::Other);
-        let (client, to, needed) = signed?;
+        self.with(project_id, |entry| {
+            entry.doing = Doing::Other;
+            // With a wrong code nobody should have to look through everything again.
+            entry.folders = folders.filter(|_| signed.is_err());
+        });
+        let (client, to, plan) = signed?;
         // Now the page may go on, whatever the system says.
         self.with(project_id, |entry| entry.doing = Doing::AskingRoom);
-        let asked = stop.run_until_cancelled(self.asked(project_id, &client, to, needed));
+        let asked = stop.run_until_cancelled(self.asked(project_id, &client, to, &plan));
         Ok(asked.await.unwrap_or_else(|| self.view(project_id)))
     }
 
@@ -563,9 +722,9 @@ impl Copies {
         source: impl Source,
         address: Address,
         code: Secret,
-        choice: &Choice,
+        (choice, files): (&Choice, Option<(&mut Folders, &FolderChoice)>),
         stop: &CancellationToken,
-    ) -> Result<(Client, To, u64), String> {
+    ) -> Result<(Client, To, Plan), String> {
         let stopped = || "This was stopped.".to_string();
         let claim = super::claim(project_id)?;
         let is_free = matches!(self.view(project_id), View::None | View::Done { .. });
@@ -575,7 +734,18 @@ impl Copies {
         };
         let choose = async {
             let inside = source.inside().await?;
-            plan::choose(&inside, &source.known(), choice).await
+            let Some((folders, files)) = files else {
+                return plan::choose(&inside, &source.known(), choice, None).await;
+            };
+            let Answer::Ready(chosen) = folders.choose(&inside, files).await? else {
+                return Err(MoveError::NotAgreed);
+            };
+            let project = OfProject {
+                folders,
+                chosen: &chosen,
+                choice: files,
+            };
+            plan::choose(&inside, &source.known(), choice, Some(project)).await
         };
         let plan = stop
             .run_until_cancelled(choose)
@@ -622,8 +792,7 @@ impl Copies {
             project: project_name(&source.name()),
             notes: None,
         };
-        let needed = plan.needed();
-        let begun = Copying::begin(root, project_id, &kept.copy, plan)
+        let begun = Copying::begin(root, project_id, &kept.copy, plan.clone())
             .map_err(String::from)
             .and_then(|_| self.save(project_id, &kept));
         if let Err(error) = begun {
@@ -638,15 +807,16 @@ impl Copies {
         // Shown before the system is asked, which can take long.
         let view = View::SignedIn {
             to: to.clone(),
-            needed,
+            needed: plan.needed(),
             free: None,
             conversations: None,
             has_memory: true,
             trouble: None,
+            files: OfFiles::of(&plan).map(Box::new),
         };
         self.show(project_id, view);
         drop((hold, claim));
-        Ok((client, to, needed))
+        Ok((client, to, plan))
     }
 
     /// How much room there is, once more: somebody may have started the system.
@@ -655,18 +825,68 @@ impl Copies {
         if let Err(there) = self.hold(project_id).await? {
             return Ok(there);
         }
-        let View::SignedIn { to, needed, .. } = self.view(project_id) else {
+        let View::SignedIn { to, .. } = self.view(project_id) else {
             return Ok(self.view(project_id));
         };
+        let open = self.on_disk(project_id).ok_or_else(no_copy)?;
         let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
         let client = kept.client().ok_or_else(no_copy)?;
         self.with(project_id, |entry| entry.doing = Doing::AskingRoom);
-        let asked = stop.run_until_cancelled(self.asked(project_id, &client, to, needed));
+        let asked = stop.run_until_cancelled(self.asked(project_id, &client, to, open.plan()));
         Ok(asked.await.unwrap_or_else(|| self.view(project_id)))
     }
 
-    async fn asked(&self, project_id: &str, client: &Client, to: To, needed: u64) -> View {
-        let room = client.room().await;
+    /// What the system says of the files: whether they can come, and what is there already.
+    async fn asked_of_files(
+        client: &Client,
+        plan: &Plan,
+        room: &Room,
+    ) -> Result<Option<Box<OfFiles>>, Refusal> {
+        let (Some(files), Some(project)) = (OfFiles::of(plan), &plan.project) else {
+            return Ok(None);
+        };
+        let mut files = OfFiles {
+            is_possible: Some(room.formats.contains(&rules::FORMAT_OF_FILES)),
+            free: room.workspace_free,
+            ..files
+        };
+        if files.is_possible != Some(true) {
+            return Ok(Some(Box::new(files)));
+        }
+        for names in names_to_ask(project.names()) {
+            let places = match client.look(&names).await {
+                Ok(places) => places,
+                // Switched off just now.
+                Err(refusal) if refusal.code() == Some("other_format") => {
+                    files.is_possible = Some(false);
+                    break;
+                }
+                Err(refusal) => return Err(refusal),
+            };
+            let taken = names
+                .iter()
+                .zip(places)
+                .filter(|(_, place)| *place != Some(0));
+            files.taken.extend(taken.map(|(name, place)| {
+                let is_folder = project.choice.folders.contains(*name);
+                Taken {
+                    name: shown::name(name),
+                    is_folder,
+                    to: place.filter(|_| is_folder).map(|place| beside(name, place)),
+                }
+            }));
+        }
+        Ok(Some(Box::new(files)))
+    }
+
+    async fn asked(&self, project_id: &str, client: &Client, to: To, plan: &Plan) -> View {
+        let needed = plan.needed();
+        let room = match client.room().await {
+            Ok(room) => Self::asked_of_files(client, plan, &room)
+                .await
+                .map(|files| (room, files)),
+            Err(refusal) => Err(refusal),
+        };
         let view = match room {
             Err(Refusal::NotLetIn) => View::Stopped {
                 to: Some(to),
@@ -674,7 +894,7 @@ impl Copies {
                 can_continue: false,
                 can_cancel: false,
                 can_forget: true, missing: None },
-            Ok(room) if !room.formats.contains(&rules::FORMAT) => View::Stopped {
+            Ok((room, _)) if !room.formats.contains(&rules::FORMAT) => View::Stopped {
                 to: Some(to),
                 problem: Problem::new(
                     "other_format",
@@ -684,7 +904,8 @@ impl Copies {
                 can_continue: false,
                 can_cancel: true,
                 can_forget: false, missing: None },
-            Ok(room) => View::SignedIn {
+            Ok((room, files)) => View::SignedIn {
+                files,
                 to,
                 needed,
                 free: room.free,
@@ -700,6 +921,7 @@ impl Copies {
                 conversations: None,
                 has_memory: true,
                 trouble: Some(Problem::waiting(&refusal)),
+                files: OfFiles::of(plan).map(Box::new),
             },
         };
         self.show(project_id, view)
@@ -721,8 +943,19 @@ impl Copies {
         notes: Notes,
     ) -> Result<View, String> {
         let _turn = self.turn(project_id).await;
-        if !matches!(self.view(project_id), View::SignedIn { .. }) {
+        let View::SignedIn { files, .. } = self.view(project_id) else {
             return Err(no_copy());
+        };
+        // Somebody has to have seen first what would go beside something else.
+        match files.map(|files| files.is_possible) {
+            Some(Some(false)) => return Err(Problem::no_files().text),
+            Some(None) => {
+                return Err(
+                    "The system has to say first whether it can take files. Ask it again."
+                        .to_string(),
+                )
+            }
+            _ => {}
         }
         let hold = match self.hold(project_id).await? {
             Ok(hold) => hold,
@@ -732,6 +965,43 @@ impl Copies {
         kept.notes = Some(notes);
         self.save(project_id, &kept)?;
         self.run(project_id, source, kept, hold, None).await
+    }
+
+    /// The service cannot take files yet, and somebody wants the rest all the same. Then it is
+    /// a copy as any before.
+    pub async fn without_files(
+        self: &Arc<Self>,
+        project_id: &str,
+        source: impl Source,
+    ) -> Result<View, String> {
+        let (_turn, stop) = self.turn(project_id).await;
+        let before = self.view(project_id);
+        let is_asked = match &before {
+            View::SignedIn { files: Some(_), .. } => true,
+            View::Stopped { problem, .. } if problem.code == NO_FILES => false,
+            _ => return Err(no_copy()),
+        };
+        self.end_run(project_id).await;
+        let hold = match self.hold(project_id).await? {
+            Ok(hold) => hold,
+            Err(there) => return Ok(there),
+        };
+        let kept = self.kept(project_id)?.ok_or_else(no_copy)?;
+        let mut open = self.on_disk(project_id).ok_or_else(no_copy)?;
+        open.leave_files()?;
+        if !is_asked {
+            return self.run(project_id, source, kept, hold, None).await;
+        }
+        drop(hold);
+        let client = kept.client().ok_or_else(no_copy)?;
+        let to = kept.to().ok_or_else(no_copy)?;
+        self.with(project_id, |entry| entry.doing = Doing::AskingRoom);
+        let asked = stop.run_until_cancelled(self.asked(project_id, &client, to, open.plan()));
+        match asked.await {
+            Some(view) => Ok(view),
+            // The page must not show files that do not come any more.
+            None => Ok(self.look_anew(project_id)),
+        }
     }
 
     /// After it has stopped, or after a restart of the app. `without`: somebody
@@ -1084,6 +1354,39 @@ impl Copies {
                 .map(|address| address.as_str().to_string())
         })
     }
+}
+
+/// The service takes so many names at once, and so many characters as JSON.
+fn names_to_ask<'a>(names: impl Iterator<Item = &'a String>) -> Vec<Vec<&'a str>> {
+    const MOST: usize = 200;
+    const MOST_TEXT: usize = 4_096;
+    let mut all: Vec<Vec<&str>> = Vec::new();
+    let mut length = 0;
+    for name in names {
+        // With its comma and, at the end, a bracket.
+        let more = serde_json::Value::from(name.as_str())
+            .to_string()
+            .chars()
+            .count()
+            + 1;
+        match all.last_mut() {
+            Some(last) if last.len() < MOST && length + more < MOST_TEXT => last.push(name),
+            _ => {
+                all.push(vec![name]);
+                length = 0;
+            }
+        }
+        length += more;
+    }
+    all
+}
+
+/// The name of ours if so many are there: "If the name is taken" in the format.
+fn beside(name: &str, place: u32) -> String {
+    shown::name(&match place {
+        0 | 1 => format!("{name}-desktop"),
+        _ => format!("{name}-desktop-{place}"),
+    })
 }
 
 /// As the service takes it.

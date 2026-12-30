@@ -34,6 +34,8 @@ mod live_copy;
 mod packing;
 mod parts;
 #[cfg(target_os = "linux")]
+mod project;
+#[cfg(target_os = "linux")]
 mod review;
 #[cfg(target_os = "linux")]
 mod secrets;
@@ -227,7 +229,7 @@ impl World {
     }
 
     async fn choose(&self, choice: &Choice) -> Result<Plan, MoveError> {
-        plan::choose(&self.inside(), &known(), choice).await
+        plan::choose(&self.inside(), &known(), choice, None).await
     }
 
     async fn begin(&self) -> Copying {
@@ -351,7 +353,14 @@ fn unpacked(bundle: &[u8], number: u32) -> Vec<Packed> {
     let mut lines = list
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
-    let head = lines.next().unwrap();
+    let mut head = lines.next().unwrap();
+    // Of format 2 only its files are asked for here; the real program reads the rest.
+    let is_plain = head["format"] == 1;
+    if !is_plain {
+        assert_eq!(head["format"].take(), 2);
+        head["format"] = 1.into();
+        assert!(head.as_object_mut().unwrap().remove("more").is_some());
+    }
     let files: Vec<Packed> = lines
         .zip(members)
         .enumerate()

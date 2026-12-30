@@ -254,7 +254,7 @@ fn is_usual_in_git(name: &str) -> bool {
     USUAL.contains(&name) || name.starts_with("sharedindex.") || name.starts_with("fsmonitor--")
 }
 
-fn thing(path: String) -> Thing {
+pub fn thing(path: String) -> Thing {
     Thing {
         name: name(&path),
         path,

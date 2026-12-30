@@ -607,10 +607,13 @@ pub fn run() {
             // Copy to Triple-C Web
             commands::move_commands::web_copy_state,
             commands::move_commands::web_copy_look,
+            commands::move_commands::web_copy_look_files,
+            commands::move_commands::web_copy_check_files,
             commands::move_commands::web_copy_stop_looking,
             commands::move_commands::web_copy_sign_in,
             commands::move_commands::web_copy_ask_room,
             commands::move_commands::web_copy_start,
+            commands::move_commands::web_copy_without_files,
             commands::move_commands::web_copy_continue,
             commands::move_commands::web_copy_cancel,
             commands::move_commands::web_copy_forget,

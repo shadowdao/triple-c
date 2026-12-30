@@ -185,7 +185,7 @@ async fn copied(
         instructions: false,
         ..everything(&there)
     };
-    let plan = plan::choose(inside, &known(), &choice).await.unwrap();
+    let plan = plan::choose(inside, &known(), &choice, None).await.unwrap();
     let project = uuid::Uuid::new_v4().to_string();
     let mut copying = Copying::begin(&world.store, &project, MOVE, plan.clone()).unwrap();
     let (mut all, mut raw) = (Vec::new(), Vec::new());
@@ -399,7 +399,7 @@ async fn a_stop_ends_it_at_once_and_it_goes_on_later() {
             machine.inside()
         };
         let there = inventory::look(&inside, &known()).await.unwrap();
-        let plan = plan::choose(&inside, &known(), &everything(&there))
+        let plan = plan::choose(&inside, &known(), &everything(&there), None)
             .await
             .unwrap();
         let project = uuid::Uuid::new_v4().to_string();
