@@ -643,10 +643,11 @@ class Content(Test):
     def test_what_can_run_something_is_told(self):
         paths = {
             ".claude/settings.json": "claude-settings", "a/.claude/settings.local.json": "claude-settings", ".mcp.json": "mcp",
-            "b/.vscode/tasks.json": "vscode-tasks", ".envrc": "envrc",
+            "b/.vscode/tasks.json": "vscode-tasks", ".envrc": "envrc", "mise.toml": "mise",
+            "a/.mise.toml": "mise", "a/x.code-workspace": "code-workspace",
         }  # fmt: skip
         for path, word in paths.items():
-            self.copy(*self.folders(shop={path: b"{}", "x.mcp.json": b"", ".vscode/other.json": b"", "HEAD": b""}))
+            self.copy(*self.folders(shop={path: b"{}", "x.mcp.json": b"", ".vscode/other.json": b"", "HEAD": b"", "amise.toml": b""}))
             self.assertEqual(self.items()["shop"]["runs"], [word])
             self.anew()
         self.copy(*self.folders(shop={"x/HEAD": b"", "x/objects/a": b"", "x/refs/heads/a": b"", "objects/a": b"", "HEAD": b""}))

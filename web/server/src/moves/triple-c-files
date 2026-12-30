@@ -72,6 +72,8 @@ RUNS = (
     ("mcp", re.compile(r"(?:.*/)?\.mcp\.json", re.S)),
     ("vscode-tasks", re.compile(r"(?:.*/)?\.vscode/tasks\.json", re.S)),
     ("envrc", re.compile(r"(?:.*/)?\.envrc", re.S)),
+    ("mise", re.compile(r"(?:.*/)?\.?mise\.toml", re.S)),
+    ("code-workspace", re.compile(r".*\.code-workspace", re.S)),
 )
 # What they are called in a folder that can also be reached over a link.
 IN_SETTINGS = ("settings.json", "settings.local.json", "tasks.json")
@@ -1238,7 +1240,8 @@ def runs_of(files, links=(), folders=(), leads=None):
         lead = leads[link]
         if lead in folders:
             paths.update(f"{link}/{last}" for last in IN_SETTINGS if f"{lead}/{last}" in paths)
-    found = {word for path in paths for word, pattern in RUNS if pattern.fullmatch(path)}
+    # In a `.git` it is only a branch that is called so.
+    found = {word for path in paths if "/.git/" not in path for word, pattern in RUNS if pattern.fullmatch(path)}
     # Whatever kind of thing they are. A folder behind a link is looked at under its own name.
     names = paths.union(folders)
     for path in paths:

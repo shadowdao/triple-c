@@ -502,6 +502,12 @@ async fn what_can_run_something_needs_a_yes_by_name() {
     world.work("shop/bare/HEAD", "x");
     world.work("shop/bare/commondir", "x");
     world.work("shop/.envrc", "x");
+    world.work("shop/dir/mise.toml", "x");
+    world.work("shop/.mise.toml", "x");
+    world.work("shop/garden.code-workspace", "{}");
+    // Only branches that are called so, with a file and a log for each.
+    world.git("shop", &["branch", "mise.toml"]);
+    world.git("shop", &["branch", "x.code-workspace"]);
     let mut folders = world.folders().await;
     let runs = folders.shown().runs;
     let runs: Vec<(Word, &str)> = runs
@@ -512,6 +518,9 @@ async fn what_can_run_something_needs_a_yes_by_name() {
         (Word::ClaudeSettings, "shop/.claude/settings.json"),
         (Word::VscodeTasks, "shop/.vscode/tasks.json"),
         (Word::Envrc, "shop/.envrc"),
+        (Word::Mise, "shop/.mise.toml"),
+        (Word::Mise, "shop/dir/mise.toml"),
+        (Word::CodeWorkspace, "shop/garden.code-workspace"),
         (Word::BareRepository, "shop/bare/HEAD"),
     ];
     assert_eq!(runs, wanted);
@@ -524,7 +533,13 @@ async fn what_can_run_something_needs_a_yes_by_name() {
     let open: Vec<&str> = open.iter().map(|(_, path)| path.as_str()).collect();
     assert_eq!(
         open,
-        ["shop/.claude/settings.json", "shop/.vscode/tasks.json"]
+        [
+            "shop/.claude/settings.json",
+            "shop/.vscode/tasks.json",
+            "shop/.mise.toml",
+            "shop/dir/mise.toml",
+            "shop/garden.code-workspace"
+        ]
     );
     choice.runs.extend(open.iter().map(|path| path.to_string()));
     let chosen = ready(folders.choose(&world.inside(), &choice).await);
@@ -536,7 +551,9 @@ async fn what_can_run_something_needs_a_yes_by_name() {
         json!([
             "bare-repository",
             "claude-settings",
+            "code-workspace",
             "envrc",
+            "mise",
             "vscode-tasks"
         ])
     );

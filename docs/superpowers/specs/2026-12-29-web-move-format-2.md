@@ -521,10 +521,13 @@ same ones, so this is the definition, for both:
 | `mcp` | `.mcp.json` |
 | `vscode-tasks` | `.vscode/tasks.json` |
 | `envrc` | `.envrc` |
+| `mise` | `mise.toml` or `.mise.toml` |
+| `code-workspace` | a file whose name ends in `.code-workspace`: VS Code takes tasks and settings from it |
 | `bare-repository` | a repository as said above. Git takes it for a repository if it is called in there, with all that its config says |
-
 | `claude-skill` | in a folder `skills` of a folder `.claude`: a file with `run`, or a `SKILL.md` (in any case of letters) in which something is found by the rules for `brings` of format 1, `unclear` too |
 | `claude-agent`, `claude-command` | the same in `agents` and `commands`, for each file that ends in `.md`, in any case of letters |
+
+A path in a `.git` never counts: there it is only a branch that is called so.
 
 For the last three a folder is called `.claude`, or `skills` in it, also if that is the name of a link that leads to it. All that is in such
 a folder counts, at any depth, and all that its links lead to, one after another. A link to a file counts under its own name, with the content

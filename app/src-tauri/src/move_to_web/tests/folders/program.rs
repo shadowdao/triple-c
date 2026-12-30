@@ -135,6 +135,7 @@ fn both_follow_links_to_the_same_places_and_see_the_same_that_can_run() {
     const NAMES: &[&str] = &[
         "a", "b", "c", ".claude", ".vscode", "settings.json", "tasks.json", ".mcp.json", ".envrc", "HEAD", "objects", "refs", "commondir", ".git",
         ".claude/skills", ".claude/agents", ".claude/commands", "skills", "packed-refs",
+        "mise.toml", ".mise.toml", "x.code-workspace",
     ];
     let mut dice = Dice(7);
     let mut in_claude = 0;

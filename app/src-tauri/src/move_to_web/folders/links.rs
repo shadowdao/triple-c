@@ -102,6 +102,9 @@ pub enum Word {
     Mcp,
     VscodeTasks,
     Envrc,
+    /// `mise.toml`, which can set variables and run commands.
+    Mise,
+    CodeWorkspace,
     BareRepository,
     ClaudeSkill,
     ClaudeAgent,
@@ -222,7 +225,8 @@ pub fn runs(
     paths.extend(behind);
     let mut found = BTreeSet::new();
     let has = |path: String| paths.contains(&path) || folders.contains(&path);
-    for path in &paths {
+    // In a `.git` it is only a branch that is called so.
+    for path in paths.iter().filter(|path| !path.contains("/.git/")) {
         let (above, last) = path.rsplit_once('/').unwrap_or(("", path));
         let folder = above.rsplit('/').next().unwrap_or("");
         let word = match (folder, last) {
@@ -230,8 +234,10 @@ pub fn runs(
             (_, ".mcp.json") => Word::Mcp,
             (".vscode", "tasks.json") => Word::VscodeTasks,
             (_, ".envrc") => Word::Envrc,
+            (_, "mise.toml" | ".mise.toml") => Word::Mise,
+            (_, name) if name.ends_with(".code-workspace") => Word::CodeWorkspace,
             // More than git takes for a repository, and never less.
-            (_, "HEAD") if !above.is_empty() && !path.contains("/.git/") => {
+            (_, "HEAD") if !above.is_empty() => {
                 let is_whole = has(format!("{above}/objects")) && has(format!("{above}/refs"));
                 if !is_whole && !has(format!("{above}/commondir")) {
                     continue;
