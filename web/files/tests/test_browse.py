@@ -372,6 +372,25 @@ class Listing(Test):
         self.assertEqual((rows[2]["kind"], rows[2]["to"], "leads" in rows[2]), ("link", "a", False))
         self.assertEqual([rows[0]["kind"], rows[3]["kind"]], ["file", "file"])
 
+    def test_what_an_entry_says_too_late_changes_nothing(self):
+        (self.work / "a").touch()
+        over = threading.Event()
+
+        def stat(path, **named):
+            over.wait(60)
+            return os.stat(path, **named)
+
+        self.kit.os = types.SimpleNamespace(**{**vars(os), "stat": stat})
+        folder = os.open(self.work, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        before = threading.active_count()
+        (row,) = self.kit.rows_of(folder, ["a"])
+        over.set()
+        late = time.monotonic() + 1
+        while time.monotonic() < late:
+            self.assertEqual(row, {"name": "a", "kind": "unknown"})
+        self.assertEqual(threading.active_count(), before + 1)
+
     def test_many_entries_that_do_not_answer_take_no_longer_than_a_few_seconds(self):
         names = [f"{number:02}" for number in range(40)]
         for name in names:
