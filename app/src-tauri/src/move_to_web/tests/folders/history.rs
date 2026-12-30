@@ -303,6 +303,10 @@ async fn whatever_git_or_a_folder_hides_asks() {
         ),
     ];
     for (what, script, open) in cases {
+        // Root can list every folder.
+        if what.contains("nobody can list") && unsafe { libc::geteuid() } == 0 {
+            continue;
+        }
         let world = World::new();
         sh(&world, &format!("{CLEAN} {script}"));
         let asked = is_asked(&world, &open, &[]).await;
