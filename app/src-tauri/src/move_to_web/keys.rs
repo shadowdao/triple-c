@@ -59,11 +59,13 @@ const TEXTS: &[&str] = &[
 ];
 
 /// Programs only: no text for people, no data or settings, and no script for a
-/// shell, which is often just a list of values.
+/// shell, which is often just a list of values. Nor one in which a fixed text needs none of
+/// the usual quotes, since nothing would find it: `%q(VALUE)` in Ruby, `q(VALUE)` in Perl,
+/// `[[VALUE]]` in Lua, and `value=VALUE` in the HTML of Vue and Svelte.
 #[rustfmt::skip]
 const PROGRAMS: &[&str] = &[
-    "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "rb", "go", "rs", "java", "kt", "c", "h", "cpp",
-    "hpp", "cs", "php", "pl", "lua", "swift", "r", "vue", "svelte",
+    "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "rs", "java", "kt", "c", "h", "cpp",
+    "hpp", "cs", "php", "swift", "r",
 ];
 
 #[rustfmt::skip]

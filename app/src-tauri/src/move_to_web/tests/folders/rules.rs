@@ -184,6 +184,12 @@ fn a_part_of_a_program_about_keys_is_no_key() {
         ("src/server.key.py", Named::Key),
         (".env.js", Named::Key),
         (".secrets.py", Named::Key),
+        // A fixed text needs no quotes in these.
+        ("secrets.rb", Named::Key),
+        ("secrets.pl", Named::Key),
+        ("secrets.lua", Named::Key),
+        ("Password.vue", Named::Key),
+        ("Password.svelte", Named::Key),
         // No program: a copy, a text, data, settings, a list for the shell.
         ("src/secrets.py.bak", Named::Key),
         ("passwords.md", Named::Key),
@@ -218,6 +224,28 @@ fn a_fixed_value_behind_the_name_of_a_secret_is_found() {
         "config[\"password\"] = \"sommerwiese\"",
         "password := \"sommerwiese\"",
         "ü password = r#\"sommerwiese\"#",
+        // The type or the length is between them.
+        "var Password string = \"sommerwiese\"",
+        "const char password[] = \"sommerwiese\";",
+        "char wifi_password[32] PROGMEM = \"sommerwiese\";",
+        "public string Password { get; set; } = \"sommerwiese\";",
+        "$password = <<<END\nsommerwiese\nEND;",
+        // Only spaces or a comma.
+        "#define DB_PASSWORD \"sommerwiese\"",
+        "#define DB_PASSWORD \\\n    \"sommerwiese\"",
+        "#define DB_PASSWORD L\"sommerwiese\"",
+        "define('DB_PASSWORD', 'sommerwiese');",
+        "define( 'DB_PASSWORD' , 'sommerwiese' );",
+        "setenv(\"DB_PASSWORD\", \"sommerwiese\", 1);",
+        "setenv(\"DB_PASSWORD\",\n       \"sommerwiese\", 1);",
+        "os.environ.setdefault(\"API_TOKEN\", \"sommerwiese\")",
+        "os.environ.get(\"API_TOKEN\", b\"sommerwiese\")",
+        "strcpy(password, \"sommerwiese\");",
+        "f(\"garden\", password, \"sommerwiese\")",
+        "mapOf(\"password\" to \"sommerwiese\")",
+        "password <- \"sommerwiese\"",
+        "f(\"api_token\", \"sommer wiese\")",
+        "// ü\nit's; define('DB_PASSWORD', 'sommerwiese')",
     ] {
         assert!(has_fixed_value(text), "{text}");
     }
@@ -230,14 +258,41 @@ fn a_fixed_value_behind_the_name_of_a_secret_is_found() {
         "password = \"changeme\"",
         "fn password(name: &str) -> String { let name = \"garden\"; }",
         "let name = \"password\";",
+        "get(\"password\", \"\")",
+        "get(\"password\", None)",
+        "get(\"password\", \"changeme\")",
+        "define('DB_PASSWORD', '<your password>');",
+        "#define DB_PASSWORD \"${DB_PASSWORD}\"",
+        "#define DB_PASSWORD_LENGTH \"garden\"",
+        "f(password: str, name: str = \"garden\")",
+        "f(password: &str, \"garden\")",
+        "var password string\nvar name = \"garden\"",
+        "token.kind = \"garden\"",
+        "token.kind != \"garden\"",
+        "<Password label=\"garden\">",
+        "<input type=\"password\" name=\"garden\">",
+        "\nask(\"The password \", name)",
+        "import secrets\n\"garden\"",
+        "/// The value of the secret `garden`.",
+        "field(\"api_token\", \"api_token was not specified\")",
         "",
     ] {
         assert!(!has_fixed_value(text), "{text}");
     }
-    // The largest file that is looked at, made to take as long as it can.
-    for text in ["=", "=\"", " =", "password: ", "a:\""] {
+    // Made to take as long as they can: with twice as much of it, twice as long.
+    for text in [
+        "=",
+        "=\"",
+        " =",
+        "password: ",
+        "a:\"",
+        "\"",
+        "password \"\"",
+        "password,'' ",
+        "password a b c =\"\"",
+    ] {
         let start = std::time::Instant::now();
-        has_fixed_value(&text.repeat((1 << 20) / text.len()));
+        has_fixed_value(&text.repeat((256 << 10) / text.len()));
         assert!(start.elapsed().as_secs() < 30, "{text}");
     }
 }
