@@ -308,6 +308,15 @@ fn has_reader(pipe: &Path) -> bool {
     open.open(pipe).is_ok()
 }
 
+/// Whoever is ended is gone a moment later.
+async fn until_left(pipe: &Path) {
+    let start = Instant::now();
+    while has_reader(pipe) {
+        assert!(start.elapsed().as_secs() < 60, "it still waits");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn with_pipe() -> (World, PathBuf) {
     let world = World::new();
     sh(&world, &format!("{CLEAN} git config mailmap.file $HOME/pipe; mkfifo $HOME/pipe; echo b >a; git stash -q; cd ..; cp -a shop yard; git -C yard config --unset mailmap.file"));
@@ -349,7 +358,7 @@ async fn the_time_of_a_repository_ends_what_git_has_started_too() {
         assert!(start.elapsed().as_secs() >= 4, "nobody waited");
         assert_eq!(repository(&shown, "shop").obstacles, [Obstacle::Git].into());
         assert!(repository(&shown, "yard").obstacles.is_empty());
-        assert!(!has_reader(&pipe));
+        until_left(&pipe).await;
     }
 }
 
@@ -383,11 +392,7 @@ async fn git_and_all_that_it_has_started_end_when_nobody_listens() {
             let _ = tokio::time::timeout(Duration::from_millis(50), &mut looking).await;
         }
     }
-    let start = Instant::now();
-    while has_reader(&pipe) {
-        assert!(start.elapsed().as_secs() < 60, "it still waits");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until_left(&pipe).await;
 }
 
 // ── room ─────────────────────────────────────────────────────────────────────
