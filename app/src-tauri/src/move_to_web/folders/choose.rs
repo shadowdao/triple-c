@@ -129,7 +129,7 @@ impl Folders {
     /// Works out what is ticked. A path that is not there any more, or is not of the
     /// kind that it was ticked as, is an error: somebody saw something else.
     pub async fn choose(&mut self, inside: &Inside, choice: &Choice) -> Result<Answer, MoveError> {
-        let ticks = self.ticks(choice)?;
+        let ticks = self.ticks(choice, true)?;
         // Nobody has looked into what can be made again.
         self.sorted = sort(&self.tree, &self.repositories, &ticks);
         self.search(inside, &ticks).await?;
@@ -159,7 +159,9 @@ impl Folders {
         })
     }
 
-    pub(super) fn ticks(&self, choice: &Choice) -> Result<HashSet<Id>, MoveError> {
+    /// `is_shown`: each line has to be one that is shown. Later a part of it may not be ignored
+    /// any more.
+    pub(super) fn ticks(&self, choice: &Choice, is_shown: bool) -> Result<HashSet<Id>, MoveError> {
         let changed = |path: &String| MoveError::Changed {
             name: rules::shown(&crate::move_to_web::keys::blanked_path(path), 300),
         };
@@ -201,7 +203,7 @@ impl Folders {
             .collect();
         for path in &choice.more {
             let id = find(path)?;
-            if !lines.contains(&id) {
+            if is_shown && !lines.contains(&id) {
                 return Err(changed(path));
             }
             ticks.insert(id);

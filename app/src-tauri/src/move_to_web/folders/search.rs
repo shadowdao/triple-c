@@ -14,7 +14,7 @@ use crate::move_to_web::{doubt, keys};
 const AT_ONCE: usize = 10_000;
 const BYTES_AT_ONCE: u64 = 256 << 20;
 /// A text up to this size is looked through as a whole, piece by piece.
-const MOST_WHOLE: u64 = 16 << 20;
+pub const MOST_WHOLE: u64 = 16 << 20;
 /// In all files together, so much is read to look for keys.
 pub const MOST_LOOKED: u64 = 2 << 30;
 
@@ -164,6 +164,14 @@ fn marks_of(data: &[u8], size: u64, named: Named) -> u16 {
     marks
 }
 
+/// So much is read of one with such a name. Of a larger one nobody can say that it has no key.
+pub fn until(named: Named) -> u64 {
+    match named {
+        Named::Doubtful | Named::AboutKeys => keys::MOST_READ as u64,
+        _ => MOST_WHOLE,
+    }
+}
+
 /// The same question about bytes that are about to go.
 pub fn has_key(data: &[u8], size: u64, named: Named) -> bool {
     marks_of(data, size, named) & mark::HAS_KEY != 0
@@ -178,25 +186,24 @@ pub async fn look_into(
     let (mut plain, mut doubtful, mut about) = (Vec::new(), Vec::new(), Vec::new());
     let mut size = 0;
     for (id, named) in those {
-        let whole = keys::MOST_READ as u64;
-        let (list, until_read, most) = match named {
-            Named::Doubtful => (&mut doubtful, mark::HAS_KEY, whole),
-            Named::AboutKeys => (&mut about, mark::HAS_KEY, whole),
-            _ => (&mut plain, mark::NOT_SEARCHED, MOST_WHOLE),
+        let (list, until_read) = match named {
+            Named::Doubtful => (&mut doubtful, mark::HAS_KEY),
+            Named::AboutKeys => (&mut about, mark::HAS_KEY),
+            _ => (&mut plain, mark::NOT_SEARCHED),
         };
         tree[id].marks |= mark::SEARCHED | until_read;
-        if tree[id].size > most || size + tree[id].size > MOST_LOOKED {
+        if tree[id].size > until(named) || size + tree[id].size > MOST_LOOKED {
             continue;
         }
         size += tree[id].size;
         list.push(id);
     }
-    let whole = keys::MOST_READ as u64;
-    for (ids, named, most) in [
-        (plain, Named::Fine, MOST_WHOLE),
-        (doubtful, Named::Doubtful, whole),
-        (about, Named::AboutKeys, whole),
+    for (ids, named) in [
+        (plain, Named::Fine),
+        (doubtful, Named::Doubtful),
+        (about, Named::AboutKeys),
     ] {
+        let most = until(named);
         let look = move |_, data: &[u8], size| marks_of(data, size, named);
         for (id, marks) in read(inside, tree, ids, most, look).await? {
             tree[id].marks &= !(mark::HAS_KEY | mark::NOT_SEARCHED);

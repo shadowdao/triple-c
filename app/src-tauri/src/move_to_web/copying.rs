@@ -109,6 +109,10 @@ pub enum StayedWhy {
     Removed,
     /// New since, and off as others of its kind: git ignores it, or it can be made again.
     Off,
+    /// It was to come, and now git ignores it, or it is in a folder that can be made again.
+    OffNow,
+    /// It was shown as staying, or is below something that was. It would come now, and stays.
+    NotChosen,
     /// It can run something by itself, and nobody said yes to it.
     Runs,
     CannotCome(Why),
@@ -120,6 +124,11 @@ pub enum StayedWhy {
     HistoryHasKey,
     /// The same, since something of it is not known any more that was known when it was chosen.
     HistoryUnsure,
+    /// A key was found in it after it was sent: it was too large to be searched before that. It is
+    /// taken out of the system, but whoever has the key should change it.
+    KeySent,
+    /// The same for a history that was sent before.
+    HistoryKeySent,
 }
 
 /// A bundle that lies on this computer.
@@ -350,9 +359,11 @@ impl Copying {
         self.stayed().filter(move |one| match one.why {
             StayedWhy::Empty => conversations.contains(one.path.as_str()),
             // New since, or such as the person has seen others of. It is only named.
-            StayedWhy::Removed | StayedWhy::Off | StayedWhy::OfGit | StayedWhy::CannotCome(_) => {
-                false
-            }
+            StayedWhy::Removed
+            | StayedWhy::Off
+            | StayedWhy::NotChosen
+            | StayedWhy::OfGit
+            | StayedWhy::CannotCome(_) => false,
             _ => true,
         })
     }

@@ -111,6 +111,7 @@ history() {
   # The last one says that nothing was behind the end.
   [ "$codes" = "0${nl}0${nl}0" ]
 }
+first() { T=60 g rev-list --max-parents=0 --all --reflog | tail -n 100; }
 repository() {
   export GIT_DIR="$W/$1" GIT_WORK_TREE="$W/$2"
   cd -P "$GIT_WORK_TREE" 2>/dev/null || return
@@ -185,6 +186,7 @@ repository() {
   # The names in a tree or a file that a tag points to are not in any commit.
   part kinds g for-each-ref '--format=%(objecttype) %(*objecttype)'
   part ahead g rev-list --count --exclude=refs/stash --all --not --remotes
+  part first first
   part history history
 }
 export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0
@@ -217,6 +219,7 @@ const FOR_ALL: u32 = 2_700;
 /// Of one line in a text. No name that may come is as long.
 const MOST_LINE: usize = 4 << 10;
 const MOST_NAMED: usize = 1_000;
+const MOST_FIRST: usize = 100;
 const MOST_THINGS: u64 = 10_000_000;
 /// Names in a history that were looked at already.
 const MOST_REMEMBERED: usize = 1_000_000;
@@ -305,6 +308,9 @@ pub struct Known {
     pub objects: &'static str,
     pub head: Option<String>,
     pub branch: Option<String>,
+    /// Commits without one before them, the oldest: by these a repository is known again. Empty
+    /// if it is not known, or if something was cut off (`shallow`).
+    pub first: BTreeSet<String>,
     /// Without those whose names do not fit.
     pub branches: Sum,
     pub stashes: Sum,
@@ -551,6 +557,7 @@ impl<'a> Parts<'a> {
             objects: "sha1",
             head: None,
             branch: None,
+            first: BTreeSet::new(),
             branches: Sum::of(Lines::default()),
             stashes: Sum::of(Lines::default()),
             left_refs: Vec::new(),
@@ -656,6 +663,21 @@ impl<'a> Parts<'a> {
                 }
                 "ahead" => {
                     known.ahead = self.line()?.and_then(|line| line.parse().ok());
+                    true
+                }
+                "first" => {
+                    let mut first = BTreeSet::new();
+                    let is_good = self.lines(|line| {
+                        let line = String::from_utf8_lossy(line);
+                        if first.len() < MOST_FIRST && is_sum(&line) {
+                            first.insert(line.into_owned());
+                        }
+                        Ok(())
+                    })?;
+                    let git = git.and_then(|git| tree.child(git, "shallow"));
+                    if is_good && git.is_none() {
+                        known.first = first;
+                    }
                     true
                 }
                 "kinds" => {

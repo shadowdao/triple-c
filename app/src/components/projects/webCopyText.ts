@@ -89,6 +89,12 @@ const STAYED_OF_PROJECT: Record<string, string> = {
   "of-git": "is a part of Git that has no place in the system",
   "history-has-key": "came without its history: something in it looks like a key",
   "history-unsure": "came without its history: not all of it could be looked through any more",
+  "off-now": "is ignored by Git now, or can be made again, so it was not copied",
+  "not-chosen": "was left out when you chose, so it stays left out",
+  "key-sent":
+    "has a key or a token in it, which was found only after it had been sent. It is taken out of the system again, but change that key",
+  "history-key-sent":
+    "came without its history: something in it looks like a key, and was found only after the history had been sent. It is taken out of the system again, but change that key",
 };
 
 export function stayedText(why: WebCopyBehindWhy): string {

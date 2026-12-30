@@ -16,12 +16,14 @@
 //! - `choose.rs`, `links.rs`: what comes of the ticks of somebody.
 //! - `again.rs`: a repository that changes while it is read.
 //! - `later.rs`: the same choice, when everything is looked at once more.
+//! - `before.rs`: what there was when it was made, and that a no holds until the end.
 //! - `shown.rs`: what a page is told, never more than it can show.
 
 use std::collections::{HashMap, HashSet};
 
 pub mod again;
 pub mod ask;
+pub mod before;
 pub mod budget;
 pub mod choose;
 pub mod config;

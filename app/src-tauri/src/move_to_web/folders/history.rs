@@ -10,7 +10,7 @@
 //! what nothing points to, such as a dropped stash, not even those. That is said with each
 //! history (`shown.rs`, `is_only_by_names`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,7 +60,8 @@ pub struct Against {
 /// What was held against a history when somebody chose, and saw it. Empty: it was clean.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shown {
-    pub names: BTreeSet<String>,
+    /// Each with the reason that was shown with it.
+    pub names: BTreeMap<String, Why>,
     pub more: u64,
     pub open: BTreeSet<Open>,
 }
@@ -68,13 +69,18 @@ pub struct Shown {
 impl Against {
     pub fn shown(&self) -> Shown {
         Shown {
-            names: self.keys.iter().map(|(_, name)| name.clone()).collect(),
+            names: self
+                .keys
+                .iter()
+                .map(|(why, name)| (name.clone(), *why))
+                .collect(),
             more: self.more,
             open: self.open.clone(),
         }
     }
 
-    /// Whether what was agreed to then still covers all of it. **A file that is deleted
+    /// Whether what was agreed to then still covers all of it. A yes to a name in which nothing
+    /// was found is none to a key that is found in it now: the worst reason is the least. **A file that is deleted
     /// meanwhile is no reason to ask anew**: that is work as usual, and whatever was in it when
     /// somebody chose was looked at or agreed to. What it got after that is only in an older
     /// version, of which nobody ever sees more than the names.
@@ -84,7 +90,7 @@ impl Against {
             && self
                 .keys
                 .iter()
-                .all(|(_, name)| before.names.contains(name))
+                .all(|(why, name)| before.names.get(name).is_some_and(|then| then <= why))
             && self.open.iter().all(is_agreed)
     }
 

@@ -1212,9 +1212,13 @@ never a "move".
 - **`project.rs` sends the files of a project in rounds**, since people go on working in it: each round looks at everything anew (`folders/later.rs`) and sends
   what is not in the system as it is now; the last one is a single bundle in which all came exactly as the look had it. Whoever never rests comes as he is after
   a few rounds, and a repository then without its history.
-  - **What `tar` brings is not what was looked at** until size and time are compared. A changed file is searched for keys again before it goes.
+  - **What `tar` brings is not what was looked at** until size and time are compared. A changed file is searched for keys again before it goes, as far as in a look (`search::until`).
   - **Nothing that nobody saw at the choice comes in silence, and nothing that was agreed stays away in silence**: `Told` keeps what was shown, and
     `StayedWhy` has a reason for each difference. `history::Against::is_within` says whether the yes to a history still holds.
+  - **A no holds for the path and all below it, whatever git says later** (`folders/before.rs`): a branch without that `.gitignore`, no `.git`, `git add -f`.
+    Where git does not answer any more, nothing new comes. A yes covers the reason that was shown, not a worse one, and the folder or repository
+    that was shown, not another one of its name. Something new that can be ticked needs the same tests (`tests/project.rs`, "a yes and a no").
+  - A key that was found only after it was sent is said until the end (`KeySent`, `HistoryKeySent`), also after a restart.
   - Two pieces at once only if the service says so (`at_once`) and only if that is a quarter faster (`lanes.rs`). Before any question with a body both have to be over.
   - A copy without files of the project stays format 1, to the byte, and its `plan.json` version 1. With them it is version 2, so an older app does not go on with it.
 - **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:

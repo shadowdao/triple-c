@@ -2006,7 +2006,11 @@ export type WebCopyBehindWhy =
   | "of-git"
   | { history: WebCopyObstacle }
   | "history-has-key"
-  | "history-unsure";
+  | "history-unsure"
+  | "off-now"
+  | "not-chosen"
+  | "key-sent"
+  | "history-key-sent";
 
 /** `move_to_web::run::Came`: a folder of the project in the system, or a loose file. */
 export interface WebCopyCame {

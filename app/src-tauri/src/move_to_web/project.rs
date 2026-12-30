@@ -150,6 +150,7 @@ struct Sent {
     held: BTreeMap<String, Held>,
     busy: BTreeSet<String>,
     looks: u32,
+    exposed: BTreeMap<String, StayedWhy>,
 }
 
 /// What is in the system after so many bundles.
@@ -162,6 +163,9 @@ struct State {
     held: BTreeMap<String, Held>,
     busy: BTreeSet<String>,
     looks: u32,
+    /// Where a key was found after it had been sent. That is said until the end, also if
+    /// the key is gone again by then.
+    exposed: BTreeMap<String, StayedWhy>,
 }
 
 impl State {
@@ -177,6 +181,28 @@ impl State {
         self.held.extend(sent.held.clone());
         self.busy.extend(sent.busy.clone());
         self.looks = sent.looks;
+        self.exposed.extend(sent.exposed.clone());
+    }
+
+    /// Whether what was sent of this can have had the key that is in it now. All else was
+    /// searched as far as in a look, right before it was sent.
+    fn exposes(&self, one: &Stayed) -> Option<(String, StayedWhy)> {
+        let path = Chosen::out_of_list(&one.path);
+        match one.why {
+            StayedWhy::HasKey => {
+                let is_large = |was: &Was| was.size > folders::search::MOST_WHOLE;
+                let is_so = self.files.get(path).is_some_and(is_large);
+                is_so.then(|| (path.to_string(), StayedWhy::KeySent))
+            }
+            StayedWhy::HistoryHasKey => {
+                let place = path.strip_suffix("/.git").unwrap_or(path);
+                let git = format!("{place}/.git/");
+                let first = self.files.range(git.clone()..).next();
+                let is_so = first.is_some_and(|(path, _)| path.starts_with(&git));
+                is_so.then(|| (place.to_string(), StayedWhy::HistoryKeySent))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -196,6 +222,7 @@ struct Round {
     lines: Vec<Value>,
     links: BTreeMap<String, u64>,
     left: Vec<Stayed>,
+    exposed: BTreeMap<String, StayedWhy>,
     is_begun: bool,
 }
 
@@ -298,7 +325,17 @@ async fn look(inside: &Inside, at: &At<'_>, state: &State) -> Result<Round, Move
         busy: Some(&state.busy),
         most: at.project.most,
     };
-    let Later { chosen, left } = folders.choose_again(inside, choice, told, limits).await?;
+    let Later { chosen, mut left } = folders.choose_again(inside, choice, told, limits).await?;
+    let mut exposed = state.exposed.clone();
+    exposed.extend(left.iter().filter_map(|one| state.exposes(one)));
+    left.retain(|one| {
+        let path = Chosen::out_of_list(&one.path);
+        !exposed.contains_key(path.strip_suffix("/.git").unwrap_or(path))
+    });
+    left.extend(exposed.iter().map(|(path, why)| Stayed {
+        path: Chosen::in_list(path),
+        why: *why,
+    }));
     let again = compare(&state.files, &chosen);
     let anew: HashSet<&str> = again.anew.iter().map(String::as_str).collect();
     let files = chosen.files.iter();
@@ -319,6 +356,7 @@ async fn look(inside: &Inside, at: &At<'_>, state: &State) -> Result<Round, Move
             .map(|(name, amount)| (name.clone(), amount.links))
             .collect(),
         left,
+        exposed,
         is_begun: false,
     })
 }
@@ -347,6 +385,7 @@ async fn step(
         gone: std::mem::take(&mut round.gone),
         held: std::mem::take(&mut came.held),
         looks: state.looks,
+        exposed: round.exposed.clone(),
         ..Sent::default()
     };
     let is_last = is_only && sent.held.is_empty() && {
@@ -423,6 +462,7 @@ async fn step(
         state.held.extend(sent.held);
         state.busy.extend(sent.busy);
         state.looks = sent.looks;
+        state.exposed.extend(sent.exposed);
         if !is_over {
             round.left = left;
         }

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::before::Before;
 use super::choose::{over, Choice, Chosen, File};
 use super::history;
 use super::repositories::Obstacle;
@@ -28,6 +29,7 @@ pub struct Told {
     pub histories: BTreeMap<String, history::Shown>,
     /// Those of the ticked keys in which nothing was found: a page has one tick for all of them.
     pub doubtful: BTreeSet<String>,
+    pub before: Before,
 }
 
 /// A file that was read, and must not come as long as it is as it was then.
@@ -96,9 +98,27 @@ impl Folders {
                 self.repositories[number].obstacles.insert(Obstacle::Busy);
             }
         }
-        let choice = self.still_there(inside, choice, told, &mut left).await?;
-        let ticks = self.ticks(&choice)?;
+        let mut choice = choice.clone();
+        let mut others = Vec::new();
+        for id in self.others(told, &choice) {
+            let path = self.tree.path(id);
+            left.push(stayed(&path, StayedWhy::Changed));
+            if !choice.folders.remove(&path) {
+                self.withheld.insert(id);
+                self.withheld.extend(self.tree.all_in(id));
+            }
+            others.push(format!("{path}/"));
+        }
+        let is_of_other = |path: &str| others.iter().any(|other| path.starts_with(other));
+        for ticks in [&mut choice.more, &mut choice.keys] {
+            ticks.retain(|path| !is_of_other(path));
+        }
+        let choice = self.still_there(inside, &choice, told, &mut left).await?;
+        let ticks = self.ticks(&choice, false)?;
         self.sorted = sort(&self.tree, &self.repositories, &ticks);
+
+        let kept = self.keep_back(told, &choice);
+        left.extend(kept.iter().map(|(path, why)| stayed(path, *why)));
 
         let held = limits.held.into_iter().flatten();
         for (path, held) in held {
@@ -129,6 +149,13 @@ impl Folders {
                     left.push(stayed(&path, StayedWhy::Runs));
                 }
             }
+            // Where a link leads is only known when it is known what comes.
+            let links = chosen.links.keys();
+            let links = links.filter(|path| told.out.contains(*path) && !told.before.came(path));
+            for path in links {
+                self.withheld.extend(self.tree.find(ROOT, path));
+                left.push(stayed(path, StayedWhy::NotChosen));
+            }
             drop(chosen);
             chosen = self.settled(inside, &choice, &ticks).await?;
             if self.withheld.len() == before {
@@ -147,7 +174,13 @@ impl Folders {
             return Err(MoveError::Outgrown);
         }
         let now = self.out(&chosen, &choice);
+        let off_now = self.off_now(told, &choice);
         for (path, why) in now {
+            // It was to come, so whoever chose it has to hear that it does not.
+            if why == StayedWhy::Off && off_now.contains(&path) {
+                left.push(stayed(&path, StayedWhy::OffNow));
+                continue;
+            }
             if !told.out.contains(&path) {
                 left.push(stayed(&path, why));
             }
@@ -159,7 +192,9 @@ impl Folders {
         }
         // The first reason of each is the one that it was found by.
         let mut named = HashSet::new();
-        left.retain(|one| named.insert(one.path.clone()));
+        left.retain(|one| {
+            !is_of_other(Chosen::out_of_list(&one.path)) && named.insert(one.path.clone())
+        });
         Ok(Later { chosen, left })
     }
 
@@ -183,8 +218,14 @@ impl Folders {
         });
         let lines: HashSet<Id> = lines.collect();
         choice.more.retain(|path| match there(self, path) {
-            // If it comes by itself now, or looks like a key, the line is not needed.
-            Some(id) => lines.contains(&id),
+            // The yes was to one file, and now a folder has its name.
+            Some(id) if self.tree[id].kind == Kind::Folder && told.before.came(path) => {
+                gone(path, StayedWhy::Changed);
+                false
+            }
+            // Also if only some of it is ignored now. A file that comes by itself, or looks like
+            // a key, needs no line.
+            Some(id) => self.tree[id].kind == Kind::Folder || lines.contains(&id),
             None => {
                 gone(path, StayedWhy::Removed);
                 false
@@ -252,6 +293,12 @@ impl Folders {
         choice.history.clear();
         for (number, one) in self.repositories.iter().enumerate() {
             let path = self.tree.path(one.place);
+            let is_chosen = choice
+                .folders
+                .contains(self.tree.name(self.tree.top(one.place)));
+            if !is_chosen || self.withheld.contains(&one.place) {
+                continue;
+            }
             let Some(before) = told.histories.get(&path) else {
                 // Without it, as somebody saw it, also if nothing is held against it any more.
                 if told.without_history.contains(&path) {
@@ -370,6 +417,7 @@ impl Folders {
             without_history: self.without_history(choice).into_keys().collect(),
             histories,
             doubtful: self.doubtful_of(choice),
+            before: self.before(chosen, choice),
         }
     }
 
@@ -445,12 +493,12 @@ impl Judge {
         }
     }
 
-    /// So much of the file has to be looked at.
+    /// So much of the file has to be looked at: as much as in a look.
     pub fn needs(self) -> u64 {
         match self {
             Judge::Nothing => 0,
             Judge::Log => super::MOST_LOG,
-            Judge::Keys(_) => crate::move_to_web::keys::MOST_READ as u64,
+            Judge::Keys(named) => search::until(named),
         }
     }
 }
