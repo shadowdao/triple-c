@@ -608,6 +608,80 @@ const TESTS = {
     check(!/secret-plans|workspace/.test(await kept()), `there is still ${await kept()}`);
   },
 
+  async signing_out_works_with_a_full_storage(world) {
+    const { id, page } = await begin(world, () => mkdirSync(at("workspace/secret-plans")));
+    await press(page, "secret-plans");
+    await isIn(page, "secret-plans");
+    const other = await world.context.newPage();
+    await other.goto(`${world.way.origin}/terminal#files=${id}`);
+    await press(other, "secret-plans");
+    await isIn(other, "secret-plans");
+    const kept = (one) => one.evaluate(() => JSON.stringify({ ...sessionStorage }));
+    check((await kept(other)).includes("secret-plans"), "nothing was remembered");
+    await page.evaluate(() => {
+      Storage.prototype.setItem = () => {
+        throw new DOMException("it is full", "QuotaExceededError");
+      };
+    });
+    await page.locator("#account summary").click();
+    await button(page, "Sign out").click();
+    await page.waitForURL((url) => url.pathname === "/");
+    check(!(await kept(page)).includes("secret-plans"), `there is still ${await kept(page)}`);
+    await until("the other tab has heard it", async () => !(await kept(other)).includes("secret-plans"));
+    // It knows that without a time too, once it comes back from the browser's memory.
+    await other.evaluate(() => {
+      globalThis.isTheSame = true;
+      dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    }).catch(() => {});
+    await sees(other, "You are not signed in.");
+    check(await other.evaluate(() => globalThis.isTheSame !== true), "it is the page from before");
+  },
+
+  async files_and_signing_out_work_without_storage(world) {
+    const { id, page: other } = await begin(world, () => mkdirSync(at("workspace/secret-plans")));
+    await press(other, "secret-plans");
+    await isIn(other, "secret-plans");
+    const page = await world.context.newPage();
+    await page.addInitScript(() => {
+      const refuse = () => {
+        throw new Error("it is switched off");
+      };
+      Object.defineProperty(globalThis, "localStorage", { get: refuse });
+      Storage.prototype.setItem = refuse;
+    });
+    const stopped = [];
+    page.on("pageerror", ({ stack }) => stopped.push(stack));
+    await page.goto(`${world.way.origin}/terminal#files=${id}`);
+    await press(page, "secret-plans");
+    await isIn(page, "secret-plans");
+    await choose(page, file("a.txt", Buffer.from("a")));
+    await until("it is there", () => existsSync(at("workspace/secret-plans/a.txt")));
+    await page.locator("#account summary").click();
+    await button(page, "Sign out").click();
+    await page.waitForURL((url) => url.pathname === "/");
+    await until("the other tab has heard it", async () => !(await other.evaluate(() => JSON.stringify({ ...sessionStorage }))).includes("secret-plans"));
+    // Reading aloud does not work there, and says so in the console.
+    const others = stopped.filter((stack) => !/\/aloud\.js/.test(stack));
+    check(others.length === 0, others.join("\n"));
+    world.problems.splice(0, world.problems.length, ...world.problems.filter((one) => one !== "error in the page: it is switched off"));
+  },
+
+  // Where not even reading works.
+  async signing_out_works_without_any_storage(world) {
+    await begin(world);
+    const page = await world.context.newPage();
+    await page.addInitScript(() => {
+      const refuse = () => {
+        throw new Error("it is switched off");
+      };
+      for (const name of ["localStorage", "sessionStorage"]) Object.defineProperty(globalThis, name, { get: refuse });
+    });
+    await page.goto(`${world.way.origin}/admin`);
+    await page.locator("#account summary").click();
+    await button(page, "Sign out").click();
+    await page.waitForURL((url) => url.pathname === "/");
+  },
+
   // Such as one that was at the page of another service meanwhile.
   async a_tab_that_was_away_forgets_names_when_it_comes_back(world) {
     const { id, page } = await begin(world, () => mkdirSync(at("workspace/secret-plans")));

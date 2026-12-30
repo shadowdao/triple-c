@@ -197,6 +197,15 @@
   // What `files.js` and `uploads.js` keep in this tab has names of files and folders in it.
   // It is forgotten when somebody signs out, and written only here. An answer can come after that
   // to what was asked before: only one to a later question shows that somebody is signed in again.
+  // A browser may let a page keep nothing, or have no room: then nothing is remembered, and all the
+  // rest goes on, above all signing out.
+  const ifItCan = (act) => {
+    try {
+      return act();
+    } catch {
+      return null;
+    }
+  };
   let outs = 0;
   let isKept = true;
   globalThis.fileNames = {
@@ -205,30 +214,34 @@
     allow: (asked) => {
       if (asked === outs) isKept = true;
     },
-    keep: (key, text) => {
-      if (text === null) sessionStorage.removeItem(key);
-      else if (isKept) sessionStorage.setItem(key, text);
-    },
+    keep: (key, text) =>
+      ifItCan(() => {
+        if (text === null) sessionStorage.removeItem(key);
+        else if (isKept) sessionStorage.setItem(key, text);
+      }),
   };
   // When somebody signed out last in this browser, for a tab that nobody could tell.
   const LAST_OUT = "signed-out";
-  const lastOut = () => localStorage.getItem(LAST_OUT);
+  const lastOut = () => ifItCan(() => localStorage.getItem(LAST_OUT));
   function forgetFiles() {
     outs += 1;
     isKept = false;
-    for (const key of Object.keys(sessionStorage)) {
-      if (key.startsWith("uploads:") || key.startsWith("files:")) sessionStorage.removeItem(key);
-    }
-    sessionStorage.setItem(LAST_OUT, lastOut());
+    ifItCan(() => {
+      for (const key of Object.keys(sessionStorage)) {
+        if (key.startsWith("uploads:") || key.startsWith("files:")) sessionStorage.removeItem(key);
+      }
+      sessionStorage.setItem(LAST_OUT, lastOut());
+    });
   }
   const outBefore = lastOut();
   if (outBefore !== null && sessionStorage.getItem(LAST_OUT) !== outBefore) {
     forgetFiles();
     isKept = true;
   }
+  const outsBefore = outs;
   // The browser can bring a page back from its memory as it was, with all that was shown.
   window.addEventListener("pageshow", ({ persisted }) => {
-    if (!persisted || lastOut() === outBefore) return;
+    if (!persisted || (outs === outsBefore && lastOut() === outBefore)) return;
     forgetFiles();
     document.documentElement.style.visibility = "hidden";
     globalThis.dropDrafts?.();
@@ -247,10 +260,10 @@
       if (!response.ok && response.status !== 401) {
         throw new Error(`/api/sign-out answered ${response.status}`);
       }
-      localStorage.setItem(LAST_OUT, String(Date.now()));
+      ifItCan(() => localStorage.setItem(LAST_OUT, String(Date.now())));
       tabs.postMessage("");
       // What `port.js` keeps in this tab for whoever signs in.
-      sessionStorage.removeItem("port");
+      ifItCan(() => sessionStorage.removeItem("port"));
       forgetFiles();
       const isLate = new Promise((resolve) => setTimeout(resolve, LONGEST_END));
       await Promise.race([endNotifications().catch(console.error), isLate]);

@@ -1361,6 +1361,9 @@ with_files! {
     an_answer_after_signing_out_elsewhere_brings_no_names_back
     an_answer_while_signing_out_brings_no_names_back
     a_page_from_the_memory_of_the_browser_shows_no_names_after_signing_out
+    signing_out_works_with_a_full_storage
+    files_and_signing_out_work_without_storage
+    signing_out_works_without_any_storage
     a_tab_that_was_away_forgets_names_when_it_comes_back
     an_upload_that_is_cancelled_too_late_says_so
     a_picture_that_would_need_too_much_is_not_unpacked

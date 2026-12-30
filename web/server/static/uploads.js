@@ -199,11 +199,8 @@ function addUploads(place, { id, files }, isThere) {
     // Also those that had not begun, or they would be missing without a word.
     const kept = items.filter((item) => !isOver(item) && !item.isTooLarge);
     const notes = kept.map((item) => ({ ...aboutOf(item), folderShown: item.folderShown, received: item.at, at: item.since }));
-    try {
-      fileNames.keep(notesKey(id), notes.length > 0 ? JSON.stringify(notes) : null);
-    } catch {
-      // Then it does not go on by itself after a reload, and choosing the file again still does it.
-    }
+    // If that fails, choosing the same file again after a reload still goes on.
+    fileNames.keep(notesKey(id), notes.length > 0 ? JSON.stringify(notes) : null);
   };
 
   const forget = (item) => {
