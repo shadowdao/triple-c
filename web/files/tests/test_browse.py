@@ -865,6 +865,9 @@ class Uploading(Test):
             pass
         said = program.stdout.read()
         self.code = program.wait(20)
+        # Not only at the end of the test: some ask hundreds of times.
+        program.stdin.close()
+        program.stdout.close()
         return json.loads(said) if said else None
 
     def begun(self, content=None, name="file", folder=None, key=1):
