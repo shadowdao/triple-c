@@ -344,7 +344,7 @@ impl Folders {
         }
         self.fill(&mut folders, &all.left_links);
         self.set_aside(&mut folders, &all);
-        for (number, one) in self.repositories(&none) {
+        for (number, one) in self.repositories() {
             let top = tree.top(self.repositories[number].place);
             if let Some(folder) = folders.get_mut(&top) {
                 folder.repositories.push(one);
@@ -496,9 +496,18 @@ impl Folders {
         }
     }
 
-    fn repositories(&self, choice: &Choice) -> Vec<(usize, Repository)> {
+    fn repositories(&self) -> Vec<(usize, Repository)> {
         let tree = &self.tree;
-        let (_, obstacles) = self.with_history(|_| true, choice);
+        // A main repository that needs a yes can still come: nothing is in the way of its worktrees.
+        let agreed = Choice {
+            history: self
+                .repositories
+                .iter()
+                .map(|one| tree.path(one.place))
+                .collect(),
+            ..Choice::default()
+        };
+        let (_, obstacles) = self.with_history(|_| true, &agreed);
         let mut changed = vec![0; self.repositories.len()];
         let mut sizes = vec![Amount::default(); self.repositories.len()];
         for id in tree.ids() {

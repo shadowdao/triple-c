@@ -195,6 +195,8 @@ async fn worktrees_and_submodules_come_with_what_they_belong_to() {
         fix.is_worktree && fix.of.as_deref() == Some("shop"),
         "{fix:?}"
     );
+    // It waits for the yes to its main repository, and that can be given.
+    assert!(repository(&shown, "shop").history.needs_yes && fix.obstacles.is_empty());
     let sub = repository(&shown, "main/sub/lib");
     assert!(
         !sub.is_worktree && sub.of.as_deref() == Some("main"),
