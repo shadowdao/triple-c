@@ -279,6 +279,9 @@ struct Entry {
     run: Option<JoinHandle<()>>,
     /// What was found in the project's folders, as long as the page asks about it.
     folders: Option<Box<Folders>>,
+    /// Raised when the page is gone or looks anew: whoever has taken `folders` out by then
+    /// must not put it back.
+    looks: u64,
     /// Commands for one project come one after another.
     turn: Arc<tokio::sync::Mutex<()>>,
 }
@@ -573,14 +576,18 @@ impl Copies {
     /// The same for the folders of the project. It is kept: whatever is chosen is chosen of
     /// just that.
     pub async fn look_files(&self, project_id: &str, source: impl Source) -> Result<Shown, String> {
-        self.with(project_id, |entry| entry.folders = None);
+        let number = self.with(project_id, |entry| {
+            entry.folders = None;
+            entry.looks += 1;
+            entry.looks
+        });
         let look = async {
             let inside = source.inside().await?;
             folders::look(&inside).await
         };
         let found = self.looking(project_id, look).await?;
         let shown = found.shown();
-        self.with(project_id, |entry| entry.folders = Some(Box::new(found)));
+        self.put_back(project_id, number, Box::new(found));
         Ok(shown)
     }
 
@@ -591,16 +598,13 @@ impl Copies {
         source: impl Source,
         choice: &FolderChoice,
     ) -> Result<Checked, String> {
-        let mut found = self.kept_folders(project_id)?;
+        let (mut found, number) = self.kept_folders(project_id)?;
         let checked = self.looking(project_id, async {
             let inside = source.inside().await?;
             Ok(found.choose(&inside, choice).await)
         });
         let checked = checked.await;
-        self.with(project_id, |entry| {
-            // Unless it was looked through anew.
-            entry.folders.get_or_insert(found);
-        });
+        self.put_back(project_id, number, found);
         let chosen = match checked? {
             Ok(Answer::Ready(chosen)) => chosen,
             Ok(Answer::Ask(runs)) => {
@@ -634,9 +638,19 @@ impl Copies {
     }
 
     /// Taken out, so that nobody else changes it meanwhile.
-    fn kept_folders(&self, project_id: &str) -> Result<Box<Folders>, String> {
-        let kept = self.with(project_id, |entry| entry.folders.take());
+    fn kept_folders(&self, project_id: &str) -> Result<(Box<Folders>, u64), String> {
+        let kept = self.with(project_id, |entry| {
+            Some((entry.folders.take()?, entry.looks))
+        });
         kept.ok_or_else(|| "Look through the project's folders again.".to_string())
+    }
+
+    fn put_back(&self, project_id: &str, number: u64, folders: Box<Folders>) {
+        self.with(project_id, |entry| {
+            if entry.looks == number {
+                entry.folders = Some(folders);
+            }
+        });
     }
 
     async fn looking<T>(
@@ -673,6 +687,7 @@ impl Copies {
                 entry.stop.cancel();
             }
             entry.folders = None;
+            entry.looks += 1;
         });
     }
 
@@ -691,7 +706,10 @@ impl Copies {
             Some(_) => Some(self.kept_folders(project_id)?),
             None => None,
         };
-        let of_project = folders.as_deref_mut().zip(files);
+        let of_project = folders
+            .as_mut()
+            .map(|(folders, _)| &mut **folders)
+            .zip(files);
         let (_turn, stop) = self.turn(project_id).await;
         self.with(project_id, |entry| entry.doing = Doing::SigningIn);
         let signed = self
@@ -706,9 +724,14 @@ impl Copies {
             .await;
         self.with(project_id, |entry| {
             entry.doing = Doing::Other;
-            // With a wrong code nobody should have to look through everything again.
-            entry.folders = folders.filter(|_| signed.is_err());
+            if signed.is_ok() {
+                entry.folders = None;
+            }
         });
+        if let Some((folders, number)) = folders.filter(|_| signed.is_err()) {
+            // With a wrong code nobody should have to look through everything again.
+            self.put_back(project_id, number, folders);
+        }
         let (client, to, plan) = signed?;
         // Now the page may go on, whatever the system says.
         self.with(project_id, |entry| entry.doing = Doing::AskingRoom);

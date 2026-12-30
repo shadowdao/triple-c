@@ -9,7 +9,7 @@ use super::folders::{agreed, only, strings};
 use super::project::{a_key, choice, is_there, project, there, Sent};
 use super::secrets::{listen_to_the_log, log_so_far};
 use super::sending::{memory, open_with, App, FAST};
-use super::service::Service;
+use super::service::{Service, CODE};
 use super::*;
 use crate::move_to_web::copies::View;
 use crate::move_to_web::folders::choose::Choice as FolderChoice;
@@ -617,5 +617,68 @@ fn names_are_asked_for_in_parts_that_the_service_takes() {
             assert!(part.len() <= 200 && !part.is_empty());
             assert!(json!(part).to_string().chars().count() <= 4096);
         }
+    }
+}
+
+/// Whoever counts or signs in has it in the hand just then, and must not put it back.
+#[tokio::test]
+async fn what_was_found_is_not_kept_when_the_page_is_closed_meanwhile() {
+    for what in ["count", "sign in"] {
+        let world = project();
+        world.work("shed/node_modules/x/a.js", "1\n");
+        let (begun, go) = (world.home.join("begun"), world.home.join("go"));
+        let app = App::of(world, memory());
+        app.copies
+            .look_files(&app.project, app.source())
+            .await
+            .unwrap();
+        // The next that is read is what was ticked. It waits for us, but not for ever.
+        let wait = format!(
+            ": > '{}'; n=0; while [ ! -e '{}' ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\nprintf '%s",
+            begun.display(),
+            go.display()
+        );
+        let script = super::super::inside::PACK_PROJECT;
+        app.world.instead(
+            "--hard-dereference",
+            &script.replacen("printf '%s", &wait, 1),
+        );
+        let choice = FolderChoice {
+            more: strings(&["shed/node_modules"]),
+            ..only(&["shed"])
+        };
+        let act = async {
+            let is_done = match what {
+                "count" => {
+                    let check = app.copies.check_files(&app.project, app.source(), &choice);
+                    check.await.is_ok()
+                }
+                _ => {
+                    let home = Choice::default();
+                    // Nobody answers there.
+                    let line = format!("http://127.0.0.1:9/move#{CODE}");
+                    let sign_in =
+                        app.copies
+                            .sign_in(&app.project, app.source(), &line, &home, Some(&choice));
+                    sign_in.await.is_ok()
+                }
+            };
+            assert!(!is_done, "{what}");
+        };
+        let close = async {
+            while !begun.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            app.copies.stop_looking(&app.project);
+            std::fs::write(&go, "").unwrap();
+        };
+        let both = async { tokio::join!(act, close) };
+        tokio::time::timeout(Duration::from_secs(60), both)
+            .await
+            .unwrap();
+        let choice = only(&["shed"]);
+        let check = app.copies.check_files(&app.project, app.source(), &choice);
+        let error = check.await.unwrap_err();
+        assert!(error.contains("Look through"), "{what}: {error}");
     }
 }
