@@ -20,6 +20,33 @@ const COMMIT: &str =
     "git -c user.name=G -c user.email=g@example.invalid commit -q --allow-empty -m meanwhile";
 
 #[tokio::test]
+async fn other_rights_alone_are_a_reason_to_send_a_file_again() {
+    let world = World::new();
+    world.work("shed/a.txt", "a\n");
+    let chosen = world.chosen(&only(&["shed"])).await;
+    let file = &chosen.files[0];
+    for (run, private, is_new) in [
+        (file.run, file.private, false),
+        (!file.run, file.private, true),
+        (file.run, !file.private, true),
+    ] {
+        let was = crate::move_to_web::folders::again::Was {
+            seen: Some(file.seen),
+            size: file.size,
+            run,
+            private,
+        };
+        let sent = [(file.path.clone(), was)].into_iter().collect();
+        assert_eq!(
+            !crate::move_to_web::folders::again::compare(&sent, &chosen)
+                .anew
+                .is_empty(),
+            is_new
+        );
+    }
+}
+
+#[tokio::test]
 async fn one_that_changes_meanwhile_is_looked_at_again() {
     let world = World::new();
     world.repository("shop");

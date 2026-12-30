@@ -598,7 +598,14 @@ async fn pieces(service: &Service, timing: Timing, size: usize) -> (Vec<usize>, 
 /// Without a clock: in a slow build the pieces are that far apart by themselves.
 #[test]
 fn no_pace_is_without_a_pause_or_hardly_goes_on() {
-    let paces = [None, Some(0), Some(19), Some(26), Some(1_001), Some(1 << 40)];
+    let paces = [
+        None,
+        Some(0),
+        Some(19),
+        Some(26),
+        Some(1_001),
+        Some(1 << 40),
+    ];
     let kept = paces.map(super::super::client::pace_of);
     assert_eq!(kept, [105, 20, 20, 26, 1_000, 1_000]);
 }

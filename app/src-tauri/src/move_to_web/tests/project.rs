@@ -1625,3 +1625,110 @@ async fn what_was_agreed_and_cannot_be_read_any_more_is_asked_about() {
         sent.arrives_well(&told(&copying));
     }
 }
+
+// ── what the program in the system hears ─────────────────────────────────────
+
+#[tokio::test]
+async fn what_only_its_owner_can_read_is_so_there_too() {
+    use std::os::unix::fs::MetadataExt;
+    let world = project();
+    world.work("shed/private.txt", "mine\n");
+    set_rights(&world, "shed/private.txt", 0o600);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        let mode = |path: &str| {
+            let path = root.path().join("there/workspace").join(path);
+            path.metadata().unwrap().mode() & 0o077
+        };
+        assert_eq!(mode("shed/private.txt"), 0);
+        assert_ne!(mode("shed/a.txt"), 0);
+    }
+}
+
+#[tokio::test]
+async fn what_was_said_to_be_gone_is_not_said_again() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    std::fs::remove_file(world.workspace.join("shed/b/c.txt")).unwrap();
+    sent.rest(&world, &mut copying).await;
+    let before = sent.0.len();
+    assert!(copying.look_again().unwrap());
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(sent.0.len(), before);
+    sent.arrives_well(&told(&copying));
+}
+
+#[tokio::test]
+async fn at_the_end_only_that_is_named_which_the_last_look_has_found() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    let beans = world.workspace.join("list.txt");
+    std::fs::rename(&beans, world.home.join("away")).unwrap();
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    assert_eq!(copying.missing().files, 1);
+    std::fs::rename(world.home.join("away"), &beans).unwrap();
+    assert!(sent.next(&world, &mut copying).await);
+    assert_eq!(copying.missing().files, 0);
+    sent.arrives_well(&told(&copying));
+}
+
+#[tokio::test]
+async fn after_continue_it_is_looked_as_often_as_before() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    world.work("shed/a.txt", "two\n");
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(sent.0.len(), 2);
+    world.work("shed/a.txt", "three\n");
+    // As often as it goes: nothing more is looked for.
+    assert!(!sent.next(&world, &mut copying).await);
+    assert!(copying.look_again().unwrap());
+    assert!(sent.next(&world, &mut copying).await);
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        assert_eq!(there(&root, "shed/a.txt"), "three\n");
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_was_held_back_is_named_in_every_later_look() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    world.work("shed/a.txt", format!("token = {}\n", a_key()));
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    for _ in 0..2 {
+        assert_eq!(why_of(&copying, "shed/a.txt"), Some(StayedWhy::HasKey));
+        world.work("list.txt", format!("{} beans\n", sent.0.len()));
+        assert!(copying.look_again().unwrap());
+        sent.rest(&world, &mut copying).await;
+    }
+    assert_eq!(why_of(&copying, "shed/a.txt"), Some(StayedWhy::HasKey));
+    assert!(!sent.has("shed/a.txt"));
+}
+
+/// The look had found nothing in it, and still does: it was changed without a trace.
+#[tokio::test]
+async fn a_key_that_only_the_reading_has_found_is_named_in_the_next_look() {
+    let world = project();
+    let key = format!("token = {}\n", a_key());
+    world.work("shed/note.txt", "x".repeat(key.len()));
+    world.write("key", &key);
+    let swap = format!(
+        "S=$(mktemp -d \"$H/other.XXXXXX\"); cp -a . \"$S\"; cat '{}' >\"$S/shed/note.txt\"
+         touch -r shed/note.txt \"$S/shed/note.txt\"; cd \"$S\"",
+        world.claude.join("key").display()
+    );
+    world.before_tar(&swap, true);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(world.home.join("was-there").exists() && !sent.has("shed/note.txt"));
+    assert_eq!(why_of(&copying, "shed/note.txt"), Some(StayedWhy::HasKey));
+}
