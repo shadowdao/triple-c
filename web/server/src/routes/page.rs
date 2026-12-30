@@ -31,6 +31,7 @@ const SHELL: &str = include_str!("../../static/shell.js");
 const PAGE: &str = include_str!("../../static/terminal.html");
 const TERMINALS: &str = include_str!("../../static/terminal.js");
 const WRITE: &str = include_str!("../../static/write.js");
+const TOUCH: &str = include_str!("../../static/touch.js");
 const DICTATE: &str = include_str!("../../static/dictate.js");
 const ALOUD: &str = include_str!("../../static/aloud.js");
 const CAPTURE: &str = include_str!("../../static/capture.js");
@@ -105,6 +106,7 @@ pub fn version() -> &'static str {
             PAGE,
             TERMINALS,
             WRITE,
+            TOUCH,
             DICTATE,
             CAPTURE,
             MANAGE,
@@ -213,6 +215,11 @@ pub async fn terminal_script(headers: HeaderMap) -> Response {
 /// The box under a terminal of Claude.
 pub async fn write_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, WRITE)
+}
+
+/// Scrolling with a finger, and the keys under a terminal.
+pub async fn touch_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, TOUCH)
 }
 
 /// Speaking into that box.

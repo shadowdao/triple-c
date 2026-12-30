@@ -79,7 +79,12 @@ exec {docker} "$@"
 
 
 def docker(*command, **more):
-    return subprocess.run(["docker", *command], check=True, capture_output=True, text=True, **more).stdout
+    try:
+        return subprocess.run(["docker", *command], check=True, capture_output=True, text=True, **more).stdout
+    except subprocess.CalledProcessError as error:
+        # The error itself does not say why.
+        print(error.stderr, file=sys.stderr)
+        raise
 
 
 class Test(kit.Case):
