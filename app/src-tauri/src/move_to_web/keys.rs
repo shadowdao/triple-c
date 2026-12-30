@@ -189,6 +189,11 @@ fn like_a_key(parts: &[&str]) -> Option<usize> {
         .then_some(folders.len())
 }
 
+/// A text for people or a program, by its ending.
+pub fn is_source(name: &str) -> bool {
+    is_text(&name.to_lowercase())
+}
+
 fn is_text(name: &str) -> bool {
     name.rsplit_once('.')
         .is_some_and(|(_, end)| TEXTS.contains(&end))

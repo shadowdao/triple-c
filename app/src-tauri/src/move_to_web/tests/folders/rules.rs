@@ -1,0 +1,220 @@
+//! What is worked out without a container.
+
+use super::super::super::folders::again::{compare, packed_refs};
+use super::super::super::folders::choose::File;
+use super::super::super::folders::config::{values, Lost, Setting};
+use super::super::super::folders::links::relative;
+use super::super::super::folders::search::{has_login, named, Named};
+use super::super::super::folders::tree::Seen;
+use super::*;
+
+fn local(text: &str) -> Setting {
+    Setting::parse("local", text).unwrap()
+}
+
+#[test]
+fn an_absolute_link_into_its_own_folder_becomes_a_relative_one() {
+    for (link, to, wanted) in [
+        ("shop/a", "b", Some("b")),
+        ("shop/a", "../../b", Some("../../b")),
+        ("shop/a", "/workspace/shop/b/c", Some("b/c")),
+        ("shop/d/e/a", "/workspace/shop/b", Some("../../b")),
+        ("shop/d/a", "/workspace//./shop/", Some("..")),
+        ("shop/a", "/workspace/shop", Some(".")),
+        ("shop/a", "/workspace/shopping/b", None),
+        ("shop/a", "/workspace/docs/b", None),
+        ("shop/a", "/etc/passwd", None),
+        ("shop/a", "/workspace", None),
+        // Whatever `..` does there, it is not worked out here.
+        ("shop/a", "/workspace/../etc", None),
+    ] {
+        let found = relative(link, to, "/workspace");
+        assert_eq!(found.as_deref(), wanted, "{link} -> {to}");
+    }
+}
+
+#[test]
+fn refs_that_may_not_come_are_not_in_packed_refs() {
+    let one = "1".repeat(40);
+    let two = "2".repeat(40);
+    let text = format!(
+        "# pack-refs with: peeled fully-peeled sorted \n{one} refs/heads/main\n{one} refs/replace/{two}\n\
+         {two} refs/tags/a b\n^{one}\n{two} refs/tags/v1\n^{one}\n{two} refs/heads/last"
+    );
+    let wanted = format!(
+        "# pack-refs with: peeled fully-peeled sorted \n{one} refs/heads/main\n\
+         {two} refs/tags/v1\n^{one}\n{two} refs/heads/last"
+    );
+    let found = String::from_utf8(packed_refs(text.as_bytes())).unwrap();
+    assert_eq!(found, wanted);
+    let odd = [
+        b"x refs/heads/\xff\n".as_slice(),
+        b"y HEAD\n",
+        b"nothing\n",
+        b"^z\n",
+        b"\n",
+    ]
+    .concat();
+    assert_eq!(packed_refs(&odd), b"");
+}
+
+#[test]
+fn a_password_in_a_log_is_seen_and_the_user_of_ssh_is_none() {
+    for (text, is_so) in [
+        (
+            "clone: from https://gardener:made-up@git.example.com/a",
+            true,
+        ),
+        ("pull: from http://made-up@git.example.com/a", true),
+        ("x ssh://git@git.example.com/a then https://a@b", true),
+        ("ssh://gardener:made-up@git.example.com/a", true),
+        ("clone: from ssh://git@git.example.com/a", false),
+        ("clone: from https://git.example.com/@a/b", false),
+        ("see https://git.example.com?mail=a@example.com", false),
+        ("git@git.example.com:a", false),
+        ("://", false),
+        ("", false),
+    ] {
+        assert_eq!(has_login(text.as_bytes()), is_so, "{text}");
+    }
+}
+
+#[test]
+fn of_the_settings_only_a_few_come_and_the_rest_is_named() {
+    let settings: Vec<Setting> = [
+        "core.bare\nfalse",
+        "core.filemode\ntrue",
+        "remote.origin.url\nhttps://gardener:made-up@git.example.com/shop.git",
+        "remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*",
+        "remote.origin.fetch\n+refs/replace/*:refs/replace/*",
+        "remote.here.url\n/home/gardener/shop",
+        "remote.runs.url\next::sh -c x",
+        "remote.runs.url\nhttps://git.example.com/x",
+        "branch.main.remote\norigin",
+        "branch.main.merge\nrefs/heads/main",
+        "branch.main.rebase\ntrue",
+        "branch.other.remote\nhere",
+        "branch.other.merge\nrefs/heads/other",
+        "submodule.sub.url\nhttps://git.example.com/sub.git",
+        "submodule.sub.active",
+        "submodule.off.url\nhttps://git.example.com/off.git",
+        "submodule.off.active\nfalse",
+        "user.email\ngardener@example.invalid",
+        "alias.x\n!sh",
+        "filter.lfs.clean\ngit-lfs clean",
+        "credential.https://git.example.com.helper\nstore",
+        "url.git@git.example.com:.insteadof\nhttps://git.example.com/",
+        "include.path\n../x",
+        "core.sshcommand\nssh -i x",
+    ]
+    .map(local)
+    .to_vec();
+    let found = values(&settings, "shop");
+    assert_eq!(
+        json!(found.remotes),
+        json!([{ "remote": "origin", "of": "shop", "url": "https://git.example.com/shop.git", "push": null,
+            "fetch": ["+refs/heads/*:refs/remotes/origin/*"] }])
+    );
+    assert_eq!(
+        json!(found.follows),
+        json!([{ "follows": "main", "of": "shop", "remote": "origin", "merge": "refs/heads/main", "rebase": true }])
+    );
+    assert_eq!(
+        json!(found.modules),
+        json!([{ "module": "sub", "of": "shop", "url": "https://git.example.com/sub.git" }])
+    );
+    let wanted = [
+        Lost::Author,
+        Lost::Filter,
+        Lost::Alias,
+        Lost::Include,
+        Lost::Credential,
+        Lost::InsteadOf,
+        Lost::Remote,
+        Lost::Password,
+        Lost::Follows,
+        Lost::Other,
+    ];
+    assert_eq!(found.lost, wanted.into_iter().collect());
+    // What the person has set for all repositories is no part of this one.
+    let global = Setting::parse("global", "user.name\nGardener").unwrap();
+    assert!(values(&[global], "shop").lost.is_empty());
+}
+
+#[test]
+fn a_token_in_an_address_stays_wherever_it_is() {
+    let token = ["ghp¦_", &"a1B2".repeat(9)].concat().replace('¦', "");
+    for url in [
+        format!("https://{token}@git.example.com/shop"),
+        format!("https://x:{token}@git.example.com/shop"),
+        format!("https://git.example.com/{token}/shop"),
+        format!("https://git.example.com/a:{token}@b/shop"),
+        format!("ssh://{token}:x@git.example.com/shop"),
+    ] {
+        let found = values(&[local(&format!("remote.origin.url\n{url}"))], "shop");
+        assert!(!json!(found.remotes).to_string().contains(&token), "{url}");
+        assert!(!found.lost.is_empty(), "{url}");
+    }
+}
+
+#[test]
+fn a_part_of_a_program_about_keys_is_no_key() {
+    for (path, wanted) in [
+        ("src/main.rs", Named::Fine),
+        ("src/keys/mod.rs", Named::Doubtful),
+        ("src/tokens/README.md", Named::Doubtful),
+        ("private/server.pem", Named::Key),
+        ("keys/id_ed25519", Named::Key),
+        (".env", Named::Key),
+        (".claude/settings.json", Named::Doubtful),
+        (".mcp.json", Named::Doubtful),
+        (".vscode/settings.json.bak", Named::Key),
+        ("secrets/settings.json", Named::Key),
+        (".aws/settings.json", Named::Doubtful),
+        ("deploy/.env.production", Named::Key),
+    ] {
+        let parts: Vec<&str> = path.split('/').collect();
+        assert_eq!(named(&parts), wanted, "{path}");
+    }
+}
+
+fn seen(size: u64) -> Seen {
+    Seen {
+        size,
+        time: (1, 2),
+        file: (3, size),
+    }
+}
+
+#[test]
+fn the_second_look_says_what_is_new_gone_or_packed_anew() {
+    let file = |path: &str, size: u64| File {
+        id: 1,
+        path: path.to_string(),
+        size,
+        time: 1,
+        run: false,
+        private: false,
+        seen: seen(size),
+        is_rewritten: false,
+    };
+    let pack = format!("shop/.git/objects/pack/pack-{}.pack", "a".repeat(40));
+    let sent: BTreeMap<String, Seen> = [("shop/a", 1), ("shop/b", 2), ("shop/gone", 3), (&pack, 4)]
+        .map(|(path, size)| (path.to_string(), seen(size)))
+        .into();
+    let now = Chosen {
+        files: vec![file("shop/b", 5), file("shop/a", 1), file("shop/new", 6)],
+        ..Chosen::default()
+    };
+    let found = compare(&sent, &now);
+    assert_eq!(found.anew, ["shop/b", "shop/new"]);
+    assert_eq!(found.gone, strings(&["shop/gone", &pack]));
+    assert_eq!(found.repacked, strings(&["shop/.git"]));
+    assert!(!found.is_nothing());
+    let same = Chosen {
+        files: vec![file("shop/a", 1)],
+        ..Chosen::default()
+    };
+    let sent = BTreeMap::from([("shop/a".to_string(), seen(1))]);
+    assert!(compare(&sent, &same).is_nothing());
+}

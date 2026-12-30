@@ -21,6 +21,8 @@ pub enum MoveError {
     TooMuch,
     /// There are more files, or longer names, than the app takes in.
     TooManyFiles,
+    /// The same for the folders of the project.
+    TooManyProjectFiles,
     NothingChosen,
     /// The person has not said yes to what conversations can contain.
     NotAgreed,
@@ -55,6 +57,9 @@ impl std::fmt::Display for MoveError {
             }
             MoveError::TooManyFiles => {
                 "Claude's folder in this project has more files than can be looked through, so it cannot be copied."
+            }
+            MoveError::TooManyProjectFiles => {
+                "This project's folders have more files than can be looked through, so they cannot be copied."
             }
             MoveError::NothingChosen => "Nothing is chosen that could be copied.",
             MoveError::NotAgreed => "What you have chosen can contain passwords and keys. Confirm that first.",

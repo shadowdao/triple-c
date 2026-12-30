@@ -1,0 +1,435 @@
+//! Everything in `/workspace`, as one list tells it. Names and numbers in it are
+//! those of a stranger: how much is kept has a limit, and nothing of it is
+//! ever a path on this computer.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read};
+
+use crate::move_to_web::error::MoveError;
+use crate::move_to_web::inside::{broken, Inside};
+
+/// Two records for each thing, each ended by a NUL: whether it can be read (`r`),
+/// kind, size, time, mode, disk and number there, path; and where a link leads.
+/// A folder comes before what is in it. The last one says how `find` ended.
+const LIST: &str = r#"
+find --version 2>/dev/null | grep -q GNU || exit 3
+{
+  if cd -P "$2" 2>/dev/null; then
+    find . -mindepth 1 -ignore_readdir_race \
+      \( -type l -printf r -o -type d ! -executable -printf n -o -readable -printf r -o -printf n \) \
+      -printf '\t%y\t%s\t%T@\t%m\t%D:%i\t%P\0%l\0' 2>/dev/null
+    printf 'end\t%s\0' "$?"
+  else
+    printf 'end\t2\0'
+  fi
+} | gzip -1
+"#;
+
+const MOST_NODES: usize = 2_000_000;
+/// All names, and where the links lead.
+const MOST_NAMES: usize = 128 << 20;
+/// `find` can go deeper than the longest path that Linux takes.
+const MOST_RECORD: u64 = 64 << 10;
+const MOST_NAME: usize = 4 << 10;
+
+pub type Id = u32;
+/// `/workspace` itself.
+pub const ROOT: Id = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Folder,
+    Link,
+    Other,
+}
+
+/// What git and a look into the files say of it later.
+pub mod mark {
+    /// Nobody of ours can read it, or go into it.
+    pub const UNREADABLE: u16 = 1;
+    /// Its name is no text.
+    pub const NO_TEXT: u16 = 1 << 1;
+    /// In the index of its repository. Of a folder: a submodule.
+    pub const TRACKED: u16 = 1 << 2;
+    /// It can be run, by the index.
+    pub const INDEX_RUNS: u16 = 1 << 3;
+    /// Git was told not to look whether it is changed.
+    pub const UNWATCHED: u16 = 1 << 4;
+    /// Not in the index and not ignored either, with the person's own settings.
+    pub const NEW: u16 = 1 << 5;
+    /// The same with the settings that the system has: a line `??` of `git status`.
+    pub const UNTRACKED: u16 = 1 << 6;
+    /// Another line of `git status`.
+    pub const CHANGED: u16 = 1 << 7;
+    /// A `filter` changes it, as that of LFS.
+    pub const FILTERED: u16 = 1 << 8;
+    /// Somebody has looked for a key in it.
+    pub const SEARCHED: u16 = 1 << 9;
+    pub const HAS_KEY: u16 = 1 << 10;
+    /// Too large, not a text, or gone: nobody knows what is in it.
+    pub const NOT_SEARCHED: u16 = 1 << 11;
+    /// It begins as programs do.
+    pub const IS_PROGRAM: u16 = 1 << 12;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Node {
+    pub above: Id,
+    name: (u32, u16),
+    pub kind: Kind,
+    pub mode: u16,
+    pub marks: u16,
+    nanos: u32,
+    pub size: u64,
+    /// In seconds since 1970.
+    pub time: u64,
+    disk: u64,
+    number: u64,
+}
+
+/// Which file it was, and as it was then. Another one means that it has to be
+/// read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Seen {
+    pub size: u64,
+    pub time: (u64, u32),
+    pub file: (u64, u64),
+}
+
+#[derive(Debug)]
+pub struct Tree {
+    /// A folder is before what is in it.
+    nodes: Vec<Node>,
+    names: String,
+    links: HashMap<Id, String>,
+    /// By the folder that they are in, then by name.
+    order: Vec<Id>,
+    /// Where those of a folder begin in `order`.
+    first: Vec<u32>,
+    /// Some folder could not be read to its end.
+    pub is_incomplete: bool,
+}
+
+impl Tree {
+    pub async fn read(inside: &Inside) -> Result<Tree, MoveError> {
+        Ok(inside.run(LIST, &[], Vec::new(), Tree::parse).await?.0)
+    }
+
+    pub fn parse(from: &mut dyn Read) -> Result<Tree, MoveError> {
+        let mut found = Tree {
+            nodes: vec![Node {
+                above: ROOT,
+                name: (0, 0),
+                kind: Kind::Folder,
+                mode: 0o755,
+                marks: 0,
+                nanos: 0,
+                size: 0,
+                time: 0,
+                disk: 0,
+                number: 0,
+            }],
+            names: String::new(),
+            links: HashMap::new(),
+            order: Vec::new(),
+            first: Vec::new(),
+            is_incomplete: false,
+        };
+        let mut from = BufReader::with_capacity(64 << 10, from);
+        let (mut record, mut target) = (Vec::new(), Vec::new());
+        // The folders that we are in: the length of their path, and which they are.
+        let mut path: Vec<u8> = Vec::new();
+        let mut inside: Vec<(usize, Id)> = vec![(0, ROOT)];
+        loop {
+            next(&mut from, &mut record)?;
+            if let Some(code) = record.strip_prefix(b"end\t") {
+                found.is_incomplete = match code {
+                    b"0" => false,
+                    b"1" => true,
+                    _ => return Err(MoveError::Interrupted),
+                };
+                break;
+            }
+            next(&mut from, &mut target)?;
+            if found.nodes.len() >= MOST_NODES || found.names.len() > MOST_NAMES {
+                return Err(MoveError::TooManyProjectFiles);
+            }
+            found.take(&record, &target, &mut path, &mut inside)?;
+        }
+        found.sort()?;
+        Ok(found)
+    }
+
+    fn take(
+        &mut self,
+        record: &[u8],
+        target: &[u8],
+        path: &mut Vec<u8>,
+        inside: &mut Vec<(usize, Id)>,
+    ) -> Result<(), MoveError> {
+        let parts: Vec<&[u8]> = record.splitn(7, |byte| *byte == b'\t').collect();
+        let [readable, kind, size, time, mode, disk, whole] = parts[..] else {
+            return Err(MoveError::Unexpected);
+        };
+        let text = |part| std::str::from_utf8(part).map_err(|_| MoveError::Unexpected);
+        let number = |part| -> Result<u64, MoveError> {
+            text(part)?.parse().map_err(|_| MoveError::Unexpected)
+        };
+        let (above, name) = match whole.iter().rposition(|byte| *byte == b'/') {
+            Some(at) => (&whole[..at], &whole[at + 1..]),
+            None => (&whole[..0], whole),
+        };
+        if name.is_empty() || name.len() > MOST_NAME {
+            return Err(MoveError::Unexpected);
+        }
+        let above_id = loop {
+            let (length, id) = *inside.last().ok_or(MoveError::Unexpected)?;
+            path.truncate(length);
+            if path == above {
+                break id;
+            }
+            inside.pop();
+        };
+        let (seconds, rest) = text(time)?.split_once('.').unwrap_or((text(time)?, ""));
+        let nanos: String = rest.chars().chain("000000000".chars()).take(9).collect();
+        let (disk, inode) = text(disk)?.split_once(':').ok_or(MoveError::Unexpected)?;
+        let lossy = String::from_utf8_lossy(name);
+        let mut marks = 0;
+        if readable != b"r" {
+            marks |= mark::UNREADABLE;
+        }
+        if matches!(lossy, std::borrow::Cow::Owned(_)) {
+            marks |= mark::NO_TEXT;
+        }
+        let id = self.nodes.len() as Id;
+        let start = self.names.len() as u32;
+        self.names.push_str(&lossy);
+        let kind = match kind {
+            b"f" => Kind::File,
+            b"d" => Kind::Folder,
+            b"l" => Kind::Link,
+            _ => Kind::Other,
+        };
+        if kind == Kind::Folder {
+            path.clear();
+            path.extend_from_slice(whole);
+            inside.push((whole.len(), id));
+        }
+        if kind == Kind::Link {
+            // One that is no text leads nowhere that we would name.
+            let to = String::from_utf8(target.to_vec()).unwrap_or_default();
+            // It counts against the same limit as the names.
+            if self.names.len() + self.links.len() * 64 + to.len() > MOST_NAMES {
+                return Err(MoveError::TooManyProjectFiles);
+            }
+            self.links.insert(id, to);
+        }
+        self.nodes.push(Node {
+            above: above_id,
+            name: (start, lossy.len() as u16),
+            kind,
+            mode: u16::from_str_radix(text(mode)?, 8).map_err(|_| MoveError::Unexpected)?,
+            marks,
+            nanos: nanos.parse().unwrap_or(0),
+            size: number(size)?,
+            // Before 1970 it is 0.
+            time: seconds.parse().unwrap_or(0).min(1 << 40),
+            disk: disk.parse().map_err(|_| MoveError::Unexpected)?,
+            number: inode.parse().map_err(|_| MoveError::Unexpected)?,
+        });
+        Ok(())
+    }
+
+    fn sort(&mut self) -> Result<(), MoveError> {
+        let mut order: Vec<Id> = (1..self.nodes.len() as Id).collect();
+        order.sort_unstable_by(|one, other| {
+            let (one, other) = (*one, *other);
+            (self[one].above, self.name(one)).cmp(&(self[other].above, self.name(other)))
+        });
+        for two in order.windows(2) {
+            let is_same =
+                self[two[0]].above == self[two[1]].above && self.name(two[0]) == self.name(two[1]);
+            // No folder has two of one name, but for those that are no text.
+            if is_same && (self[two[0]].marks | self[two[1]].marks) & mark::NO_TEXT == 0 {
+                return Err(MoveError::Unexpected);
+            }
+        }
+        let mut first = vec![0; self.nodes.len() + 1];
+        for id in &order {
+            first[self[*id].above as usize + 1] += 1;
+        }
+        for at in 1..first.len() {
+            first[at] += first[at - 1];
+        }
+        (self.order, self.first) = (order, first);
+        Ok(())
+    }
+
+    /// All but `/workspace` itself, a folder before what is in it.
+    pub fn ids(&self) -> std::ops::Range<Id> {
+        1..self.nodes.len() as Id
+    }
+
+    pub fn count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn name(&self, id: Id) -> &str {
+        let (start, length) = self[id].name;
+        &self.names[start as usize..start as usize + usize::from(length)]
+    }
+
+    /// Below `/workspace`.
+    pub fn path(&self, id: Id) -> String {
+        self.path_in(id, ROOT)
+    }
+
+    /// Below a folder that it is in.
+    pub fn path_in(&self, id: Id, folder: Id) -> String {
+        let (mut parts, mut at) = (Vec::new(), id);
+        while at != folder && at != ROOT {
+            parts.push(self.name(at));
+            at = self[at].above;
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+
+    /// Where a link leads to, as it was written.
+    pub fn target(&self, id: Id) -> &str {
+        self.links.get(&id).map_or("", String::as_str)
+    }
+
+    pub fn children(&self, id: Id) -> &[Id] {
+        let at = id as usize;
+        &self.order[self.first[at] as usize..self.first[at + 1] as usize]
+    }
+
+    pub fn child(&self, id: Id, name: &str) -> Option<Id> {
+        let all = self.children(id);
+        all.binary_search_by(|one| self.name(*one).cmp(name))
+            .ok()
+            .map(|at| all[at])
+    }
+
+    /// What is there under this path, without following links.
+    pub fn find(&self, from: Id, path: &str) -> Option<Id> {
+        path.split('/')
+            .try_fold(from, |at, name| self.child(at, name))
+    }
+
+    /// Itself, the folder that it is in, and so on, without `/workspace`.
+    pub fn up(&self, id: Id) -> impl Iterator<Item = Id> + '_ {
+        std::iter::successors(Some(id), |id| Some(self[*id].above)).take_while(|id| *id != ROOT)
+    }
+
+    pub fn is_in(&self, id: Id, folder: Id) -> bool {
+        folder == ROOT || self.up(id).any(|one| one == folder)
+    }
+
+    /// The folder in `/workspace` that it is in, or itself.
+    pub fn top(&self, id: Id) -> Id {
+        self.up(id).last().unwrap_or(ROOT)
+    }
+
+    /// Everything in a folder, in no order.
+    pub fn all_in(&self, folder: Id) -> impl Iterator<Item = Id> + '_ {
+        let mut rest = vec![folder];
+        std::iter::from_fn(move || {
+            let id = rest.pop()?;
+            rest.extend_from_slice(self.children(id));
+            Some(id)
+        })
+        .skip(1)
+    }
+
+    /// Where the kernel gets to from a folder, over links. `root` is what
+    /// `/workspace` is called there. None if nothing is there, or outside.
+    pub fn follow(&self, from: Id, text: &str, root: &str) -> Option<Id> {
+        const MOST_LINKS: u32 = 40;
+        let mut rest: Vec<String> = Vec::new();
+        let mut at = self.start(from, text, root, &mut rest)?;
+        let mut links = 0;
+        while let Some(part) = rest.pop() {
+            match part.as_str() {
+                "" | "." => continue,
+                ".." if at == ROOT => return None,
+                ".." => {
+                    at = self[at].above;
+                    continue;
+                }
+                _ => {}
+            }
+            if self[at].kind != Kind::Folder {
+                return None;
+            }
+            let next = self.child(at, &part)?;
+            if self[next].kind != Kind::Link {
+                at = next;
+                continue;
+            }
+            links += 1;
+            if links > MOST_LINKS {
+                return None;
+            }
+            at = self.start(at, self.target(next), root, &mut rest)?;
+        }
+        Some(at)
+    }
+
+    fn start(&self, from: Id, text: &str, root: &str, rest: &mut Vec<String>) -> Option<Id> {
+        let (at, text) = match text.strip_prefix(root) {
+            Some(inside) if inside.is_empty() || inside.starts_with('/') => (ROOT, inside),
+            _ if text.starts_with('/') || text.is_empty() => return None,
+            _ => (from, text),
+        };
+        rest.extend(text.split('/').rev().map(String::from));
+        Some(at)
+    }
+}
+
+impl std::ops::Index<Id> for Tree {
+    type Output = Node;
+
+    fn index(&self, id: Id) -> &Node {
+        &self.nodes[id as usize]
+    }
+}
+
+impl std::ops::IndexMut<Id> for Tree {
+    fn index_mut(&mut self, id: Id) -> &mut Node {
+        &mut self.nodes[id as usize]
+    }
+}
+
+impl Node {
+    pub fn has(&self, marks: u16) -> bool {
+        self.marks & marks != 0
+    }
+
+    pub fn seen(&self) -> Seen {
+        Seen {
+            size: self.size,
+            time: (self.time, self.nanos),
+            file: (self.disk, self.number),
+        }
+    }
+}
+
+/// The next record, without its NUL.
+pub fn next(from: &mut impl BufRead, record: &mut Vec<u8>) -> Result<(), MoveError> {
+    record.clear();
+    let size = from
+        .by_ref()
+        .take(MOST_RECORD)
+        .read_until(0, record)
+        .map_err(broken)?;
+    if size == 0 {
+        return Err(MoveError::Interrupted);
+    }
+    match record.pop() {
+        Some(0) => Ok(()),
+        _ => Err(MoveError::Unexpected),
+    }
+}

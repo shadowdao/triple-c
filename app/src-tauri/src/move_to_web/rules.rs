@@ -259,7 +259,7 @@ fn all_names(parts: &[&str]) -> Result<(), Why> {
 }
 
 /// A name that people gave.
-fn is_name(name: &str) -> bool {
+pub fn is_name(name: &str) -> bool {
     (1..=200).contains(&name.len())
         && !name.starts_with(['.', '-', ' '])
         && !name.ends_with(' ')

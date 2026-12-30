@@ -1,0 +1,162 @@
+//! The files of the project, for format 2 of the copy (`docs/superpowers/specs/
+//! 2026-12-29-web-move-format-2.md`): which folders and repositories there are in
+//! `/workspace`, what of them may come, and what somebody has to be asked about.
+//! Nothing here is shown or sent yet.
+//!
+//! **Every answer comes from a container that may be hostile.** What is read has a
+//! limit, what does not fit its form ends the look, no name of a file becomes a path
+//! on this computer, and git never runs what a repository names (`ask.rs`).
+//!
+//! - `names.rs`: which names and paths the format takes.
+//! - `tree.rs`: everything that is there, as one list.
+//! - `repositories.rs`: which repositories, and how they belong together.
+//! - `ask.rs`, `config.rs`: what git says of them, and which settings come.
+//! - `sort.rs`, `search.rs`: what comes, what is off, and what looks like a key.
+//! - `choose.rs`, `links.rs`: what comes of the ticks of somebody.
+//! - `again.rs`: a repository that changes while it is read.
+//! - `shown.rs`: what a page is told, never more than it can show.
+
+use std::collections::HashSet;
+
+pub mod again;
+pub mod ask;
+pub mod choose;
+pub mod config;
+pub mod links;
+pub mod names;
+pub mod repositories;
+pub mod search;
+pub mod shown;
+pub mod sort;
+pub mod tree;
+
+use super::error::MoveError;
+use super::inside::Inside;
+use super::keys;
+use names::is_ref;
+use repositories::{Obstacle, Repository};
+use sort::Sorted;
+use tree::{Id, Kind, Tree};
+
+/// How often everything is looked at until nothing has changed meanwhile.
+const ROUNDS: usize = 3;
+/// Of one log. A larger one stays.
+const MOST_LOG: u64 = 16 << 20;
+
+/// Everything in `/workspace` as it was at one moment.
+#[derive(Debug)]
+pub struct Folders {
+    pub tree: Tree,
+    pub repositories: Vec<Repository>,
+    /// What becomes of each, with the ticks of the last choice.
+    pub sorted: Sorted,
+    /// What `/workspace` is called there.
+    workspace: String,
+    /// Folders in which the rights say nothing.
+    without_rights: HashSet<Id>,
+}
+
+/// Looks at all folders. Nothing in the container is changed.
+pub async fn look(inside: &Inside) -> Result<Folders, MoveError> {
+    let mut round = 1;
+    let (mut tree, mut repositories) = loop {
+        let tree = Tree::read(inside).await?;
+        let found = repositories::find(inside, &tree).await?;
+        let (tree, mut found) = ask::ask(inside, tree, found).await?;
+        let is_settled = |one: &Repository| again::is_settled(&tree, one);
+        if round == ROUNDS || found.iter().all(is_settled) {
+            // The files of one in which somebody works can come, but not what git knows.
+            for one in found
+                .iter_mut()
+                .filter(|one| !again::is_settled(&tree, one))
+            {
+                one.obstacles.insert(Obstacle::Busy);
+            }
+            break (tree, found);
+        }
+        round += 1;
+    };
+    for one in &mut repositories {
+        let said = said_by_git(one);
+        one.obstacles.extend(said);
+    }
+    leave_logs(inside, &tree, &mut repositories).await?;
+
+    let none = HashSet::new();
+    let sorted = sort::sort(&tree, &repositories, &none);
+    let asked = sort::to_search(&tree, &sorted);
+    search::look_into(inside, &mut tree, asked).await?;
+    let sorted = sort::sort(&tree, &repositories, &none);
+    let without_rights = sort::without_rights(&tree);
+    Ok(Folders {
+        tree,
+        repositories,
+        sorted,
+        workspace: inside.workspace(),
+        without_rights,
+    })
+}
+
+/// What stands in the way of the history, by what git says.
+fn said_by_git(one: &Repository) -> Vec<Obstacle> {
+    let Some(known) = &one.known else {
+        // If there is another reason, that is the one to tell.
+        let is_only = one.obstacles.is_empty();
+        return is_only.then_some(Obstacle::Git).into_iter().collect();
+    };
+    let settings = config::values(&known.settings, "");
+    let is_named = known.branch.as_deref().is_none_or(is_ref);
+    [
+        (settings.is_partial, Obstacle::Partial),
+        (settings.has_other_form, Obstacle::Form),
+        (known.has_bad_index, Obstacle::Index),
+        (!is_named, Obstacle::Branch),
+    ]
+    .into_iter()
+    .filter_map(|(is_so, obstacle)| is_so.then_some(obstacle))
+    .collect()
+}
+
+/// Git writes the address into its log when it clones or pulls, and people write
+/// anything into a message. A log with a password in it stays, and so does one that
+/// nobody could look through. That of the stashes is all that knows of them.
+async fn leave_logs(inside: &Inside, tree: &Tree, all: &mut [Repository]) -> Result<(), MoveError> {
+    let mut logs: Vec<(usize, Id)> = Vec::new();
+    for (number, one) in all.iter().enumerate() {
+        // Of one that does not come, nobody needs to know.
+        let Some(git) = one.git.filter(|_| one.obstacles.is_empty()) else {
+            continue;
+        };
+        let below = tree.child(git, "logs");
+        let below = below.into_iter().flat_map(|id| tree.all_in(id));
+        let exclude = tree.find(git, "info/exclude");
+        let files = below
+            .chain(exclude)
+            .filter(|id| tree[*id].kind == Kind::File && tree[*id].size > 0);
+        logs.extend(files.map(|id| (number, id)));
+    }
+    let small = logs.iter().map(|(_, id)| *id);
+    let small = small.filter(|id| tree[*id].size <= MOST_LOG).collect();
+    let is_clean = |data: &[u8], size| {
+        size <= MOST_LOG
+            && !search::has_login(data)
+            && !data.chunks(keys::MOST_READ).any(keys::in_text)
+    };
+    let read = search::read(inside, tree, small, MOST_LOG, is_clean).await?;
+    let clean: HashSet<Id> = read
+        .into_iter()
+        .filter_map(|(id, is_clean)| is_clean.then_some(id))
+        .collect();
+    for (number, id) in logs {
+        if clean.contains(&id) {
+            continue;
+        }
+        let one = &mut all[number];
+        one.logs.push(id);
+        let of_stashes = one.git.and_then(|git| tree.find(git, "logs/refs/stash"));
+        if of_stashes == Some(id) {
+            one.obstacles.insert(Obstacle::StashLog);
+        }
+    }
+    Ok(())
+}

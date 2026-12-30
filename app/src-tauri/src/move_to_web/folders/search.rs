@@ -1,0 +1,205 @@
+//! Reads files of the project and looks into them for keys.
+
+use std::collections::HashMap;
+use std::io::Read;
+
+use super::names::MOST_INSIDE;
+use super::tree::{mark, Id, Tree};
+use crate::move_to_web::error::MoveError;
+use crate::move_to_web::inside::{self, broken, Inside};
+use crate::move_to_web::{doubt, keys};
+
+/// So much is asked for at once: files, and what is read of them.
+const AT_ONCE: usize = 10_000;
+const BYTES_AT_ONCE: u64 = 256 << 20;
+/// In all files together, so much is read to look for keys.
+pub const MOST_LOOKED: u64 = 2 << 30;
+
+/// Reads the beginning of each, `most` bytes of it, and what `look` makes of that and
+/// of its whole size. One that is gone or cannot be read is not in the answer.
+pub async fn read<T: Send + 'static>(
+    inside: &Inside,
+    tree: &Tree,
+    ids: Vec<Id>,
+    most: u64,
+    look: impl Fn(&[u8], u64) -> T + Send + Sync + 'static,
+) -> Result<Vec<(Id, T)>, MoveError> {
+    let look = std::sync::Arc::new(look);
+    let mut found = Vec::new();
+    let mut rest = &ids[..];
+    while !rest.is_empty() {
+        let (mut count, mut size) = (0, 0);
+        for id in rest.iter().take(AT_ONCE) {
+            size += tree[*id].size;
+            if count > 0 && size > BYTES_AT_ONCE {
+                break;
+            }
+            count += 1;
+        }
+        let (now, later) = rest.split_at(count);
+        rest = later;
+        // One name stands on each line, so there is none with a line break.
+        let mut wanted: HashMap<String, Id> = now
+            .iter()
+            .map(|id| (tree.path(*id), *id))
+            .filter(|(path, _)| !path.contains(['\n', '\0']) && path.len() <= MOST_INSIDE)
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        // A name that begins with `-` would be an option of `tar`.
+        let names: Vec<String> = wanted.keys().map(|path| format!("./{path}")).collect();
+        let (input, arguments) = inside::names(names.iter().map(String::as_str));
+        let look = look.clone();
+        let go_through = move |from: &mut dyn Read| {
+            let mut found = Vec::new();
+            let mut beginning = Vec::new();
+            inside::read_archive(from, wanted.len(), |head, content| {
+                let path = head.path.strip_prefix("./").unwrap_or(&head.path);
+                // One that was not asked for, or came before.
+                let id = wanted.remove(path).ok_or(MoveError::Unexpected)?;
+                beginning.clear();
+                content
+                    .take(most)
+                    .read_to_end(&mut beginning)
+                    .map_err(broken)?;
+                found.push((id, look(&beginning, head.size)));
+                Ok(())
+            })?;
+            Ok(found)
+        };
+        let run = inside.run(inside::PACK_PROJECT, &arguments, input, go_through);
+        found.extend(run.await?.0);
+    }
+    Ok(found)
+}
+
+const SETTINGS: &[&str] = &[
+    "settings.json",
+    "settings.local.json",
+    ".mcp.json",
+    "mcp.json",
+];
+
+/// What the name of something says, below the folder of the project that it is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Named {
+    Fine,
+    /// It goes only if the stricter search finds nothing in it.
+    Doubtful,
+    Key,
+    /// The name itself has a token in it, so it is never shown as it is.
+    IsToken,
+}
+
+/// The rules are those for skills (`keys.rs`), but for one: in a skill, a folder
+/// `private`, `tokens` or `keys` has the keys of somebody. In a project it is
+/// often a part of the program. So a program or a text in one is doubtful, if its
+/// own name says nothing. And the settings of editors and of Claude Code, which can
+/// have keys in them, are a usual part of a project.
+pub fn named(parts: &[&str]) -> Named {
+    if parts.iter().any(|part| keys::in_text(part.as_bytes())) {
+        return Named::IsToken;
+    }
+    if keys::is_doubtful(parts) {
+        return Named::Doubtful;
+    }
+    let file = parts[parts.len() - 1];
+    let is_by_itself = |at| at + 1 == parts.len();
+    if SETTINGS.contains(&file) && keys::in_path(parts).is_none_or(is_by_itself) {
+        return Named::Doubtful;
+    }
+    let Some(at) = keys::in_path(parts) else {
+        return Named::Fine;
+    };
+    let is_of_program = at + 1 < parts.len()
+        && keys::is_source(file)
+        && keys::in_path(&[file]).is_none()
+        && !file.starts_with('.');
+    if is_of_program {
+        Named::Doubtful
+    } else {
+        Named::Key
+    }
+}
+
+/// What is in a file, as marks for the tree.
+fn marks_of(data: &[u8], size: u64, is_doubtful: bool) -> u16 {
+    let mut marks = mark::SEARCHED;
+    if data.starts_with(b"#!") || data.starts_with(b"\x7fELF") {
+        marks |= mark::IS_PROGRAM;
+    }
+    let is_wide = data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff");
+    let is_binary = !is_wide && data[..data.len().min(8_000)].contains(&0);
+    // Its name is one of keys, so it goes only if somebody has looked at all of it.
+    if is_doubtful {
+        if size > keys::MOST_DOUBTED || !doubt::is_clear(data) {
+            marks |= mark::HAS_KEY;
+        }
+    } else if is_binary || size > keys::MOST_READ as u64 {
+        marks |= mark::NOT_SEARCHED;
+    } else if keys::in_text(data) {
+        marks |= mark::HAS_KEY;
+    }
+    marks
+}
+
+/// Looks into these and marks them in the tree. The second of each says whether
+/// it is doubtful.
+pub async fn look_into(
+    inside: &Inside,
+    tree: &mut Tree,
+    those: Vec<(Id, bool)>,
+) -> Result<(), MoveError> {
+    let (mut plain, mut doubtful) = (Vec::new(), Vec::new());
+    let mut size = 0;
+    for (id, is_doubtful) in those {
+        // Until it was read.
+        tree[id].marks |= mark::SEARCHED
+            | if is_doubtful {
+                mark::HAS_KEY
+            } else {
+                mark::NOT_SEARCHED
+            };
+        let is_small = tree[id].size <= keys::MOST_READ as u64;
+        if !is_small || size + tree[id].size > MOST_LOOKED {
+            continue;
+        }
+        size += tree[id].size;
+        if is_doubtful {
+            doubtful.push(id);
+        } else {
+            plain.push(id);
+        }
+    }
+    for (ids, is_doubtful) in [(plain, false), (doubtful, true)] {
+        let most = keys::MOST_READ as u64;
+        let look = move |data: &[u8], size| marks_of(data, size, is_doubtful);
+        for (id, marks) in read(inside, tree, ids, most, look).await? {
+            tree[id].marks &= !(mark::HAS_KEY | mark::NOT_SEARCHED);
+            tree[id].marks |= marks;
+        }
+    }
+    Ok(())
+}
+
+/// Whether an address with a user or a password is in it. An older git wrote
+/// that into its logs when it cloned or pulled. The user of `ssh` is no secret.
+pub fn has_login(text: &[u8]) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.windows(3).position(|part| part == b"://") {
+        let is_ssh = rest[..at].ends_with(b"ssh");
+        rest = &rest[at + 3..];
+        let end = rest
+            .iter()
+            .position(|byte| {
+                byte.is_ascii_whitespace() || matches!(byte, b'/' | b'"' | b'\'' | b'?' | b'#')
+            })
+            .unwrap_or(rest.len());
+        let user = rest[..end].iter().rposition(|byte| *byte == b'@');
+        if user.is_some_and(|user| !is_ssh || rest[..user].contains(&b':')) {
+            return true;
+        }
+    }
+    false
+}

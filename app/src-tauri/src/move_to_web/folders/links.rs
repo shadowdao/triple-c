@@ -1,0 +1,152 @@
+//! Links, and what can run something by itself. Both are looked at in the
+//! folders **as they will be in the system**, by the same rules as the program
+//! there (`follow_links` and `runs_of` in `triple-c-files`), which refuses the
+//! whole copy for one link that is not as it has to be.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use serde::Serialize;
+
+/// The kernel follows no more. What comes after those is still looked at, as
+/// programs that work out a path themselves go on.
+const MOST_HOPS: usize = 40;
+/// Parts of paths, for all links together.
+const MOST_STEPS: usize = 20_000_000;
+
+/// A link as it is written in the system: an absolute one into its own folder
+/// becomes a relative one. None if it leads elsewhere.
+pub fn relative(link: &str, to: &str, workspace: &str) -> Option<String> {
+    if !to.starts_with('/') {
+        return Some(to.to_string());
+    }
+    let top = link.split('/').next()?;
+    let mut parts = to.split('/').filter(|part| !matches!(*part, "" | "."));
+    let own = workspace.split('/').filter(|part| !part.is_empty());
+    for wanted in own.chain([top]) {
+        if parts.next()? != wanted {
+            return None;
+        }
+    }
+    let up = link.matches('/').count().checked_sub(1)?;
+    let all: Vec<&str> = std::iter::repeat_n("..", up).chain(parts).collect();
+    Some(if all.is_empty() {
+        ".".to_string()
+    } else {
+        all.join("/")
+    })
+}
+
+/// Where each link leads: to a path without links in it, or None if nothing is
+/// there. **One that leaves its folder at any point of its way is an error**, also if
+/// it comes back.
+pub fn follow(
+    links: &BTreeMap<String, String>,
+    files: &HashSet<String>,
+    folders: &HashSet<String>,
+) -> Result<HashMap<String, Option<String>>, BTreeSet<String>> {
+    let mut leads = HashMap::new();
+    let mut out = BTreeSet::new();
+    let mut steps = 0;
+    for (link, to) in links {
+        let mut at: Vec<&str> = link.split('/').collect();
+        at.pop();
+        let mut rest: Vec<&str> = to.split('/').rev().collect();
+        let (mut hops, mut is_there, mut is_out) = (1, true, false);
+        while let Some(part) = rest.pop() {
+            steps += 1;
+            if steps > MOST_STEPS {
+                return Err(links.keys().cloned().collect());
+            }
+            match part {
+                "" | "." => continue,
+                ".." if at.len() == 1 => {
+                    is_out = true;
+                    break;
+                }
+                ".." => {
+                    at.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            at.push(part);
+            let path = at.join("/");
+            if let Some(next) = links.get(&path) {
+                hops += 1;
+                if hops <= MOST_HOPS {
+                    at.pop();
+                    rest.extend(next.split('/').rev());
+                    continue;
+                }
+            }
+            is_there =
+                is_there && (folders.contains(&path) || (rest.is_empty() && files.contains(&path)));
+        }
+        if is_out {
+            out.insert(link.clone());
+        } else {
+            leads.insert(link.clone(), is_there.then(|| at.join("/")));
+        }
+    }
+    if out.is_empty() {
+        Ok(leads)
+    } else {
+        Err(out)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Word {
+    ClaudeSettings,
+    Mcp,
+    VscodeTasks,
+    Envrc,
+    BareRepository,
+}
+
+/// What can run something by itself, by its path. What a link leads to is there
+/// under the name of the link too.
+pub fn runs(
+    files: &HashSet<String>,
+    folders: &HashSet<String>,
+    leads: &HashMap<String, Option<String>>,
+) -> BTreeSet<(Word, String)> {
+    let mut paths: HashSet<String> = files.iter().chain(leads.keys()).cloned().collect();
+    let behind: Vec<String> = leads
+        .iter()
+        .filter_map(|(link, lead)| Some((link, lead.as_ref()?)))
+        .filter(|(_, lead)| folders.contains(*lead))
+        .flat_map(|(link, lead)| {
+            ["settings.json", "settings.local.json", "tasks.json"]
+                .into_iter()
+                .filter(|name| paths.contains(&format!("{lead}/{name}")))
+                .map(|name| format!("{link}/{name}"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    paths.extend(behind);
+    let mut found = BTreeSet::new();
+    let has = |path: String| paths.contains(&path) || folders.contains(&path);
+    for path in &paths {
+        let (above, last) = path.rsplit_once('/').unwrap_or(("", path));
+        let folder = above.rsplit('/').next().unwrap_or("");
+        let word = match (folder, last) {
+            (".claude", "settings.json" | "settings.local.json") => Word::ClaudeSettings,
+            (_, ".mcp.json") => Word::Mcp,
+            (".vscode", "tasks.json") => Word::VscodeTasks,
+            (_, ".envrc") => Word::Envrc,
+            // More than git takes for a repository, and never less.
+            (_, "HEAD") if !above.is_empty() && !path.contains("/.git/") => {
+                let is_whole = has(format!("{above}/objects")) && has(format!("{above}/refs"));
+                if !is_whole && !has(format!("{above}/commondir")) {
+                    continue;
+                }
+                Word::BareRepository
+            }
+            _ => continue,
+        };
+        found.insert((word, path.clone()));
+    }
+    found
+}
