@@ -237,6 +237,7 @@ async fn it_is_only_pushed_if_that_is_sure() {
         ("a worktree elsewhere", "git worktree add -q --detach $HOME/away", Pushed::Unknown, Some(0)),
         ("a remote that is a path", "git remote set-url origin ../far", Pushed::Unknown, None),
         ("no remote any more", "git config --remove-section remote.origin", Pushed::Unknown, None),
+        ("never a remote", "git remote remove origin", Pushed::Unknown, None),
         ("one of two is gone", "git update-ref refs/remotes/old/main HEAD", Pushed::Unknown, None),
     ] {
         let world = World::new();

@@ -371,7 +371,8 @@ async fn nobody_waits_for_a_pipe_that_the_settings_name() {
 /// Whatever git starts is ended with it: else it keeps the output, and all folders wait.
 #[tokio::test]
 async fn the_time_of_a_repository_ends_what_git_has_started_too() {
-    for has_groups in [true, false] {
+    // In the last one git does not hear that it shall end.
+    for (has_groups, is_deaf) in [(true, false), (false, false), (true, true)] {
         let (world, pipe) = with_pipe();
         let mut script = ask::ASK.replace(SLOW.0, SLOW.1).replace(
             LIMIT,
@@ -381,6 +382,11 @@ async fn the_time_of_a_repository_ends_what_git_has_started_too() {
             // As that of BusyBox is.
             script = script.replace("\nF=--foreground\n", "\nF=--no-such-word\n");
             assert!(script.contains("no-such-word"));
+        }
+        if is_deaf {
+            let runs = "\n  \"$@\" 3<&-";
+            assert_eq!(script.matches(runs).count(), 1);
+            script = script.replace(runs, &runs.replacen("  ", "  trap \"\" TERM; ", 1));
         }
         world.instead("diff-tree", &script);
         let start = Instant::now();
@@ -465,6 +471,11 @@ async fn what_is_held_of_all_repositories_is_counted_together() {
         if part == "filtered" {
             // That is only held as long as one repository is read.
             few.unwrap();
+            let less = within(700 << 10).await;
+            assert!(
+                matches!(less, Err(MoveError::TooMuchOfGit { .. })),
+                "{less:?}"
+            );
             continue;
         }
         assert!(
@@ -476,6 +487,19 @@ async fn what_is_held_of_all_repositories_is_counted_together() {
             .await
             .unwrap_or_else(|error| panic!("{part}: {error:?}"));
     }
+}
+
+/// Of a line without end, only so much is held as a name may be long.
+#[tokio::test]
+async fn a_long_line_from_git_takes_no_memory_without_end() {
+    let world = World::new();
+    sh(&world, "git init -q shop");
+    world.instead(
+        "diff-tree",
+        "{ printf '=repository\\0=part refs\\0refs/other/'; head -c 3000000 /dev/zero | tr '\\0' a; printf '\\n\\0\\0=end 0\\0=all\\0'; } | gzip -1",
+    );
+    let budget = || Budget::of(1 << 20, 1 << 30);
+    look_within(&world.inside(), budget).await.unwrap();
 }
 
 #[test]
