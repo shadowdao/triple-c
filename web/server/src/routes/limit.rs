@@ -494,6 +494,24 @@ impl Entering {
     }
 }
 
+/// Who looks at the files of which system, and from where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Browsing {
+    user: Uuid,
+    system: SystemId,
+    from: Origin,
+}
+
+impl Browsing {
+    pub(super) fn new(user: &CurrentUser, system: SystemId) -> Browsing {
+        Browsing {
+            user: user.id,
+            system,
+            from: origin(user.address),
+        }
+    }
+}
+
 /// Who has the computer of which backend woken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Waking {
@@ -534,6 +552,11 @@ pub struct ActivityLimit {
     /// SSH keys that are read: 20 a minute. One with a passphrase keeps a processor busy for a
     /// second or two, also if the passphrase is wrong.
     unlocking: Mutex<Counts<Uuid>>,
+    /// What is asked about files: 120 a minute. That is a folder every half second, or 20,000
+    /// entries in 40 requests.
+    browsing: Mutex<Counts<Uuid>>,
+    /// Who was recorded to look at which: once in 10 minutes.
+    browsed: Mutex<Counts<Browsing>>,
 }
 
 impl Default for ActivityLimit {
@@ -566,6 +589,8 @@ impl ActivityLimit {
             waking: Mutex::new(Counts::new(60, MINUTE)),
             woken: Mutex::new(Counts::new(1, TEN_MINUTES)),
             unlocking: Mutex::new(Counts::new(20, MINUTE)),
+            browsing: Mutex::new(Counts::new(120, MINUTE)),
+            browsed: Mutex::new(Counts::new(1, TEN_MINUTES)),
         }
     }
 }
@@ -638,6 +663,22 @@ impl ActivityLimit {
 
     pub(super) fn entered(&self, what: Entering, now: Instant) {
         locked(&self.entered).add(what, now);
+    }
+
+    /// Counts what `user` asks about files, if they may ask once more.
+    pub(super) fn browse(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.browsing).spend(user, now);
+        spent.map_err(ApiError::TooMany)
+    }
+
+    /// Whether to record this. Once it is recorded, say so with
+    /// [`ActivityLimit::browsed`].
+    pub(super) fn is_first_look(&self, what: Browsing, now: Instant) -> bool {
+        locked(&self.browsed).wait(&what, now).is_none()
+    }
+
+    pub(super) fn browsed(&self, what: Browsing, now: Instant) {
+        locked(&self.browsed).add(what, now);
     }
 
     /// Counts an SSH key that is to be read, if `user`, or the token with this ID, may have

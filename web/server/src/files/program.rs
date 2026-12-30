@@ -1,0 +1,383 @@
+//! Calls `triple-c-browse` in a system. Its text goes along with each call, as that of
+//! `triple-c-move` does: so it is always the one that belongs to this service, and nothing of
+//! it lies in the system for others to change.
+//!
+//! Whoever has the system can answer whatever they like. An answer is only good if it is in
+//! the form that is read here, has a largest size, and none of it goes into a log.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+
+use super::names::{from_hex, marked};
+use super::{Problem, RawName, RawPath, Refused};
+use crate::agent::{AgentClient, AgentError, ExecSpec};
+use crate::memory::REQUEST;
+
+const PROGRAM: &str = include_str!("triple-c-browse");
+const STARTER: &str =
+    r#"import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-browse", "exec"))"#;
+/// How long the system lets it take, in seconds. So it ends also if nobody waits any more.
+const LIMIT: &str = "10";
+/// How long it may take as a whole, with the wait for its turn and the way there and back.
+const LONGEST: Duration = Duration::from_secs(20);
+
+/// The largest answer, and that of a list.
+const ANSWER: usize = 1024;
+const LIST: usize = 60 * 1024;
+/// What the program gives at most: rows in one answer, and entries of a folder.
+const MOST_ROWS: usize = 500;
+const MOST_ENTRIES: u32 = 20_000;
+/// How much is kept of where a link leads, in characters.
+const MOST_TARGET: usize = 1024;
+
+// The kernel takes no longer text for a variable, and the command and its answer have to fit
+// into what a request to a system may take. In JSON the program is a little longer, and the
+// longest path comes in digits.
+const _: () = assert!(PROGRAM.len() + 7 < 128 * 1024);
+const _: () = assert!(3 * PROGRAM.len() + 8 * LIST + 3 * 16 * 1024 <= REQUEST);
+
+/// The words of the program for what went wrong.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Word {
+    Usage,
+    TooOld,
+    Gone,
+    NotAllowed,
+    Outside,
+    NoFolder,
+    Circle,
+    TooLong,
+    Exists,
+    InUse,
+    NoRoom,
+    CannotHere,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Folder,
+    File,
+    Link,
+    /// A pipe, a socket or a device.
+    Other,
+    /// Its name can be read, and nothing else.
+    Unknown,
+}
+
+/// What is in a folder.
+#[derive(Serialize)]
+pub struct Entry {
+    kind: Kind,
+    /// To name it in another request.
+    name: RawName,
+    /// For people.
+    shown: String,
+    size: Option<u64>,
+    changed: Option<DateTime<Utc>>,
+    /// Where a link leads, for people.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
+    /// What is there, if it can be found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leads_to: Option<Kind>,
+}
+
+/// A part of what is in a folder: folders first, then by name.
+#[derive(Serialize)]
+pub struct Listing {
+    /// Where the folder really is, once all links are followed.
+    path: RawPath,
+    shown: String,
+    entries: Vec<Entry>,
+    /// Where the next part begins.
+    next: Option<u32>,
+    /// Whether there are no more than are ever shown.
+    are_all: bool,
+    /// Another one once something was added to the folder or taken out of it: then parts do
+    /// not belong together.
+    version: String,
+    /// Whether something can be changed in this folder.
+    can_change: bool,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    ok: bool,
+    error: Option<Word>,
+}
+
+#[derive(Deserialize)]
+struct SaidList {
+    path: String,
+    rows: Vec<Row>,
+    next: Option<u32>,
+    are_all: bool,
+    version: String,
+    can_change: bool,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    kind: Kind,
+    name: Option<String>,
+    /// Instead of the name, if that is no text.
+    hex: Option<String>,
+    size: Option<u64>,
+    at: Option<i64>,
+    to: Option<String>,
+    leads: Option<Kind>,
+}
+
+impl Row {
+    fn entry(self) -> Option<Entry> {
+        let name = match (self.name, self.hex) {
+            (Some(name), None) => name.into_bytes(),
+            (None, Some(hex)) => from_hex(&hex)?,
+            _ => return None,
+        };
+        let name = RawName::checked(name).ok()?;
+        Some(Entry {
+            kind: self.kind,
+            shown: name.shown(),
+            name,
+            size: self.size,
+            // Linux knows times that no calendar has.
+            changed: self.at.and_then(|at| DateTime::from_timestamp(at, 0)),
+            to: self.to.map(|to| marked(&to, MOST_TARGET)),
+            leads_to: self.leads,
+        })
+    }
+}
+
+impl SaidList {
+    /// `None` if it is not from the program.
+    fn listing(self, from: u32) -> Option<Listing> {
+        // Else whoever goes on with `next` would never come to an end.
+        let goes_on = |next| from < next && next <= MOST_ENTRIES;
+        let is_number = |text: &str| {
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            (1..=20).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        if self.rows.len() > MOST_ROWS
+            || !self.next.is_none_or(goes_on)
+            || !is_number(&self.version)
+        {
+            return None;
+        }
+        let path = RawPath::checked(from_hex(&self.path)?).ok()?;
+        let entries = self.rows.into_iter().map(Row::entry);
+        Some(Listing {
+            shown: path.shown(),
+            path,
+            entries: entries.collect::<Option<_>>()?,
+            next: self.next,
+            are_all: self.are_all,
+            version: self.version,
+            can_change: self.can_change,
+        })
+    }
+}
+
+fn spec(arguments: &[&str]) -> ExecSpec {
+    let command = ["timeout", "-k", "1", LIMIT];
+    // With its path: the user can put another one before it.
+    let python = ["/usr/bin/python3", "-I", "-c", STARTER];
+    let command = command.iter().chain(&python).chain(arguments);
+    ExecSpec {
+        cmd: command.map(|word| word.to_string()).collect(),
+        user: "claude".into(),
+        working_dir: Some("/".into()),
+        env: vec![format!("BROWSE={PROGRAM}")],
+    }
+}
+
+/// What the program prints if it could do it. `denied` is what "not allowed" means here.
+async fn ask(
+    agent: &AgentClient,
+    arguments: &[&str],
+    limit: usize,
+    denied: Problem,
+) -> Result<Vec<u8>, Refused> {
+    let done = timeout(LONGEST, agent.exec(&spec(arguments), limit)).await;
+    let done = done.unwrap_or(Err(AgentError::TimedOut))?;
+    match done.exit_code {
+        0..=1 => {}
+        124 | 137 => return Err(AgentError::TimedOut.into()),
+        // There is no such program.
+        127 => return Err(Problem::TooOld.into()),
+        _ => return Err(AgentError::Broken.into()),
+    }
+    let head = serde_json::from_slice(&done.stdout).map_err(|_| AgentError::Broken)?;
+    match head {
+        Head {
+            ok: true,
+            error: None,
+        } => Ok(done.stdout),
+        Head {
+            ok: false,
+            error: Some(word),
+        } => Err(problem(word, denied)),
+        _ => Err(AgentError::Broken.into()),
+    }
+}
+
+fn problem(word: Word, denied: Problem) -> Refused {
+    Refused::Problem(match word {
+        // What was checked here is not understood there.
+        Word::Usage => return AgentError::Broken.into(),
+        Word::TooOld => Problem::TooOld,
+        Word::Gone => Problem::Gone,
+        Word::NotAllowed => denied,
+        Word::Outside => Problem::Outside,
+        Word::NoFolder => Problem::NoFolder,
+        Word::Circle => Problem::Circle,
+        Word::TooLong => Problem::TooLong,
+        Word::Exists => Problem::Exists,
+        Word::InUse => Problem::InUse,
+        Word::NoRoom => Problem::NoRoom,
+        Word::CannotHere => Problem::CannotHere,
+        Word::Failed => Problem::Failed,
+    })
+}
+
+pub(super) async fn list(
+    agent: &AgentClient,
+    folder: &RawPath,
+    from: u32,
+) -> Result<Listing, Refused> {
+    let arguments = ["list", &folder.hex(), &from.to_string()];
+    let said = ask(agent, &arguments, LIST, Problem::NotRead).await?;
+    read_list(&said, from).ok_or(AgentError::Broken.into())
+}
+
+fn read_list(said: &[u8], from: u32) -> Option<Listing> {
+    let said: SaidList = serde_json::from_slice(said).ok()?;
+    said.listing(from)
+}
+
+pub(super) async fn change(agent: &AgentClient, arguments: &[&str]) -> Result<(), Refused> {
+    ask(agent, arguments, ANSWER, Problem::NotWritten).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    fn said() -> Value {
+        json!({
+            "ok": true, "path": "2f776f726b", "next": null, "are_all": true, "version": "17",
+            "can_change": true, "rows": [
+                { "kind": "file", "name": "a%\n", "size": 7, "at": 0 },
+                { "kind": "link", "hex": "ff", "at": i64::MAX, "to": "/x\u{202e}", "leads": "folder" },
+            ],
+        })
+    }
+
+    fn read(said: &Value) -> Option<Value> {
+        read_list(said.to_string().as_bytes(), 0).map(|listing| json!(listing))
+    }
+
+    #[test]
+    fn a_page_gets_what_is_shown_and_what_names_it() {
+        let expected = json!({
+            "path": "/work", "shown": "/work", "next": null, "are_all": true, "version": "17",
+            "can_change": true, "entries": [
+                { "kind": "file", "name": "a%25%0A", "shown": "a%\u{fffd}", "size": 7,
+                  "changed": "1970-01-01T00:00:00Z" },
+                { "kind": "link", "name": "%FF", "shown": "\u{fffd}", "size": null,
+                  "changed": null, "to": "/x\u{fffd}", "leads_to": "folder" },
+            ],
+        });
+        assert_eq!(read(&said()), Some(expected));
+    }
+
+    #[test]
+    fn what_the_program_cannot_say_is_no_answer() {
+        let row = |row: Value| json!([row]);
+        for (field, bad) in [
+            ("path", json!("776f726b")),
+            ("path", json!("zz")),
+            ("path", json!("2f".repeat(4096))),
+            ("next", json!(0)),
+            ("next", json!(20_001)),
+            ("next", json!(-1)),
+            ("version", json!("")),
+            ("version", json!("1x")),
+            ("version", json!("1".repeat(21))),
+            ("rows", row(json!({ "kind": "file", "name": ".." }))),
+            ("rows", row(json!({ "kind": "file", "name": "a/b" }))),
+            (
+                "rows",
+                row(json!({ "kind": "file", "name": "x".repeat(256) })),
+            ),
+            ("rows", row(json!({ "kind": "file", "hex": "2e2e" }))),
+            ("rows", row(json!({ "kind": "file" }))),
+            (
+                "rows",
+                row(json!({ "kind": "file", "name": "a", "hex": "61" })),
+            ),
+            ("rows", row(json!({ "kind": "virus", "name": "a" }))),
+            (
+                "rows",
+                row(json!({ "kind": "file", "name": "a", "size": -1 })),
+            ),
+            (
+                "rows",
+                vec![json!({ "kind": "file", "name": "a" }); 501].into(),
+            ),
+        ] {
+            let mut said = said();
+            said[field] = bad.clone();
+            assert_eq!(read(&said), None, "{field}: {bad}");
+        }
+        let mut most = said();
+        most["rows"] = vec![json!({ "kind": "file", "name": "a" }); 500].into();
+        most["next"] = 20_000.into();
+        assert!(read(&most).is_some());
+    }
+
+    #[test]
+    fn a_long_target_is_cut() {
+        let mut said = said();
+        said["rows"][1]["to"] = "é".repeat(5_000).into();
+        let to = read(&said).unwrap()["entries"][1]["to"].clone();
+        assert_eq!(to.as_str().unwrap().chars().count(), MOST_TARGET);
+    }
+
+    /// The numbers are in both, and have to be the same.
+    #[test]
+    fn the_program_keeps_to_what_is_read_here() {
+        for line in [
+            format!("\nMOST_ROWS = {MOST_ROWS}\n"),
+            "\nMOST_ENTRIES = 20_000\n".into(),
+            "\nMOST_TARGET = 1_024\n".into(),
+        ] {
+            assert!(PROGRAM.contains(&line), "{line}");
+        }
+        assert_eq!((MOST_ENTRIES, MOST_TARGET), (20_000, 1_024));
+        // Each word of the program is known here.
+        let (_, words) = PROGRAM.split_once("WORDS = {").unwrap();
+        let (words, rest) = words.split_once("\n}").unwrap();
+        let of_linux = words.split('"').skip(1).step_by(2);
+        let of_its_own = rest.split("Stop(\"").skip(1);
+        let of_its_own = of_its_own.map(|part| part.split('"').next().unwrap());
+        let mut count = 0;
+        for word in of_linux.chain(of_its_own).chain(["failed"]) {
+            assert!(
+                serde_json::from_value::<Word>(word.into()).is_ok(),
+                "{word}"
+            );
+            count += 1;
+        }
+        assert!(count > 15, "{count}");
+    }
+}

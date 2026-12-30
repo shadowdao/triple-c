@@ -34,6 +34,7 @@ mod devices;
 mod editor;
 mod emergencies;
 mod extract;
+mod files;
 mod finish;
 mod groups;
 mod limit;
@@ -1430,6 +1431,37 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/conversations",
                 Access::SignedIn,
                 get(terminals::conversations),
+            )
+        },
+        // Each has its path in the body, so that it is in nobody's log of addresses.
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/list",
+                Access::SignedIn,
+                post(files::list),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/rename",
+                Access::SignedIn,
+                post(files::rename),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: JSON_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/folders",
+                Access::SignedIn,
+                post(files::make_folder),
             )
         },
         Route {
