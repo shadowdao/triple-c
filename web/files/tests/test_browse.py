@@ -28,13 +28,20 @@ STARTER = 'import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-browse", 
 # What the service takes of an answer.
 MOST_ANSWER = 60 << 10
 
-# A look at anything called `a` never ends.
+# This call never ends if it is about `a` or an open file, and what waits for it keeps all that it has open even when it is killed:
+# another process has the same, out of reach of whoever ends the program. That stands for a disk
+# that waits in the kernel (sshfs). It cannot show that the kernel ends no such process: that
+# needs such a disk, and so rights that a test has not. After half a minute it lets go.
 STUCK = """
-def _stuck(path, _real=os.stat, **named):
-    while path == b"a":
-        __import__("time").sleep(1)
-    return _real(path, **named)
-os.stat = _stuck
+def _stuck(what, *_, _real=os.%s, **named):
+    if type(what) is bytes and what != b"a":
+        return _real(what, **named)
+    if os.fork() == 0:
+        os.setsid()
+        __import__("time").sleep(30)
+        os._exit(0)
+    __import__("time").sleep(600)
+os.%s = _stuck
 """
 
 sys.dont_write_bytecode = True
@@ -105,6 +112,26 @@ class Test(unittest.TestCase):
         answer = json.loads(done.stdout)
         self.assertEqual(answer["ok"], done.returncode == 0)
         return answer
+
+    def started(self, *arguments, before=(), change=lambda text: text):
+        """The same, with somebody at both ends of it."""
+        text = PROGRAM.read_text().replace('PLACES = (', f"PLACES = ({self.places[0]!r}, ")
+        env = {"BROWSE": change(text), "PATH": "/usr/bin:/bin"}
+        command = [*before, sys.executable, "-I", "-c", STARTER, *map(str, arguments)]
+        pipes = {name: subprocess.PIPE for name in ("stdin", "stdout")}
+        program = subprocess.Popen(command, env=env, bufsize=0, **pipes)
+        self.addCleanup(program.stdin.close)
+        self.addCleanup(program.stdout.close)
+        self.addCleanup(program.wait, 60)
+        self.addCleanup(program.kill)
+        return program
+
+    def stuck_at(self, call, *arguments, **named):
+        def change(text):
+            self.assertIn("import stat\n", text)
+            return text.replace("import stat\n", "import stat\n" + STUCK % (call, call))
+
+        return self.started(*arguments, change=change, **named)
 
     def works(self, *arguments):
         answer = self.run_it(*arguments)
@@ -401,15 +428,21 @@ class Listing(Test):
         self.assertLess(time.monotonic() - begun, 8)
         self.assertEqual(rows, [{"name": name, "kind": "unknown"} for name in names])
 
-    def test_the_program_ends_although_an_entry_does_not_answer(self):
+    def test_the_list_arrives_although_what_looks_can_never_be_ended(self):
         (self.work / "a").touch()
-        text = PROGRAM.read_text().replace("import stat\n", "import stat\n" + STUCK)
-        self.assertIn(STUCK, text)
-        env = {"BROWSE": text.replace("PLACES = (", f"PLACES = ({self.places[0]!r}, ")}
-        command = [sys.executable, "-I", "-c", STARTER, "list", digits(self.work), "0"]
-        done = subprocess.run(command, env=env, capture_output=True, timeout=30, check=True)
-        self.assertEqual(json.loads(done.stdout)["rows"], [{"name": "a", "kind": "unknown"}])
-        self.assertEqual(done.stderr, b"")
+        begun = time.monotonic()
+        with self.stuck_at("stat", "list", digits(self.work), "0") as program:
+            said = program.stdout.read()
+            self.assertEqual(program.wait(15), 0)
+        self.assertLess(time.monotonic() - begun, 15)
+        self.assertEqual(json.loads(said)["rows"], [{"name": "a", "kind": "unknown"}])
+
+    def test_nothing_is_held_if_the_folder_itself_never_answers(self):
+        begun = time.monotonic()
+        with self.stuck_at("scandir", "list", digits(self.work), "0", before=("timeout", "-k", "1", "2")) as program:
+            self.assertEqual(program.stdout.read(), b"")
+            self.assertEqual(program.wait(15), 124)
+        self.assertLess(time.monotonic() - begun, 15)
 
     def test_the_version_is_another_once_something_came_or_went(self):
         (self.work / "a").touch()

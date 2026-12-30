@@ -2517,8 +2517,11 @@ In the activity log is once in 10 minutes that somebody used the files of a syst
 name. A person can ask 120 times a minute. The system needs Python 3.9, which the workspace has; if it is older,
 the answer says that the system has to be rebuilt.
 
-Something in a folder that does not answer, such as a network disk that is gone, is shown by its name alone. At
-most two questions about files run at once in a system, so that terminals can always start.
+Something in a folder that does not answer, such as a network disk that is gone, is shown by its name alone after
+a second, and if there is more of it, all that follows after four. A folder that is itself on such a disk cannot
+be listed. Linux cannot end a program that waits for some of these disks (`sshfs`, for one), so one small process
+stays in the system for each time that somebody looked, until the disk answers. At most two questions about files
+run at once in a system, so that terminals can always start.
 
 ## Rebuild a system
 

@@ -18,10 +18,12 @@ What must hold, whatever is there and whatever changes meanwhile:
 - An entry that does not answer, such as a network disk that is gone, keeps no list waiting.
 """
 
+import contextlib
 import errno
 import json
 import os
 import queue
+import select
 import stat
 import sys
 import threading
@@ -39,6 +41,9 @@ MOST_TARGET = 1_024
 # How long an entry may take, and all that take long together, in seconds.
 PATIENCE = 1
 MOST_PATIENCE = 4
+PIECE = 64 << 10
+# How long nobody may grant anything, in seconds.
+GRANT_PATIENCE = 150
 
 RENAME_NOREPLACE = 1
 
@@ -263,6 +268,66 @@ def call(arguments):
     return does(*rest)
 
 
+def apart(arguments):
+    """Works in a process of its own, and only passes on what goes in and out. Linux cannot end
+    a process that waits for some disks (sshfs, for one), not even with KILL. Such a one is
+    left behind, and holds nothing that somebody waits for."""
+    (its_in, to_it), (from_it, its_out) = os.pipe(), os.pipe()
+    if os.fork() == 0:
+        nothing = os.open("/dev/null", os.O_WRONLY)
+        for one, place in ((its_in, 0), (its_out, 1), (nothing, 2)):
+            os.dup2(one, place)
+        os.closerange(3, max(its_in, to_it, from_it, its_out, nothing) + 1)
+        os._exit(main(arguments))
+    os.close(its_in)
+    os.close(its_out)
+    try:
+        return passed_on(to_it, from_it, arguments[:1] == ["send"])
+    except OSError:
+        # Nobody listens, or somebody says more than can be right.
+        return 1
+
+
+def passed_on(to_it, from_it, is_file):
+    """One line, or a file for as long as somebody listens. A file that broke off is too short;
+    no more is said of it."""
+    out, poll = sys.stdout.fileno(), select.poll()
+    os.set_blocking(to_it, False)
+    if is_file:
+        os.set_blocking(out, False)
+        poll.register(0, select.POLLIN)
+    waiting, is_good = memoryview(b""), None
+    while True:
+        if waiting:
+            poll.register(out, select.POLLOUT)
+        else:
+            poll.register(from_it, select.POLLIN)
+        ready = dict(poll.poll(GRANT_PATIENCE * 1000))
+        if not ready:
+            return 1
+        if 0 in ready:
+            said = os.read(0, 4096)
+            if not said:
+                return 1
+            with contextlib.suppress(BrokenPipeError):
+                os.write(to_it, said)
+        if from_it in ready:
+            waiting = memoryview(os.read(from_it, PIECE))
+            if not waiting:
+                return 0 if is_good else 1
+            poll.unregister(from_it)
+            if is_good is None:
+                # It writes this much at once.
+                is_good = bytes(waiting[:10]) == b'{"ok":true'
+        elif out in ready:
+            is_line = not is_file and waiting[-1:] == b"\n"
+            waiting = waiting[os.write(out, waiting) :]
+            if not waiting:
+                if is_line:
+                    return 0 if is_good else 1
+                poll.unregister(out)
+
+
 def main(arguments):
     try:
         answer, code = {"ok": True, **call(arguments)}, 0
@@ -277,4 +342,4 @@ def main(arguments):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(apart(sys.argv[1:]))
