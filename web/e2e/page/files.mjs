@@ -1540,7 +1540,9 @@ const TESTS = {
     await button(page, "Try again: b.txt").click();
     await until("it is there", () => existsSync(at("workspace/b.txt")));
 
-    // Since it was looked at, somebody has taken the right away.
+    // Since it was looked at, somebody has taken the right away. From root nobody can, and one of
+    // the machines that run this in CI is root.
+    if (process.getuid() === 0) return;
     await press(page, "locked");
     await isIn(page, "locked");
     chmodSync(at("workspace/locked"), 0o500);
