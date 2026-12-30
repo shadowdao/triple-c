@@ -19,6 +19,7 @@ use super::client::{Client, Failure, Item, Placed, Refusal, Shown, Work};
 use super::copying::{Bundle, Copying, Missing, Stayed, StayedWhy, MOST_PIECE};
 use super::error::MoveError;
 use super::folders;
+use super::folders::later::Here;
 use super::inside::Inside;
 use super::inventory::Known;
 use super::lanes::Lanes;
@@ -140,6 +141,9 @@ pub struct Outcome {
     /// Of the project: folders and loose files, whatever became of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<Came>,
+    /// What nobody ticked, and the project may need there.
+    #[serde(default, skip_serializing_if = "Here::is_empty")]
+    pub here: Here,
 }
 
 /// A folder of the project in the system, or a loose file.
@@ -241,7 +245,7 @@ enum Next {
     /// Look at the service again.
     Turn,
     Wait,
-    Done(Outcome),
+    Done(Box<Outcome>),
 }
 
 type Note = Arc<dyn Fn(Option<&Outcome>) + Send + Sync>;
@@ -350,7 +354,7 @@ impl<S: Source> Run<S> {
             let next = self.turn(&mut copying, shown).await?;
             self.is_first = false;
             match next {
-                Next::Done(outcome) => return Ok(outcome),
+                Next::Done(outcome) => return Ok(*outcome),
                 Next::Wait => tokio::time::sleep(self.job.timing.look).await,
                 Next::Turn => {
                     self.in_vain += 1;
@@ -718,6 +722,10 @@ impl<S: Source> Run<S> {
             placed,
             ..Outcome::default()
         };
+        let plan = copying.as_ref().map(|open| open.plan());
+        if let Some(project) = plan.and_then(|plan| plan.project.as_ref()) {
+            outcome.here = project.told.here.clone();
+        }
         for one in copying.iter().flat_map(|open| open.stayed()) {
             put(&mut outcome.stayed, Behind::of(one), &mut outcome.more);
         }
@@ -760,7 +768,7 @@ impl<S: Source> Run<S> {
             }
         }
         // What lies here goes once it is written down what came of it: `Copies::ended`.
-        Ok(Next::Done(outcome))
+        Ok(Next::Done(Box::new(outcome)))
     }
 
     /// After a refusal that says that the copy is somewhere else than we thought.

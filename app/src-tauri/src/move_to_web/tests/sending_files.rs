@@ -1,6 +1,7 @@
 //! The way of a copy with files of the project, with the small service: two pieces at once,
 //! breaks at each piece, a service that cannot take files, and what the page hears.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use serde_json::json;
@@ -173,7 +174,9 @@ async fn ticks_are_added_up_and_ask_for_a_yes() {
         .iter()
         .map(|one| one.thing.path.as_str())
         .collect();
-    assert_eq!((runs, open.files), (vec!["shed/.envrc"], 0));
+    // The rest of the folder comes without it.
+    assert_eq!((runs, open.files), (vec!["shed/.envrc"], 2));
+    assert_eq!(open.here.files.names, ["shed/.envrc"]);
     let yes = FolderChoice {
         runs: strings(&["shed/.envrc"]),
         ..only(&["shed"])
@@ -199,15 +202,53 @@ async fn ticks_are_added_up_and_ask_for_a_yes() {
 }
 
 #[tokio::test]
-async fn no_yes_no_code_used() {
+async fn if_nothing_is_left_without_a_yes_no_code_is_used() {
     let service = Service::start().await;
     service.takes_files();
     let world = project();
-    world.work("shed/.envrc", "x\n");
+    world.work("odd/.envrc", "x\n");
     let app = App::of(world, memory());
-    let error = app.sign_in_files(&service.line(), &only(&["shed"])).await;
+    let error = app.sign_in_files(&service.line(), &only(&["odd"])).await;
     assert!(error.is_err());
     assert_eq!(service.count("POST /"), 0);
+}
+
+/// Nobody said yes to it, and that holds until the end, also for what is new in it by then.
+#[tokio::test]
+async fn what_can_run_something_stays_without_a_yes_and_is_named_at_the_end() {
+    let service = Service::start().await;
+    service.takes_files();
+    let world = project();
+    let runs = "---\nname: x\nhooks:\n  Stop: []\n---\n";
+    world.work("shop/.claude/skills/one/SKILL.md", runs);
+    world.work("shop/.claude/skills/one/help.txt", "help\n");
+    world.work("shop/.mcp.json", "{}\n");
+    world.work("shop/.env", "x\n");
+    world.commit("shop", "more");
+    world.work("shop/node_modules/x/index.js", "1\n");
+    let app = App::of(world, memory());
+    let choice = FolderChoice {
+        runs: BTreeSet::new(),
+        ..choice()
+    };
+    app.sign_in_files(&service.line(), &choice).await.unwrap();
+    // It is no such skill any more, and has another file.
+    app.world
+        .work("shop/.claude/skills/one/SKILL.md", "Waters the garden\n");
+    app.world.work("shop/.claude/skills/one/new.txt", "new\n");
+    app.start().await;
+    let outcome = app.done().await;
+    assert_eq!(outcome.stayed, []);
+    let files = ["shop/.env", "shop/.claude/skills/one", "shop/.mcp.json"];
+    assert_eq!(outcome.here.files.names[..3], files);
+    assert_eq!(outcome.here.again.names, ["shop/node_modules"]);
+    let Some(root) = arrives(&service) else {
+        return;
+    };
+    assert!(is_there(&root, "shop/a.txt"));
+    for path in [".claude", ".mcp.json", "node_modules", ".env"] {
+        assert!(!is_there(&root, &format!("shop/{path}")), "{path}");
+    }
 }
 
 // ── two at once ──────────────────────────────────────────────────────────────
@@ -464,7 +505,7 @@ async fn a_service_without_files_gets_none_and_the_rest_if_somebody_wants_that()
     let start = app.copies.start(&app.project, source, Notes::Beside);
     let error = start.await.unwrap_err();
     assert!(
-        error.contains("cannot take files of the project yet"),
+        error.contains("cannot take files of the project"),
         "{error}"
     );
     assert_eq!(service.count("PUT /plan"), 0);

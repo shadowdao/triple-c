@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-use super::super::folders::choose::{Answer, Choice, Chosen};
+use super::super::folders::choose::{Choice, Chosen};
 use super::super::folders::history::Open;
 use super::super::folders::shown::{Folder, Repository, Shown};
 use super::super::folders::{look, look_within, Folders};
@@ -165,8 +165,11 @@ impl World {
 
     /// The same, and nothing may differ. Says where it is.
     async fn arrives(&self, choice: &Choice) -> Option<tempfile::TempDir> {
-        let chosen = self.chosen(choice).await;
-        let (root, items) = self.place(&chosen)?;
+        self.arrives_as(&self.chosen(choice).await, choice)
+    }
+
+    fn arrives_as(&self, chosen: &Chosen, choice: &Choice) -> Option<tempfile::TempDir> {
+        let (root, items) = self.place(chosen)?;
         assert_eq!(items.len(), chosen.folders.len() + choice.loose.len());
         for item in &items {
             let is_good = item["status"] == "placed"
@@ -179,11 +182,14 @@ impl World {
     }
 }
 
-fn ready(answer: Result<Answer, MoveError>) -> Chosen {
-    match answer.unwrap() {
-        Answer::Ready(chosen) => *chosen,
-        Answer::Ask(open) => panic!("asks for {open:?}"),
-    }
+fn ready(answer: Result<Chosen, MoveError>) -> Chosen {
+    let chosen = answer.unwrap();
+    assert!(
+        chosen.open_runs.is_empty(),
+        "asks for {:?}",
+        chosen.open_runs
+    );
+    chosen
 }
 
 pub(super) fn strings(all: &[&str]) -> BTreeSet<String> {

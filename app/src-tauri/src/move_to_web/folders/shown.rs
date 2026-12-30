@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::budget::Budget;
 use super::choose::{amounts, hooks, lost, over, Amount, Choice, Chosen};
@@ -37,14 +37,14 @@ pub struct Thing {
 }
 
 /// Some of them by name, and how many there are.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Named {
     pub count: u64,
     pub names: Vec<String>,
 }
 
 impl Named {
-    fn add(&mut self, name: impl FnOnce() -> String) {
+    pub(super) fn add(&mut self, name: impl FnOnce() -> String) {
         self.count += 1;
         if self.names.len() < MOST_NAMES {
             self.names.push(name());

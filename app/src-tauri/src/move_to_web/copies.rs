@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 use super::client::{self, Address, Client, Refusal, Room, Secret};
 use super::copying::Copying;
 use super::error::{MoveError, OverLimit};
-use super::folders::choose::{Amount, Answer, Choice as FolderChoice};
+use super::folders::choose::{Amount, Choice as FolderChoice};
+use super::folders::later::Here;
 use super::folders::shown::{self, Runs, Shown};
 use super::folders::{self, Folders};
 use super::inside::Inside;
@@ -209,8 +210,11 @@ pub struct Checked {
     pub folders: Vec<CheckedFolder>,
     pub files: u64,
     pub bytes: u64,
-    /// Nobody said yes to these, and they can run something by themselves.
+    /// Nobody said yes to these, and they can run something by themselves. As it is they stay,
+    /// and are not in the numbers above.
     pub runs: Vec<Runs>,
+    /// The project may need these there.
+    pub here: Here,
     /// Repositories that come without their history only because nobody said yes to it.
     pub without_yes: Vec<shown::Thing>,
     pub over: Option<OverLimit>,
@@ -601,19 +605,13 @@ impl Copies {
         let (mut found, number) = self.kept_folders(project_id)?;
         let checked = self.looking(project_id, async {
             let inside = source.inside().await?;
-            Ok(found.choose(&inside, choice).await)
+            let chosen = found.choose(&inside, choice).await;
+            Ok(chosen.map(|chosen| (found.here(&chosen, choice), chosen)))
         });
         let checked = checked.await;
         self.put_back(project_id, number, found);
-        let chosen = match checked? {
-            Ok(Answer::Ready(chosen)) => chosen,
-            Ok(Answer::Ask(runs)) => {
-                let runs = runs.into_iter().map(|(word, path)| Runs::of(word, path));
-                return Ok(Checked {
-                    runs: runs.collect(),
-                    ..Checked::default()
-                });
-            }
+        let (here, chosen) = match checked? {
+            Ok(all) => all,
             Err(MoveError::OverLimit(over)) => {
                 return Ok(Checked {
                     over: Some(over),
@@ -633,7 +631,13 @@ impl Copies {
                 .map(|(path, amount)| CheckedFolder { path, amount })
                 .collect(),
             without_yes: chosen.without_yes.into_iter().map(shown::thing).collect(),
-            ..Checked::default()
+            runs: chosen
+                .open_runs
+                .into_iter()
+                .map(|(word, path)| Runs::of(word, path))
+                .collect(),
+            here,
+            over: None,
         })
     }
 
@@ -760,9 +764,11 @@ impl Copies {
             let Some((folders, files)) = files else {
                 return plan::choose(&inside, &source.known(), choice, None).await;
             };
-            let Answer::Ready(chosen) = folders.choose(&inside, files).await? else {
-                return Err(MoveError::NotAgreed);
-            };
+            let chosen = folders.choose(&inside, files).await?;
+            // All that there was can run something.
+            if chosen.is_empty() {
+                return Err(MoveError::NothingChosen);
+            }
             let project = OfProject {
                 folders,
                 chosen: &chosen,
