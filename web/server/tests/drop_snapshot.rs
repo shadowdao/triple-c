@@ -92,6 +92,17 @@ async fn one_that_was_cut_off_is_broken() {
     let help = "An administrator may have to unlock the machine in Proxmox first (`qm unlock`); \
                 then delete the snapshot.";
     assert!(error.contains(help), "{error}");
+    // A time or an id can have the VM's number in it by chance.
+    let mut shown = shown;
+    for key in ["id", "created_at", "last_seen"] {
+        assert!(shown[key].take().is_string(), "{key}");
+    }
+    for key in ["id", "created_at"] {
+        assert!(
+            shown["snapshots"]["snapshots"][0][key].take().is_string(),
+            "{key}"
+        );
+    }
     for text in [&error, &later, &shown.to_string()].map(|text| text.replace(help, "")) {
         assert!(!text.contains("lock"), "{text}");
         assert!(!text.contains(&FIRST.to_string()), "{text}");

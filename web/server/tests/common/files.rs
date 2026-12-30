@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -50,6 +50,10 @@ pub struct Knobs {
 #[derive(Clone)]
 pub struct Tree {
     root: Arc<TempDir>,
+    /// Where the three places are below the root of it.
+    places: [&'static str; 3],
+    /// Whether the root of it is that of the system, so that nobody sees where it really is.
+    is_root: bool,
     knobs: Arc<Mutex<Knobs>>,
 }
 
@@ -61,8 +65,53 @@ impl Tree {
         }
         Tree {
             root: Arc::new(root),
+            places: ["workspace", "home", "tmp"],
+            is_root: false,
             knobs: Arc::default(),
         }
+    }
+
+    /// One whose places have the names that they have in a system, for a page that begins there.
+    pub fn whole() -> Tree {
+        let mut tree = Tree::new();
+        std::fs::create_dir(tree.path("home/claude")).unwrap();
+        (tree.places, tree.is_root) = (["workspace", "home/claude", "tmp"], true);
+        tree
+    }
+
+    /// Whether a command is for the program.
+    pub fn is_for(spec: &Value) -> bool {
+        let env = spec["env"][0].as_str();
+        env.is_some_and(|text| text.starts_with("BROWSE="))
+    }
+
+    /// A path of the system, as it is here.
+    fn real(&self, word: &str) -> String {
+        let path = hex(word).filter(|path| self.is_root && path.starts_with(b"/"));
+        let Some(path) = path else {
+            return word.into();
+        };
+        let root = self.path("").into_os_string().into_encoded_bytes();
+        let root = root.strip_suffix(b"/").unwrap_or(&root);
+        in_hex(&[root, &path].concat())
+    }
+
+    /// And a listing of a folder here, as if it were of one of the system.
+    fn seen(&self, said: Vec<u8>) -> Vec<u8> {
+        let answer = serde_json::from_slice::<Value>(&said).ok();
+        let Some(mut answer) = answer.filter(|answer| self.is_root && answer["rows"].is_array())
+        else {
+            return said;
+        };
+        let path = hex(answer["path"].as_str().unwrap()).unwrap();
+        let root = self.path("").into_os_string().into_encoded_bytes();
+        let root = root.strip_suffix(b"/").unwrap_or(&root);
+        let path = match path.strip_prefix(root).unwrap() {
+            b"" => b"/",
+            path => path,
+        };
+        answer["path"] = in_hex(path).into();
+        answer.to_string().into()
     }
 
     pub fn knobs(&self) -> MutexGuard<'_, Knobs> {
@@ -98,7 +147,9 @@ impl Tree {
         assert_eq!(command[..7], begin);
         let program = env[0].strip_prefix("BROWSE=").unwrap();
         assert!(program.contains(PLACES) && env.len() == 1);
-        let places = ["workspace", "home", "tmp"].map(|place| self.path(place));
+        // Each verb has its path first. A sum can look like one.
+        command[9] = self.real(&command[9]);
+        let places = self.places.map(|place| self.path(place));
         let [work, home, tmp] = places.map(|place| place.display().to_string());
         let here = format!(r#"PLACES = (b"{work}", b"{home}", b"{tmp}")"#);
         let mut program = program.replace(PLACES, &here);
@@ -115,10 +166,25 @@ impl Tree {
     }
 }
 
+fn hex(text: &str) -> Option<Vec<u8>> {
+    let pairs = text.as_bytes().chunks(2);
+    let byte = |pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
+    pairs.map(byte).collect()
+}
+
+fn in_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 async fn exec(State(tree): State<Tree>, Json(spec): Json<Value>) -> Response {
     if spec["cmd"] == json!(["true"]) {
         return Json(json!({ "chunks": [], "exit_code": 0 })).into_response();
     }
+    answer(tree, spec).await
+}
+
+/// What the program says, as the agent passes it on.
+pub async fn answer(tree: Tree, spec: Value) -> Response {
     let mut command = tree.command(&spec);
     let words: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     tree.knobs().asked.push(words[8..].to_vec());
@@ -127,7 +193,7 @@ async fn exec(State(tree): State<Tree>, Json(spec): Json<Value>) -> Response {
         Some((said, code)) => (said.into_bytes(), code),
         None => {
             let done = command.output().await.unwrap();
-            (done.stdout, done.status.code().unwrap().into())
+            (tree.seen(done.stdout), done.status.code().unwrap().into())
         }
     };
     while tree.knobs().holds {
@@ -142,78 +208,81 @@ async fn exec(State(tree): State<Tree>, Json(spec): Json<Value>) -> Response {
     Json(json!({ "chunks": [{ "s": "out", "d": out }], "exit_code": code })).into_response()
 }
 
-/// A program that is given something, as the agent runs it: it goes on when nobody listens any
-/// more, and only its input ends then.
 async fn attach(State(tree): State<Tree>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(async move |mut socket| {
         let Some(Ok(Message::Text(spec))) = socket.recv().await else {
             return;
         };
-        let spec: Value = serde_json::from_str(&spec).unwrap();
-        assert_eq!(spec["attach_stdin"], true);
-        let mut command = tree.command(&spec);
-        let words: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
-        tree.knobs().asked.push(words[8..].to_vec());
-        let says = tree.knobs().says.clone();
-        if let Some((said, _)) = says {
-            command = tokio::process::Command::new("sh");
-            command.args(["-c", "printf %s \"$0\"; exec cat >/dev/null", &said]);
-            command.stdout(Stdio::piped());
+        given(tree, serde_json::from_str(&spec).unwrap(), socket).await;
+    })
+}
+
+/// A program that is given something, as the agent runs it: it goes on when nobody listens any
+/// more, and only its input ends then.
+pub async fn given(tree: Tree, spec: Value, mut socket: WebSocket) {
+    assert_eq!(spec["attach_stdin"], true);
+    let mut command = tree.command(&spec);
+    let words: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
+    tree.knobs().asked.push(words[8..].to_vec());
+    let says = tree.knobs().says.clone();
+    if let Some((said, _)) = says {
+        command = tokio::process::Command::new("sh");
+        command.args(["-c", "printf %s \"$0\"; exec cat >/dev/null", &said]);
+        command.stdout(Stdio::piped());
+    }
+    let instead = tree.knobs().instead.clone();
+    if let Some(program) = instead {
+        command = tokio::process::Command::new("/usr/bin/python3");
+        command.args(["-I", "-c", &program]).stdout(Stdio::piped());
+    }
+    let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+    {
+        let mut knobs = tree.knobs();
+        (knobs.sending, knobs.sent) = (knobs.sending + 1, knobs.sent + 1);
+    }
+    let (mut input, mut output) = (child.stdin.take(), child.stdout.take().unwrap());
+    let (enter, mut leave) = mpsc::channel(64);
+    let reading = async move {
+        let mut piece = vec![0; 16 * 1024];
+        while let Ok(size @ 1..) = output.read(&mut piece).await {
+            let _ = enter.send([&[1], &piece[..size]].concat()).await;
         }
-        let instead = tree.knobs().instead.clone();
-        if let Some(program) = instead {
-            command = tokio::process::Command::new("/usr/bin/python3");
-            command.args(["-I", "-c", &program]).stdout(Stdio::piped());
-        }
-        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
-        {
-            let mut knobs = tree.knobs();
-            (knobs.sending, knobs.sent) = (knobs.sending + 1, knobs.sent + 1);
-        }
-        let (mut input, mut output) = (child.stdin.take(), child.stdout.take().unwrap());
-        let (enter, mut leave) = mpsc::channel(64);
-        let reading = async move {
-            let mut piece = vec![0; 16 * 1024];
-            while let Ok(size @ 1..) = output.read(&mut piece).await {
-                let _ = enter.send([&[1], &piece[..size]].concat()).await;
+    };
+    let ended = {
+        let tree = tree.clone();
+        tokio::spawn(async move {
+            reading.await;
+            let code = child.wait().await.unwrap().code();
+            tree.knobs().sending -= 1;
+            code.unwrap_or(137)
+        })
+    };
+    let is_deaf = tree.knobs().is_deaf;
+    let started = json!({ "type": "started", "exec_id": "a" }).to_string();
+    let _ = socket.send(Message::Text(started.into())).await;
+    loop {
+        tokio::select! {
+            said = leave.recv() => {
+                let Some(said) = said else {
+                    break;
+                };
+                if socket.send(Message::Binary(said.into())).await.is_err() {
+                    break;
+                }
             }
-        };
-        let ended = {
-            let tree = tree.clone();
-            tokio::spawn(async move {
-                reading.await;
-                let code = child.wait().await.unwrap().code();
-                tree.knobs().sending -= 1;
-                code.unwrap_or(137)
-            })
-        };
-        let is_deaf = tree.knobs().is_deaf;
-        let started = json!({ "type": "started", "exec_id": "a" }).to_string();
-        let _ = socket.send(Message::Text(started.into())).await;
-        loop {
-            tokio::select! {
-                said = leave.recv() => {
-                    let Some(said) = said else {
-                        break;
-                    };
-                    if socket.send(Message::Binary(said.into())).await.is_err() {
-                        break;
+            given = socket.recv(), if !is_deaf => match given {
+                Some(Ok(Message::Binary(data))) if !tree.knobs().is_stuck => {
+                    if let Some(input) = &mut input {
+                        let _ = input.write_all(&data).await;
                     }
                 }
-                given = socket.recv(), if !is_deaf => match given {
-                    Some(Ok(Message::Binary(data))) if !tree.knobs().is_stuck => {
-                        if let Some(input) = &mut input {
-                            let _ = input.write_all(&data).await;
-                        }
-                    }
-                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    Some(Ok(_)) => {}
-                },
-            }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
         }
-        drop((input, leave));
-        let code = ended.await.unwrap();
-        let exit = json!({ "type": "exit", "code": code }).to_string();
-        let _ = socket.send(Message::Text(exit.into())).await;
-    })
+    }
+    drop((input, leave));
+    let code = ended.await.unwrap();
+    let exit = json!({ "type": "exit", "code": code }).to_string();
+    let _ = socket.send(Message::Text(exit.into())).await;
 }

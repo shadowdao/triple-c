@@ -121,7 +121,6 @@ const SETTINGS = new Map([
       ],
     },
   ],
-  // In none of GROUPS as long as no page shows files.
   [
     "files",
     {
@@ -269,6 +268,7 @@ const GROUPS = [
   ["Writing box", ["spell_check"]],
   ["Shared memory", ["shared_memory"]],
   ["Web ports", ["web_ports"]],
+  ["Files", ["files"]],
 ];
 const ABOUT_GROUPS = new Map([
   ["What Claude may do", "Without asking first, in the terminals that Claude Code runs in."],

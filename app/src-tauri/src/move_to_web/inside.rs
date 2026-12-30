@@ -40,6 +40,8 @@ const TO_ANSWER: Duration = Duration::from_secs(60);
 /// What `tar` says of a file that became shorter.
 const SHRANK: &[u8] = b": File shrank by ";
 
+const WORKSPACE: &str = "/workspace";
+
 /// Exit code of our scripts: a tool is missing.
 const NO_TOOLS: i64 = 3;
 
@@ -149,7 +151,7 @@ impl Inside {
                     has_input,
                     longest,
                     "/home/claude",
-                    "/workspace",
+                    WORKSPACE,
                     arguments,
                 );
                 let spec = ExecSpec::new(command).working_dir(Some("/"));
@@ -189,6 +191,15 @@ impl Inside {
                 );
                 super::tests::open_here(command)
             }
+        }
+    }
+
+    /// Where the folders of the project are in there.
+    pub fn workspace(&self) -> String {
+        match self {
+            Inside::Container(_) => WORKSPACE.to_string(),
+            #[cfg(test)]
+            Inside::Here { workspace, .. } => workspace.to_str().unwrap().to_string(),
         }
     }
 
@@ -403,6 +414,14 @@ pub fn read_all(from: &mut dyn Read, most: usize) -> Result<Vec<u8>, MoveError> 
 pub const PACK: &str = r#"
 command -v tar >/dev/null && tar --version 2>/dev/null | grep -q GNU || exit 3
 cd "$H/.claude" 2>/dev/null || exit 4
+input "$3"
+printf '%s\n' "$names" | tr '\n' '\0' | tar -c -f - --format=gnu --null --no-recursion --hard-dereference --ignore-failed-read -T - | gzip -1
+"#;
+
+/// The same for files of the project.
+pub const PACK_PROJECT: &str = r#"
+command -v tar >/dev/null && tar --version 2>/dev/null | grep -q GNU || exit 3
+cd -P "$2" 2>/dev/null || exit 4
 input "$3"
 printf '%s\n' "$names" | tr '\n' '\0' | tar -c -f - --format=gnu --null --no-recursion --hard-dereference --ignore-failed-read -T - | gzip -1
 "#;

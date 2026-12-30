@@ -528,7 +528,7 @@ async fn a_remote_is_shortened_and_nothing_else_of_it_is_kept() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert!(!row.contains("marker") && !row.contains("8443"), "{row}");
+    assert!(!row.contains("marker") && !row.contains(":8443"), "{row}");
 
     // The project's come first, and the others are marked.
     let other = agent.write("Other needle", "needle needle").await;

@@ -584,6 +584,14 @@ async fn pieces(service: &Service, timing: Timing, size: usize) -> (Vec<usize>, 
     (sizes, between.collect())
 }
 
+/// Without a clock: in a slow build the pieces are that far apart by themselves.
+#[test]
+fn no_pace_is_without_a_pause_or_hardly_goes_on() {
+    let paces = [None, Some(0), Some(19), Some(26), Some(1_001), Some(1 << 40)];
+    let kept = paces.map(super::super::client::pace_of);
+    assert_eq!(kept, [105, 20, 20, 26, 1_000, 1_000]);
+}
+
 #[tokio::test]
 async fn it_goes_as_fast_as_the_service_says() {
     // An older one says nothing, and allows 600 requests a minute.
@@ -603,10 +611,14 @@ async fn it_goes_as_fast_as_the_service_says() {
     for (says, least, most) in [(0, 10, 500), (1 << 40, 900, 20_000)] {
         let service = Service::start().await;
         service.inner().says = Some((says, 0));
-        let (_, between) = pieces(&service, FAST, 2).await;
-        // The first piece went before it had said anything.
-        let one = between[1..].iter().min().unwrap();
-        assert!((least..most).contains(one), "{says}: {between:?}");
+        let (_, between) = pieces(&service, FAST, 4).await;
+        // The first piece went before it had said anything. After one that comes late
+        // the next is early, so it is the one in the middle that counts.
+        let mut rest = between[1..].to_vec();
+        rest.sort_unstable();
+        assert!(rest.len() >= 3, "{between:?}");
+        let one = rest[rest.len() / 2];
+        assert!((least..most).contains(&one), "{says}: {between:?}");
     }
 }
 

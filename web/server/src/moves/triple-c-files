@@ -14,6 +14,7 @@ What must hold besides, whatever is sent, killed or cut off:
 
 # It has no names of its own to import from: they are those of the first part.
 # ruff: noqa: F821
+import bisect
 import gzip
 import itertools
 import resource
@@ -71,9 +72,13 @@ RUNS = (
     ("mcp", re.compile(r"(?:.*/)?\.mcp\.json", re.S)),
     ("vscode-tasks", re.compile(r"(?:.*/)?\.vscode/tasks\.json", re.S)),
     ("envrc", re.compile(r"(?:.*/)?\.envrc", re.S)),
+    ("mise", re.compile(r"(?:.*/)?\.?mise\.toml", re.S)),
+    ("code-workspace", re.compile(r".*\.code-workspace", re.S)),
 )
 # What they are called in a folder that can also be reached over a link.
 IN_SETTINGS = ("settings.json", "settings.local.json", "tasks.json")
+# Folders of `.claude` whose files need the same yes as those that come for ~/.claude.
+BY_CONTENT = {"skills": "skill", "agents": "agent", "commands": "command"}
 # With one of these git takes /workspace itself for a repository. Nothing else has to be there.
 NOT_LOOSE = ("head", "commondir")
 # What it reads there, if somebody has a HEAD there already.
@@ -591,8 +596,10 @@ class Files:
             again = [name for name, item in log.found.items() if is_placed(item) and item["step"] not in ("removed", "gone")]
             for name in again:
                 item = log.found[name]
-                # Some of it was removed by ourselves, and all that is left is in one place.
-                is_part = "left" in item and "rest" not in item
+                # Some of it was removed by ourselves, and all that is left is in one place. If we were
+                # ended right after this note, the next one finds only the mark.
+                was_part = item["step"] == "ended" and bool(item.get("is_part"))
+                is_part = "rest" not in item and ("left" in item or was_part)
                 log.note(name, {**without(item, "back", "back_why", "left", "rest"), "step": "ended", "is_part": is_part})
         return bool(again) or Files.hides(move.name)
 
@@ -846,6 +853,7 @@ class Project:
         for one in self.repositories.values():
             wanted.append(one.place)
             wanted += [one.git] if one.kind == "worktree" else [one.git + more for more in EMPTY]
+        wanted += packed_bare(files, self.links)
         for path in wanted:
             top = top_of(path)
             if top not in self.folders:
@@ -965,6 +973,21 @@ class Project:
                 if above == name:
                     found[one.git + "/gitdir"] = f"{base(one.top)}{one.place[len(one.top) :]}/.git\n"
         return found
+
+
+def packed_bare(files, links):
+    """`refs` of each bare repository that has all of them in `packed-refs`, as `git clone --bare`
+    makes it. Without this folder, which came empty and so did not come, git takes it for nothing.
+    The app looks at what can run something by the same rule."""
+    names = {*files, *links}
+    objects = {above for path in names for above, found, _ in [path.rpartition("/objects/")] if found}
+    for path in names:
+        above, _, last = path.rpartition("/")
+        if last != "HEAD" or not above or "/.git/" in path or f"{above}/packed-refs" not in names:
+            continue
+        if above in objects or f"{above}/objects" in names:
+            if f"{above}/refs" not in names:
+                yield f"{above}/refs"
 
 
 # Git does not take a folder for a repository without these.
@@ -1217,7 +1240,8 @@ def runs_of(files, links=(), folders=(), leads=None):
         lead = leads[link]
         if lead in folders:
             paths.update(f"{link}/{last}" for last in IN_SETTINGS if f"{lead}/{last}" in paths)
-    found = {word for path in paths for word, pattern in RUNS if pattern.fullmatch(path)}
+    # In a `.git` it is only a branch that is called so.
+    found = {word for path in paths if "/.git/" not in path for word, pattern in RUNS if pattern.fullmatch(path)}
     # Whatever kind of thing they are. A folder behind a link is looked at under its own name.
     names = paths.union(folders)
     for path in paths:
@@ -1227,6 +1251,68 @@ def runs_of(files, links=(), folders=(), leads=None):
             if has_all_of_it or f"{above}/commondir" in names:
                 found.add("bare-repository")
     return sorted(found)
+
+
+def in_claude(files, links, folders, leads):
+    """What is in `skills`, `agents` or `commands` of a `.claude`, also behind links: the kind, the
+    path, and the file that is meant. A link counts under its own name, and what it leads to if
+    that is a file."""
+    by_path = sorted(links)
+
+    def below(top):
+        at = bisect.bisect_left(by_path, top + "/")
+        while at < len(by_path) and by_path[at].startswith(top + "/"):
+            yield by_path[at]
+            at += 1
+
+    def child(above, last):
+        path = f"{above}/{last}"
+        path = leads[path] if path in links else path
+        return path if path in folders else None
+
+    claude = {path for path in folders if path.rpartition("/")[2] == ".claude"}
+    claude |= {leads[link] for link in links if link.rpartition("/")[2] == ".claude"} & folders
+    found = set()
+    for last, kind in BY_CONTENT.items():
+        tops, todo = set(), sorted({child(above, last) for above in claude} - {None})
+        while todo:
+            top = todo.pop()
+            if not any(above in tops for above in upwards(top)):
+                tops.add(top)
+                todo += {leads[link] for link in below(top)} & folders
+        paths = {path: path for path in files}
+        paths.update((link, leads[link]) for link in links if leads[link] in files)
+        found |= {
+            (kind, path, real) for path, real in paths.items()
+            if "/.git/" not in path and any(above in tops for above in upwards(path))
+        }  # fmt: skip
+    return found
+
+
+def upwards(path):
+    """The path, and all folders that it is in."""
+    while path:
+        yield path
+        path = path.rpartition("/")[0]
+
+
+def runs_by_content(tree, name, files, links, folders, leads):
+    """Which kinds in a placed tree need a yes: something there may be run, or a text brings what
+    `brings` names. One is enough to say so."""
+    found = set()
+    for kind, path, real in in_claude(files, links, folders, leads):
+        word = "claude-" + kind
+        if word in found:
+            continue
+        last, entry = path.rpartition("/")[2].lower(), files[real]
+        if entry.run:
+            found.add(word)
+        elif last == "skill.md" if kind == "skill" else last.endswith(".md"):
+            above, last = os.path.split(real[len(name) + 1 :])
+            with folder(above, None, tree) as descriptor, open(os.open(last, READ, dir_fd=descriptor), "rb") as file:
+                if brought_by(kind, file.read(BRINGS), entry.size):
+                    found.add(word)
+    return found
 
 
 def place_folder(log, project, name):
@@ -1251,11 +1337,14 @@ def place_folder(log, project, name):
                 # Noted first: from here on files of the repositories are missing in the tree.
                 log.note(name, {**item, "step": "plain", "status": "placed", "history": lost})
                 build(move, project, name, number, lost)
+        if not lost:
+            make_modules(log, project, name)
         folders, files, links, _ = project.parts(name, lost)
         item["links"] = len(links)
-        runs = runs_of(files, links, folders, project.leads)
+        runs = {*runs_of(files, links, folders, project.leads)}
+        runs |= runs_by_content(tree_of(move, number), name, files, links, folders, project.leads)
         if runs:
-            item["runs"] = runs
+            item["runs"] = sorted(runs)
         if lost:
             item.update(files=len(files), bytes=sum(entry.size for entry in files.values()), history=lost)
             item.update(repositories=0, indexes={}, tied=[name])
@@ -1268,6 +1357,26 @@ def place_folder(log, project, name):
         give_name(log, project, name, number, item)
     except OSError as error:
         log.note(name, {**item, "step": "ended", **why_not(error)})
+
+
+def make_modules(log, project, name):
+    """The empty folder of each submodule that was not fetched. Without it git says that somebody
+    has removed the submodule, and the next `git commit -a` would do so."""
+    folders, tree = project.folders_of[name], tree_of(log.move, list(project.folders).index(name))
+    taken = {*project.files.get(name, ()), *project.links_of[name], *project.made[name]}
+    for one in project.repositories.values():
+        # Of an earlier version of this program there is no list.
+        found = log.asked.get(("index", one.place), {}).get("modules", ()) if one.top == name else ()
+        for module in found:
+            path = f"{one.place}/{module}"
+            above = [path]
+            while "/" in above[-1]:
+                above.append(os.path.dirname(above[-1]))
+            new = [each for each in above if each not in folders]
+            if not new or not is_place(path) or taken.intersection(new) or len(folders) + len(new) > MOST_INSIDE:
+                continue
+            with folder(path[len(name) + 1 :], lambda _: None, tree, 0o755):
+                folders.update(new)
 
 
 def build(move, project, name, number, is_plain):
@@ -1556,7 +1665,7 @@ class BadIndex(Exception):
     """It has a path that git would never have written there."""
 
 
-def index_of(git, place):
+def index_of(git, place, modules=None):
     """What git reads in its index. The file itself is another one after each `git status`. Git
     looks at a name when it adds it, and not when it reads the file: with `.git/hooks/x` in it, the
     next `git checkout -- .` would write that."""
@@ -1569,6 +1678,9 @@ def index_of(git, place):
             raise BadIndex
         if mode == b"120000" and is_like(LIKE_MODULES, parts[-1]):
             raise BadIndex
+        if mode == b"160000" and modules is not None and len(modules) < MOST_REPOSITORIES:
+            with contextlib.suppress(UnicodeDecodeError):
+                modules.append(path.decode())
     return found.hexdigest()
 
 
@@ -1603,13 +1715,14 @@ def replaces(path):
 def look_at_index(git, place):
     if replaces(git + "/packed-refs"):
         return {"words": ["replace"]}
+    modules = []
     try:
-        index_of(git, place)
+        index_of(git, place, modules)
     except BadIndex:
         return {"words": ["index"]}
     except NoGit as error:
         return {"words": [error.word]}
-    return {"words": []}
+    return {"words": [], "modules": modules}
 
 
 def history_lost(log, project, name, number):

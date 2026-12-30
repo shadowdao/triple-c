@@ -17,8 +17,6 @@ import io
 import json
 import os
 import sys
-import tempfile
-import types
 import unicodedata
 
 sys.dont_write_bytecode = True
@@ -35,15 +33,9 @@ def where(path):
 
 
 def brings(texts):
-    with tempfile.NamedTemporaryFile() as file:
-        for is_agent, text in texts:
-            data = base64.b64decode(text)
-            file.seek(0)
-            file.truncate()
-            file.write(data)
-            file.flush()
-            entry = types.SimpleNamespace(staged=file.name, size=len(data))
-            yield sorted(kit.brought_by("agent" if is_agent else "command", entry))
+    for is_agent, text in texts:
+        data = base64.b64decode(text)
+        yield sorted(kit.brought_by("agent" if is_agent else "command", data[: kit.BRINGS], len(data)))
 
 
 def invisible():

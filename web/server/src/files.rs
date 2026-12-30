@@ -149,7 +149,7 @@ impl Problem {
                 "this disk cannot give a new name without the danger of replacing something; do it \
                  in a terminal"
             }
-            Problem::NoFile => "this is no ordinary file",
+            Problem::NoFile => "this is a device or the like, not a file",
             Problem::TooLarge => "this file is too large: at most 16 GB can be downloaded here",
             Problem::PathTooLong => {
                 "the path is too long to download; rename a folder, or copy the file elsewhere"
@@ -169,7 +169,7 @@ impl Problem {
             Problem::Damaged => "a piece of the file did not arrive as it was sent; send it again",
             Problem::TooOld => "the workspace of this system is too old for this; rebuild it",
             Problem::NotConnected => AgentError::NotConnected.message(),
-            Problem::Failed => "the system could not do this",
+            Problem::Failed => "the system could not do this; try again in a moment",
         }
     }
 }

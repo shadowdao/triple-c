@@ -94,7 +94,7 @@ impl Machine {
     }
 
     /// The agent, over a line that `docker exec` makes: no port is opened.
-    async fn agent(&self) -> Inside {
+    pub(super) async fn agent(&self) -> Inside {
         let token = uuid::Uuid::new_v4().simple().to_string().repeat(2);
         self.start_agent(&token);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
