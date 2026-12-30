@@ -57,6 +57,9 @@ use crate::updates::door::Shut;
 pub const MAX_OUTPUT: usize = 64 * 1024;
 /// How many commands run at once on one connection. More wait for their turn.
 const MOST_COMMANDS: usize = 4;
+/// How many of them may be about files. A disk that does not answer can hold those up, and
+/// terminals need commands too.
+const MOST_FOR_FILES: usize = 2;
 /// How long a command may take, with the wait for its turn.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long everything else may take, and a terminal to start.
@@ -265,6 +268,7 @@ pub struct AgentClient {
     streams: Streams,
     token: Weak<AgentToken>,
     commands: Arc<Semaphore>,
+    for_files: Arc<Semaphore>,
     connected: Instant,
     /// Whether anything has answered since.
     has_answered: Arc<AtomicBool>,
@@ -375,6 +379,7 @@ impl AgentClient {
             streams,
             token: Arc::downgrade(token),
             commands: Arc::new(Semaphore::new(MOST_COMMANDS)),
+            for_files: Arc::new(Semaphore::new(MOST_FOR_FILES)),
             connected: Instant::now(),
             has_answered: Arc::default(),
             typed: Typed::default(),
@@ -406,6 +411,11 @@ impl AgentClient {
     /// minute that is one too, but the command may go on.
     pub async fn exec(&self, spec: &ExecSpec, limit: usize) -> Result<ExecResult, AgentError> {
         self.exec_at(spec, limit, false).await
+    }
+
+    /// Whoever runs a command about files waits for this first, and keeps it meanwhile.
+    pub(crate) async fn turn_for_files(&self) -> impl Sized + use<'_> {
+        self.for_files.acquire().await
     }
 
     /// [`AgentClient::exec`], which the agent does not count as a use of the

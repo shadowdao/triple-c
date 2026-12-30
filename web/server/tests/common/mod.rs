@@ -31,6 +31,7 @@ pub mod docker;
 pub mod ec2;
 pub mod elevenlabs;
 pub mod enrol;
+pub mod files;
 pub mod gate;
 pub mod https;
 pub mod jobs;

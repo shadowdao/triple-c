@@ -742,6 +742,7 @@ for one system. The narrower one wins, but for instructions, which add up from w
 | `spell_check` | `true`, `false`: whether the box for [writing to Claude](#write-to-claude-in-a-box) asks the browser to check the spelling. Unset, it does. Applies when the page is loaded |
 | `shared_memory` | `off`, `read`, `write`: what Claude may do with the [notes](#shared-memory) that a person's agents keep for each other. Unset, `write`. Applies at once, but a terminal that was opened while it was `off` has no memory until it is opened anew |
 | `web_ports` | `off`, `allowed`: whether what listens on a port of a system can have [an address](#web-ports). Unset, `allowed`. Applies within 10 seconds, also to addresses that are open. Without `TCW_PORTS_DOMAIN` it changes nothing |
+| `files` | `off`, `upload`, `download`, `allowed`: what people can do with the [files](#files-of-a-system) of their systems through the service. Unset, `allowed`. Applies at once. No page shows it yet |
 
 One terminal can also be opened with another permission mode. What nobody set is left to Claude Code; its
 newer versions start in `auto`. `bypassPermissions` is never on unless somebody chooses it: Claude then does
@@ -799,12 +800,12 @@ to break them: whoever uses a system can become root there and undo it. Besides:
 - An enforced name for git counts in terminals and for Claude, until somebody sets the variables or uses
   `git -c` in a shell.
 
-**Going back to a version without `spell_check`, `web_ports`, `shared_memory`, `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
+**Going back to a version without `files`, `spell_check`, `web_ports`, `shared_memory`, `notification_names` or `agent_messages`.** That is only the one that brought settings: it cannot
 read any that were saved since the update. With the service stopped, run this in the database; it only takes
 those settings away. Later versions need nothing like it: they ignore settings that they do not know, and
 drop them when that level is saved.
-`UPDATE settings SET chosen = chosen - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports' - 'spell_check',
-    enforced = enforced - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports' - 'spell_check';`
+`UPDATE settings SET chosen = chosen - 'files' - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports' - 'spell_check',
+    enforced = enforced - 'files' - 'agent_messages' - 'notification_names' - 'shared_memory' - 'web_ports' - 'spell_check';`
 
 **Going back to a version without these settings.** With the [backup](#backups) from before the update, all
 that was saved since is lost, not only settings. To keep the rest, stop the service, and in the database run
@@ -844,7 +845,8 @@ With `tcw` from [below](#block-a-user), in a file `settings.json` for everybody:
     "instructions": {"value": "Write tests first.", "mode": "enforced"},
     "tui": null, "effort": null, "auto_scroll": null, "focus_view": null, "thinking_summaries": null,
     "recap": null, "prompt_caching_1h": null, "git_name": null, "git_email": null, "time_zone": null,
-    "agent_messages": null, "notification_names": null, "spell_check": null, "shared_memory": null, "web_ports": null}}
+    "agent_messages": null, "notification_names": null, "spell_check": null, "shared_memory": null, "web_ports": null,
+    "files": null}}
 ```
 
 ```sh
@@ -2505,6 +2507,24 @@ starts it, and `DELETE` ends it. `POST` leaves one that is there alone, also if 
 first, and with `"install_again": true` one that does not run is installed anew. `GET` has `set_up`, `allowed` and a `reason`; and if it is allowed the `address`, once there is one,
 and under `editor` its `state` (`none`, `installing`, `extension`, `starting`, `running`, `silent` if it does not answer, or `failed`, with a `problem`), `before` with an older version that is there,
 and `is_broken` if the one that is there did not start.
+
+### Files of a system
+
+No page shows this yet: so far the service only answers for it, and only to the owner of a system who is signed
+in. They can look into every folder that the user `claude` can read there, and make folders and change names in
+`/workspace`, `/home/claude` and `/tmp`. Nothing that is there is replaced, and links that lead out of these
+three places are not followed for a change. Admins cannot see the files of others, and API tokens reach none.
+
+[The setting](#settings-for-claude-code) `files` says what of it is possible: `off`, nothing; `upload`, names but
+nothing that is in a file; `download`, nothing that changes the system; `allowed`, all. An admin can enforce it.
+**It is no lock**: whoever has a terminal can do all of this there, and send files anywhere.
+
+In the activity log is once in 10 minutes that somebody used the files of a system (`open_files`), and never a
+name. A person can ask 120 times a minute. The system needs Python 3.9, which the workspace has; if it is older,
+the answer says that the system has to be rebuilt.
+
+Something in a folder that does not answer, such as a network disk that is gone, is shown by its name alone. At
+most two questions about files run at once in a system, so that terminals can always start.
 
 ## Rebuild a system
 

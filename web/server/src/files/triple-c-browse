@@ -1,0 +1,280 @@
+#!/usr/bin/python3 -I
+"""Looks into the folders of a system, and gives names there, for the pages of Triple-C Web.
+It runs there as the user `claude`, so Linux itself says what may be read and written.
+
+  list FOLDER FROM         what is in a folder, from one number on
+  rename FOLDER NAME NEW   gives something in it another name
+  make-folder FOLDER NAME  makes a folder in it
+
+FOLDER, NAME and NEW are bytes in hexadecimal digits: on Linux a name need not be a text. Each
+call prints one line of JSON, and ends soon: whoever starts it gives it a few seconds.
+
+What must hold, whatever is there and whatever changes meanwhile:
+- A path is opened once, by the kernel. Where that leads is then asked of the kernel, and all
+  else is done through the open folder. So a link that is exchanged afterwards changes nothing.
+- Nothing is changed outside of PLACES.
+- Nothing that is there is ever replaced.
+- Only folders are opened, so no pipe and no device can keep it waiting.
+- An entry that does not answer, such as a network disk that is gone, keeps no list waiting.
+"""
+
+import errno
+import json
+import os
+import queue
+import stat
+import sys
+import threading
+import time
+
+OLDEST_PYTHON = (3, 9)
+
+PLACES = (b"/workspace", b"/home/claude", b"/tmp")
+
+MOST_ENTRIES = 20_000
+MOST_ROWS = 500
+# Of the rows of one answer. What is around them has room beside that.
+MOST_BYTES = 48 << 10
+MOST_TARGET = 1_024
+# How long an entry may take, and all that take long together, in seconds.
+PATIENCE = 1
+MOST_PATIENCE = 4
+
+RENAME_NOREPLACE = 1
+
+WORDS = {
+    errno.ENOENT: "gone",
+    errno.EACCES: "not-allowed",
+    errno.EPERM: "not-allowed",
+    errno.EROFS: "not-allowed",
+    errno.ENOTDIR: "no-folder",
+    errno.ELOOP: "circle",
+    errno.ENAMETOOLONG: "too-long",
+    errno.EEXIST: "exists",
+    errno.EBUSY: "in-use",
+    errno.ENOSPC: "no-room",
+    errno.EDQUOT: "no-room",
+}
+
+
+class Stop(Exception):
+    def __init__(self, word):
+        super().__init__(word)
+        self.word = word
+
+
+# Folders
+
+
+def opened(folder, how):
+    """The folder, and where it really is. Links on the way are followed."""
+    descriptor = os.open(folder, how | os.O_DIRECTORY | os.O_CLOEXEC)
+    place = os.readlink(b"/proc/self/fd/%d" % descriptor)
+    here = os.fstat(descriptor)
+    is_deleted = place.endswith(b" (deleted)") and here.st_nlink == 0
+    if is_deleted or not place.startswith(b"/"):
+        raise Stop("gone")
+    # Of a folder that other programs see elsewhere, the kernel tells the place that they see.
+    there = os.stat(place)
+    if (there.st_dev, there.st_ino) != (here.st_dev, here.st_ino):
+        raise Stop("gone")
+    return descriptor, place
+
+
+def is_ours(place):
+    return any(place == one or place.startswith(one + b"/") for one in PLACES)
+
+
+def to_change(folder):
+    """The folder, if something in it may be changed. It need not be readable for that."""
+    descriptor, place = opened(folder, os.O_PATH)
+    if not is_ours(place):
+        raise Stop("outside")
+    return descriptor
+
+
+# What it does
+
+
+def in_line(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def kind_of(mode):
+    if stat.S_ISDIR(mode):
+        return "folder"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "link" if stat.S_ISLNK(mode) else "other"
+
+
+def named(name):
+    """An entry of which no more is known than its name."""
+    raw = os.fsencode(name)
+    try:
+        row = {"name": raw.decode()}
+    except UnicodeDecodeError:
+        row = {"hex": raw.hex()}
+    return {**row, "kind": "unknown"}
+
+
+def look_at(descriptor, name, row):
+    """Adds what is known of an entry to its row, bit by bit. False if it has gone meanwhile."""
+    raw = os.fsencode(name)
+    try:
+        about = os.stat(raw, dir_fd=descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Whoever may read a folder and not enter it sees the names in it and no more.
+        return True
+    row.update(kind=kind_of(about.st_mode), at=about.st_mtime_ns // 10**9)
+    if row["kind"] == "file":
+        row["size"] = about.st_size
+    if row["kind"] == "link":
+        try:
+            row["to"] = os.readlink(raw, dir_fd=descriptor)[:MOST_TARGET].decode("utf-8", "replace")
+            row["leads"] = kind_of(os.stat(raw, dir_fd=descriptor).st_mode)
+        except OSError:
+            # To nothing, in a circle, or to where one may not look.
+            pass
+    return True
+
+
+def rows_of(descriptor, names):
+    """The row of each entry in turn, or None if it has gone. Nothing can end a look at a disk
+    that does not answer, so another thread looks. If it is stuck, it is left behind."""
+    patience, looks, done = MOST_PATIENCE, None, None
+    for name in names:
+        if looks is None:
+            looks, done = queue.SimpleQueue(), queue.SimpleQueue()
+            threading.Thread(target=look_on, args=(descriptor, looks, done), daemon=True).start()
+        row, begun = named(name), time.monotonic()
+        if patience <= 0:
+            yield row
+            continue
+        looks.put((name, row))
+        try:
+            is_there = done.get(timeout=min(PATIENCE, patience))
+        except queue.Empty:
+            patience -= time.monotonic() - begun
+            # What is known by now. The thread may still add to its own.
+            is_there, row, looks = True, dict(row), None
+        yield row if is_there else None
+
+
+def look_on(descriptor, looks, done):
+    while True:
+        done.put(look_at(descriptor, *looks.get()))
+
+
+def listed(folder, start):
+    descriptor, place = opened(folder, os.O_RDONLY)
+    version = os.fstat(descriptor).st_mtime_ns
+    entries, are_all = [], True
+    with os.scandir(descriptor) as found:
+        for entry in found:
+            if len(entries) == MOST_ENTRIES:
+                are_all = False
+                break
+            entries.append((not entry.is_dir(follow_symlinks=False), entry.name.casefold(), entry.name))
+    entries.sort()
+    rows, size, at = [], 0, start
+    for row in rows_of(descriptor, [name for *_, name in entries[start : start + MOST_ROWS]]):
+        if row is not None:
+            size += len(in_line(row)) + 1
+            if size > MOST_BYTES:
+                break
+            rows.append(row)
+        at += 1
+    return {
+        "path": place.hex(),
+        "rows": rows,
+        "next": at if at < len(entries) else None,
+        "are_all": are_all,
+        "version": str(version),
+        "can_change": is_ours(place) and os.access(b".", os.W_OK | os.X_OK, dir_fd=descriptor),
+    }
+
+
+def rename(folder, name, new):
+    descriptor = to_change(folder)
+    try:
+        import ctypes
+
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except (ImportError, AttributeError):
+        raise Stop("too-old") from None
+    if renameat2(descriptor, name, descriptor, new, RENAME_NOREPLACE) != 0:
+        error = ctypes.get_errno()
+        # The disk cannot do it without the danger of replacing something.
+        raise Stop("cannot-here") if error in (errno.EINVAL, errno.ENOSYS) else OSError(error, "")
+    return {}
+
+
+def make_folder(folder, name):
+    os.mkdir(name, dir_fd=to_change(folder))
+    return {}
+
+
+# How it is called
+
+
+def a_path(text):
+    path = bytes.fromhex(text)
+    if not path.startswith(b"/") or b"\0" in path:
+        raise ValueError
+    return path
+
+
+def a_name(text):
+    """Nothing that leads out of a folder."""
+    name = bytes.fromhex(text)
+    if name in (b"", b".", b"..") or b"/" in name or b"\0" in name:
+        raise ValueError
+    return name
+
+
+def a_number(text):
+    if not (text.isascii() and text.isdigit()):
+        raise ValueError
+    return int(text)
+
+
+VERBS = {
+    "list": (listed, a_path, a_number),
+    "rename": (rename, a_path, a_name, a_name),
+    "make-folder": (make_folder, a_path, a_name),
+}
+
+
+def call(arguments):
+    if sys.version_info < OLDEST_PYTHON:
+        raise Stop("too-old")
+    verb, *rest = arguments or [""]
+    does, *forms = VERBS.get(verb, (None,))
+    if does is None or len(forms) != len(rest):
+        raise Stop("usage")
+    try:
+        rest = [form(text) for form, text in zip(forms, rest)]
+    except ValueError:
+        raise Stop("usage") from None
+    os.umask(0o022)
+    return does(*rest)
+
+
+def main(arguments):
+    try:
+        answer, code = {"ok": True, **call(arguments)}, 0
+    except Stop as stop:
+        answer, code = {"ok": False, "error": stop.word}, 1
+    except OSError as error:
+        # Not the text of it: that has a name in it.
+        answer, code = {"ok": False, "error": WORDS.get(error.errno, "failed")}, 1
+    sys.stdout.buffer.write(in_line(answer) + b"\n")
+    sys.stdout.buffer.flush()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
