@@ -13015,10 +13015,17 @@ const TESTS = {
     const id = await create("box");
     const path = `/api/systems/${id}/moves`;
     const page = await openStill(world, "/terminal");
+    // The page has to know the new copy before it can miss it.
+    const listed = page.waitForResponse(
+      async (answer) => answer.request().method() === "GET" && new URL(answer.url()).pathname === path && /"waiting"/.test(await answer.text()),
+      { timeout: LONGEST },
+    );
     await copyHere(page).click({ isAtOnce: true });
     const code = (await lineIn(page)).split("#")[1];
     // The service says that it is over.
-    await until("it was listed", () => count(way, "GET", path) >= 3);
+    await listed;
+    // What was asked for later is answered later.
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
     way.meddle = (asked) => (asked.method === "GET" && asked.path === path ? copiesAre([]) : undefined);
     await page.clock.runFor(4000);
     await sees(page, "The code was not used in time, or was withdrawn. It is good for nothing now.");
