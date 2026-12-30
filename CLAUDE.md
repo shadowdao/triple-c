@@ -1198,6 +1198,8 @@ never a "move".
     until something says that it is settled. A new way to know less is a new `Open` there and a line in the tables of `tests/folders/history.rs`. In
     older versions only names are looked at, and the page has to say so.
   - The look changes nothing in the container, not even a time: a repository with a split index is not asked.
+  - **Nothing that is said, asked first or cut off may depend on the order in which a disk lists a folder.** `Tree` numbers everything anew by name, a
+    folder before what is in it; `tests/folders/order.rs` looks at the same workspace in other orders. (A tmpfs lists in another order than most disks.)
   - **Everything that a look holds comes from one `Budget`** (`budget.rs`), for all repositories together, and is taken before it is kept. What is only
     held for a while is lent (`Lent`).
   - **Each call of git has a session of its own** (`ALONE` in `ask.rs`), which ends with its time and with the app, with all that git has started: a child

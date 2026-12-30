@@ -20,6 +20,7 @@ mod keys;
 mod large;
 mod left;
 mod live;
+mod order;
 mod program;
 mod random;
 mod repositories;

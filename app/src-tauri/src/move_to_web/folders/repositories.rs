@@ -178,7 +178,7 @@ pub async fn find(
     budget: &Budget,
 ) -> Result<Vec<Repository>, MoveError> {
     let root = inside.workspace();
-    let dots: Vec<Id> = tree
+    let mut dots: Vec<Id> = tree
         .ids()
         // In a `.git` nothing is a repository of ours.
         .filter(|id| tree.name(*id) == ".git" && tree[*id].above != ROOT)
@@ -188,6 +188,8 @@ pub async fn find(
                 .any(|above| tree.name(above) == ".git")
         })
         .collect();
+    // The outer one first, whatever stands before its `.git`.
+    dots.sort_by_key(|id| tree[*id].above);
     let mut ties: Vec<Id> = Vec::new();
     for dot in &dots {
         match tree[*dot].kind {
