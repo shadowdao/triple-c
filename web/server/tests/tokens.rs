@@ -122,7 +122,7 @@ fn id_of(reply: &Reply) -> Uuid {
 }
 
 /// The paths of those that have credentials of their own.
-const OF_OTHERS: [&str; 12] = [
+const OF_OTHERS: [&str; 13] = [
     "/connect",
     "/mcp",
     "/aws-credentials",
@@ -130,6 +130,7 @@ const OF_OTHERS: [&str; 12] = [
     "/api/move/finish",
     "/api/move/system",
     "/api/move/plan",
+    "/api/move/look",
     "/api/move/bundles/{bundle}",
     "/api/move/bundles/{bundle}/{offset}",
     "/api/move/bundles/{bundle}/unpack",

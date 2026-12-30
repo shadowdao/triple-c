@@ -40,7 +40,7 @@ pub fn is_over(reply: &Reply) {
 
 #[derive(Clone)]
 pub struct App {
-    router: Router,
+    pub router: Router,
     pub secret: String,
     address: SocketAddr,
 }
@@ -147,10 +147,37 @@ impl App {
         self.send_json(Method::POST, &path, about).await
     }
 
+    /// The same with files of the project.
+    pub async fn plan_files(&self) -> Reply {
+        let plan = serde_json::json!({
+            "format": 2, "project": "Mein Gärtchen", "files": 1000, "bytes": 1 << 20,
+            "memory": "beside", "workspace_files": 900, "workspace_bytes": 1 << 19,
+            "largest": 1 << 20,
+        });
+        self.send_json(Method::PUT, "/api/move/plan", plan).await
+    }
+
     /// `piece` of `bundle`, from this offset on.
     pub async fn piece(&self, number: u32, bundle: &[u8], offset: usize, piece: &[u8]) -> Reply {
+        self.piece_of(number, bundle, offset, piece, "").await
+    }
+
+    /// The same while the one in front of it is still on its way.
+    pub async fn ahead(&self, number: u32, bundle: &[u8], offset: usize, piece: &[u8]) -> Reply {
+        self.piece_of(number, bundle, offset, piece, "&ahead=yes")
+            .await
+    }
+
+    async fn piece_of(
+        &self,
+        number: u32,
+        bundle: &[u8],
+        offset: usize,
+        piece: &[u8],
+        more: &str,
+    ) -> Reply {
         let (whole, own) = (sum(bundle), sum(piece));
-        let path = format!("/api/move/bundles/{number}/{offset}?bundle={whole}&sha256={own}");
+        let path = format!("/api/move/bundles/{number}/{offset}?bundle={whole}&sha256={own}{more}");
         let mut request = self.request(Method::PUT, &path);
         *request.body_mut() = Body::from(piece.to_vec());
         send(&self.router, request).await

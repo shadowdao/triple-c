@@ -19,7 +19,7 @@ use crate::activity::{self, Actor, Entry, Outcome};
 use crate::auth::move_pass::{CurrentMove, Started};
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
-use crate::moves::sending::{self, Piece, Plan};
+use crate::moves::sending::{self, Names, Piece, Plan};
 use crate::moves::{self, Digest, End, Items, MoveId};
 use crate::systems::{self, SystemId};
 use crate::AppState;
@@ -195,6 +195,16 @@ pub async fn system(
     sending::system(&state, &current).await.map(Json)
 }
 
+/// Which names in `/workspace` are taken. They come as a body: what is copied is in no address,
+/// which others on the way may write down.
+pub async fn look(
+    State(state): State<AppState>,
+    current: CurrentMove,
+    ApiJson(names): ApiJson<Names>,
+) -> Result<Json<Value>, ApiError> {
+    sending::look(&state, &current, names).await.map(Json)
+}
+
 /// The app says what is about to come.
 pub async fn plan(
     State(state): State<AppState>,
@@ -258,6 +268,7 @@ pub async fn piece(
         offset: number(&offset)?,
         bundle: digest(given.get("bundle"))?,
         sha256: digest(given.get("sha256"))?,
+        is_ahead: given.get("ahead").is_some_and(|ahead| ahead == "yes"),
     };
     let passed_on = async move { sending::piece(&state, &current, piece, bytes).await };
     see_through(passed_on).await.map(Json)

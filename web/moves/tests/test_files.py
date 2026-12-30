@@ -750,6 +750,67 @@ class Desk(Test):
 
 @needs_git
 class RealGit(Desk):
+    def test_the_rest_of_a_repository_can_be_taken_back_again_with_its_index(self):
+        """Git cannot read an index any more when half of the `.git` is gone. Then it has to be the
+        one that was there when the first thing was removed."""
+        fill(self.desktop / "shop")
+        files, more = self.take()
+        index, ends = self.workspace / "shop/.git/index", collections.Counter()
+        # The folders in `.git` go first, and what lies directly in it after them.
+        for step in range(1, 1_000, 3):
+            for is_changed in (False, True):
+                self.copy(files, more, bytes=1 << 24, workspace_bytes=1 << 23)
+                real, seen = os.remove, [0]
+
+                def cut(path, *, real=real, seen=seen, last=step, **others):
+                    seen[0] += "/gone/" in str(path)
+                    if seen[0] == last:
+                        raise Cut
+                    return real(path, **others)
+
+                self.kit.os.remove = cut
+                with contextlib.suppress(Cut):
+                    self.call("take-back", MOVE)
+                self.fresh()
+                if seen[0] < step:
+                    break
+                self.works("cancel", MOVE)
+                is_half = index.exists() and not (index.parent / "refs").exists()
+                if is_changed and not is_half:
+                    self.anew()
+                    continue
+                if is_changed:
+                    index.write_bytes(index.read_bytes()[:-1] + b"?")
+                before = self.there()
+                answer = self.works("take-back", MOVE)
+                with self.subTest(step, is_changed=is_changed):
+                    stays = {path: data for path, data in before.items() if path.split("/")[0] == "shop"} if is_changed else {}
+                    self.assertEqual((answer["back"]["stayed"], self.there()), (int(is_changed), stays))
+                ends[is_half, is_changed] += 1
+                self.anew()
+            if seen[0] < step:
+                break
+        self.assertTrue(ends[True, False] and ends[True, True] and ends[False, False], ends)
+
+    def test_a_worktree_can_go_after_its_repository_when_that_was_given_up_in_between(self):
+        self.with_worktrees()
+        self.arrives("shop", "fix")
+        real = self.kit.finish_group
+
+        def one(log, names):
+            real(log, names[:1])
+            raise Cut
+
+        self.kit.finish_group = one
+        with self.assertRaises(Cut):
+            self.call("take-back", MOVE)
+        self.fresh()
+        self.works("cancel", MOVE)
+        kept = [name for name, item in self.items().items() if item.get("back") == "stayed"]
+        self.assertTrue(kept)
+        self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 0)
+        self.assertEqual(self.there(), {})
+
     def test_a_repository_comes_with_all_that_is_not_committed(self):
         fill(self.desktop / "shop")
         self.arrives("shop", left_out=["shop/ignored"])
@@ -1560,22 +1621,26 @@ class NoRoom(Test):
                 self.fake(home, workspace, is_one=is_one)
                 if wanted:
                     answer = self.fails("no-room", "begin", MOVE, plan)
-                    self.assertEqual((answer["at"], answer["needed"]), wanted)
+                    self.assertEqual((answer["disk"], answer["needed"]), wanted)
                     self.assertFalse((self.workspace / ".triple-c-moves").exists())
                 else:
                     self.works("begin", MOVE, plan)
 
     def test_without_room_for_more_files_it_does_not_begin(self):
         self.fake(1 << 60, 1 << 60, files=1500)
-        self.assertEqual(self.fails("no-room", "begin", MOVE, self.plan())["at"], "workspace")
+        self.assertEqual(self.fails("no-room", "begin", MOVE, self.plan())["disk"], "workspace")
 
     def test_each_bundle_asks_again(self):
         self.begin()
-        for home, workspace, at in ((1 << 60, 1 << 20, "workspace"), (1 << 20, 1 << 60, "home")):
+        for home, workspace, disk in ((1 << 60, 1 << 20, "workspace"), (1 << 20, 1 << 60, "home")):
             self.fresh()
             self.fake(home, workspace)
             sent = self.send(archives.bundle(archives.first_bundle()))
-            self.assertEqual(self.fails("no-room", "unpack", MOVE, *sent)["at"], at)
+            self.assertEqual(self.fails("no-room", "unpack", MOVE, *sent)["disk"], disk)
+            # Whoever comes later hears the disk, and when it was.
+            failed = self.works("state", MOVE)["failed"]
+            self.assertEqual(failed["disk"], disk)
+            self.assertAlmostEqual(failed["at"], time.time(), delta=600)
             self.assertEqual(self.there(), {})
         self.fresh()
         self.works("unpack", MOVE, *sent)
@@ -2161,7 +2226,23 @@ class Named(Desk):
             self.fresh()
             steps.append(self.works("state", MOVE)["steps"])
         steps += [self.works(what, MOVE, *more)["steps"] for what, more in (("place", [1]), ("take-back", []))]
+        # Also if nothing is left to do, or it is ended.
+        steps += [self.works("take-back", MOVE)["steps"] for _ in range(2)]
         self.assertEqual(steps, sorted(set(steps)))
+
+    def test_a_take_back_that_is_ended_can_be_told_from_the_one_before(self):
+        self.copy(*self.folders(a={"x": b"x"}))
+        (self.workspace / "a/new").write_bytes(b"new")
+        before = self.works("take-back", MOVE)["steps"]
+
+        def cut(_):
+            raise Cut
+
+        self.kit.Files.take_back = cut
+        with self.assertRaises(Cut):
+            self.call("take-back", MOVE)
+        self.fresh()
+        self.assertGreater(self.works("cancel", MOVE)["steps"], before)
 
     def test_a_damaged_line_does_not_hide_those_behind_it(self):
         self.bring(*self.folders(a={"x": b"x"}, b={"x": b"x"}, c={"x": b"x"}))
@@ -2461,6 +2542,156 @@ class Kept(Desk):
                 self.begin(OTHER_MOVE)
                 self.works("cancel", OTHER_MOVE)
                 self.anew()
+
+    @needs_git
+    def test_the_rest_of_what_was_given_up_can_be_taken_back_again(self):
+        """Ended after each single thing that it removes. What is missing then is our own doing, but
+        what somebody has changed or made since still keeps the rest."""
+        files = [*(file for file in archives.what_came() if file.path.startswith(SHOP)), File(f"{SHOP}/deep/er/b", b"b")]
+        more = [
+            archives.folder("shop", files, links=1), archives.link("shop/to", "price.txt"),
+            archives.repository("shop", ["main"], head=archives.HEAD, changed=1, new=3), archives.remote(),
+        ]  # fmt: skip
+        other = File("workspace/other/a", b"a")
+
+        def nothing():
+            pass
+
+        def adds():
+            (self.workspace / "shop/new").write_bytes(b"new")
+
+        def changes():
+            there = sorted((self.workspace / "shop").rglob("*"))
+            one = next((path for path in there if path.is_file() and not path.is_symlink()), self.workspace / "shop/new")
+            one.touch()
+            one.chmod(0o600)
+            one.write_bytes(b"mine")
+
+        ends, step = collections.Counter(), 0
+        while True:
+            step += 1
+            for somebody in (nothing, adds, changes):
+                self.copy([*files, other], [*more, archives.folder("other", [other])])
+                real, seen = os.remove, [0]
+
+                def cut(path, *, real=real, seen=seen, last=step, **others):
+                    if "/gone/" in str(path):
+                        seen[0] += 1
+                        if seen[0] == last:
+                            raise Cut
+                    return real(path, **others)
+
+                self.kit.os.remove = cut
+                try:
+                    self.call("take-back", MOVE)
+                except Cut:
+                    is_cut = True
+                else:
+                    is_cut = False
+                self.fresh()
+                if not is_cut:
+                    break
+                with self.subTest(step, somebody=somebody.__name__):
+                    self.assertEqual(self.works("cancel", MOVE)["state"], "taken-back")
+                    if not (self.workspace / "shop").exists():
+                        self.anew()
+                        continue
+                    somebody()
+                    before = self.there()
+                    answer = self.works("take-back", MOVE)
+                    item = self.items()["shop"]
+                    if somebody is nothing:
+                        self.assertEqual((answer["back"]["stayed"], item["back"], self.there()), (0, "removed", {}))
+                    else:
+                        self.assertEqual((item["back"], item["back_why"]), ("stayed", "changed"))
+                        mine = {path: data for path, data in before.items() if path.startswith("shop")}
+                        self.assertEqual(self.there(), mine)
+                        self.assertEqual(item["left"], sum(data is not None for data in mine.values()))
+                    ends[somebody.__name__] += 1
+                    self.nothing_waits()
+                self.anew()
+            if not is_cut:
+                break
+        self.assertGreater(min(ends[one.__name__] for one in (nothing, adds, changes)), 10, ends)
+
+    def test_what_somebody_removed_is_a_change_each_time(self):
+        self.copy(*self.folders(shop={"a": b"a", "b": b"b"}))
+        os.remove(self.workspace / "shop/a")
+        for _ in range(3):
+            self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 1)
+            self.assertEqual(self.items()["shop"]["back_why"], "changed")
+            self.assertEqual(self.there(), {"shop": None, "shop/b": b"b"})
+        # Given up before anything was removed, it is the same.
+        real = self.kit.take_group
+        self.kit.take_group = lambda *_: exec("raise Cut", {"Cut": Cut})
+        with self.assertRaises(Cut):
+            self.call("take-back", MOVE)
+        self.kit.take_group = real
+        self.fresh()
+        self.works("cancel", MOVE)
+        self.assertEqual(self.items()["shop"]["back_why"], "given-up")
+        self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 1)
+        self.assertEqual(self.there(), {"shop": None, "shop/b": b"b"})
+
+    def test_what_was_given_up_twice_can_be_taken_back_again(self):
+        self.copy(*self.folders(shop={"a": b"a", "b": b"b", "c": b"c"}))
+        real = self.kit.os.remove
+
+        def cut(path, **more):
+            real(path, **more)
+            if "/gone/" in str(path):
+                raise Cut
+
+        def power_fails(*_):
+            raise Cut
+
+        for name, fails in (("remove", cut), (None, power_fails)):
+            if name:
+                self.kit.os.remove = fails
+            else:
+                # Before it has decided anything.
+                self.kit.take_group = fails
+            with self.assertRaises(Cut):
+                self.call("take-back", MOVE)
+            self.fresh()
+            self.works("cancel", MOVE)
+            item = self.items()["shop"]
+            self.assertEqual((item["back_why"], item["left"], item["removed"]), ("given-up", 2, 1))
+        self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 0)
+        self.assertEqual(self.there(), {})
+
+    def test_what_lies_in_two_places_is_never_said_to_be_gone(self):
+        """One file could not go back into its folder when it was given up."""
+        self.copy(*self.folders(shop={"a": b"a", "b": b"b", "c": b"c"}))
+        real, count = os.rename, []
+
+        def cut(source, target, **more):
+            real(source, target, **more)
+            if "/gone/" in str(target):
+                count.append(1)
+                if len(count) == 2:
+                    raise Cut
+
+        def refuses(real):
+            def change(source, target, **more):
+                if "/gone/" in str(source):
+                    raise PermissionError(errno.EACCES, "denied")
+                return real(source, target, **more)
+
+            return change
+
+        self.kit.os.rename = cut
+        with self.assertRaises(Cut):
+            self.call("take-back", MOVE)
+        self.fresh()
+        self.kit.os.link, self.kit.os.rename = refuses(os.link), refuses(os.rename)
+        self.works("cancel", MOVE)
+        self.assertIn("rest", self.items()["shop"])
+        self.fresh()
+        before = sorted(data for data in self.there().values() if data)
+        answer = self.works("take-back", MOVE)
+        after = sorted(data for data in self.there().values() if data)
+        self.assertEqual(answer["back"]["stayed"] > 0, bool(after), (before, after, self.items()))
 
     def test_a_loose_file_that_cannot_go_back_is_not_said_to_be_there(self):
         self.copy([File("workspace/a", b"a"), File("workspace/b", b"b")])
@@ -3007,14 +3238,114 @@ class Damaged(Test):
         self.assertEqual(self.there(), {})
 
     def test_what_cannot_be_moved_is_named_where_it_lies(self):
-        self.cut_off()
+        hidden = self.cut_off()
         (self.claude / ".triple-c-moves" / MOVE / "folders").write_bytes(b"?\n")
         self.fresh()
         self.kit.move_folder = lambda *_: self.kit.os.rename("/nowhere", "/nowhere")
         self.works("cancel", MOVE)
-        self.assertEqual((self.items()["left-over"]["left"], self.items()["left-over"]["rest"]), (0, f".triple-c-moves/{MOVE}"))
+        self.assertEqual((self.items()["left-over"]["left"], self.items()["left-over"]["rest"]), (len(hidden), f".triple-c-moves/{MOVE}"))
         self.assertNotIn("left-over", self.there())
         self.begin(OTHER_MOVE)
+        self.works("cancel", OTHER_MOVE)
+
+    def test_what_could_not_be_moved_is_tried_again(self):
+        hidden = self.cut_off()
+        (self.claude / ".triple-c-moves" / MOVE / "folders").write_bytes(b"?\n")
+        self.fresh()
+        self.kit.move_folder = lambda *_: self.kit.os.rename("/nowhere", "/nowhere")
+        self.assertEqual(self.works("cancel", MOVE)["back"]["stayed"], 1)
+        record = self.claude / ".triple-c-moves" / MOVE / "folders"
+        size = record.stat().st_size
+        self.works("cancel", MOVE)
+        self.assertEqual(record.stat().st_size, size)
+        kept = self.root / "kept"
+        kept.mkdir()
+        subprocess.run(["cp", "-a", str(self.root / "claude"), str(self.root / "workspace"), str(kept)], check=True)
+        for verb in ("cancel", "take-back", "state", "begin"):
+            with self.subTest(verb):
+                self.base = self.root / verb
+                self.base.mkdir()
+                subprocess.run(["cp", "-a", *map(str, kept.iterdir()), str(self.base)], check=True)
+                self.fresh()
+                if verb == "begin":
+                    self.begin(OTHER_MOVE)
+                else:
+                    self.works(verb, *[MOVE] * (verb != "state"))
+                self.assertEqual(self.works("state", MOVE)["back"]["stayed"], 1)
+                items = self.items()
+                self.assertEqual(list(items), ["left-over"])
+                self.assertEqual(items["left-over"]["left"], len(hidden))
+                self.assertNotIn("rest", items["left-over"])
+                self.assertEqual({data for name, data in self.there().items() if data and name.startswith("left-over/")}, hidden)
+
+    def test_if_only_a_part_could_be_moved_the_rest_gets_another_name(self):
+        hidden = self.cut_off()
+        (self.claude / ".triple-c-moves" / MOVE / "folders").write_bytes(b"?\n")
+        self.fresh()
+        move_folder, count = self.kit.move_folder, []
+
+        def once(*paths):
+            count.append(1)
+            if len(count) > 1:
+                raise PermissionError
+            move_folder(*paths)
+
+        self.kit.move_folder = once
+        self.works("cancel", MOVE)
+        self.assertEqual(self.items()["left-over"]["left"], len(hidden))
+        self.fresh()
+        self.assertEqual(self.works("cancel", MOVE)["back"]["stayed"], 2)
+        items = self.items()
+        self.assertEqual(set(items), {"left-over", "left-over-2"})
+        self.assertEqual(sum(item["left"] for item in items.values()), len(hidden))
+        self.assertEqual([item for item in items.values() if "rest" in item], [])
+        self.nothing_waits()
+
+    def test_what_is_hidden_is_found_also_if_the_record_forgets_it_after_the_end(self):
+        hidden = self.cut_off()
+        folder = self.claude / ".triple-c-moves" / MOVE
+        (folder / "folders").write_bytes(b"?\n")
+        self.fresh()
+        self.kit.move_folder = lambda *_: self.kit.os.rename("/nowhere", "/nowhere")
+        self.works("cancel", MOVE)
+        (folder / "folders").write_bytes(b"?\n")
+        self.fresh()
+        self.begin(OTHER_MOVE)
+        self.assertEqual({data for name, data in self.there().items() if data and name.startswith("left-over/")}, hidden)
+        self.assertEqual(self.works("state", MOVE)["back"]["stayed"], 2)
+
+    def test_a_folder_that_somebody_makes_meanwhile_is_not_used(self):
+        hidden = self.cut_off()
+        (self.claude / ".triple-c-moves" / MOVE / "folders").write_bytes(b"?\n")
+        self.fresh()
+        mine, real = self.root / "mine", os.mkdir
+        mine.mkdir()
+
+        def late(path, *more, **others):
+            if str(path).endswith("/left-over"):
+                os.symlink(mine, path)
+            return real(path, *more, **others)
+
+        self.kit.os.mkdir = late
+        self.works("cancel", MOVE)
+        self.assertEqual(content(mine), {})
+        self.assertEqual(self.items()["left-over-2"]["left"], len(hidden))
+
+    def test_a_link_in_the_place_of_the_folder_of_a_move_is_not_followed(self):
+        private = self.root / "private"
+        for one in ("back/work", "gone", "pieces"):
+            (private / one).mkdir(parents=True)
+        for one in ("back/work/thesis", "gone/x", "pieces/y"):
+            (private / one).write_bytes(b"mine")
+        os.utime(private, (1, 1))
+        before = content(private)
+        self.waiting.parent.mkdir()
+        self.waiting.symlink_to(private)
+        os.utime(self.waiting, (1, 1), follow_symlinks=False)
+        self.works("state")
+        self.begin(OTHER_MOVE)
+        self.assertEqual(content(private), before)
+        self.assertNotIn("left-over", self.there())
 
     def test_nothing_that_was_damaged_while_it_placed_blocks_the_next_one(self):
         (self.workspace / "docs").mkdir()

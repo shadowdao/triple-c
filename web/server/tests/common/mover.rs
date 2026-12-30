@@ -1,8 +1,8 @@
-//! A system in the test process whose agent runs the real `triple-c-move`, on a directory
-//! that stands for `~/.claude` there. A test can have it answer something else, forget what
-//! was begun, or be full.
+//! A system in the test process whose agent runs the real `triple-c-move`, on directories
+//! that stand for `~/.claude` and `/workspace` there. A test can have it answer something else,
+//! forget what was begun, or be full.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,8 +22,26 @@ use super::machine::{serving, Agent};
 
 const THERE: &str = "/home/claude/.claude";
 
-const STARTER: &str =
-    r#"import os; exec(compile(os.environ.pop("MOVE"), "triple-c-move", "exec"))"#;
+const WORKSPACE: &str = "/workspace";
+
+/// As the format says: whoever changes one of them has to change the other.
+const STARTER: &str = r#"import base64, os, zlib; exec(compile(zlib.decompress(base64.b64decode(os.environ.pop("MOVE"))), "triple-c-move", "exec"))"#;
+/// Starts it for these directories. It waits for no disk: others test on this machine too.
+const ELSEWHERE: &str = r#"
+import base64, os, zlib
+claude, workspace, starter = (os.environ.pop(name) for name in ("CLAUDE", "WORKSPACE", "STARTER"))
+def change(name, *pairs):
+    text = zlib.decompress(base64.b64decode(os.environ[name])).decode()
+    for old, new in pairs:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    os.environ[name] = base64.b64encode(zlib.compress(text.encode(), 1)).decode()
+change("MOVE", ('CLAUDE = "/home/claude/.claude"', f'CLAUDE = "{claude}"'),
+       ("\nVERSION = 1\n", "\nVERSION = 1\nos.sync = os.fsync = lambda *_: None\n"))
+if "MOVE_FILES" in os.environ:
+    change("MOVE_FILES", ('WORKSPACE = "/workspace"', f'WORKSPACE = "{workspace}"'))
+exec(starter)
+"#;
 
 /// What it says instead of the program, if this gives anything for the arguments.
 pub type Says = Box<dyn FnMut(&[String]) -> Option<String> + Send>;
@@ -40,8 +58,8 @@ pub struct Knobs {
     pub begun: Vec<Vec<String>>,
     /// The names of the pieces, with where they were put.
     pub pieces: Vec<(String, String)>,
-    /// The next piece says that it is there, and waits.
-    pub held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// The next pieces say that they are there, and wait.
+    pub held: VecDeque<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// The same for the next question.
     pub held_question: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
@@ -52,10 +70,30 @@ pub struct Mover {
     knobs: Arc<Mutex<Knobs>>,
 }
 
+/// What a folder has, by path.
+fn files_below(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut open = vec![root.to_owned()];
+    while let Some(folder) = open.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() && !path.is_symlink() {
+                true if path.ends_with(".triple-c-moves") => {}
+                true => open.push(path),
+                false => found.push(path.strip_prefix(root).unwrap().display().to_string()),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 impl Mover {
     pub fn new() -> Mover {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("claude")).unwrap();
+        for name in ["claude", "workspace"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
         Mover {
             root: Arc::new(root),
             knobs: Arc::default(),
@@ -70,10 +108,14 @@ impl Mover {
         self.root.path().join("claude")
     }
 
+    pub fn workspace(&self) -> PathBuf {
+        self.root.path().join("workspace")
+    }
+
     /// The next piece tells the first of these that it is there, and goes on after the second.
     pub fn hold_piece(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let ((there, is_there), (go_on, may_go_on)) = (oneshot::channel(), oneshot::channel());
-        self.knobs().held = Some((there, may_go_on));
+        self.knobs().held.push_back((there, may_go_on));
         (is_there, go_on)
     }
 
@@ -85,21 +127,12 @@ impl Mover {
 
     /// Every ordinary file that is there but for the program's own, below `~/.claude`.
     pub fn files(&self) -> Vec<String> {
-        let mut found = Vec::new();
-        let claude = self.claude();
-        let mut open = vec![claude.clone()];
-        while let Some(folder) = open.pop() {
-            for entry in std::fs::read_dir(folder).unwrap() {
-                let path = entry.unwrap().path();
-                match path.is_dir() {
-                    true if path.ends_with(".triple-c-moves") => {}
-                    true => open.push(path),
-                    false => found.push(path.strip_prefix(&claude).unwrap().display().to_string()),
-                }
-            }
-        }
-        found.sort();
-        found
+        files_below(&self.claude())
+    }
+
+    /// The same below `/workspace`.
+    pub fn projects(&self) -> Vec<String> {
+        files_below(&self.workspace())
     }
 
     /// What is there of pieces and bundles of all moves.
@@ -122,20 +155,43 @@ impl Mover {
 
     /// As if placing had begun, and ended before anything had its place.
     pub fn begin_placing(&self, id: &str, bundles: u32) {
-        let path = self.own(id).join("state.json");
-        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        state["state"] = "placing".into();
-        state["bundles"] = bundles.into();
-        state["at"] = 1.into();
-        std::fs::write(path, state.to_string()).unwrap();
+        self.change_state(
+            id,
+            json!({ "state": "placing", "bundles": bundles, "at": 1 }),
+        );
+    }
+
+    /// Writes this into what the program has noted of a move, as it would do it itself.
+    pub fn change_state(&self, id: &str, changes: Value) {
+        let program = r#"
+import json, sys, zlib
+path, changes = sys.argv[1], json.loads(sys.argv[2])
+state = {**json.load(open(path)), **changes}
+if state.pop("sum", None) is not None:
+    state["sum"] = zlib.crc32(json.dumps(state).encode())
+with open(path, "w") as file:
+    json.dump(state, file)
+"#;
+        let mut python = std::process::Command::new("python3");
+        python.args(["-I", "-c", program]);
+        python.arg(self.own(id).join("state.json"));
+        assert!(python.arg(changes.to_string()).status().unwrap().success());
     }
 
     /// Runs the program beside what the service asks for.
     pub async fn run(&self, arguments: &[&str]) -> Value {
-        let program = include_str!("../../src/moves/triple-c-move");
         let command = ["/usr/bin/python3", "-I", "-c", STARTER];
         let command: Vec<&str> = command.iter().chain(arguments).copied().collect();
-        let env = [format!("MOVE={program}")];
+        let env = [
+            concat!(
+                "MOVE=",
+                include_str!(concat!(env!("OUT_DIR"), "/triple-c-move"))
+            ),
+            concat!(
+                "MOVE_FILES=",
+                include_str!(concat!(env!("OUT_DIR"), "/triple-c-files"))
+            ),
+        ];
         let spec = json!({ "user": "claude", "cmd": command, "env": env });
         let done = self.command(&spec).0.output().await.unwrap();
         serde_json::from_slice(&done.stdout).unwrap()
@@ -175,24 +231,22 @@ impl Mover {
         }))
     }
 
-    /// The command as it was sent, for this directory. It waits for no disk: others test on
-    /// this machine too.
+    /// The command as it was sent, for these directories.
     fn command(&self, spec: &Value) -> (tokio::process::Command, Vec<String>) {
         let command: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
         let env: Vec<String> = serde_json::from_value(spec["env"].clone()).unwrap();
         assert_eq!(spec["user"], "claude");
-        assert_eq!(command[..3], ["/usr/bin/python3", "-I", "-c"]);
-        let program = env[0].strip_prefix("MOVE=").unwrap();
-        let here = format!("CLAUDE = \"{}\"", self.claude().display());
-        let there = format!("CLAUDE = \"{THERE}\"");
-        assert!(program.contains(&there) && env.len() == 1);
-        let program = program.replace(&there, &here).replace(
-            "\nVERSION = 1\n",
-            "\nVERSION = 1\nos.sync = os.fsync = lambda *_: None\n",
-        );
+        assert_eq!(command[..4], ["/usr/bin/python3", "-I", "-c", STARTER]);
         let mut python = tokio::process::Command::new("python3");
-        python.args(&command[1..]).env_clear();
-        python.env("PATH", "/usr/bin:/bin").env("MOVE", program);
+        python.args(["-I", "-c", ELSEWHERE]).args(&command[4..]);
+        python.env_clear().env("PATH", "/usr/bin:/bin");
+        for (name, value) in env.iter().map(|one| one.split_once('=').unwrap()) {
+            assert!(["MOVE", "MOVE_FILES"].contains(&name), "{name}");
+            python.env(name, value);
+        }
+        python.env("STARTER", STARTER);
+        python.env("CLAUDE", self.claude());
+        python.env("WORKSPACE", self.workspace());
         python.stdin(Stdio::null()).stderr(Stdio::inherit());
         python.kill_on_drop(true);
         (python, command[4..].to_vec())
@@ -253,14 +307,20 @@ async fn put_file(
         [&*asked["mode"], &asked["uid"], &asked["gid"]],
         ["600", "1000", "1000"]
     );
-    let held = mover.knobs().held.take();
+    let held = mover.knobs().held.pop_front();
     if let Some((there, may_go_on)) = held {
         let _ = there.send(());
         let _ = may_go_on.await;
     }
     let (folder, name) = (asked["dir"].clone(), asked["name"].clone());
-    let below = folder.strip_prefix(THERE).expect("outside of ~/.claude");
-    let place = mover.claude().join(below.trim_start_matches('/'));
+    let (below, root) = match folder.strip_prefix(THERE) {
+        Some(below) => (below, mover.claude()),
+        None => {
+            let below = folder.strip_prefix(WORKSPACE).expect("in neither of both");
+            (below, mover.workspace())
+        }
+    };
+    let place = root.join(below.trim_start_matches('/'));
     if !place.is_dir() {
         return Err(StatusCode::NOT_FOUND);
     }

@@ -59,19 +59,20 @@ async fn systems_at_aws_can_be_taken_back_once_there_are_none() {
     .execute(&pool)
     .await
     .unwrap();
-    // SSH keys, waking and copies from the desktop app came later.
-    go_back(&pool, SSH_KEYS_BACK, &["ssh keys"]).await;
-    go_back(&pool, WAKING_BACK, &["ssh keys", "waking"]).await;
+    // SSH keys, waking and copies from the desktop app came later, and their files last.
+    go_back(&pool, MOVE_FILES_BACK, &["move files"]).await;
+    go_back(&pool, SSH_KEYS_BACK, &["move files", "ssh keys"]).await;
+    go_back(&pool, WAKING_BACK, &["move files", "ssh keys", "waking"]).await;
     go_back(
         &pool,
         PROGRESS_BACK,
-        &["ssh keys", "waking", "move progress"],
+        &["move files", "ssh keys", "waking", "move progress"],
     )
     .await;
     go_back(
         &pool,
         MOVES_BACK,
-        &["ssh keys", "waking", "moves", "move progress"],
+        &["move files", "ssh keys", "waking", "moves", "move progress"],
     )
     .await;
     let error = run(common::before_aws_systems()).await.unwrap_err();
@@ -131,7 +132,8 @@ async fn ssh_keys_come_to_secrets_in_use_and_can_be_taken_back() {
         assert_eq!(rows().await, kept);
         add("ssh_key").await.unwrap();
         assert!(add("ssh").await.is_err());
-        go_back(&pool, SSH_KEYS_BACK, &["ssh keys"]).await;
+        go_back(&pool, MOVE_FILES_BACK, &["move files"]).await;
+        go_back(&pool, SSH_KEYS_BACK, &["move files", "ssh keys"]).await;
         assert_eq!(shape(&pool).await, before);
         assert_eq!(rows().await, kept);
     }
@@ -171,8 +173,9 @@ async fn waking_comes_to_backends_in_use_and_can_be_taken_back() {
         assert_ne!(shape(&pool).await, before);
         let wake = "UPDATE backends SET mac_address = '00:00:5e:00:53:01'";
         run(&pool, wake).await.unwrap();
-        go_back(&pool, SSH_KEYS_BACK, &["ssh keys"]).await;
-        go_back(&pool, WAKING_BACK, &["ssh keys", "waking"]).await;
+        go_back(&pool, MOVE_FILES_BACK, &["move files"]).await;
+        go_back(&pool, SSH_KEYS_BACK, &["move files", "ssh keys"]).await;
+        go_back(&pool, WAKING_BACK, &["move files", "ssh keys", "waking"]).await;
         assert_eq!(shape(&pool).await, before);
         assert_eq!(row().await, kept);
     }
@@ -227,18 +230,19 @@ async fn moves_come_to_a_database_in_use_and_can_be_taken_back() {
         .execute(&pool)
         .await
         .unwrap();
-        go_back(&pool, SSH_KEYS_BACK, &["ssh keys"]).await;
-        go_back(&pool, WAKING_BACK, &["ssh keys", "waking"]).await;
+        go_back(&pool, MOVE_FILES_BACK, &["move files"]).await;
+        go_back(&pool, SSH_KEYS_BACK, &["move files", "ssh keys"]).await;
+        go_back(&pool, WAKING_BACK, &["move files", "ssh keys", "waking"]).await;
         go_back(
             &pool,
             PROGRESS_BACK,
-            &["ssh keys", "waking", "move progress"],
+            &["move files", "ssh keys", "waking", "move progress"],
         )
         .await;
         go_back(
             &pool,
             MOVES_BACK,
-            &["ssh keys", "waking", "moves", "move progress"],
+            &["move files", "ssh keys", "waking", "moves", "move progress"],
         )
         .await;
         assert_eq!(shape(&pool).await, before);
@@ -284,12 +288,13 @@ async fn how_far_moves_are_comes_to_those_there_are_and_can_be_taken_back() {
         )
         .await
         .unwrap();
-        go_back(&pool, SSH_KEYS_BACK, &["ssh keys"]).await;
-        go_back(&pool, WAKING_BACK, &["ssh keys", "waking"]).await;
+        go_back(&pool, MOVE_FILES_BACK, &["move files"]).await;
+        go_back(&pool, SSH_KEYS_BACK, &["move files", "ssh keys"]).await;
+        go_back(&pool, WAKING_BACK, &["move files", "ssh keys", "waking"]).await;
         go_back(
             &pool,
             PROGRESS_BACK,
-            &["ssh keys", "waking", "move progress"],
+            &["move files", "ssh keys", "waking", "move progress"],
         )
         .await;
         assert_eq!(shape(&pool).await, before);
@@ -303,6 +308,13 @@ async fn how_far_moves_are_comes_to_those_there_are_and_can_be_taken_back() {
         "received = 1",
         "bundle_sha256 = repeat('a', 64), bundle_size = 1, received = 2",
         "plan_files = NULL, plan_bytes = 1",
+        // Only a piece of a bundle can be ahead, behind what is there, and not outside of it.
+        "ahead_from = 3, ahead_to = 5",
+        "bundle_sha256 = repeat('a', 64), bundle_size = 9, received = 3, ahead_from = 4",
+        "bundle_sha256 = repeat('a', 64), bundle_size = 9, received = 3, ahead_to = 5",
+        "bundle_sha256 = repeat('a', 64), bundle_size = 9, received = 3, ahead_from = 3, ahead_to = 5",
+        "bundle_sha256 = repeat('a', 64), bundle_size = 9, received = 3, ahead_from = 5, ahead_to = 5",
+        "bundle_sha256 = repeat('a', 64), bundle_size = 9, received = 3, ahead_from = 5, ahead_to = 10",
     ] {
         let refused = run(&pool, &format!("UPDATE moves SET {wrong}")).await;
         assert!(refused.is_err(), "{wrong}");
@@ -1092,6 +1104,7 @@ async fn go_back(pool: &PgPool, start: &str, gone: &[&str]) {
     before.run(pool).await.unwrap();
 }
 
+const MOVE_FILES_BACK: &str = "ALTER TABLE moves DROP COLUMN format";
 const SSH_KEYS_BACK: &str = "DELETE FROM secrets WHERE kind = 'ssh_key';";
 const WAKING_BACK: &str = "ALTER TABLE backends DROP COLUMN mac_address;";
 const PROGRESS_BACK: &str = "ALTER TABLE moves DROP COLUMN plan_files";
@@ -1585,7 +1598,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let (_, order) = readme.split_once("take the newest first: ").unwrap();
     let (order, _) = order.split_once(". ").unwrap();
     let order: Vec<_> = order.split(',').map(|name| name.trim()).collect();
-    assert_eq!(order.len(), 18, "{order:?}");
+    assert_eq!(order.len(), 19, "{order:?}");
 
     let pool = common::test_db().await;
     empty(&pool).await;
@@ -1607,7 +1620,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     up_to(&|version, _| version != 30 && version <= 32).await;
     up_to(&|version, _| version <= 32).await;
     // These do not mind that the two of AWS between are not there.
-    let has_way_back = |version: i64| version <= 32 || (35..=38).contains(&version);
+    let has_way_back = |version: i64| version <= 32 || (35..=39).contains(&version);
     up_to(&|version, _| has_way_back(version)).await;
     // Something of each, as far as that does not have to be gone before.
     run(
@@ -1635,6 +1648,7 @@ async fn the_ways_back_work_in_the_order_that_the_readme_gives() {
     let mut gone = Vec::new();
     for name in order {
         let (migration, back) = match name {
+            "what copies of files need" => ("move files", command(MOVE_FILES_BACK)),
             "SSH keys" => ("ssh keys", command(SSH_KEYS_BACK)),
             "waking the computer of a backend" => ("waking", command(WAKING_BACK)),
             "how far copies from the desktop app are" => ("move progress", command(PROGRESS_BACK)),
