@@ -476,6 +476,7 @@ async fn a_page_learns_why_an_upload_does_not_go_on() {
     };
     for (to, said) in [
         (STEP, done(2 * STEP, &whole)),
+        (STEP, done(2 * STEP, &sum(&upload.content[..STEP]))),
         (2 * STEP, done(STEP, &whole)),
         (2 * STEP, done(2 * STEP, &nothing)),
     ] {
