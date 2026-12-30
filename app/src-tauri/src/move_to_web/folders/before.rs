@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::choose::{Choice, Chosen};
 use super::later::Told;
 use super::sort::Fate;
-use super::tree::{Id, Kind, ROOT};
+use super::tree::{mark, Id, Kind, ROOT};
 use super::Folders;
 use crate::move_to_web::copying::StayedWhy;
 
@@ -57,7 +57,7 @@ impl Before {
         self.came.contains(&mark_of(path, false))
     }
 
-    fn was_folder(&self, path: &str) -> bool {
+    pub fn was_folder(&self, path: &str) -> bool {
         self.came.contains(&mark_of(path, true))
     }
 }
@@ -125,7 +125,7 @@ impl Folders {
             let Some(id) = self.tree.find(ROOT, &path) else {
                 continue;
             };
-            if now.folder == before.folder {
+            if now.folder == before.folder || self.is_unlisted_in(id) {
                 continue;
             }
             let is_other = if before.first.is_empty() || now.first.is_empty() {
@@ -142,6 +142,12 @@ impl Folders {
             }
         }
         found
+    }
+
+    /// Something in this folder could not be looked through.
+    pub(super) fn is_unlisted_in(&self, folder: Id) -> bool {
+        let mut all = std::iter::once(folder).chain(self.tree.all_in(folder));
+        all.any(|id| self.tree[id].has(mark::INCOMPLETE))
     }
 
     /// Keeps back what would come now though it was shown as staying, and what is new where git

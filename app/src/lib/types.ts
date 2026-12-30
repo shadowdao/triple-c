@@ -2009,6 +2009,7 @@ export type WebCopyBehindWhy =
   | "history-unsure"
   | "off-now"
   | "not-chosen"
+  | "unlisted"
   | "key-sent"
   | "history-key-sent";
 

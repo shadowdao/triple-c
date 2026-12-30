@@ -469,7 +469,7 @@ impl Folders {
         // Of each folder: whether something is in it that is no folder.
         let mut is_empty = vec![true; tree.count()];
         for id in tree.ids() {
-            if tree[id].kind != Kind::Folder || tree[id].has(mark::UNREADABLE | mark::TOO_DEEP) {
+            if tree[id].kind != Kind::Folder || tree[id].has(mark::UNLISTED | mark::TOO_DEEP) {
                 for one in tree.up(id) {
                     if !std::mem::replace(&mut is_empty[one as usize], false) {
                         break;

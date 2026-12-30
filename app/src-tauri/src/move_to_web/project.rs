@@ -314,7 +314,7 @@ async fn look(inside: &Inside, at: &At<'_>, state: &State) -> Result<Round, Move
     let mut folders = loop {
         let folders = folders::look(inside).await?;
         tries += 1;
-        if tries == LOOKS || !folders.is_busy(choice) {
+        if tries == LOOKS || !(folders.is_busy(choice) || folders.is_unlisted(choice)) {
             break folders;
         }
         tokio::time::sleep(A_MOMENT).await;
@@ -336,7 +336,12 @@ async fn look(inside: &Inside, at: &At<'_>, state: &State) -> Result<Round, Move
         path: Chosen::in_list(path),
         why: *why,
     }));
-    let again = compare(&state.files, &chosen);
+    let mut again = compare(&state.files, &chosen);
+    // Not known is not gone.
+    again.gone.retain(|path| {
+        let was = state.files.get(path);
+        !was.is_some_and(|was| folders.may_be_there(path, was))
+    });
     let anew: HashSet<&str> = again.anew.iter().map(String::as_str).collect();
     let files = chosen.files.iter();
     let rest = files
@@ -520,7 +525,7 @@ struct Came {
 }
 
 async fn read(inside: &Inside, at: &At<'_>, wanted: Vec<Wanted>) -> Result<Came, MoveError> {
-    let mut tries = 0;
+    let (mut tries, mut is_again) = (0, false);
     loop {
         let came = Came {
             raw: at.folder.part()?,
@@ -546,7 +551,7 @@ async fn read(inside: &Inside, at: &At<'_>, wanted: Vec<Wanted>) -> Result<Came,
             names.into_iter().zip(wanted.iter().cloned()).collect();
         let go_through = move |from: &mut dyn Read| {
             let (most, mut came) = (waiting.len(), came);
-            inside::read_archive(from, most, |head, content| {
+            let members = inside::read_files(from, most, |head, content| {
                 // One that was not asked for, or came before.
                 let wanted = waiting.remove(&head.path).ok_or(MoveError::Unexpected)?;
                 came.take(wanted, head, content)
@@ -555,7 +560,7 @@ async fn read(inside: &Inside, at: &At<'_>, wanted: Vec<Wanted>) -> Result<Came,
                 came.others.push(one.of);
                 came.unsent.push(one.file.path);
             }
-            Ok(came)
+            Ok((came, members))
         };
         let run = inside.run_for(
             inside::TO_PACK,
@@ -564,10 +569,16 @@ async fn read(inside: &Inside, at: &At<'_>, wanted: Vec<Wanted>) -> Result<Came,
             input,
             go_through,
         );
-        let (came, said) = run.await?;
+        let ((mut came, members), said) = run.await?;
         // Of a file that became shorter we would have zeros at the end.
         if !said.shrank {
-            return Ok(came);
+            let bad = inside.differing(false, members, said).await?;
+            if bad.is_empty() || is_again {
+                came.leave(&bad, &wanted);
+                return Ok(came);
+            }
+            is_again = true;
+            continue;
         }
         tries += 1;
         if tries == TRIES {
@@ -577,6 +588,25 @@ async fn read(inside: &Inside, at: &At<'_>, wanted: Vec<Wanted>) -> Result<Came,
 }
 
 impl Came {
+    /// These could not be read to their end, twice.
+    fn leave(&mut self, bad: &BTreeSet<String>, wanted: &[Wanted]) {
+        let is_bad = |path: &str| bad.contains(&format!("./{path}"));
+        let mut was = std::mem::take(&mut self.was).into_iter();
+        let entries = std::mem::take(&mut self.entries);
+        for (entry, was) in entries.into_iter().zip(&mut was) {
+            if !is_bad(Chosen::out_of_list(&entry.path)) {
+                self.entries.push(entry);
+                self.was.push(was);
+            }
+        }
+        for one in wanted.iter().filter(|one| is_bad(&one.file.path)) {
+            if !self.unsent.contains(&one.file.path) {
+                self.unsent.push(one.file.path.clone());
+            }
+            self.others.push(one.of.clone());
+        }
+    }
+
     fn take(
         &mut self,
         wanted: Wanted,

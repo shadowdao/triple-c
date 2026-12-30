@@ -180,7 +180,7 @@ fn open(tree: &Tree, all: &[Repository], one: &Repository) -> BTreeSet<Open> {
 /// None of the files is there that make git leave commits out.
 fn hides_nothing(tree: &Tree, one: &Repository) -> bool {
     let Some(git) = one.git else { return false };
-    let is_listed = |id: Id| tree[id].kind == Kind::Folder && !tree[id].has(mark::UNREADABLE);
+    let is_listed = |id: Id| tree[id].kind == Kind::Folder && !tree[id].has(mark::UNLISTED);
     let is_empty = |id: Id| tree[id].kind == Kind::File && tree[id].size == 0;
     is_listed(git)
         && tree.child(git, "info").is_none_or(is_listed)
@@ -207,7 +207,7 @@ fn has_all_worktrees(tree: &Tree, all: &[Repository], one: &Repository) -> bool 
     let Some(worktrees) = tree.child(git, "worktrees") else {
         return true;
     };
-    let is_listed = |id: Id| tree[id].kind == Kind::Folder && !tree[id].has(mark::UNREADABLE);
+    let is_listed = |id: Id| tree[id].kind == Kind::Folder && !tree[id].has(mark::UNLISTED);
     let asked: BTreeSet<Id> = all
         .iter()
         .filter(|one| one.known.is_some())

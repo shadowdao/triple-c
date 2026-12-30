@@ -57,7 +57,7 @@ pub async fn read<T: Send + 'static>(
         let go_through = move |from: &mut dyn Read| {
             let mut found = Vec::new();
             let mut beginning = Vec::new();
-            inside::read_archive(from, wanted.len(), |head, content| {
+            let came = inside::read_files(from, wanted.len(), |head, content| {
                 let path = head.path.strip_prefix("./").unwrap_or(&head.path);
                 // One that was not asked for, or came before.
                 let id = wanted.remove(path).ok_or(MoveError::Unexpected)?;
@@ -69,10 +69,18 @@ pub async fn read<T: Send + 'static>(
                 found.push((id, look(id, &beginning, head.size)));
                 Ok(())
             })?;
-            Ok(found)
+            let came = came.iter().map(|one| one.ends_with_zero);
+            Ok(came.zip(found).collect::<Vec<_>>())
         };
         let run = inside.run(inside::PACK_PROJECT, &arguments, input, go_through);
-        found.extend(run.await?.0);
+        let (now, said) = run.await?;
+        // Where something could not be read to its end there are zeros instead, and nobody knows
+        // of which it was said.
+        let is_unsure = said.is_odd || said.shrank;
+        let now = now
+            .into_iter()
+            .filter(|(has_zero, _)| !(is_unsure && *has_zero));
+        found.extend(now.map(|(_, one)| one));
     }
     Ok(found)
 }

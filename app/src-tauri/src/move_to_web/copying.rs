@@ -113,6 +113,8 @@ pub enum StayedWhy {
     OffNow,
     /// It was shown as staying, or is below something that was. It would come now, and stays.
     NotChosen,
+    /// A folder that nobody could look through: what is new or changed in it is not known.
+    Unlisted,
     /// It can run something by itself, and nobody said yes to it.
     Runs,
     CannotCome(Why),

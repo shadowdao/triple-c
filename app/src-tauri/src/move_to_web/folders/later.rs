@@ -7,13 +7,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::again::Was;
 use super::before::Before;
 use super::choose::{over, Choice, Chosen, File};
 use super::history;
 use super::repositories::Obstacle;
 use super::search::{self, Named};
 use super::sort::{key, name_of, sort, Fate, Why};
-use super::tree::{Id, Kind, Seen, ROOT};
+use super::tree::{mark, Id, Kind, Seen, ROOT};
 use super::Folders;
 use crate::move_to_web::copying::{Stayed, StayedWhy};
 use crate::move_to_web::error::MoveError;
@@ -173,6 +174,7 @@ impl Folders {
         if over(&chosen).is_some() {
             return Err(MoveError::Outgrown);
         }
+        left.extend(self.unlisted(told, &choice));
         let now = self.out(&chosen, &choice);
         let off_now = self.off_now(told, &choice);
         for (path, why) in now {
@@ -182,7 +184,7 @@ impl Folders {
                 continue;
             }
             if !told.out.contains(&path) {
-                left.push(stayed(&path, why));
+                left.push(stayed(&path, self.if_it_came(told, &path, why)));
             }
         }
         for (place, why) in self.without_history(&choice) {
@@ -208,7 +210,23 @@ impl Folders {
         left: &mut Vec<Stayed>,
     ) -> Result<Choice, MoveError> {
         let mut choice = choice.clone();
-        let mut gone = |path: &str, why| left.push(stayed(path, why));
+        // Of what is in a folder that could not be looked through, that folder is named.
+        let tree = &self.tree;
+        let mut unlisted = choice.more.iter().chain(&choice.keys);
+        let unlisted = unlisted
+            .by_ref()
+            .chain(&choice.folders)
+            .chain(&choice.loose);
+        let unlisted = unlisted.filter(|path| tree.is_unlisted(path));
+        let unlisted: BTreeSet<String> = unlisted.cloned().collect();
+        let mut gone = |path: &str, why| {
+            let is_unlisted = unlisted.contains(path);
+            match why {
+                StayedWhy::Removed if is_unlisted => {}
+                StayedWhy::Gone if is_unlisted => left.push(stayed(path, StayedWhy::Unlisted)),
+                _ => left.push(stayed(path, why)),
+            }
+        };
         let there = |folders: &Folders, path: &str| folders.tree.find(ROOT, path);
 
         let none = sort(&self.tree, &self.repositories, &HashSet::new());
@@ -325,6 +343,59 @@ impl Folders {
             }
         }
         Some(at)
+    }
+
+    /// Folders of these that could not be looked through, though the rights are there.
+    fn unlisted(&self, told: &Told, choice: &Choice) -> Vec<Stayed> {
+        let tree = &self.tree;
+        let is_whole = !tree[ROOT].has(mark::INCOMPLETE);
+        let is_named = |id: &Id| {
+            let top = tree.top(*id);
+            // If it was not even known what is in `/workspace`, each of them is named.
+            let is_so = tree[*id].has(mark::INCOMPLETE) || !is_whole && *id == top;
+            is_so && choice.folders.contains(tree.name(top)) && {
+                let mut out = tree.up(*id).map(|id| tree.path(id));
+                !out.any(|path| told.out.contains(&path))
+            }
+        };
+        let those = tree.ids().filter(is_named);
+        those
+            .map(|id| stayed(&tree.path(id), StayedWhy::Unlisted))
+            .collect()
+    }
+
+    /// It was agreed, and now it cannot be read, or is too large: that counts as missing.
+    fn if_it_came(&self, told: &Told, path: &str, why: StayedWhy) -> StayedWhy {
+        match why {
+            StayedWhy::CannotCome(Why::Unreadable) if told.before.was_folder(path) => {
+                StayedWhy::Unlisted
+            }
+            StayedWhy::CannotCome(Why::Unreadable) if told.before.came(path) => StayedWhy::Gone,
+            StayedWhy::CannotCome(Why::TooLarge) if told.before.came(path) => StayedWhy::Grown,
+            why => why,
+        }
+    }
+
+    /// What was sent of it is as it is here, or nobody can say that it is not.
+    pub fn may_be_there(&self, path: &str, was: &Was) -> bool {
+        // A history is only taken there with what git says of it here, and as a whole.
+        if path.contains("/.git/") {
+            return false;
+        }
+        self.tree.is_unlisted(path)
+            || self.tree.find(ROOT, path).is_some_and(|id| {
+                self.fate(id) == Fate::Stays(Why::Unreadable)
+                    && was.seen == Some(self.tree[id].seen())
+            })
+    }
+
+    /// Something of these could not be looked through.
+    pub fn is_unlisted(&self, choice: &Choice) -> bool {
+        self.tree[ROOT].has(mark::INCOMPLETE)
+            || choice.folders.iter().any(|name| {
+                let id = self.tree.find(ROOT, name);
+                id.is_some_and(|id| self.is_unlisted_in(id))
+            })
     }
 
     /// What does not come of what was chosen, and why.

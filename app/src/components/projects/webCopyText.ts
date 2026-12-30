@@ -91,6 +91,8 @@ const STAYED_OF_PROJECT: Record<string, string> = {
   "history-unsure": "came without its history: not all of it could be looked through any more",
   "off-now": "is ignored by Git now, or can be made again, so it was not copied",
   "not-chosen": "was left out when you chose, so it stays left out",
+  unlisted:
+    "could not be looked through, so what is new or changed in it, its links and its Git history are not copied. Files that had come before stay there",
   "key-sent":
     "has a key or a token in it, which was found only after it had been sent. It is taken out of the system again, but change that key",
   "history-key-sent":

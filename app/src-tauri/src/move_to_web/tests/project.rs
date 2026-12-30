@@ -18,7 +18,7 @@ impl World {
     /// Like the real `tar`, but `first` runs before it, as if somebody did that just then. Each
     /// time, or only once, when the first bundle is read: the search for keys reads in the
     /// same way before that, but nothing in a `.git`.
-    fn before_tar(&self, first: &str, is_once: bool) {
+    pub(super) fn before_tar(&self, first: &str, is_once: bool) {
         let done = self.home.join("was-there");
         let first = match is_once {
             true => format!(
@@ -1299,4 +1299,248 @@ async fn a_key_that_is_found_in_what_was_sent_without_a_search_is_said_until_the
         .iter()
         .any(|path| path.starts_with("shed/app.log")));
     assert_eq!(why_of(&copying, "shed/app.log"), Some(StayedWhy::KeySent));
+}
+
+// ── a disk that answers with an error ────────────────────────────────────────
+
+/// `tar` as it is when `path` cannot be read behind its first `good` bytes: zeros come
+/// instead, `words` are said, and all ended well.
+pub(super) fn half_read(path: &str, good: u64, words: &str) -> String {
+    format!(
+        "S=$(mktemp -d \"$H/half.XXXXXX\"); cp -a . \"$S\"; if [ -f '{path}' ]; then \
+         s=$(stat -c %s '{path}'); truncate -s {good} \"$S/{path}\"; truncate -s \"$s\" \"$S/{path}\"; \
+         touch -r '{path}' \"$S/{path}\"; {words} fi; cd \"$S\""
+    )
+}
+
+pub(super) const READ_ERROR: &str =
+    "echo 'tar: Warning: Read error at byte 0, while reading 9728 bytes: Input/output error' >&2;";
+
+#[tokio::test]
+async fn a_file_that_cannot_be_read_to_its_end_never_counts_as_copied() {
+    for (good, words) in [
+        (0, READ_ERROR),
+        (10_240, READ_ERROR),
+        (0, "echo 'tar: something new' >&2;"),
+        // Even if nobody says a word.
+        (10_240, ""),
+    ] {
+        let world = project();
+        world.work("shed/mail.db", vec![b'x'; 50_000]);
+        world.before_tar(&half_read("shed/mail.db", good, words), false);
+        let mut copying = world.begin_files(&choice()).await;
+        let mut sent = Sent::default();
+        sent.rest(&world, &mut copying).await;
+        assert!(!sent.has("shed/mail.db"), "{good} {words}");
+        assert!(sent.has("shed/a.txt") && sent.has("list.txt"));
+        assert_eq!(why_of(&copying, "shed/mail.db"), Some(StayedWhy::Gone));
+        assert_eq!(copying.missing().files, 1);
+        sent.arrives_well(&told(&copying));
+    }
+}
+
+/// Nobody knows what it did then, so all that came is compared, however it ends.
+#[tokio::test]
+async fn if_something_unknown_is_said_every_file_is_compared() {
+    let world = project();
+    world.work("shed/mail.db", vec![b'x'; 50_000]);
+    world.before_tar(
+        "S=$(mktemp -d \"$H/other.XXXXXX\"); cp -a . \"$S\"; tr x z <shed/mail.db >\"$S/shed/mail.db\"
+         touch -r shed/mail.db \"$S/shed/mail.db\"; cd \"$S\"; echo 'tar: something new' >&2",
+        false,
+    );
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(!sent.has("shed/mail.db") && sent.has("shed/a.txt"));
+    assert_eq!(why_of(&copying, "shed/mail.db"), Some(StayedWhy::Gone));
+}
+
+#[tokio::test]
+async fn one_that_was_sent_and_cannot_be_read_any_more_is_taken_away_and_named() {
+    let world = project();
+    world.work("shed/mail.db", vec![b'x'; 50_000]);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.next(&world, &mut copying).await;
+    world.work("shed/mail.db", vec![b'y'; 50_000]);
+    world.before_tar(&half_read("shed/mail.db", 0, READ_ERROR), false);
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(why_of(&copying, "shed/mail.db"), Some(StayedWhy::Gone));
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        assert!(!is_there(&root, "shed/mail.db"));
+    }
+}
+
+/// Zeros at the end of a file are nothing bad by themselves.
+#[tokio::test]
+async fn a_file_that_ends_with_zeros_comes() {
+    let world = project();
+    world.work("shed/disk.img", vec![0; 50_000]);
+    world.before_tar("echo 'tar: something new' >&2", false);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(sent.has("shed/disk.img"));
+    assert_eq!(copying.missing().files, 0);
+    sent.arrives_well(&told(&copying));
+}
+
+/// Only in the script for `/workspace`.
+const THE_LIST: &str = "words=$(";
+
+impl World {
+    /// `find` as it is when the disk gives an error for this folder: what is in it is missing in
+    /// the list, and it says so in its own words.
+    fn cannot_list(&self, folder: &str, words: &str) {
+        self.hides(&format!("{folder}/*"), words);
+    }
+
+    fn hides(&self, what: &str, words: &str) {
+        let list = super::super::folders::tree::LIST;
+        let own = list.replacen(
+            "-mindepth 1",
+            &format!("-mindepth 1 -not -path './{what}'"),
+            1,
+        );
+        let own = own.replacen(
+            "        printf 'end%s'",
+            &format!("        echo \"{words}\"; (exit 1)\n        printf 'end%s'"),
+            1,
+        );
+        self.instead(THE_LIST, &own);
+        assert!(own.contains("-not -path") && own.contains(words));
+    }
+
+    fn can_list_again(&self) {
+        self.instead
+            .lock()
+            .unwrap()
+            .retain(|(part, _)| part != THE_LIST);
+    }
+}
+
+fn no_list(folder: &str) -> String {
+    format!("find: './{folder}': Input/output error")
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_listed_later_is_not_gone() {
+    for words in [no_list("shed/b"), "find: nobody knows this".into()] {
+        let world = project();
+        let mut copying = world.begin_files(&choice()).await;
+        let mut sent = Sent::default();
+        assert!(sent.next(&world, &mut copying).await);
+        world.cannot_list("shed/b", &words);
+        world.work("shed/a.txt", "since\n");
+        sent.rest(&world, &mut copying).await;
+        let is_named = |path| why_of(&copying, path) == Some(StayedWhy::Unlisted);
+        assert!(is_named("shed/b") || is_named("shed"), "{words}");
+        assert!(copying.missing().files > 0);
+        if let Some(root) = sent.arrives_well(&told(&copying)) {
+            assert_eq!(there(&root, "shed/b/c.txt"), "c\n");
+            assert_eq!(there(&root, "shed/a.txt"), "since\n");
+        }
+        // Somebody presses "Continue", and the disk is well again.
+        world.can_list_again();
+        world.work("shed/b/c.txt", "new\n");
+        assert!(copying.look_again().unwrap());
+        sent.rest(&world, &mut copying).await;
+        assert_eq!(copying.missing().files, 0);
+        if let Some(root) = sent.arrives_well(&told(&copying)) {
+            assert_eq!(there(&root, "shed/b/c.txt"), "new\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_listed_before_the_first_bundle_is_named() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    world.cannot_list("shed/b", &no_list("shed/b"));
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(!sent.has("shed/b/c.txt") && sent.has("shed/a.txt"));
+    assert_eq!(why_of(&copying, "shed/b"), Some(StayedWhy::Unlisted));
+    assert_eq!(copying.missing().files, 1);
+    sent.arrives_well(&told(&copying));
+}
+
+/// Its refs would not fit to its objects.
+#[tokio::test]
+async fn a_history_of_which_a_part_cannot_be_listed_does_not_stay_as_a_half() {
+    for folder in ["shop/.git/refs", "shop/.git/objects", "shop/.git"] {
+        let world = project();
+        let mut copying = world.begin_files(&choice()).await;
+        let mut sent = Sent::default();
+        assert!(sent.next(&world, &mut copying).await);
+        world.cannot_list(folder, &no_list(folder));
+        sent.rest(&world, &mut copying).await;
+        assert!(copying.missing().files > 0, "{folder}");
+        if let Some(root) = sent.arrives_well(&told(&copying)) {
+            assert!(!is_there(&root, "shop/.git"), "{folder}");
+            assert_eq!(there(&root, "shop/a.txt"), "changed\n");
+        }
+    }
+}
+
+/// The disk gave an error after some of its names, so nothing looks strange but its words.
+#[tokio::test]
+async fn a_history_without_one_of_its_objects_does_not_come() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    let head = world.git("shop", &["rev-parse", "HEAD"]);
+    let object = format!("shop/.git/objects/{}", &head[..2]);
+    world.hides(&format!("{object}*"), &no_list("shop/.git/objects"));
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(sent.has("shop/a.txt") && !sent.has_below("shop/.git/"));
+    assert!(copying.missing().files > 0);
+    sent.arrives_well(&told(&copying));
+}
+
+#[tokio::test]
+async fn the_files_of_a_repository_that_cannot_be_listed_at_all_stay() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    world.cannot_list("shop", &no_list("shop"));
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(why_of(&copying, "shop"), Some(StayedWhy::Unlisted));
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        assert_eq!(there(&root, "shop/a.txt"), "changed\n");
+        // The check there needs what git says here.
+        assert!(!is_there(&root, "shop/.git"));
+    }
+}
+
+fn set_rights(world: &World, path: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let rights = std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(world.workspace.join(path), rights).unwrap();
+}
+
+#[tokio::test]
+async fn what_was_agreed_and_cannot_be_read_any_more_is_asked_about() {
+    // Root can read everything.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for is_first in [true, false] {
+        let world = project();
+        let mut copying = world.begin_files(&choice()).await;
+        let mut sent = Sent::default();
+        if !is_first {
+            assert!(sent.next(&world, &mut copying).await);
+        }
+        set_rights(&world, "shed/b", 0);
+        set_rights(&world, "shed/a.txt", 0);
+        sent.rest(&world, &mut copying).await;
+        set_rights(&world, "shed/b", 0o755);
+        assert_eq!(copying.missing().files, 2, "{is_first}");
+        assert_eq!(why_of(&copying, "shed/a.txt"), Some(StayedWhy::Gone));
+        assert_eq!(why_of(&copying, "shed/b"), Some(StayedWhy::Unlisted));
+        sent.arrives_well(&told(&copying));
+    }
 }

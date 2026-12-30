@@ -913,7 +913,7 @@ impl Remembered {
 
 /// A file, or a folder of which nobody knows what is in it.
 pub fn could_be_ref(tree: &Tree, id: Id) -> bool {
-    tree[id].kind != Kind::Folder || tree[id].has(mark::UNREADABLE | mark::TOO_DEEP)
+    tree[id].kind != Kind::Folder || tree[id].has(mark::UNLISTED | mark::TOO_DEEP)
 }
 
 /// All files that a ref could be in. Git passes over some names, such as `x.lock`, and does not
@@ -941,7 +941,7 @@ fn is_hidden(tree: &Tree, place: Id, path: &str) -> bool {
             None => break,
         }
     }
-    tree[at].kind == Kind::Folder && tree[at].has(mark::UNREADABLE | mark::TOO_DEEP)
+    tree[at].kind == Kind::Folder && tree[at].has(mark::UNLISTED | mark::TOO_DEEP)
 }
 
 /// Marks what is at this path of a repository. None if nothing is there.

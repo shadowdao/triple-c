@@ -315,7 +315,7 @@ pub async fn find(
             continue;
         };
         // Nobody can say what is in such a folder, so it is named as if one were in it.
-        let is_closed = |id: Id| tree[id].kind == Kind::Folder && tree[id].has(mark::UNREADABLE);
+        let is_closed = |id: Id| tree[id].kind == Kind::Folder && tree[id].has(mark::UNLISTED);
         let modules = tree.child(git, "modules");
         let of_modules = modules
             .into_iter()
@@ -490,6 +490,10 @@ fn seen_in(tree: &Tree, one: &Repository) -> Vec<Obstacle> {
     let Some(git) = one.git else {
         return found;
     };
+    let mut all = std::iter::once(git).chain(tree.all_in(git));
+    if all.any(|id| tree[id].has(mark::INCOMPLETE)) {
+        found.push(Obstacle::Unreadable);
+    }
     if UNDER_WAY.iter().any(|name| tree.child(git, name).is_some()) {
         found.push(Obstacle::UnderWay);
     }
@@ -564,7 +568,7 @@ fn seen_in(tree: &Tree, one: &Repository) -> Vec<Obstacle> {
         if all().any(|id| tree[id].kind == Kind::Link) {
             found.push(Obstacle::Link);
         }
-        if all().any(|id| tree[id].has(mark::UNREADABLE)) {
+        if all().any(|id| tree[id].has(mark::UNLISTED)) {
             found.push(Obstacle::Unreadable);
         }
     }
