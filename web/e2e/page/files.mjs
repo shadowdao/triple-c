@@ -288,8 +288,11 @@ const TESTS = {
     release = null;
     await button(page, "Refresh").click();
     await until("the same is asked for", () => release !== null);
+    const count = () => world.way.asked.filter(({ path, body }) => path.endsWith("/list") && body.includes("shop")).length;
+    const before = count();
     await page.goBack();
     await until("it is given up", async () => (await isLeft()) === 0);
+    check(count() === before, "Back has led to the folder instead");
     first();
     release();
     await press(page, "notes.txt");
@@ -431,9 +434,13 @@ const TESTS = {
     await page.goBack();
     await isIn(page, "workspace");
     await menu(page, "shop");
+    await page.evaluate(() => (document.querySelector(".files").isTheSame = true));
     await page.goBack();
     await closed(page);
     await title(page, "Files of box");
+    // The browser says that the address has changed a little later.
+    await page.evaluate(() => new Promise((done) => setTimeout(done, 200)));
+    check(await page.evaluate(() => document.querySelector(".files")?.isTheSame === true), "all of it was made anew");
     check(page.url() === address && (await crumb(page)) === "workspace", "the page was left with a menu open");
 
     // The way up does not ask, though something is uploaded. Leaving does.
@@ -445,15 +452,32 @@ const TESTS = {
     await page.goBack();
     await isIn(page, "workspace");
     check((await dialog(page).count()) === 0, "it asks");
+    await press(page, "shop");
+    await isIn(page, "shop");
     await page.evaluate(() => (location.hash = "#settings"));
     await sees(page, "Leave while files are uploaded?");
     await button(dialog(page), "Cancel").click();
     await closed(page);
     check(page.url() === address, "it has left");
-    await press(page, "shop");
-    await isIn(page, "shop");
+    await press(page, "src");
+    await isIn(page, "src");
     await page.goBack();
-    await isIn(page, "workspace");
+    await isIn(page, "shop");
+    await button(page, "Cancel: up.txt").click();
+    world.way.meddle = () => undefined;
+    await until("nothing is on its way", async () => (await page.locator(".upload").count()) === 0);
+
+    // An earlier visit has the folder that it had, and not the last one.
+    await page.evaluate(() => (location.hash = "#settings"));
+    await title(page, "Settings");
+    await page.evaluate((part) => (location.hash = part), `#files=${id}`);
+    await isIn(page, "shop");
+    await button(page, "Go to /home/claude").click();
+    await isIn(page, "claude");
+    await page.evaluate(() => history.go(-2));
+    await title(page, "Settings");
+    await page.goBack();
+    await isIn(page, "shop");
     check(id.length > 0 && !world.way.asked.some(({ path }) => path.includes("shop")), "a name of a folder is in an address");
   },
 

@@ -180,7 +180,9 @@ impl RawPath {
 
     pub(super) fn checked(bytes: Vec<u8>) -> Result<RawPath, ApiError> {
         if !bytes.starts_with(b"/") || bytes.contains(&0) {
-            return invalid("a path must begin with / and have no character in it that is not allowed");
+            return invalid(
+                "a path must begin with / and have no character in it that is not allowed",
+            );
         }
         if bytes.len() > MOST_PATH {
             return Err(ApiError::File(super::Problem::TooLong));
