@@ -241,6 +241,24 @@ fn parsed(records: &[Vec<u8>], end: &str) -> Result<Tree, MoveError> {
     Tree::parse(&mut &data[..])
 }
 
+/// With names of one letter, the limit for the names would only come after gigabytes.
+#[test]
+fn a_list_of_short_names_without_an_end_ends_the_look() {
+    struct Endless(std::io::Cursor<Vec<u8>>);
+    impl std::io::Read for Endless {
+        fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.position() == self.0.get_ref().len() as u64 {
+                self.0.set_position(0);
+            }
+            std::io::Read::read(&mut self.0, to)
+        }
+    }
+    let one = b"r\tf\t3\t1.0\t644\t1:1\ta\0\0";
+    let mut list = Endless(std::io::Cursor::new(one.repeat(1_000)));
+    let found = tree::Tree::parse(&mut list);
+    assert_eq!(found.unwrap_err(), MoveError::TooManyProjectFiles);
+}
+
 #[test]
 fn a_list_that_is_not_as_it_has_to_be_ends_the_look() {
     let good = [
