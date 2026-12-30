@@ -555,6 +555,8 @@ pub struct ActivityLimit {
     /// What is asked about files: 120 a minute. That is a folder every half second, or 20,000
     /// entries in 40 requests.
     browsing: Mutex<Counts<Uuid>>,
+    /// Pieces of uploads: 2400 a minute, as those of a move.
+    uploading: Mutex<Counts<Uuid>>,
     /// Who was recorded to look at which: once in 10 minutes.
     browsed: Mutex<Counts<Browsing>>,
 }
@@ -590,6 +592,7 @@ impl ActivityLimit {
             woken: Mutex::new(Counts::new(1, TEN_MINUTES)),
             unlocking: Mutex::new(Counts::new(20, MINUTE)),
             browsing: Mutex::new(Counts::new(120, MINUTE)),
+            uploading: Mutex::new(Counts::new(REQUESTS_OF_MOVE, MINUTE)),
             browsed: Mutex::new(Counts::new(1, TEN_MINUTES)),
         }
     }
@@ -668,6 +671,12 @@ impl ActivityLimit {
     /// Counts what `user` asks about files, if they may ask once more.
     pub(super) fn browse(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
         let spent = locked(&self.browsing).spend(user, now);
+        spent.map_err(ApiError::TooMany)
+    }
+
+    /// Counts a piece of an upload in the same way.
+    pub(super) fn upload(&self, user: Uuid, now: Instant) -> Result<(), ApiError> {
+        let spent = locked(&self.uploading).spend(user, now);
         spent.map_err(ApiError::TooMany)
     }
 
@@ -878,6 +887,17 @@ mod tests {
         };
         assert_eq!(admitted(start), 200 - 32);
         assert_eq!(admitted(start + Duration::from_secs(1)), 20);
+    }
+
+    #[test]
+    fn a_person_sends_2400_pieces_a_minute_and_asks_as_often_as_before() {
+        let limit = ActivityLimit::default();
+        let (user, now) = (Uuid::new_v4(), Instant::now());
+        assert!((0..2400).all(|_| limit.upload(user, now).is_ok()));
+        assert!(limit.upload(user, now).is_err());
+        assert!(limit.upload(Uuid::new_v4(), now).is_ok());
+        assert!(limit.browse(user, now).is_ok());
+        assert!(limit.upload(user, now + MINUTE).is_ok());
     }
 
     #[test]

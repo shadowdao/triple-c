@@ -1,6 +1,7 @@
 //! The activity log: who did what, to what, and how it went.
 //!
-//! Append-only: entries are never changed, and are removed only by [`prune`].
+//! Entries are never changed, but for the numbers of those that [`add_up`] makes, and are
+//! removed only by [`prune`].
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -124,6 +125,68 @@ pub async fn record(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<
     Ok(())
 }
 
+/// For how long [`add_up`] adds to the same entry.
+const TOGETHER: Duration = Duration::from_secs(60);
+/// From how many networks somebody has entries of their own in that time. Whoever has more
+/// addresses than that could else fill the log.
+const MOST_NETWORKS: usize = 4;
+
+/// Records what a person can do many times a minute. Within a minute there is one entry for
+/// the same person, action, target and result, from the same [`network`]: the numbers of its
+/// `detail` are added up, and the rest stays that of the first. It is in the database at once,
+/// so nothing that was done is missing if the service ends.
+pub async fn add_up(tx: &mut Transaction<'_, Postgres>, entry: Entry) -> Result<()> {
+    let target = entry.target.as_ref().and_then(|target| target.id);
+    // Two at once would not see each other's.
+    let what = format!("activity {:?} {} {target:?}", entry.actor.id, entry.action);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(what)
+        .execute(&mut **tx)
+        .await
+        .context("cannot add up activity")?;
+    let mut lately: Vec<(i64, Option<String>, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, address, detail FROM activity
+         WHERE at > now() - make_interval(secs => $1) AND actor_id = $2 AND action = $3
+             AND target_id IS NOT DISTINCT FROM $4 AND result = $5
+         ORDER BY id",
+    )
+    .bind(TOGETHER.as_secs_f64())
+    .bind(entry.actor.id)
+    .bind(entry.action)
+    .bind(target)
+    .bind(entry.result.as_str())
+    .fetch_all(&mut **tx)
+    .await
+    .context("cannot look into the activity log")?;
+    let here = entry.actor.address.map(network);
+    let from_here = |(_, address, _): &(_, Option<String>, _)| is_from(address.as_deref(), here);
+    let at = match lately.iter().position(from_here) {
+        Some(at) => at,
+        None if lately.len() < MOST_NETWORKS => return record(tx, entry).await,
+        None => lately.len() - 1,
+    };
+    let (id, _, mut detail) = lately.swap_remove(at);
+    let more = entry.detail.as_object().into_iter().flatten();
+    for (name, more) in more {
+        if let (Some(sum), Some(more)) = (detail[name].as_u64(), more.as_u64()) {
+            detail[name] = sum.saturating_add(more).into();
+        }
+    }
+    sqlx::query("UPDATE activity SET detail = $1 WHERE id = $2")
+        .bind(detail)
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("cannot add up activity")?;
+    Ok(())
+}
+
+/// Whether an address of the log is in this network. An unknown one is only the same as
+/// another that is unknown.
+fn is_from(address: Option<&str>, here: Option<IpAddr>) -> bool {
+    address.map(|text| text.parse().map(network)).transpose() == Ok(here)
+}
+
 /// Whether there is an entry of `actor` having done that within this time, by the
 /// database's clock, which also dates the entries, and from the same [`network`]: from
 /// elsewhere it may be somebody else, with a session that is not theirs.
@@ -144,9 +207,7 @@ pub async fn did_lately(
     .await
     .context("cannot look into the activity log")?;
     let here = actor.address.map(network);
-    // An unknown address is the same only as an unknown one.
-    let from = |address: Option<String>| address.map(|text| text.parse().map(network)).transpose();
-    Ok(addresses.into_iter().any(|one| from(one) == Ok(here)))
+    Ok(addresses.iter().any(|one| is_from(one.as_deref(), here)))
 }
 
 /// Entries newest first, at most 200. `before` is the last id of the page

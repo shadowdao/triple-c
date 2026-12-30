@@ -10,13 +10,14 @@
 use axum::http::StatusCode;
 
 use crate::agent::{AgentClient, AgentError};
-use crate::error::ApiError;
+use crate::error::{ApiError, Refusal};
 use crate::settings::{Applied, Files, Source};
 
 mod download;
 mod link;
 mod names;
 mod program;
+mod upload;
 
 pub use download::{
     pipe, Download, DownloadRoom, Downloads, FileTiming, Giver, Pace, MOST_DOWNLOADS,
@@ -25,6 +26,9 @@ pub use download::{
 pub use link::{Link, Part};
 pub use names::{NewName, RawName, RawPath};
 pub use program::{Entry, Kind, Listing, State};
+pub use upload::{
+    Begun, Piece, Sum, Upload, Uploads, BLOCK, MOST_PIECE, MOST_UPLOAD, MOST_UPLOADS,
+};
 
 /// Why something is not done with a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +60,13 @@ pub enum Problem {
     TwoRunning,
     /// All together have.
     AllRunning,
+    /// Another upload of the same person takes too long.
+    OtherUpload,
+    UploadTooLarge,
+    /// Another upload works in the same folder.
+    Busy,
+    /// A piece did not arrive as it was sent.
+    Damaged,
     /// The system has no Python that is new enough.
     TooOld,
     NotConnected,
@@ -84,6 +95,10 @@ impl Problem {
             Problem::LinkOver => "link_over",
             Problem::TwoRunning => "two_running",
             Problem::AllRunning => "all_running",
+            Problem::OtherUpload => "other_upload",
+            Problem::UploadTooLarge => "too_large",
+            Problem::Busy => "busy",
+            Problem::Damaged => "damaged",
             Problem::TooOld => "too_old",
             Problem::NotConnected => "not_connected",
             Problem::Failed => "failed",
@@ -102,8 +117,11 @@ impl Problem {
             | Problem::NoFile
             | Problem::TooLarge
             | Problem::Changed
+            | Problem::OtherUpload
+            | Problem::Busy
             | Problem::TwoRunning => StatusCode::CONFLICT,
-            Problem::TooLong | Problem::PathTooLong => StatusCode::BAD_REQUEST,
+            Problem::TooLong | Problem::PathTooLong | Problem::Damaged => StatusCode::BAD_REQUEST,
+            Problem::UploadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Problem::LinkOver => StatusCode::GONE,
             Problem::NoRoom => StatusCode::INSUFFICIENT_STORAGE,
             Problem::TooOld | Problem::NotConnected | Problem::AllRunning | Problem::Failed => {
@@ -140,8 +158,15 @@ impl Problem {
             Problem::LinkOver => "this download is over; choose the file again",
             Problem::TwoRunning => "two downloads are running; wait for one, or cancel it",
             Problem::AllRunning => {
-                "the service is busy with other downloads; try again in a few minutes"
+                "the service is busy with other files; try again in a few minutes"
             }
+            Problem::OtherUpload => "another upload of yours is running; this one has to wait",
+            Problem::UploadTooLarge => {
+                "this file is too large: at most 4 GB can be uploaded here; use scp or rsync in a \
+                 terminal"
+            }
+            Problem::Busy => "another upload works in this folder; try again in a moment",
+            Problem::Damaged => "a piece of the file did not arrive as it was sent; send it again",
             Problem::TooOld => "the workspace of this system is too old for this; rebuild it",
             Problem::NotConnected => AgentError::NotConnected.message(),
             Problem::Failed => "the system could not do this",
@@ -153,6 +178,11 @@ impl Problem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
     Problem(Problem),
+    /// [`Problem::NoRoom`], with how much is needed, and free beside what has to stay so.
+    NoRoom {
+        needed: u64,
+        free: u64,
+    },
     /// Nobody knows whether something was done.
     Agent(AgentError),
 }
@@ -174,6 +204,16 @@ impl From<Refused> for ApiError {
     fn from(refused: Refused) -> ApiError {
         match refused {
             Refused::Problem(problem) => ApiError::File(problem),
+            Refused::NoRoom { needed, free } => ApiError::Copy(Box::new(Refusal {
+                status: Problem::NoRoom.status(),
+                code: Problem::NoRoom.code(),
+                message: Problem::NoRoom.message(),
+                wait: None,
+                more: [("needed", needed), ("free", free)]
+                    .map(|(name, bytes)| (name.to_owned(), bytes.into()))
+                    .into_iter()
+                    .collect(),
+            })),
             Refused::Agent(AgentError::NotConnected) => ApiError::File(Problem::NotConnected),
             Refused::Agent(error) => error.into(),
         }
@@ -188,6 +228,7 @@ fn of_change(refused: Refused) -> ApiError {
         }
         // Before anything was asked of the system.
         Refused::Problem(_)
+        | Refused::NoRoom { .. }
         | Refused::Agent(
             AgentError::Starting | AgentError::Absent | AgentError::Busy | AgentError::Full,
         ) => refused.into(),
@@ -220,6 +261,21 @@ pub async fn make_folder(
     name: &NewName,
 ) -> Result<(), ApiError> {
     let arguments = ["make-folder", &folder.hex(), &name.hex()];
+    program::change(agent, &arguments).await.map_err(of_change)
+}
+
+pub async fn begun(agent: &AgentClient, upload: &Upload) -> Result<Begun, ApiError> {
+    Ok(program::begun(agent, upload).await?)
+}
+
+pub async fn add(agent: &AgentClient, upload: &Upload, piece: Piece) -> Result<Begun, ApiError> {
+    program::add(agent, upload, piece).await.map_err(of_change)
+}
+
+/// Forgets what is there of an upload. The file that it was for stays as it is.
+pub async fn give_up(agent: &AgentClient, upload: &Upload) -> Result<(), ApiError> {
+    let (folder, key) = (upload.folder.hex(), upload.key.hex());
+    let arguments = ["give-up", &folder, &key, &upload.size.to_string()];
     program::change(agent, &arguments).await.map_err(of_change)
 }
 
