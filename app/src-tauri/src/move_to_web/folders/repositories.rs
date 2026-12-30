@@ -490,10 +490,6 @@ fn seen_in(tree: &Tree, one: &Repository) -> Vec<Obstacle> {
     let Some(git) = one.git else {
         return found;
     };
-    let mut all = std::iter::once(git).chain(tree.all_in(git));
-    if all.any(|id| tree[id].has(mark::INCOMPLETE)) {
-        found.push(Obstacle::Unreadable);
-    }
     if UNDER_WAY.iter().any(|name| tree.child(git, name).is_some()) {
         found.push(Obstacle::UnderWay);
     }

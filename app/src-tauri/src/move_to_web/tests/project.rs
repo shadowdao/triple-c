@@ -1567,17 +1567,25 @@ async fn a_history_of_which_a_part_cannot_be_listed_does_not_stay_as_a_half() {
 
 /// The disk gave an error after some of its names, so nothing looks strange but its words.
 #[tokio::test]
-async fn a_history_without_one_of_its_objects_does_not_come() {
-    let world = project();
-    let mut copying = world.begin_files(&choice()).await;
-    let head = world.git("shop", &["rev-parse", "HEAD"]);
-    let object = format!("shop/.git/objects/{}", &head[..2]);
-    world.hides(&format!("{object}*"), &no_list("shop/.git/objects"));
-    let mut sent = Sent::default();
-    sent.rest(&world, &mut copying).await;
-    assert!(sent.has("shop/a.txt") && !sent.has_below("shop/.git/"));
-    assert!(copying.missing().files > 0);
-    sent.arrives_well(&told(&copying));
+async fn a_history_of_which_one_file_is_missing_in_the_list_does_not_come() {
+    for is_object in [true, false] {
+        let world = project();
+        let mut copying = world.begin_files(&choice()).await;
+        if is_object {
+            let head = world.git("shop", &["rev-parse", "HEAD"]);
+            let object = format!("shop/.git/objects/{}*", &head[..2]);
+            world.hides(&object, &no_list("shop/.git/objects"));
+        } else {
+            // Git itself says nothing of these.
+            world.work("shop/.git/lfs/objects/large", "large\n");
+            world.hides("shop/.git/lfs*", &no_list("shop/.git"));
+        }
+        let mut sent = Sent::default();
+        sent.rest(&world, &mut copying).await;
+        assert!(sent.has("shop/a.txt") && !sent.has_below("shop/.git/"));
+        assert!(copying.missing().files > 0);
+        sent.arrives_well(&told(&copying));
+    }
 }
 
 #[tokio::test]
