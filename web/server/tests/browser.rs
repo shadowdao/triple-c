@@ -209,6 +209,9 @@ in_a_browser! {
     a_tab_with_a_terminal_asks_only_while_somebody_is_there
     a_box_to_write_in_is_there_only_for_claude
     shift_enter_makes_a_line_in_a_terminal_of_claude
+    a_finger_scrolls_a_terminal_as_the_wheel_does
+    the_keys_under_a_terminal_send_what_a_keyboard_would
+    a_terminal_on_a_phone_keeps_enough_lines
     what_is_copied_in_a_terminal_is_in_the_clipboard
     enter_makes_a_line_and_only_ctrl_enter_sends
     the_box_empties_only_when_a_message_was_sent_or_put
