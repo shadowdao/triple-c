@@ -28,8 +28,8 @@ use crate::agent::AgentClient;
 use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::files::{
-    self, Begun, Download, Giver, Link, Listing, NewName, Part, Piece, Problem, RawName, RawPath,
-    Sum, Upload, Use,
+    self, Begun, Download, FolderLink, Giver, Link, Listing, NewName, Part, Piece, Problem,
+    RawName, RawPath, Sum, Upload, Use,
 };
 use crate::serve::Place;
 use crate::settings::{self, Files};
@@ -303,31 +303,14 @@ pub async fn content(
                 (state.file_timing, state.terminal_timing.stuck),
             );
             let download = download.await?;
-            // The browser's connection has the room until it is closed. In a test there may
-            // be none.
-            let room = match place {
-                Some(Extension(place)) => {
-                    place.lasts(room);
-                    None
-                }
-                None => Some(room),
-            };
-            let (giver, taker) = files::pipe();
             let sending = Sending {
                 target: systems::find(&state.pool, &user, system).await?.target(),
-                size: to - from,
+                size: Some(to - from),
                 state,
                 user,
                 system,
             };
-            // Not in the answer, which is dropped when the browser goes: what was sent is
-            // recorded then.
-            let open = sending.state.sockets.token();
-            tokio::spawn(async move {
-                sending.see_through(download, giver).await;
-                drop((room, open));
-            });
-            taker.into_body()
+            sending.begin(download, room, place)
         }
     };
     let name = link.file.to_save_as();
@@ -351,6 +334,91 @@ pub async fn content(
     // does.
     set(HeaderName::from_static("x-accel-buffering"), "no".into());
     Ok(answer)
+}
+
+/// The end of the path of a folder as a zip.
+pub(super) const ZIP: &str = "/files/zip";
+
+/// Says how much is in a folder, and gives two links by which the browser can get it as a zip:
+/// one with all of it, and one without files that often hold a key.
+pub async fn weigh(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(Wanted { path }): ApiJson<Wanted>,
+) -> Result<Json<Value>, ApiError> {
+    let system = SystemId(id);
+    let (agent, _) = admit(&state, &user, system, Use::Read).await?;
+    let folder = RawPath::parse(&path)?;
+    let found = files::weigh(&agent, &folder).await?;
+    if let Some(problem) = state.downloads.why_none(user.id).await {
+        return Err(ApiError::File(problem));
+    }
+    let now = Utc::now();
+    let [all, careful] = [false, true].map(|leaves| {
+        let link = FolderLink::new(folder.clone(), leaves, now);
+        let sealed = link.seal(&state.sealer, user.id, system);
+        (
+            format!("/api/systems/{id}{ZIP}?link={sealed}"),
+            link.to_save_as(),
+        )
+    });
+    let mut answer = json!(found);
+    answer["name"] = all.1.into();
+    answer["url"] = all.0.into();
+    answer["url_without_secrets"] = careful.0.into();
+    Ok(Json(answer))
+}
+
+/// A folder as a zip file, which is made while it is sent. Nobody knows before how long it is,
+/// so a browser cannot go on with one that broke off: it gets all of it anew.
+pub async fn zip(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    method: Method,
+    RawQuery(query): RawQuery,
+    place: Option<Extension<Place>>,
+) -> Result<Response, ApiError> {
+    let system = SystemId(id);
+    let (agent, _) = admit(&state, &user, system, Use::Read).await?;
+    let link = parameters(query).remove("link").unwrap_or_default();
+    let link = FolderLink::open(&link, &state.sealer, user.id, system, Utc::now());
+    let link = link.map_err(ApiError::File)?;
+    let name = link.to_save_as();
+    let body = match method == Method::HEAD {
+        true => Body::empty(),
+        false => {
+            let (room, of_stream) = state.downloads.room(user.id, &agent).await?;
+            let download = Download::pack(
+                &agent,
+                of_stream,
+                &link,
+                user.id,
+                (&state.downloads, &state.hub),
+                (state.file_timing, state.terminal_timing.stuck),
+            );
+            let download = download.await?;
+            let sending = Sending {
+                target: systems::find(&state.pool, &user, system).await?.target(),
+                size: None,
+                state,
+                user,
+                system,
+            };
+            sending.begin(download, room, place)
+        }
+    };
+    let mut headers = HeaderMap::new();
+    let kind = HeaderValue::from_static("application/octet-stream");
+    headers.insert(header::CONTENT_TYPE, kind);
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+    if let Ok(value) = HeaderValue::from_str(&disposition(&name)) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    let direct = HeaderName::from_static("x-accel-buffering");
+    headers.insert(direct, HeaderValue::from_static("no"));
+    Ok((headers, body).into_response())
 }
 
 /// To be saved under this name, and never shown. Browsers take the second one; the first is
@@ -386,10 +454,36 @@ struct Sending {
     user: CurrentUser,
     system: SystemId,
     target: Target,
-    size: u64,
+    /// `None` for a folder.
+    size: Option<u64>,
 }
 
 impl Sending {
+    /// Sends it, whatever becomes of the answer: what was sent is recorded then.
+    fn begin(
+        self,
+        download: Download,
+        room: files::DownloadRoom,
+        place: Option<Extension<Place>>,
+    ) -> Body {
+        // The browser's connection has the room until it is closed. In a test there may be
+        // none.
+        let room = match place {
+            Some(Extension(place)) => {
+                place.lasts(room);
+                None
+            }
+            None => Some(room),
+        };
+        let (giver, taker) = files::pipe();
+        let open = self.state.sockets.token();
+        tokio::spawn(async move {
+            self.see_through(download, giver).await;
+            drop((room, open));
+        });
+        taker.into_body()
+    }
+
     async fn see_through(self, download: Download, giver: Giver) {
         let mut sent = 0;
         // All else is dropped at once when one of them is done, and with it the program's
@@ -402,18 +496,27 @@ impl Sending {
             done = download.run(&giver, &mut sent) => done.is_ok(),
             () = giver.is_gone() => false,
         };
-        // If it is not whole the browser knows, since the answer has said how long it is.
-        drop(giver);
+        // If it is not whole the answer breaks off.
+        match is_whole {
+            true => giver.ends(),
+            false => drop(giver),
+        }
         let entry = Entry {
             actor: self.user.clone().into(),
-            action: "download_file",
+            action: match self.size {
+                Some(_) => "download_file",
+                None => "download_folder",
+            },
             target: Some(self.target),
             result: match is_whole {
                 true => Outcome::Ok,
                 false => Outcome::Failed,
             },
             // Of a file that a browser gets in parts, each is one.
-            detail: json!({ "parts": 1, "bytes": sent, "of": self.size }),
+            detail: match self.size {
+                Some(size) => json!({ "parts": 1, "bytes": sent, "of": size }),
+                None => json!({ "folders": 1, "bytes": sent }),
+            },
         };
         if let Err(error) = add_up(&self.state, entry).await {
             tracing::error!("a download is not recorded: {error:?}");

@@ -765,6 +765,9 @@ VERBS = {
     "add": (add, a_path, a_name, a_sum, *[a_number] * 3, a_sum, a_sum, a_version_or_none),
     "give-up": (give_up, a_path, a_sum, a_number),
 }
+# Those that are told something, those that give more than a line, and those that say with their
+# end whether that was all.
+TOLD, GIVES, ENDS = {"send", "add"}, {"send"}, set()
 
 
 def call(arguments):
@@ -787,7 +790,8 @@ def apart(arguments):
     a process that waits for some disks (sshfs, for one), not even with KILL. Such a one is
     left behind, and holds nothing that somebody waits for."""
     (its_in, to_it), (from_it, its_out) = os.pipe(), os.pipe()
-    if os.fork() == 0:
+    child = os.fork()
+    if child == 0:
         nothing = os.open("/dev/null", os.O_WRONLY)
         for one, place in ((its_in, 0), (its_out, 1), (nothing, 2)):
             os.dup2(one, place)
@@ -796,11 +800,23 @@ def apart(arguments):
     os.close(its_in)
     os.close(its_out)
     try:
-        verb = arguments[:1]
-        return passed_on(to_it, from_it, verb in (["send"], ["add"]), verb == ["send"])
+        verb = arguments[0] if arguments else ""
+        code = passed_on(to_it, from_it, verb in TOLD, verb in GIVES)
+        return has_failed(child) if code == 0 and verb in ENDS else code
     except OSError:
         # Nobody listens, or somebody says more than can be right.
         return 1
+
+
+def has_failed(child):
+    """Whether it ended with something else than 0, now that it has said all."""
+    end = time.monotonic() + TURN
+    while time.monotonic() < end:
+        ended, status = os.waitpid(child, os.WNOHANG)
+        if ended:
+            return int(status != 0)
+        time.sleep(0.001)
+    return 1
 
 
 def passed_on(to_it, from_it, is_told, is_file):

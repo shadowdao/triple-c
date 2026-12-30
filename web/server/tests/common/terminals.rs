@@ -434,7 +434,8 @@ impl Fake {
                 // And of an upload of which nothing is there.
                 let empty = json!({ "ok": true, "path": folder, "rows": [], "next": null,
                     "received": 0, "chain": "0".repeat(64),
-                    "are_all": true, "version": "0", "can_change": true, "size": 1 });
+                    "are_all": true, "version": "0", "can_change": true, "size": 1, "count": 1, "fits": true,
+                    "secrets": [], "more_secrets": 0, "left": {} });
                 return (empty.to_string(), 0);
             }
             ["timeout", "-k", "1", "10", "/usr/bin/python3", "-I", "-c", script, ref what @ ..] => {
