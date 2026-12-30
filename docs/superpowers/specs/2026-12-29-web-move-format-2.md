@@ -1,7 +1,8 @@
 # Copy to Triple-C Web: format 2, with the files of the project
 
 Date: 2026-12-29
-Status: version 2. The program knows it; no service offers it yet.
+Status: version 2. The program and the service know it. The service offers it to nobody yet, see
+[Whether a service offers it](#whether-a-service-offers-it).
 
 Format 2 brings everything that [format 1](2026-12-28-web-move-format.md) brings, and the files of the project in
 `/workspace`. This document says what is different. **All that it does not name is as in format 1**, word for word: pieces,
@@ -330,7 +331,8 @@ Only a repository that uses up a whole call alone is given up, and named: its fo
 read and the rest took too long, with its history as `NAME-desktop` and `time` in `differs`.
 
 **What the service does then:** it calls `place` again, at once and without asking anybody. `steps` has grown after each such call, so it is
-no "call without progress", and there is no limit for how often. People see that it is still at work, and not an error. A move with
+no "call without progress", and there is no limit for how often. (A program that says `time` without more `steps` is called three times more,
+as with any other end.) People see that it is still at work, and not an error. A move with
 many large repositories can take hours in this way; it always ends.
 
 In `take-back` nothing is lost if the time runs out: what could not be looked at stays, `unsure`, and another call looks again.
@@ -502,5 +504,56 @@ same ones, so this is the definition, for both:
 | `bare-repository` | a repository as said above. Git takes it for a repository if it is called in there, with all that its config says |
 
 As with `brings`, nothing there does not mean harmless: a `Makefile` or a `package.json` can run anything when it is used.
+
+## Whether a service offers it
+
+**It does not, until all parts are there.** `TCW_COPY_FILES=true` in the environment of the service switches it on. It is off by default,
+in no guide and on no page, and is there for tests only. When the app and the page can do their part, it goes away, and every service offers
+format 2.
+
+While it is off, the service is as it was: it sends the program without its second part, so `formats` is `[1]`, a plan of format 2 and
+`look` are `409` `other_format`, pieces come one after another, and no answer has a key that it did not have. A move of format 2 that has
+begun is brought to its end all the same, and can be taken back.
+
+**An app asks `GET /api/move/system` and reads `formats`.** The version of the service says nothing. An app that knows format 1 only notices
+nothing in either case: it finds the 1 in `formats`, does not look at keys that it does not know, and sends its pieces one after another.
+
+### What the app calls
+
+As for format 1, with the pass of the move. New or different:
+
+| Call | |
+|---|---|
+| `GET /api/move/system` | also `workspace_free`, in bytes |
+| `POST /api/move/look` | `{"names": [...]}`, 1 to 200 names of folders and loose files, 4,096 characters together as JSON. The answer has `places`, as in [`look`](#calling-the-program). `400` if one is no possible name. It changes nothing, and can be asked before the plan |
+| `PUT /api/move/plan` | `format` 2, and `workspace_files`, `workspace_bytes` and `largest`. The project's name comes as it is. A bundle over `largest` is `413` `too_much` |
+| `PUT /api/move/bundles/N/OFFSET` | also `&ahead=yes`, see below |
+| `507` `no_room`, and `failure` with `no-room` | also `disk`: `home` or `workspace` |
+| `POST /api/systems/ID/moves/MOVE/take-back` | for the owner on the page: allowed again as long as something has `stayed` |
+
+### Two pieces at once
+
+The answer to announcing a bundle and to each piece has `at_once`: how many pieces may be on their way, 2, or 1 while somebody types in the
+system. If the key is not there, it is 1.
+
+- The piece behind the one that is on its way is sent with **`&ahead=yes`**. Without that, everything but the next piece is `wrong_offset`, as before.
+- **`received` is always how far the bundle is there without a gap.** After the second piece it may be as before, and grows by both when the first has
+  come. So the app goes on from the largest `received` that it has heard of this bundle since it announced it.
+- Only one piece can wait behind a gap, and the gap is at most one piece (524,288 bytes). A second one is `wrong_offset`; the app fills the gap first.
+- A piece that is there already is answered at once and not passed on.
+- After a break the app announces the bundle again and goes on from `received`. What waits behind the gap is still counted. If the system
+  has lost it, `unpack` ends with `incomplete`, and announcing the bundle again says what is there.
+- **While two pieces are on their way, everything else has to wait:** a third is `429`, and so can be a question with a body, since a copy has room for
+  1 MiB. Other questions wait until both are done.
+
+The service keeps no piece. It notes from where to where the one behind the gap goes, so a restart loses nothing.
+
+### What the service does by itself
+
+- `place` that ended because the time ran out is begun again at once, and is no failure for anybody.
+- What was cut off is begun again. It counts as one of the three times only if `steps` is as before.
+- `take-back` that fails is begun again after a pause, three times. After that it calls `cancel`, also up to three times, which ends it.
+- It never calls `cancel` for a move that is `taking-back` for any other reason, for instance to make way for a new one. It calls `take-back` for
+  it. Only for a move that is not in its database, whose `take-back` keeps failing, does it call `cancel` in the end.
 
 The samples are in `web/moves/samples-2`, as in format 1. `web/moves/tests/archives_2.py` makes them.
