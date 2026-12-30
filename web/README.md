@@ -2556,7 +2556,7 @@ comes can be mixed from old and new.
 - A browser has to take about 5 KB a second, or the download ends. So does a backup that makes hard links to the file, or
   a `chown -R` over it: for the service that is a file that changes.
 
-**Uploads.** A page cuts a file into pieces of 512 KiB at most and sends each with `PUT /api/systems/ID/files/uploads`: a line of
+**Uploads.** A page cuts a file into pieces of 992 KiB at most and sends each with `PUT /api/systems/ID/files/uploads`: a line of
 JSON, and behind it the bytes. The last one gives the file its name, so **nobody ever sees a part of a file under its
 name**, whatever goes away in the middle. Before it, all waits in `.triple-c-uploads` in the same one of the three places,
 or beside its folder as `.triple-c-upload-...` if that is on another disk.
@@ -2584,11 +2584,15 @@ or beside its folder as `.triple-c-upload-...` if that is on another disk.
   that keys stay quick, also over a narrow line.
 - The activity log has them as `upload_file`, without a name: for each person and system one entry a minute, with the number of whole
   `files`, their `bytes`, and how many of them were `replaced`.
-- A proxy in front of the service has to let bodies of 528 KiB pass. nginx does by itself.
+- A proxy in front of the service should let bodies of 1008 KiB pass. nginx does by itself. If it lets only less pass, the page sends pieces of
+  512 KiB, for which it has to be 528 KiB.
+- **A piece on its way takes nothing from the room that a person has for other requests**, and all pieces together leave a quarter of the room for
+  bodies to everybody else.
 
 What the page does with this:
 
-- It begins with pieces of 128 KiB, takes 512 KiB if they are quick, and 32 KiB if one took more than 5 seconds or while the person types.
+- It begins with pieces of 128 KiB, takes 512 KiB if they are quick, and 32 KiB if one took more than 5 seconds or while the person types. It takes
+  992 KiB once one of 512 KiB took less than a quarter of a second, as in one's own network: on a narrow line a key would have to wait for them.
 - A file that goes in one piece is sent without a question before it, so many small ones do not use up the 120 questions a minute.
 - Before the last piece it reads all that it has sent of the file once more, and compares the sums: **a file that changed meanwhile is given up**, and never
   put together from old and new.

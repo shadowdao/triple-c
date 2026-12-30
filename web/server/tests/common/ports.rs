@@ -120,6 +120,7 @@ impl World {
             object: false,
             body_limit: 0,
             is_streamed: false,
+            is_upload: false,
             sign_in_limit: false,
             is_use: true,
             handler: post(async move |State(state), user| opens(state, user, system).await),

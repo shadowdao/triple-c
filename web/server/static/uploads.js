@@ -10,12 +10,15 @@
 const BLOCK = 32 * 1024;
 const MOST_UPLOAD = 4 * 1024 ** 3;
 // The sizes of pieces. The first alone goes while somebody types in a terminal, which would feel
-// more, and over a line on which more takes long.
-const PIECES = [BLOCK, 4 * BLOCK, 16 * BLOCK];
+// more, and over a line on which more takes long. The largest is all that nginx lets pass by
+// itself, and only for a line that is so quick that a key does not have to wait for it.
+const PIECES = [BLOCK, 4 * BLOCK, 16 * BLOCK, 31 * BLOCK];
 // The service ends a piece that takes 30 s. After one that took this long the next is smaller,
 // and larger only after some that were quick.
 const SLOW = 5000;
 const QUICK = 2000;
+// So long the one before the largest may take, and the largest twice as long.
+const VERY_QUICK = 250;
 const MOST_FILES = 200;
 // How many there may be of a name: "a (2).txt" and so on.
 const MOST_NAMES = 100;
@@ -84,6 +87,7 @@ function addUploads(place, { id, files }, isThere) {
   // As the last answer said it. Unknown before the first.
   let isTyping = null;
   let level = 1;
+  let largest = PIECES.length - 1;
   let quick = 0;
   let wasSlow = false;
   let lock = null;
@@ -564,6 +568,11 @@ function addUploads(place, { id, files }, isThere) {
     try {
       answer = await answered(() => ask(`${files}/uploads`, { method: "PUT", headers, body: new Blob([`${line}\n`, bytes]), signal }));
     } catch (error) {
+      if (to - from > PIECES[2] && (error.status === 413 || error.isUnknown)) {
+        // Perhaps a proxy lets less pass. It may also end the connection without a word.
+        [level, largest] = [2, 2];
+        if (error.status === 413) return;
+      }
       if (error.status === 408 || (error.isUnknown && performance.now() - began > SLOW)) goSlower();
       const { code, status, isUnknown } = error;
       if (isLast && (isUnknown || status === 408 || (status >= 500 && code !== "no_room"))) item.unsure = after;
@@ -576,7 +585,8 @@ function addUploads(place, { id, files }, isThere) {
     item.unsure = null;
     const took = performance.now() - began;
     if (took > SLOW) goSlower();
-    else if (took < QUICK && !isTyping) goQuicker();
+    else if (level === 3 && took > 2 * VERY_QUICK) [level, quick] = [2, 0];
+    else if (!isTyping && (level === 2 ? took < VERY_QUICK && to - from === PIECES[2] : took < QUICK)) goQuicker();
     if (answer.done) {
       item.at = item.size;
       // Also if it was to pause.
@@ -609,7 +619,7 @@ function addUploads(place, { id, files }, isThere) {
   };
   const goQuicker = () => {
     quick += 1;
-    if (quick < (wasSlow ? 10 : 2) || level === PIECES.length - 1) return;
+    if (quick < (wasSlow ? 10 : 2) || level === largest) return;
     [level, quick] = [level + 1, 0];
   };
 

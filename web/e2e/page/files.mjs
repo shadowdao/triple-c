@@ -1241,6 +1241,73 @@ const TESTS = {
     check(last[0] === 128 && last.slice(last.lastIndexOf(128) + 1, -1).every((size) => size === 32), last.join());
   },
 
+  async pieces_are_large_on_a_quick_line_only(world) {
+    const id = await world.create("box");
+    const page = await world.open("", true);
+    // Its time goes on only when a piece is under way.
+    await page.clock.pauseAt(Date.now() + 3_600_000);
+    await page.goto(`${world.way.origin}/terminal#files=${id}`);
+    await page.reload();
+    await page.locator(".crumb").first().waitFor();
+    let takes = 200;
+    let isTyping = false;
+    let most = Infinity;
+    let isCut = false;
+    let hasCut = false;
+    world.way.meddle = async (asked) => {
+      if (!isPiece(asked)) return undefined;
+      const [{ length }] = pieces({ asked: [asked] });
+      if (length > most && isCut) {
+        hasCut = true;
+        return "cut";
+      }
+      if (length > most) return { status: 413, body: "<html>413 Request Entity Too Large</html>" };
+      await page.clock.runFor(takes);
+      return (text) => JSON.stringify({ ...JSON.parse(text), typing: isTyping });
+    };
+    const send = async (name, size) => {
+      const before = pieces(world.way).length;
+      const content = randomBytes(size * KIB);
+      await page.locator('.folder input[type="file"]').first().setInputFiles(file(name, content));
+      await until(`${name} is there`, async () => {
+        // For the rest after a fault.
+        if (hasCut) await page.clock.runFor(1000);
+        return existsSync(at(`workspace/${name}`));
+      });
+      await until("the page knows it", async () => /Uploaded|done/.test(await upload(page, name).getAttribute("data-state")));
+      check(read(`workspace/${name}`).equals(content), "it is another file");
+      return pieces(world.way).slice(before).map(({ length }) => length / KIB);
+    };
+    const first = await send("a.bin", 5000);
+    check(first.slice(0, 6).join() === "128,128,512,512,992,992", first.join());
+    // From the next piece on, once somebody types, and back again.
+    isTyping = true;
+    const typed = await send("b.bin", 1200);
+    check(typed[0] === 992 && typed.slice(1, -1).every((size) => size === 32), typed.join());
+    isTyping = false;
+    // A key would have to wait for these.
+    takes = 600;
+    const slower = await send("c.bin", 3000);
+    check(slower.filter((size) => size > 512).length <= 1 && slower.includes(512), slower.join());
+    takes = 300;
+    const middle = await send("d.bin", 3000);
+    check(middle.every((size) => size <= 512) && middle.includes(512), middle.join());
+    // A proxy that lets less pass.
+    [takes, most] = [100, 600 * KIB];
+    const refused = await send("e.bin", 4000);
+    check(refused.filter((size) => size > 512).length === 1, refused.join());
+    check(!(await send("f.bin", 4000)).some((size) => size > 512), "it is tried again and again");
+    // One that ends the connection without a word. (Chromium itself sends it again
+    // on each connection that it has.)
+    isCut = true;
+    await page.reload();
+    await page.locator(".crumb").first().waitFor();
+    let failed = 0;
+    page.on("requestfailed", (request) => (failed += request.method() === "PUT" ? 1 : 0));
+    const cut = await send("g.bin", 4000);
+    check(failed === 1 && cut.includes(992), `${failed} failed: ${cut.join()}`);
+  },
+
   async a_file_that_is_there_is_asked_about(world) {
     const { page } = await begin(world, () => {
       for (const name of ["a.txt", "b.txt", "c.txt"]) put(`workspace/${name}`, "old");

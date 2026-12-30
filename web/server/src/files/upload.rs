@@ -18,8 +18,9 @@ use crate::memory::{NoPlace, Places, Taken};
 
 /// The largest file that can be uploaded.
 pub const MOST_UPLOAD: u64 = 4 << 30;
-/// The most of it in one piece.
-pub const MOST_PIECE: usize = 512 << 10;
+/// The most of it in one piece: with what is before it, less than the 1 MiB that nginx lets pass
+/// by itself.
+pub const MOST_PIECE: usize = 992 << 10;
 /// Pieces are cut at multiples of this. It is also what the sum goes on by.
 pub const BLOCK: u64 = 32 << 10;
 

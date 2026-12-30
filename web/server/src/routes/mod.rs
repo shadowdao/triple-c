@@ -89,7 +89,12 @@ pub const JSON_BODY: usize = 64 * 1024;
 pub const FILES_BODY: usize = 16 * 1024;
 /// The same with a piece of an upload behind it.
 pub const UPLOAD_BODY: usize = FILES_BODY + crate::files::MOST_PIECE;
-const _: () = assert!(UPLOAD_BODY <= crate::memory::MOST_OF_BODIES_PER_USER);
+const _: () = assert!(UPLOAD_BODY <= 1 << 20, "nginx takes no more by itself");
+const _: () = assert!(
+    crate::files::MOST_UPLOADS * UPLOAD_BODY + 2 * crate::memory::MOST_OF_BODIES_PER_USER
+        <= crate::memory::MOST_OF_BODIES,
+    "uploads take the room of all other bodies"
+);
 
 /// The body limit of a route that reads a secret. The store takes values of 64
 /// KiB, of which JSON can make six times that: a control character becomes
@@ -140,6 +145,8 @@ pub struct Route {
     /// Whether the handler gets the body as it arrives, and looks itself at how long it
     /// is and how long it takes. All others get it whole.
     pub is_streamed: bool,
+    /// Whether the body is a piece of an upload, which has room of its own.
+    pub is_upload: bool,
     /// Whether requests count towards [`SignInLimit`] and are refused when
     /// there are too many: for what anybody can call and costs work in the
     /// database or at the provider.
@@ -159,6 +166,7 @@ pub fn table() -> Vec<Route> {
         object: false,
         body_limit: NO_BODY,
         is_streamed: false,
+        is_upload: false,
         sign_in_limit: false,
         is_use: true,
         handler,
@@ -1512,6 +1520,7 @@ pub fn table() -> Vec<Route> {
         Route {
             object: true,
             body_limit: UPLOAD_BODY,
+            is_upload: true,
             ..route(
                 Method::PUT,
                 "/api/systems/{id}/files/uploads",
@@ -2082,6 +2091,7 @@ pub fn router_from(state: AppState, routes: Vec<Route>) -> Router {
             false => handler.layer::<_, Infallible>(middleware::from_fn_with_state(
                 receive::Limits {
                     most: route.body_limit,
+                    is_upload: route.is_upload,
                     time,
                     room: state.bodies.clone(),
                     full: state.hub.full(),

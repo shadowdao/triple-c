@@ -15,6 +15,7 @@ use http_body_util::BodyExt;
 use crate::auth::move_pass::CurrentMove;
 use crate::auth::{CurrentTerminal, CurrentToken, CurrentUser};
 use crate::error::ApiError;
+use crate::files::Problem;
 use crate::memory::{Bodies, FullLog, NoPlace};
 
 /// What a body may be.
@@ -22,6 +23,8 @@ use crate::memory::{Bodies, FullLog, NoPlace};
 pub struct Limits {
     /// The route's [`super::Route::body_limit`].
     pub most: usize,
+    /// The route's [`super::Route::is_upload`].
+    pub is_upload: bool,
     pub time: Duration,
     pub room: Arc<Bodies>,
     pub full: FullLog,
@@ -54,10 +57,15 @@ pub async fn body(
             let owner = current.system.owner_id;
             limits.room.take_of_move(owner, current.id.0, limits.most)
         }
-        None => limits.room.take(user, limits.most),
+        None => match user.filter(|_| limits.is_upload) {
+            Some(user) => limits.room.take_of_upload(user, limits.most),
+            None => limits.room.take(user, limits.most),
+        },
     };
     let _room = room.map_err(|why| match why {
         NoPlace::OfUser => ApiError::TooMany(Duration::from_secs(1)),
+        // As for one that finds no place on its way into a system.
+        NoPlace::AtAll if limits.is_upload => ApiError::File(Problem::AllRunning),
         NoPlace::AtAll => {
             limits.full.note("request bodies");
             ApiError::Full

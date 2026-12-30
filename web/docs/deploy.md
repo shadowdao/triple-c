@@ -205,7 +205,7 @@ paths of the certificate. If you have another proxy, it has to do this:
 | Pass on WebSockets (`Upgrade`, `Connection`, HTTP/1.1), and keep them open for 60 seconds without traffic | They carry terminals and the connections of systems |
 | Pass on `Host`, `Origin`, `Cookie`, `Authorization`, `Sec-Fetch-Site` and `Sec-Fetch-Dest` unchanged | The service tells by them who asks, and refuses what comes from other pages |
 | Set `X-Forwarded-For` and `X-Forwarded-Proto` itself | For the activity log and the limits for each address |
-| Let bodies of 4 MB through | Copies from the desktop app need 512 KB, pictures 700 KB, and a recording for dictation up to 4 MB. **nginx allows 1 MB** if `client_max_body_size` is not set |
+| Let bodies of 4 MB through | Copies from the desktop app need 512 KB, pictures 700 KB, files that are uploaded 1 MB, and a recording for dictation up to 4 MB. **nginx allows 1 MB** if `client_max_body_size` is not set |
 | Wait 60 seconds for an answer, and do not collect answers first | The text of a dictation can take 2 minutes. Something is sent every 15 seconds until it is there |
 | Limit requests to `/auth/` for each address | Or one client can keep others from signing in |
 | Ask for no sign-in of its own at `/connect`, `/mcp` and `/api/move` | Systems, their agents and the desktop app come there without a browser |

@@ -221,7 +221,8 @@ async fn download(ann: &Client, system: SystemId, file: &str, through: SocketAdd
 enum Load {
     Nothing,
     Downloads(usize),
-    /// In pieces of so many KiB, and of so many while the person types.
+    /// In pieces of so many KiB, and of so many while the person types. More than 512 only while
+    /// the line is quick enough for them, as a page does.
     Upload(u64, u64),
 }
 
@@ -255,7 +256,9 @@ async fn upload(
         headers += &format!("{name}: {}\r\n", value.to_str().unwrap());
     }
     let (mut from, mut sum, mut is_typing) = (0, [0; 32], false);
+    let mut is_quick = false;
     loop {
+        let most = if is_quick { most } else { most.min(512) };
         let size = 1024 * if is_typing { typing } else { most };
         let hex = |sum: &[u8]| sum.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let before = hex(&sum);
@@ -269,6 +272,7 @@ async fn upload(
             "PUT {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n{headers}\r\n",
             body.len()
         );
+        let begin = Instant::now();
         stream.write_all(head.as_bytes()).await.unwrap();
         stream.write_all(&body).await.unwrap();
         let mut said = Vec::new();
@@ -281,6 +285,8 @@ async fn upload(
         let mut answer = vec![0; length];
         stream.read_exact(&mut answer).await.unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let most = if is_quick { 500 } else { 250 };
+        is_quick = begin.elapsed() < Duration::from_millis(most) && (is_quick || size == 512 << 10);
         from += size;
         assert_eq!(answer["received"], from, "{answer}");
         is_typing = answer["typing"].as_bool().unwrap();
@@ -299,7 +305,7 @@ async fn keys_stay_quick_while_files_are_downloaded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs a real agent: see above"]
 async fn keys_stay_quick_while_files_are_uploaded() {
-    let loads = std::env::var("LIVE_FILES_PIECES").unwrap_or("512-32".into());
+    let loads = std::env::var("LIVE_FILES_PIECES").unwrap_or("992-32".into());
     let mut all = vec![Load::Nothing];
     all.extend(loads.split(',').map(|load| {
         let (most, typing) = load.split_once('-').unwrap();
@@ -319,7 +325,7 @@ async fn measure(loads: &[Load]) {
     let file = file.to_str().unwrap();
     let mut missed = Vec::new();
     let only = std::env::var("LIVE_FILES_ONLY").unwrap_or_default();
-    println!("| line | load | MB/s alone | while typing | key 50 % | 90 % | 99 % | longest | first key after a pause: middle, longest |");
+    println!("| line | load | MB/s alone | while typing | key 50 % | 90 % | 99 % | longest | first key after a pause: middle, longest | longest in the second after it |");
     for (name, narrow, delay, mbit) in [
         ("same machine", "system", 0, 1e6),
         ("system 40 ms, wide", "system", 40, 1e6),
@@ -407,12 +413,18 @@ async fn measure(loads: &[Load]) {
                 (come.load(Ordering::Relaxed) - had) as f64 / begin.elapsed().as_secs_f64() / 1e6
             };
             let alone = speed(Duration::from_secs(3)).await;
-            let mut firsts = Vec::new();
+            assert!(
+                alone > 0.0 || matches!(load, Load::Nothing),
+                "nothing comes"
+            );
+            let (mut firsts, mut seconds) = (Vec::new(), Vec::new());
             for _ in 0..if matches!(load, Load::Nothing) { 0 } else { 5 } {
                 firsts.push(typist.types().await);
+                seconds.extend(typist.types_for(Duration::from_secs(1)).await);
                 sleep(Duration::from_millis(5500)).await;
             }
             firsts.sort_by(f64::total_cmp);
+            seconds.sort_by(f64::total_cmp);
             let (keys, meanwhile) = tokio::join!(
                 typist.types_for(Duration::from_secs(25)),
                 speed(Duration::from_secs(25))
@@ -420,7 +432,12 @@ async fn measure(loads: &[Load]) {
             let [middle, most, nearly, longest] = [0.5, 0.9, 0.99, 1.0].map(|part| at(&keys, part));
             let firsts = match load {
                 Load::Nothing => String::new(),
-                _ => format!("{:.0}, {:.0}", at(&firsts, 0.5), at(&firsts, 1.0)),
+                _ => format!(
+                    "{:.0}, {:.0} | {:.0}",
+                    at(&firsts, 0.5),
+                    at(&firsts, 1.0),
+                    at(&seconds, 1.0)
+                ),
             };
             println!(
                     "| {name} | {} | {alone:.1} | {meanwhile:.1} | {middle:.0} | {most:.0} | {nearly:.0} | {longest:.0} | {firsts} |",
