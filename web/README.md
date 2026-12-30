@@ -2548,7 +2548,9 @@ comes can be mixed from old and new.
   is updated, and if the browser takes nothing for a minute, or the system gives nothing. So do those that bring less
   than 64 KiB in a minute, unless the service itself slows them down; the last 256 KiB have ten minutes. The program in
   the system ends with them.
-- The activity log has each as `download_file`, with the bytes that were sent and no name.
+- The activity log has them as `download_file`, without a name: for each person, system and result (`ok` or `failed`) one
+  entry a minute, with the number of `parts` that a browser got, the `bytes` that were sent, and under `of` how many it
+  asked for. Whoever comes from many networks at once gets at most four of these entries a minute.
 - A proxy in front of the service must not end a request that takes long, and should pass on what it gets at once;
   nginx is told so by a header.
 - A browser has to take about 5 KB a second, or the download ends. So does a backup that makes hard links to the file, or
@@ -2562,18 +2564,26 @@ or beside its folder as `.triple-c-upload-...` if that is on another disk.
 - **After a cut it goes on where it was**, also once the page was closed: `POST` to the same address with the `upload` alone says
   how much is `received`. Whoever chooses the same file for the same folder within a day goes on; it can have another name there.
   What waits for longer than a day is removed by the next upload into that system, and `POST .../uploads/give-up` does it
-  at once.
+  at once. What waits beside a folder on another disk goes only with an upload into that same folder.
+- **If the answer to the last piece is lost, send that piece again**: the answer is `done` if just this file has the name by then. `POST`
+  alone cannot tell: it says that nothing is `received` any more, and what is `there`. For that the system reads the whole file,
+  which with 4 GB on a disk that reads less than about 100 MB a second can take longer than the 40 seconds that there are.
 - **A file that has the name already stays.** `POST` says under `there` what it is, with its size, its time and a `version`. Only a piece that
   gives this version under `replaces` takes its place, and only if it is still the same file then. Folders and links are
-  never replaced.
+  never replaced. A file that is write-protected is, if its version is given.
+- **What takes its place is a new file.** It gets the rights of the old one, but never setuid or setgid. Its owner is
+  `claude`, and it keeps no other group, no ACLs and no attributes. Another hard link to the old file still leads to the old
+  one. A program that has the old file open, such as one that writes a log, goes on writing into the old one, and **those lines are gone**.
 - A file can have 4 GB; for larger ones there are `scp` and `rsync`. 256 MB of the disk stay free, so an upload that does not
   fit is refused before its first byte, with what is `needed` and what is `free`. If others fill the disk meanwhile, what has come is kept, and it goes on
   once there is room.
+- The setting is asked for with each piece. One that is already with the system goes to its end after that, for 45 seconds at most.
 - A person can have one piece on its way, and all together 6, and send 2400 a minute. Slow lines are no problem as long as a piece
   comes within 30 seconds, for which the smallest of 32 KiB needs about 1 KB a second.
 - Each answer says under `typing` whether the person types in a terminal. A page then sends only 32 KiB at once: with
   that keys stay quick, also over a narrow line.
-- The activity log has each whole file as `upload_file`, with its size and whether it took the place of another, and no name.
+- The activity log has them as `upload_file`, without a name: for each person and system one entry a minute, with the number of whole
+  `files`, their `bytes`, and how many of them were `replaced`.
 - A proxy in front of the service has to let bodies of 528 KiB pass. nginx does by itself.
 
 A piece begins with this line, and then come its bytes:

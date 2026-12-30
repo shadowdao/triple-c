@@ -1068,7 +1068,7 @@ class Uploading(Test):
 
     def test_whatever_ends_it_no_half_file_has_the_name_and_the_next_goes_on(self):
         """At each change that it makes, before and after it."""
-        calls = ("mkdir", "open", "ftruncate", "pwrite", "fdatasync", "rename", "unlink", "fchmod")
+        calls = ("mkdir", "open", "ftruncate", "pwrite", "fdatasync", "rename", "unlink", "fchmod", "chmod", "fsync")
         harm = """
 _left = [%d]
 def _ends(real):
@@ -1210,28 +1210,201 @@ os.pwrite = _full
 
         self.add(0, BLOCK, folder=self.home)
         [waits] = (self.home / ".triple-c-uploads").iterdir()
-        os.utime(waits, (time.time() - 25 * 3600,) * 2)
         holds = os.open(waits.parent, os.O_RDONLY)
         self.addCleanup(os.close, holds)
         fcntl.flock(holds, fcntl.LOCK_EX)
-        self.assertTrue(self.add(0, 1, b"x", name="next")["done"])
+        self.assertTrue(self.add(0, 1, b"x", name="next", change=self.later)["done"])
         self.assertTrue(waits.exists())
+
+    def later(self, text, hours=25):
+        """As if so much time had gone by. The time of a change cannot be set."""
+        self.assertIn("time.time() - about.st_ctime", text)
+        return text.replace("time.time() - about.st_ctime", f"time.time() + {hours * 3600} - about.st_ctime")
 
     def test_what_was_given_up_goes_with_the_next_upload(self):
         self.add(0, BLOCK, key=1)
         (self.home / "sub").mkdir()
         self.add(0, BLOCK, key=2, folder=self.home / "sub")
-        self.add(0, BLOCK, key=3)
+        (self.waits / "of somebody").write_bytes(b"")
         old = [one for one in self.waits.iterdir() if one.name in self.names_of(1)]
         old += (self.home / ".triple-c-uploads").iterdir()
-        (self.waits / "of somebody").write_bytes(b"")
-        for path in (*old, self.waits / "of somebody"):
-            os.utime(path, (time.time() - 25 * 3600,) * 2)
-        self.assertTrue(self.add(0, 1, b"x", key=4, name="next")["done"])
+        self.assertEqual(len(old), 2)
+        # Not before a day, however old the content is.
+        for path in old:
+            os.utime(path, (time.time() - 99 * 24 * 3600,) * 2)
+        self.assertTrue(self.add(0, 1, b"x", key=4, name="early", change=lambda text: self.later(text, 23))["done"])
+        self.assertEqual([path.exists() for path in old], [True, True])
+        self.assertTrue(self.add(0, 1, b"x", key=4, name="next", change=self.later)["done"])
         self.assertEqual([path.exists() for path in old], [False, False])
         self.assertTrue((self.waits / "of somebody").exists())
-        self.assertEqual(self.begun(key=3)["received"], BLOCK)
         self.assertEqual(self.begun(key=1)["received"], 0)
+
+    def test_what_somebody_else_put_there_is_left_alone_and_hinders_nothing(self):
+        """In a folder where all can write, such as /tmp, beside which something waits."""
+        self.waits.symlink_to(self.outside)
+        self.add(0, BLOCK)
+        [name] = [name for name in os.listdir(self.work) if name.startswith(".triple-c-upload-")]
+        more = name.rsplit("-", 2)[0] + f"-{4 * BLOCK}-" + "0" * 64
+        other = ".triple-c-upload-" + "a" * 32 + "-1-" + "0" * 64
+        for foreign in (more, other):
+            (self.work / foreign).write_bytes(b"")
+
+        def change(text):
+            whose = "follow_symlinks=False).st_uid == os.geteuid()"
+            self.assertIn(whose, text)
+            text = text.replace(whose, f"{whose} and os.fsdecode(name) not in {(more, other)!r}")
+            return self.later(text) if self.is_later else text
+
+        self.is_later = False
+        answer = self.add(BLOCK, 2 * BLOCK, change=change)
+        self.assertEqual(answer["received"], 2 * BLOCK)
+        self.is_later = True
+        self.assertTrue(self.add(2 * BLOCK, 6 * BLOCK, change=change)["done"])
+        self.assertTrue((self.work / more).exists() and (self.work / other).exists())
+
+    def test_only_what_is_ours_counts_as_waiting(self):
+        self.add(0, BLOCK)
+        change = lambda text: text.replace("follow_symlinks=False).st_uid == os.geteuid()", "follow_symlinks=False).st_uid == 1")
+        self.assertEqual(self.ask("begun", digits(self.work), digits("file"), f"{1:064x}", len(self.content), change=change)["received"], 0)
+        self.assertEqual(self.begun()["received"], BLOCK)
+
+    def test_the_file_that_was_taken_out_stays_for_a_day(self):
+        """If the program ends just after the exchange, it may be one that nobody has seen."""
+        self.file.write_bytes(b"old")
+        os.utime(self.file, (time.time() - 99 * 24 * 3600,) * 2)
+
+        def change(text):
+            after = "    out = os.stat(between, dir_fd=waiting.folder, follow_symlinks=False)\n"
+            self.assertIn(after, text)
+            return text.replace(after, "    os._exit(9)\n" + after)
+
+        self.add(0, 5 * BLOCK)
+        self.add(5 * BLOCK, 6 * BLOCK, version=self.version(), change=change)
+        self.assertNotEqual(self.code, 0)
+        self.assertEqual(self.file.read_bytes(), self.content)
+        [kept] = self.waits.iterdir()
+        self.assertEqual(kept.read_bytes(), b"old")
+        # The same upload again, one that is given up, and others take nothing of it.
+        self.add(0, BLOCK, name="same")
+        self.assertEqual(self.ask("give-up", digits(self.work), f"{1:064x}", len(self.content)), {"ok": True})
+        self.assertTrue(self.upload(version=self.version())["replaced"])
+        self.assertTrue(self.add(0, 1, b"x", key=4, name="next")["done"])
+        self.assertEqual(kept.read_bytes(), b"old")
+        self.assertTrue(self.add(0, 1, b"y", key=5, name="last", change=self.later)["done"])
+        self.assertFalse(kept.exists())
+
+    def test_what_waits_after_a_failed_exchange_is_again_for_nobody_else(self):
+        self.file.write_bytes(b"old")
+        self.file.chmod(0o666)
+        self.add(0, 5 * BLOCK)
+        exchange = "        renamed(waiting.folder, between, waiting.target, name, RENAME_EXCHANGE)\n    except"
+        # It cannot be done, somebody was faster, and it was ended before it could tidy up.
+        ends = {
+            "refused": "        raise OSError(errno.EPERM, '')\n",
+            "changed": f"        open({str(self.file)!r}, 'w').write('late')\n",
+            "ended": "        os.rename(between, kept, src_dir_fd=waiting.folder, dst_dir_fd=waiting.folder); os._exit(9)\n",
+        }
+        for how, does in ends.items():
+            with self.subTest(how=how):
+
+                def change(text):
+                    self.assertIn(exchange, text)
+                    return text.replace(exchange, does + exchange)
+
+                start = self.begun()["received"]
+                self.add(start, len(self.content), version=self.version(), change=change)
+                if how == "ended":
+                    # Taken up again with what is no longer right for the one that is there.
+                    self.assertEqual(self.add(len(self.content), len(self.content))["error"], "exists")
+                [waits] = self.waits.iterdir()
+                self.assertEqual(waits.stat().st_mode & 0o7777, 0o600)
+        # So also if it cannot get a name that is taken.
+        self.assertEqual(self.add(len(self.content), len(self.content)), {"ok": False, "error": "exists"})
+        self.assertEqual(waits.stat().st_mode & 0o7777, 0o600)
+
+    def test_what_waits_and_may_not_be_read_any_more_goes_on(self):
+        """It had the rights of a file that nobody may read, and was ended then."""
+        self.add(0, BLOCK)
+        [waits] = self.waits.iterdir()
+        for rights in (0o000, 0o444, 0o666):
+            waits.chmod(rights)
+            at = self.begun()["received"]
+            self.assertEqual(self.add(at, at + BLOCK)["received"], at + BLOCK)
+            [waits] = self.waits.iterdir()
+            self.assertEqual(waits.stat().st_mode & 0o7777, 0o600)
+
+    def test_a_file_that_has_arrived_is_said_to_be_there_also_without_room(self):
+        self.upload()
+        self.free(False)
+        found = self.begun()
+        self.assertEqual((found["received"], found["there"]["size"]), (0, len(self.content)))
+        self.assertTrue(self.add(4 * BLOCK, 6 * BLOCK)["again"])
+        # Another one there makes no room.
+        self.file.write_bytes(b"other")
+        self.assertEqual(self.begun()["error"], "no-room")
+
+    def test_a_file_is_on_the_disk_before_it_has_its_name_and_the_folder_after(self):
+        log = self.outside / "log"
+
+        def change(text):
+            notes = f"""
+def _notes(what, real):
+    def call(*rest, **named):
+        about = os.fstat(rest[0])
+        kind = "folder" if stat.S_ISDIR(about.st_mode) else "file"
+        with open({str(log)!r}, "a") as out: print(what if what == "name" else kind, file=out)
+        return real(*rest, **named)
+    return call
+"""
+            text = text.replace("def call(arguments):", notes + "def call(arguments):")
+            text = text.replace("    return does(*rest)", '    os.fsync = _notes("sync", os.fsync)\n    return does(*rest)')
+            self.assertIn("if renameat2(folder", text)
+            return text.replace("if renameat2(folder", 'if _notes("name", renameat2)(folder')
+
+        for old in (None, b"old"):
+            if old:
+                self.file.write_bytes(old)
+            self.assertTrue(self.add(0, 1, b"x", version=self.version() if old else "none", change=change)["done"])
+            # The first name is the one with which it tries what the disk can do.
+            self.assertEqual(log.read_text().split(), ["name", "file", "name", "folder"], old)
+            log.write_text("")
+
+        # A disk that cannot promise it for the folder has given the name all the same.
+        def change(text):
+            late = "_real = os.fsync\ndef _late(one):\n    if stat.S_ISDIR(os.fstat(one).st_mode): raise OSError(errno.EINVAL, '')\n    _real(one)\nos.fsync = _late\n\n\n"
+            return text.replace("def may_write(", late + "def may_write(")
+
+        self.assertTrue(self.add(0, 1, b"x", name="next", change=change)["done"])
+
+    def test_each_part_of_the_last_look_puts_the_file_back(self):
+        """Another file, one of another time, and one of another size, each alone."""
+        exchange = "        renamed(waiting.folder, between, waiting.target, name, RENAME_EXCHANGE)\n    except"
+        path = repr(str(self.file))
+        for number, (what, does, late) in enumerate((
+            # Another file with the same time and size.
+            ("number", f"_s = os.stat({path}); os.rename({path}, {path} + '.was'); open({path}, 'wb').write(b'new'); os.utime({path}, ns=(0, _s.st_mtime_ns))", b"new"),
+            ("time", f"open({path}, 'r+b').write(b'new'); os.utime({path}, ns=(0, 5 * 10**9))", b"new"),
+            ("size", f"_s = os.stat({path}); open({path}, 'ab').write(b'more'); os.utime({path}, ns=(0, _s.st_mtime_ns))", b"oldmore"),
+        )):
+            with self.subTest(what=what):
+
+                def change(text):
+                    self.assertIn(exchange, text)
+                    return text.replace(exchange, f"        {does}\n{exchange}")
+
+                self.file.write_bytes(b"old")
+                self.add(0, 5 * BLOCK, key=number)
+                answer = self.add(5 * BLOCK, 6 * BLOCK, key=number, version=self.version(), change=change)
+                self.assertEqual(answer, {"ok": False, "error": "changed"})
+                self.assertEqual(self.file.read_bytes(), late)
+                self.assertEqual(self.begun(key=number)["received"], len(self.content))
+
+    def test_a_new_file_never_runs_with_the_rights_of_its_owner(self):
+        self.file.write_bytes(b"old")
+        self.file.chmod(0o6755)
+        self.assertEqual(self.file.stat().st_mode & 0o7777, 0o6755)
+        self.assertTrue(self.upload(version=self.version())["replaced"])
+        self.assertEqual(self.file.stat().st_mode & 0o7777, 0o755)
 
     def names_of(self, key):
         place = os.fsencode(self.work).hex()
