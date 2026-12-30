@@ -1393,6 +1393,89 @@ async fn the_owner_has_placing_tried_again() {
     }
 }
 
+/// Then nothing was cut off: it was not even begun.
+#[tokio::test]
+async fn the_last_start_does_not_hide_why_it_failed() {
+    let world = World::new().await;
+    let app = world.unpacked().await;
+    world.mover.begin_placing(MOVE, 2);
+    world.mover.knobs().cut_off = usize::MAX;
+    let said = json!({
+        "ok": true, "state": "placing", "unpacked": { "bundles": 2, "files": 0, "bytes": 0 },
+        "failed": { "verb": "place", "error": "no-room", "needed": 9, "free": 1, "at": 7 },
+        "steps": 5,
+    });
+    world.mover.knobs().says = Some(Box::new(move |_| Some(said.to_string())));
+    accepted(app.place(2).await);
+    world.until("failure IS NOT NULL").await;
+    for (begun_at, why) in [
+        ("NULL", "no-room"),
+        ("now() - interval '1 hour'", "cut-off"),
+    ] {
+        world
+            .run(&format!(
+                "UPDATE moves SET work = 'place', failure = NULL, starts = 200, tries = 0, steps = 1,
+                     failed_at = 7, begun_at = {begun_at}, look_at = now()"
+            ))
+            .await;
+        world.until("failure IS NOT NULL").await;
+        assert_eq!(world.one("failure->'error'").await, why);
+    }
+    world.finish().await;
+}
+
+/// Nobody asks for it any more, so it goes on for as long as it takes, and its reason stays.
+#[tokio::test]
+async fn an_ended_copy_is_tried_each_hour_until_there_is_room() {
+    let world = World::new().await;
+    let app = world.unpacked().await;
+    world.mover.begin_placing(MOVE, 2);
+    let mut at = 0;
+    world.mover.knobs().cut_off = usize::MAX;
+    world.mover.knobs().says = Some(Box::new(move |_| {
+        at += 1;
+        let said = json!({
+            "ok": true, "state": "placing", "unpacked": { "bundles": 2, "files": 0, "bytes": 0 },
+            "failed": { "verb": "place", "error": "no-room", "needed": 9, "free": 1, "at": at },
+        });
+        Some(said.to_string())
+    }));
+    accepted(app.place(2).await);
+    world.until("failure IS NOT NULL").await;
+    world
+        .run("UPDATE moves SET used_at = now() - interval '2 days'")
+        .await;
+    let now = chrono::Utc::now();
+    moves::prune(&world.setup.pool, now).await.unwrap();
+    let waits = "coalesce(look_at > now() + interval '30 minutes', false)";
+    world.until(waits).await;
+    let begun = || {
+        let knobs = world.mover.knobs();
+        knobs.begun.iter().filter(|one| one[0] == "place").count()
+    };
+    let before = begun();
+    // As after a week of it, in which some were cut off too.
+    world
+        .run("UPDATE moves SET starts = 199, look_at = now()")
+        .await;
+    for hour in 1..=4 {
+        soon(async {
+            while begun() < before + hour {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        world.until(waits).await;
+        assert_eq!(world.one("failure->'error'").await, "no-room", "{hour}");
+        assert_eq!(world.one("failure->'needed'").await, 9);
+        world.run("UPDATE moves SET look_at = now()").await;
+    }
+    world.mover.knobs().cut_off = 0;
+    world.mover.knobs().says = None;
+    world.until("placed IS NOT NULL").await;
+    world.finish().await;
+}
+
 #[tokio::test]
 async fn a_copy_that_can_never_be_placed_can_be_taken_back() {
     for has_ended in [false, true] {

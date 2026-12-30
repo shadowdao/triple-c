@@ -252,9 +252,10 @@ impl Look<'_> {
         }
         // The one from before the start is not news.
         let last = answer.failed.as_ref().map(|failed| failed.at);
-        let new = answer.failed.filter(|failed| {
-            row.begun_at.is_some() && failed.verb == work && Some(failed.at) != row.failed_at
-        });
+        let (new, known) = match answer.failed.filter(|failed| failed.verb == work) {
+            Some(failed) if row.begun_at.is_none() => (None, Some(failed)),
+            failed => (failed.filter(|one| Some(one.at) != row.failed_at), None),
+        };
         let is_before_placing = answer.state == Some(Stage::Sending);
         let tries = match steps > row.steps {
             // Then it goes on as if it had got no further, and comes to an end.
@@ -294,7 +295,8 @@ impl Look<'_> {
             return self.give_up_work().await;
         }
         if tries >= MOST_TRIES + if can_be_ended { MOST_ENDS } else { 0 } {
-            let failure = Failure::of(Fault::CutOff);
+            // If nothing was begun since it failed, that is still the reason, and nothing was cut off.
+            let failure = known.map_or_else(|| Failure::of(Fault::CutOff), Failure::from);
             return self
                 .failed(
                     work,
@@ -549,9 +551,10 @@ impl Look<'_> {
         let row = &self.row;
         // What is all in its place can stay there. What is not has to come to an end.
         if row.state != State::Open && !row.is_placed {
-            // Nobody else would try again.
+            // Nobody else would try again. An hour later it is as if somebody had asked for it, for
+            // as long as it takes until, say, there is room.
             sqlx::query(
-                "UPDATE moves SET tries = 0, begun_at = NULL, failure = $3, look_at = $4
+                "UPDATE moves SET tries = 0, starts = 0, begun_at = NULL, failure = $3, look_at = $4
                  WHERE id = $1 AND work = $2",
             )
             .bind(row.id)
