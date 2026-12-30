@@ -64,7 +64,7 @@ fn read(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(super) fn to_hex(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(2 * bytes.len());
     for byte in bytes {
         let _ = write!(text, "{byte:02x}");
