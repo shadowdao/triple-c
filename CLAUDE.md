@@ -1219,6 +1219,7 @@ never a "move".
     Where git does not answer any more, nothing new comes. A yes covers the reason that was shown, not a worse one, and the folder or repository
     that was shown, not another one of its name. Something new that can be ticked needs the same tests (`tests/project.rs`, "a yes and a no").
   - A key that was found only after it was sent is said until the end (`KeySent`, `HistoryKeySent`), also after a restart.
+  - A file that is too large to be searched comes only if that was said when somebody chose it (`Before::was_unsearched`), else it stays and is named (`Unsearched`).
   - **Neither `tar` nor `find` ends when a disk gives an error.** `tar` fills up with zeros and exits 0, so what it says is read line by line
     (`Watched`; an unknown line counts as an error), and each file that ends with a zero is read once more by something else and compared
     (`Inside::differing`), for `~/.claude` too. A folder that `find` could not list is `mark::INCOMPLETE`: nothing in it counts as removed, and it is named (`Unlisted`).
