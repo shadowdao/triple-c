@@ -2565,6 +2565,9 @@ or beside its folder as `.triple-c-upload-...` if that is on another disk.
   how much is `received`. Whoever chooses the same file for the same folder within a day goes on; it can have another name there.
   What waits for longer than a day is removed by the next upload into that system, and `POST .../uploads/give-up` does it
   at once. What waits beside a folder on another disk goes only with an upload into that same folder.
+- **The page keeps a note of what is not finished in the storage of its tab**, for when it is loaded again. A tab that is opened from
+  another one gets a copy of that storage, so each note names the page that sends the file. As long as that page is open, which a Web Lock
+  with its name says, the note is dropped in other tabs: they neither show the file as missing nor can they throw it away.
 - **If the answer to the last piece is lost, send that piece again**: the answer is `done` if just this file has the name by then. `POST`
   alone cannot tell: it says that nothing is `received` any more, and what is `there`. For that the system reads the whole file,
   which with 4 GB on a disk that reads less than about 100 MB a second can take longer than the 40 seconds that there are.

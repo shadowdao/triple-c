@@ -314,10 +314,13 @@ Press **Files** at a system, or beside a terminal (on a phone it is the sign of 
 On a wide screen, **Files** above a terminal opens the list beside it, and the terminal gets a little narrower. **Close** puts it away.
 
 - **Put the path into the terminal** is there after an upload, and under **...** at each file and folder. The path is typed where the
-  cursor is, with quotes if it needs them and without Enter: so you can name a file to Claude or in a command.
+  cursor is, with quotes if it needs them and without Enter: so you can name a file to Claude or in a command. After an upload only the
+  paths are put there that you have not put there yet. While the box **Write** is open, the path goes into your message.
 - Drop files on the list to upload them. A picture that you drop on Claude's terminal goes into a message to Claude, as before.
-- Uploads go on while the list is closed, and the button says so. If you leave the terminal, you are asked first.
-- **In a tab of its own** opens the page with the files, where uploads go on whatever you do in the terminal.
+- Uploads go on while the list is closed, and the button says so. It also says when all is done, or that a file is
+  missing after you have loaded the page again. If you leave the terminal, you are asked first.
+- **In a tab of its own** opens the page with the files, where uploads go on whatever you do in the terminal. Those that you have begun
+  beside the terminal go on there, and only there you see them.
 - On a narrow screen, or if the text is made much larger, **Files** opens that page at once.
 
 ### Upload
