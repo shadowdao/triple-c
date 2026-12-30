@@ -2751,6 +2751,7 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   overflow-y: auto;
   overflow-wrap: anywhere;
 }
+
 .crumbs li {
   display: flex;
   align-items: center;

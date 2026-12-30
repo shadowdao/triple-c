@@ -2556,6 +2556,23 @@ comes can be mixed from old and new.
 - A browser has to take about 5 KB a second, or the download ends. So does a backup that makes hard links to the file, or
   a `chown -R` over it: for the service that is a file that changes.
 
+**A folder as a zip.** `POST /api/systems/ID/files/zip` with `{"path": ...}` counts what is in a folder and answers with two links that
+work as those above: `url` with all of it, and `url_without_secrets` without the files whose names look as if there were a key in them. `secrets`
+has the first 20 of these names, and `more_secrets` how many more there are; the page asks before it uses one of the links.
+
+- **It is packed as it is sent**: nothing of it is written on the disk of the system or of the service, and neither keeps more than the piece that is on
+  its way, and the names. So nobody knows how long it will be, and it cannot go on after a cut (no `Range`).
+- **One that broke off can be told from a whole one.** The answer then ends without its proper end, which browsers show as a failed
+  download, and the zip has no directory, so no program opens it. A proxy in front of the service must pass that on as it is.
+- At most 50,000 files and folders with 4 GB before they are packed. It is counted for at most 7 seconds. What does not fit is refused with
+  `too_many`, `folder_too_large` or `not_counted`, and `largest` names what in the folder has the most. If it grows beyond that while it is sent, it breaks off.
+- No link is followed, also none that takes the place of a file meanwhile. Pipes, devices, what the kernel makes up (`/proc`), folders in more than 100
+  others, and uploads that are not finished are left out. What is left out is named in `What is not in this zip.txt`, up to 1,000 of each kind.
+- Each file has its time and its rights (never setuid or setgid), and a name that every computer takes, by the same rules as a single download.
+- Of a file that grows only what it had at the beginning comes, and one that was changed meanwhile, or got
+  shorter, is named in the list.
+- It counts as one of the 2 downloads of a person, with the same speed. The activity log has it as `download_folder`, without a name.
+
 **Uploads.** A page cuts a file into pieces of 992 KiB at most and sends each with `PUT /api/systems/ID/files/uploads`: a line of
 JSON, and behind it the bytes. The last one gives the file its name, so **nobody ever sees a part of a file under its
 name**, whatever goes away in the middle. Before it, all waits in `.triple-c-uploads` in the same one of the three places,
