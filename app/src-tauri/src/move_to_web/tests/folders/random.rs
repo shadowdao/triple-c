@@ -81,7 +81,11 @@ async fn git_says_the_same_of_whatever_happened() {
         let shown = folders.shown();
         let one = repository(&shown, "shop");
         assert!(one.obstacles.is_empty(), "{seed} {:?}", one.obstacles);
-        let chosen = ready(folders.choose(&world.inside(), &only(&["shop"])).await);
+        let chosen = ready(
+            folders
+                .choose(&world.inside(), &agreed(&["shop"], &["shop"]))
+                .await,
+        );
         let Some((root, items)) = world.place(&chosen) else {
             return;
         };
@@ -136,7 +140,7 @@ async fn git_says_the_same_of_whatever_happened() {
         let lines = git(&here, &["status", "--porcelain", "-uall", "--no-renames"]);
         let lines: BTreeSet<&str> = lines.lines().map(|line| &line[3..]).collect();
         let lines = lines.len() as u64;
-        assert_eq!(one.changed, lines, "{seed}");
+        assert_eq!(one.changed, Some(lines), "{seed}");
         stashes += chosen.repositories[0].stashes;
         changed += lines;
     }

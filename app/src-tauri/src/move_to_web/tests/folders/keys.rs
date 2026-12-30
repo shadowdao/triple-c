@@ -63,7 +63,7 @@ async fn what_looks_like_a_key_is_never_ticked_also_if_git_tracks_it() {
 
     // The history has the name of the one, so it needs a yes too.
     let history = &repository(&shown, "shop").history;
-    assert!(history.needs_yes && !history.is_unsure, "{history:?}");
+    assert!(history.needs_yes && history.open.is_empty(), "{history:?}");
     let reasons = [
         ("deploy.key", Why::Key),
         // Its name says nothing, but git has the file.
@@ -491,11 +491,11 @@ async fn an_address_with_a_password_in_a_log_stays_with_its_log() {
     let shop = repository(&shown, "shop");
     assert_eq!(shop.left_logs, 2);
     assert!(shop.obstacles.is_empty());
-    let chosen = world.chosen(&only(&["shop"])).await;
+    let chosen = world.chosen(&agreed(&["shop"], &["shop"])).await;
     let has = |path: &str| chosen.files.iter().any(|file| file.path == path);
     assert!(!has("shop/.git/logs/HEAD") && !has("shop/.git/info/exclude"));
     assert!(has("shop/.git/logs/refs/heads/main"));
-    world.arrives(&only(&["shop"])).await;
+    world.arrives(&agreed(&["shop"], &["shop"])).await;
 }
 
 /// Whoever cannot look into something says so, and does not call it a key.
@@ -503,16 +503,22 @@ async fn an_address_with_a_password_in_a_log_stays_with_its_log() {
 async fn what_nobody_could_look_into_is_counted() {
     let world = World::new();
     world.work("docs/picture", b"\x89PNG\0\0");
-    world.work("docs/large.txt", "a line\n".repeat(400_000));
+    world.work("docs/large.txt", "a line\n".repeat(2_500_000));
     world.work("docs/keys/large.rs", "// a line\n".repeat(400_000));
     world.work("docs/a", "a");
+    // Longer than what is looked at in one go.
+    let long = "a line\n".repeat(400_000);
+    world.work("docs/long.txt", format!("{long}{}\n{long}", token()));
     let shown = world.folders().await.shown();
     let docs = folder(&shown, "docs");
     assert_eq!(docs.not_searched.count, 2, "{docs:?}");
     // Its name is one of keys, so it does not go unseen.
     assert_eq!(
         keys_of(&shown, "docs"),
-        [("docs/keys/large.rs".to_string(), Why::HasKey, false)]
+        [
+            ("docs/keys/large.rs".to_string(), Why::HasKey, false),
+            ("docs/long.txt".to_string(), Why::HasKey, false)
+        ]
     );
 }
 

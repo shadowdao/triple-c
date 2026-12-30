@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use super::choose::{amounts, hooks, lost, over, Amount, Choice, Chosen};
 use super::config::Lost;
+use super::history::Open;
 use super::links::Word;
 use super::names::in_git;
 use super::repositories::{is_git, Belongs, Obstacle};
@@ -73,6 +74,10 @@ pub struct Runs {
     #[serde(flatten)]
     pub thing: Thing,
     pub word: Word,
+    /// **To be said with it.** It is a repository without a folder of work, and all its
+    /// versions come with it. Nobody has looked for keys in any of them, not by their names
+    /// either, so the yes to this is one to that too.
+    pub has_unseen_history: bool,
 }
 
 /// Something in a history that may be a key, below the folder of the repository.
@@ -92,8 +97,8 @@ pub struct History {
     /// were looked at in it. A key in an older version of a harmless file, or in what nothing
     /// points to any more, such as a dropped stash, would come too.
     pub is_only_by_names: bool,
-    /// Not all of it could be looked through.
-    pub is_unsure: bool,
+    /// What nobody knows of it. Each needs a yes as a reason does.
+    pub open: BTreeSet<Open>,
     /// It only comes if somebody says yes to that.
     pub needs_yes: bool,
     /// How much its `.git` is.
@@ -140,9 +145,11 @@ pub struct Repository {
     pub branch: Option<String>,
     /// Commits that no remote is known to have, whatever names them. None if nobody can say it.
     pub ahead: Option<u64>,
-    /// Files that are changed or new.
-    pub changed: u64,
-    pub stashes: u64,
+    /// Files that are changed or new. None if git was not asked: that is not known then, and a
+    /// page has to say so.
+    pub changed: Option<u64>,
+    /// As `changed`.
+    pub stashes: Option<u64>,
     /// Files that git was told not to look at: they may be changed or not.
     pub unwatched: u64,
     pub pushed: Pushed,
@@ -277,6 +284,7 @@ impl Folders {
             .map(|(word, path)| Runs {
                 thing: thing(path.clone()),
                 word: *word,
+                has_unseen_history: *word == Word::BareRepository,
             })
             .collect();
 
@@ -462,7 +470,7 @@ impl Folders {
             if is_out[here] {
                 continue;
             }
-            if above != ROOT && is_git(tree, id) {
+            if is_git(tree, id) {
                 is_out[here] = true;
                 let mut parts = tree
                     .all_in(id)
@@ -504,17 +512,15 @@ impl Folders {
         }
         let all = self.repositories.iter().zip(obstacles).enumerate();
         all.map(|(number, (one, obstacles))| {
-            let known = one.known.as_ref();
-            let (changed, stashes) = (
-                changed[number] + known.map_or(0, |known| known.gone),
-                known.map_or(0, |known| known.stashes.count),
-            );
+            let (known, against) = (one.known.as_ref(), &self.against[number]);
+            let changed = known.map(|known| changed[number] + known.gone);
+            let stashes = known.map(|known| known.stashes.count);
             let ahead = known.filter(|known| !known.has_lost_remote);
             let ahead = ahead.and_then(|known| known.ahead);
             let unwatched = known.map_or(0, |known| known.unwatched);
             let has_more = !one.left_modules.is_empty() || !one.left_worktrees.is_empty();
             let pushed = match known {
-                _ if changed > 0 || stashes > 0 || ahead > Some(0) => Pushed::NotAll,
+                _ if changed > Some(0) || stashes > Some(0) || ahead > Some(0) => Pushed::NotAll,
                 Some(known) if known.head.is_some() && ahead == Some(0) => {
                     if unwatched > 0 || has_more {
                         Pushed::Unknown
@@ -538,21 +544,20 @@ impl Folders {
                 pushed,
                 obstacles,
                 history: History {
-                    reasons: known.map_or_else(Vec::new, |known| {
-                        let all = known.history.keys.iter().take(MOST_REASONS);
-                        all.map(|(why, one)| Reason {
+                    reasons: against
+                        .keys
+                        .iter()
+                        .take(MOST_REASONS)
+                        .map(|(why, one)| Reason {
                             name: name(one),
                             why: *why,
                         })
-                        .collect()
-                    }),
-                    more_reasons: known.map_or(0, |known| {
-                        known.history.more
-                            + known.history.keys.len().saturating_sub(MOST_REASONS) as u64
-                    }),
+                        .collect(),
+                    more_reasons: against.more
+                        + against.keys.len().saturating_sub(MOST_REASONS) as u64,
                     is_only_by_names: known.is_some(),
-                    is_unsure: known.is_some_and(|known| known.history.is_unsure),
-                    needs_yes: one.needs_yes(),
+                    open: against.open.clone(),
+                    needs_yes: self.needs_yes(number),
                     amount: std::mem::take(&mut sizes[number]),
                 },
                 lost: lost(self, one),

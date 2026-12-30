@@ -2,6 +2,7 @@
 //! more than there is room for.
 
 use super::super::super::folders::ask;
+use super::super::super::folders::budget::Budget;
 use super::super::super::folders::names::{in_git, is_place};
 use super::super::super::folders::repositories::Obstacle;
 use super::super::super::folders::tree::{self, Tree};
@@ -238,7 +239,7 @@ fn record(kind: char, size: &str, path: &str) -> Vec<u8> {
 fn parsed(records: &[Vec<u8>], end: &str) -> Result<Tree, MoveError> {
     let mut data = records.concat();
     data.extend_from_slice(end.as_bytes());
-    Tree::parse(&mut &data[..])
+    Tree::parse(&mut &data[..], &Budget::default())
 }
 
 /// With names of one letter, the limit for the names would only come after gigabytes.
@@ -255,7 +256,7 @@ fn a_list_of_short_names_without_an_end_ends_the_look() {
     }
     let one = b"r\tf\t3\t1.0\t644\t1:1\ta\0\0";
     let mut list = Endless(std::io::Cursor::new(one.repeat(1_000)));
-    let found = tree::Tree::parse(&mut list);
+    let found = tree::Tree::parse(&mut list, &Budget::default());
     let wanted = MoveError::TooManyThings { name: "a".into() };
     assert_eq!(found.unwrap_err(), wanted);
 }
@@ -363,7 +364,8 @@ async fn an_answer_without_an_end_is_given_up() {
     }
 }
 
-/// All names together count, not each by itself: 6 GB are never kept, however they come.
+/// All names together count, not each by itself, however they come: with little room, and less
+/// memory than would be needed for all that is sent. And of many large indexes, none is kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn long_names_from_git_take_no_memory_without_end() {
     const LIMITED: &str = "TRIPLE_C_TEST_HAS_A_LIMIT";
@@ -371,7 +373,7 @@ async fn long_names_from_git_take_no_memory_without_end() {
         let name =
             "move_to_web::tests::folders::hostile::long_names_from_git_take_no_memory_without_end";
         let done = Command::new("sh")
-            .args(["-c", "ulimit -d 1000000 && exec \"$0\" \"$@\""])
+            .args(["-c", "ulimit -d 250000 && exec \"$0\" \"$@\""])
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", name])
             .env(LIMITED, "yes")
@@ -381,19 +383,22 @@ async fn long_names_from_git_take_no_memory_without_end() {
         assert!(done.status.success() && said.contains("1 passed"), "{said}");
         return;
     }
-    for part in ["filtered", "tracked", "before", "config", "history"] {
-        // Below 1,000 signs each, a name of a branch may come.
+    // 50 to 300 MB each, of which 8 may be held, and 32 may come.
+    let budget = || Budget::of(8 << 20, 32 << 20);
+    for part in ["filtered", "tracked", "before", "config", "history", "refs"] {
+        // Longer than this, no branch comes.
         let (count, long, front) = match part {
-            "before" => (3_000_000, 900, "1\\t1.0\\t1:1\\trefs/heads/"),
-            "tracked" => (100_000, 60_000, "H 100644 0 0\\t"),
-            _ => (100_000, 60_000, ""),
+            "before" => (330_000, 150, "1\\t1.0\\t1:1\\trefs/heads/"),
+            "tracked" => (5_000, 60_000, "H 100644 0 0\\t"),
+            _ => (5_000, 60_000, ""),
         };
+        let end = if part == "refs" { "\\n" } else { "\\0" };
         let world = World::new();
         world.repository("shop");
         world.instead("diff-tree", &format!(
-            "x=$(head -c {long} /dev/zero | tr '\\0' a); {{ printf '=repository\\0=part {part}\\0'; seq 1 {count} | sed \"s|.*|{front}&$x|\" | tr '\\n' '\\0'; }} | gzip -1"
+            "x=$(head -c {long} /dev/zero | tr '\\0' a); {{ printf '=repository\\0=part {part}\\0'; seq 1 {count} | sed \"s|.*|{front}&$x|\" | tr '\\n' '{end}'; }} | gzip -1"
         ));
-        let found = look(&world.inside()).await.unwrap_err();
+        let found = look_within(&world.inside(), budget).await.unwrap_err();
         assert_eq!(
             found,
             MoveError::TooMuchOfGit {
@@ -402,6 +407,15 @@ async fn long_names_from_git_take_no_memory_without_end() {
             "{part}"
         );
     }
+    let world = World::new();
+    for number in 0..20 {
+        let git = world.workspace.join(format!("r{number}/.git"));
+        world.init(&format!("r{number}"));
+        let index = std::fs::File::create(git.join("index")).unwrap();
+        index.set_len(16 << 20).unwrap();
+        std::fs::write(git.join(format!("sharedindex.{}", "0".repeat(40))), "").unwrap();
+    }
+    look_within(&world.inside(), budget).await.unwrap();
 }
 
 /// The same each time: what is found has to be found again.

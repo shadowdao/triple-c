@@ -17,7 +17,9 @@ use std::io::{BufRead, BufReader, Read};
 
 use sha2::{Digest, Sha256};
 
+use super::budget::{Budget, Lent};
 use super::config::{autocrlf, values, Remote, Setting};
+use super::history::MOST_REASONS;
 use super::names::{in_git, is_like_git, is_ref, is_sum, Stage};
 use super::repositories::Repository;
 use super::search::{named, Named};
@@ -35,20 +37,38 @@ use crate::move_to_web::keys;
 /// behind each thing or none at all, so an empty record is never in it: one, or two
 /// if the last was not ended, and then `=end` with its exit code are the end.
 ///
-/// `timeout` stays in the group of the script (`--foreground`), so that it ends
-/// with all others when nobody listens any more.
+/// Each call of git has a session of its own, and all in it are ended with it: git has
+/// children, and one of them that is left keeps the output open, for which everything here
+/// would wait. `timeout` alone does not do that: with `--foreground` it ends only git, as that
+/// of BusyBox always does, and without it git is in a group that nobody ends when the app is gone.
+/// Here the first line of `ALONE` does: the input of the script ends then (`inside.rs`).
 pub const ASK: &str = r#"
-command -v timeout >/dev/null && command -v sed >/dev/null || exit 3
+command -v timeout >/dev/null && command -v sed >/dev/null && command -v setsid >/dev/null || exit 3
 input "$3"
+ALONE='
+  (exec <&3 3<&- >/dev/null 2>&1; while read -r _; do :; done; kill -s KILL 0) &
+  "$@" 3<&- 2>/dev/null
+  code=$?
+  # Over its time, or ended by somebody: nothing of it is of use, this neither.
+  case $code in 12[4-7] | 1[3-9]? | 2??) kill -s KILL 0 ;; esac
+  trap "" TERM
+  kill -s TERM 0
+  exit "$code"
+'
 W=$2
 nl='
 '
+# That of BusyBox has no groups, and does not know the word.
+F=--foreground
+timeout $F 5 true 2>/dev/null || F=
 told() {
-  # All questions to one repository have one time together.
-  left=$((END - $(date +%s)))
+  # All questions to one repository have one time together, and all repositories too.
+  now=$(date +%s)
+  left=$((END - now))
+  [ "$left" -lt $((LAST - now)) ] || left=$((LAST - now))
   [ "$left" -gt 0 ] || return 124
   [ "$left" -lt "$T" ] || left=$T
-  timeout --foreground -k 5 "$left" git --no-pager "$@" 2>/dev/null
+  setsid sh -c "$ALONE" sh timeout $F -k 5 "$left" git --no-pager "$@"
 }
 g() { told "$@" </dev/null; }
 part() {
@@ -126,6 +146,8 @@ repository() {
     [ "$n" -lt 2000 ] || return
   done
   unset IFS
+  # Else `git stash list` opens `.mailmap`, or what the settings name.
+  with log.mailmap false
   with triple-c.look yes
   [ "$(g config --get triple-c.look)" = yes ] || return
   part settings settings
@@ -156,14 +178,18 @@ repository() {
   part after seen
   [ "$3" = - ] && return
   # Tags, notes and all else too, and the `HEAD` of each worktree.
+  # The names in a tree or a file that a tag points to are not in any commit.
+  part kinds g for-each-ref '--format=%(objecttype) %(*objecttype)'
   part ahead g rev-list --count --exclude=refs/stash --all --not --remotes
   part history history
 }
 export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0
+# It hides commits, and does not come.
+export GIT_GRAFT_FILE=/dev/null
 export GIT_ALLOW_PROTOCOL=none GIT_SSH_COMMAND=false GIT_ASKPASS=false GIT_EDITOR=false
 {
   if command -v git >/dev/null; then
-    T=$4 L=$5
+    T=$4 L=$5 LAST=$(($(date +%s) + $6))
     ulimit -d 2097152 2>/dev/null
     set -f
     IFS=$nl
@@ -182,16 +208,12 @@ export GIT_ALLOW_PROTOCOL=none GIT_SSH_COMMAND=false GIT_ASKPASS=false GIT_EDITO
 /// Seconds for all questions about one repository, and for all names in its history.
 const FOR_ONE: u32 = 900;
 const FOR_HISTORY: u32 = 300;
-/// Texts of one part that are kept: the branches, the settings.
-const MOST_TEXT: usize = 32 << 20;
+/// For all repositories: those behind it are not asked, and come without their history.
+const FOR_ALL: u32 = 2_700;
+/// Of one line in a text. No name that may come is as long.
+const MOST_LINE: usize = 4 << 10;
 const MOST_NAMED: usize = 1_000;
 const MOST_THINGS: u64 = 10_000_000;
-/// Bytes of one part, whether they are kept or not. A thing can have 64 KiB.
-const MOST_PART: u64 = 1 << 30;
-/// Bytes that are kept, of all repositories together: `before`, `after`, the settings, and names.
-const MOST_KEPT: usize = 128 << 20;
-/// What a thing takes besides its own text.
-const FOR_EACH: usize = 128;
 /// Names in a history that were looked at already.
 const MOST_REMEMBERED: usize = 1_000_000;
 
@@ -203,24 +225,39 @@ pub struct Sum {
 }
 
 impl Sum {
-    fn of(lines: &[u8]) -> Sum {
+    fn of(lines: Lines) -> Sum {
         Sum {
-            count: lines.iter().filter(|byte| **byte == b'\n').count() as u64,
-            sha256: crate::move_to_web::pack::hex(&Sha256::digest(lines)),
+            count: lines.count,
+            sha256: crate::move_to_web::pack::hex(&lines.sum.finalize()),
         }
     }
 }
 
-/// What looks like a key in the history, the index, or a file that git has. **In the history
-/// itself only names were looked at**, and what nothing points to has none.
+/// Lines that are counted and not kept.
+#[derive(Default)]
+struct Lines {
+    count: u64,
+    sum: Sha256,
+}
+
+impl Lines {
+    fn add(&mut self, line: &[u8]) {
+        self.count += 1;
+        self.sum.update(line);
+        self.sum.update(b"\n");
+    }
+}
+
+/// What the names alone say, in all commits and in the index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct History {
-    /// Names of keys, then files with one in them, then what is doubtful. All need a yes.
+pub struct Names {
     pub keys: BTreeSet<(Why, String)>,
     /// More than are kept.
     pub more: u64,
-    /// Not all of it was looked through.
-    pub is_unsure: bool,
+    /// All of these were read.
+    pub has_index: bool,
+    /// The search through all commits came to its end.
+    pub has_history: bool,
 }
 
 /// What the name alone says, below the folder of the repository.
@@ -233,31 +270,25 @@ pub fn by_name(path: &str) -> Option<Why> {
     }
 }
 
-impl History {
-    fn name(&mut self, path: &str) {
-        if let Some(why) = by_name(path) {
-            self.add(why, path);
+impl Names {
+    fn look_at(&mut self, path: &[u8], kept: &mut Lent) -> Result<(), MoveError> {
+        let path = String::from_utf8_lossy(path);
+        let Some(why) = by_name(&path) else {
+            return Ok(());
+        };
+        let path = keys::blanked_path(&path);
+        let length = path.len();
+        kept.keep(length)?;
+        if !self.keys.insert((why, path)) {
+            kept.give_back(length);
         }
-    }
-
-    /// Below the folder of the repository.
-    pub fn add(&mut self, why: Why, path: &str) {
-        let path = keys::blanked_path(path);
-        // The first of these is the one to tell.
-        for other in [Why::Key, Why::HasKey, Why::Doubtful] {
-            let other = (other, path.clone());
-            if other.0 < why && self.keys.contains(&other) {
-                return;
+        if self.keys.len() > MOST_REASONS {
+            if let Some((_, last)) = self.keys.pop_last() {
+                kept.give_back(last.len());
             }
-            if other.0 > why {
-                self.keys.remove(&other);
-            }
-        }
-        self.keys.insert((why, path));
-        if self.keys.len() > MOST_NAMED {
-            self.keys.pop_last();
             self.more += 1;
         }
+        Ok(())
     }
 }
 
@@ -289,7 +320,12 @@ pub struct Known {
     pub unwatched: u64,
     /// The name of a branch or a tag is no text.
     pub has_odd_ref: bool,
-    pub history: History,
+    pub names: Names,
+    /// Each branch, tag and so on leads to a commit.
+    pub points_to_commits: bool,
+    /// Things in the index of which there is nothing to look into: they are gone, are of
+    /// another kind now, or in the folder of another repository.
+    pub not_there: u64,
     /// `HEAD`, the refs, the logs and the index, before and after all of this.
     pub before: BTreeMap<String, Seen>,
     pub after: BTreeMap<String, Seen>,
@@ -311,6 +347,7 @@ pub async fn ask(
     inside: &Inside,
     mut tree: Tree,
     mut all: Vec<Repository>,
+    budget: &Budget,
 ) -> Result<(Tree, Vec<Repository>), MoveError> {
     let mut asked = Vec::new();
     let mut names: Vec<String> = Vec::new();
@@ -330,18 +367,18 @@ pub async fn ask(
         return Ok((tree, all));
     }
     let (input, mut arguments) = inside::names(names.iter().map(String::as_str));
-    arguments.extend([FOR_ONE, FOR_HISTORY].map(|seconds| seconds.to_string()));
+    arguments.extend([FOR_ONE, FOR_HISTORY, FOR_ALL].map(|seconds| seconds.to_string()));
+    let budget = budget.clone();
     let read = move |from: &mut dyn Read| {
-        let mut from = Parts::new(from);
+        let mut from = Parts::new(from, budget);
+        from.places = all.iter().map(|one| one.place).collect();
         for number in asked {
             if from.control()? != "=repository" {
                 // There is no git.
                 return Ok((tree, all));
             }
             let place = all[number].place;
-            // That of a worktree is a matter of its main repository.
-            let has_history = !all[number].is_worktree();
-            let known = from.known(&mut tree, place, has_history);
+            let known = from.known(&mut tree, place);
             all[number].known = known.map_err(|error| match error {
                 MoveError::TooManyProjectFiles => MoveError::TooMuchOfGit {
                     name: shown::name(&tree.path(place)),
@@ -362,19 +399,21 @@ struct Parts<'a> {
     record: Vec<u8>,
     /// Of all of it.
     things: u64,
-    /// Bytes that may still be kept.
-    room: usize,
+    budget: Budget,
+    /// The folders of all repositories.
+    places: HashSet<Id>,
     /// What comes next, if it was read already.
     waiting: Option<String>,
 }
 
 impl<'a> Parts<'a> {
-    fn new(from: &'a mut dyn Read) -> Self {
+    fn new(from: &'a mut dyn Read, budget: Budget) -> Self {
         Parts {
             from: BufReader::with_capacity(64 << 10, from),
             record: Vec::new(),
             things: 0,
-            room: MOST_KEPT,
+            budget,
+            places: HashSet::new(),
             waiting: None,
         }
     }
@@ -398,7 +437,7 @@ impl<'a> Parts<'a> {
             if !self.record.is_empty() {
                 self.things += 1;
                 size += self.record.len() as u64;
-                if self.things > MOST_THINGS || size > MOST_PART {
+                if self.things > MOST_THINGS || size > self.budget.of_part {
                     return Err(MoveError::TooManyProjectFiles);
                 }
                 take(&self.record)?;
@@ -413,61 +452,81 @@ impl<'a> Parts<'a> {
         }
     }
 
-    /// A part that is one text, with its last line break.
-    fn text(&mut self) -> Result<(Vec<u8>, bool), MoveError> {
-        let mut found = Vec::new();
-        self.from
-            .by_ref()
-            .take(MOST_TEXT as u64)
-            .read_until(0, &mut found)
-            .map_err(inside::broken)?;
-        match found.pop() {
-            Some(0) => {}
-            Some(_) if found.len() + 1 >= MOST_TEXT => return Err(MoveError::TooManyProjectFiles),
-            _ => return Err(MoveError::Interrupted),
+    /// A part that is one text, line by line and without what ends them. No more than
+    /// [`MOST_LINE`] of a line is ever held.
+    fn lines(
+        &mut self,
+        mut take: impl FnMut(&[u8]) -> Result<(), MoveError>,
+    ) -> Result<bool, MoveError> {
+        let mut line = std::mem::take(&mut self.record);
+        line.clear();
+        let mut size = 0;
+        loop {
+            let data = self.from.fill_buf().map_err(inside::broken)?;
+            if data.is_empty() {
+                return Err(MoveError::Interrupted);
+            }
+            let end = data.iter().position(|byte| matches!(byte, 0 | b'\n'));
+            let part = &data[..end.unwrap_or(data.len())];
+            line.extend_from_slice(&part[..part.len().min(MOST_LINE - line.len())]);
+            let (is_end, is_last) = (end.is_some(), end.is_some_and(|end| data[end] == 0));
+            let used = part.len() + usize::from(is_end);
+            self.from.consume(used);
+            size += used as u64;
+            if size > self.budget.of_part {
+                return Err(MoveError::TooManyProjectFiles);
+            }
+            if is_end && !(is_last && line.is_empty()) {
+                take(&line)?;
+                line.clear();
+            }
+            if is_last {
+                break;
+            }
         }
+        self.record = line;
         next(&mut self.from, &mut self.record)?;
         if !self.record.is_empty() {
             return Err(MoveError::Unexpected);
         }
         next(&mut self.from, &mut self.record)?;
         let code = self.record.strip_prefix(b"=end ");
-        Ok((found, code.ok_or(MoveError::Unexpected)? == b"0"))
+        Ok(code.ok_or(MoveError::Unexpected)? == b"0")
     }
 
     /// One line, or none if git had nothing to say.
     fn line(&mut self) -> Result<Option<String>, MoveError> {
-        let (text, is_good) = self.text()?;
-        let text = String::from_utf8(text).ok().filter(|_| is_good);
-        Ok(text
-            .map(|text| text.trim_end_matches('\n').to_string())
-            .filter(|text| !text.is_empty() && !text.contains('\n')))
+        let mut found = Vec::new();
+        let is_good = self.lines(|line| {
+            if found.len() < 2 {
+                found.push(String::from_utf8(line.to_vec()).unwrap_or_default());
+            }
+            Ok(())
+        })?;
+        let line = found.pop().filter(|line| is_good && !line.is_empty());
+        let line = line.filter(|_| found.is_empty());
+        self.budget.keep(line.as_ref().map_or(0, String::len))?;
+        Ok(line)
     }
 
     fn seen(&mut self) -> Result<BTreeMap<String, Seen>, MoveError> {
         let mut found = BTreeMap::new();
-        let mut room = self.room;
+        let budget = self.budget.clone();
         self.each(|record| {
             if let Some((path, seen)) = seen_of(record) {
                 // Everything else may change: it does not come.
                 if in_git(&path, false) == Some(Stage::Names) {
-                    keep(&mut room, path.len())?;
+                    budget.keep(path.len())?;
                     found.insert(path, seen);
                 }
             }
             Ok(())
         })?;
-        self.room = room;
         Ok(found)
     }
 
     /// None if git could not say all of it.
-    fn known(
-        &mut self,
-        tree: &mut Tree,
-        place: Id,
-        has_history: bool,
-    ) -> Result<Option<Known>, MoveError> {
+    fn known(&mut self, tree: &mut Tree, place: Id) -> Result<Option<Known>, MoveError> {
         let mut known = Known {
             settings: Vec::new(),
             filemode: true,
@@ -476,8 +535,8 @@ impl<'a> Parts<'a> {
             objects: "sha1",
             head: None,
             branch: None,
-            branches: Sum::of(b""),
-            stashes: Sum::of(b""),
+            branches: Sum::of(Lines::default()),
+            stashes: Sum::of(Lines::default()),
             left_refs: Vec::new(),
             more_left_refs: 0,
             replaces: false,
@@ -487,14 +546,18 @@ impl<'a> Parts<'a> {
             has_lost_remote: false,
             unwatched: 0,
             has_odd_ref: false,
-            history: History::default(),
+            names: Names::default(),
+            points_to_commits: false,
+            not_there: 0,
             before: BTreeMap::new(),
             after: BTreeMap::new(),
         };
         let (mut good, mut heard) = (BTreeSet::new(), BTreeSet::new());
         // Names that were looked at: one can come with each commit.
-        let mut names = Names::default();
-        let mut is_through = !has_history;
+        let mut names = Remembered::new(&self.budget);
+        let mut kept = self.budget.lend();
+        // Only for as long as this one is read.
+        let mut lent = self.budget.lend();
         // Files of git that are not in the tree: those of a filter, and those in a folder that
         // cannot be listed. Git may see that these are there.
         let (mut filtered, mut hidden) = (HashSet::new(), HashSet::new());
@@ -532,39 +595,67 @@ impl<'a> Parts<'a> {
                     true
                 }
                 "branches" => {
-                    let (text, is_good) = self.text()?;
-                    known.branches = Sum::of(&without_bad_names(&text));
-                    is_good
-                }
-                "stashes" => {
-                    let (text, is_good) = self.text()?;
-                    known.stashes = Sum::of(&text);
-                    is_good
-                }
-                "refs" => self.refs(&mut known)?,
-                "tracked" => self.tracked(tree, place, &mut names, &mut hidden, &mut known)?,
-                "filtered" => {
-                    let mut room = self.room;
-                    let is_good = self.each(|record| {
-                        if set(tree, place, record, mark::FILTERED).is_none() {
-                            keep(&mut room, record.len())?;
-                            filtered.insert(String::from_utf8_lossy(record).into_owned());
+                    let mut lines = Lines::default();
+                    let is_good = self.lines(|line| {
+                        if has_good_name(line) {
+                            lines.add(line);
                         }
                         Ok(())
                     })?;
-                    self.room = room;
+                    known.branches = Sum::of(lines);
                     is_good
                 }
+                "stashes" => {
+                    let mut lines = Lines::default();
+                    let is_good = self.lines(|line| {
+                        lines.add(line);
+                        Ok(())
+                    })?;
+                    known.stashes = Sum::of(lines);
+                    is_good
+                }
+                "refs" => self.refs(&mut known)?,
+                "tracked" => {
+                    let mut seen = Index {
+                        names: &mut names,
+                        hidden: &mut hidden,
+                        kept: &mut kept,
+                        lent: &mut lent,
+                    };
+                    known.names.has_index = self.tracked(tree, place, &mut seen, &mut known)?;
+                    known.names.has_index
+                }
+                "filtered" => self.each(|record| {
+                    if set(tree, place, record, mark::FILTERED).is_none() {
+                        lent.keep(record.len())?;
+                        filtered.insert(String::from_utf8_lossy(record).into_owned());
+                    }
+                    Ok(())
+                })?,
                 "status" => {
-                    filtered.extend(hidden.iter().cloned());
+                    filtered.extend(std::mem::take(&mut hidden));
                     self.status(tree, place, &filtered, &mut known)?
                 }
                 "ahead" => {
                     known.ahead = self.line()?.and_then(|line| line.parse().ok());
                     true
                 }
+                "kinds" => {
+                    let mut is_all = true;
+                    let is_good = self.lines(|line| {
+                        is_all &= matches!(line, b"commit " | b"tag commit");
+                        Ok(())
+                    })?;
+                    known.points_to_commits = is_good && is_all;
+                    true
+                }
                 "history" => {
-                    is_through = self.history(&mut names, &mut known.history)?;
+                    known.names.has_history = self.each(|record| {
+                        if names.is_new(record) {
+                            known.names.look_at(record, &mut kept)?;
+                        }
+                        Ok(())
+                    })?;
                     true
                 }
                 _ => return Err(MoveError::Unexpected),
@@ -573,7 +664,7 @@ impl<'a> Parts<'a> {
                 good.insert(part.to_string());
             }
         }
-        known.history.is_unsure = !is_through;
+        kept.stay();
         const NEEDED: &[&str] = &[
             "before", "config", "settings", "others", "head", "branch", "branches", "stashes",
             "refs", "tracked", "filtered", "status", "after",
@@ -583,19 +674,17 @@ impl<'a> Parts<'a> {
     }
 
     fn config(&mut self, known: &mut Known) -> Result<bool, MoveError> {
-        let mut room = self.room;
+        let budget = self.budget.clone();
         let mut scope: Option<String> = None;
-        let is_good = self.each(|record| {
-            keep(&mut room, record.len())?;
+        self.each(|record| {
+            budget.keep(record.len())?;
             let text = String::from_utf8_lossy(record).into_owned();
             match scope.take() {
                 None => scope = Some(text),
                 Some(scope) => known.settings.extend(Setting::parse(&scope, &text)),
             }
             Ok(())
-        })?;
-        self.room = room;
-        Ok(is_good)
+        })
     }
 
     fn settings(&mut self, known: &mut Known) -> Result<bool, MoveError> {
@@ -621,11 +710,12 @@ impl<'a> Parts<'a> {
     }
 
     fn refs(&mut self, known: &mut Known) -> Result<bool, MoveError> {
-        let (text, is_good) = self.text()?;
-        known.has_odd_ref |= std::str::from_utf8(&text).is_err();
+        let budget = self.budget.clone();
         let remotes = values(&known.settings, "").remotes;
         known.has_lost_remote |= remotes.is_empty();
-        for name in String::from_utf8_lossy(&text).lines() {
+        self.lines(|line| {
+            known.has_odd_ref |= std::str::from_utf8(line).is_err();
+            let name = String::from_utf8_lossy(line);
             if let Some(name) = name.strip_prefix("refs/remotes/") {
                 let is_of = |one: &Remote| {
                     let rest = name.strip_prefix(one.remote.as_str());
@@ -634,16 +724,17 @@ impl<'a> Parts<'a> {
                 known.has_lost_remote |= !remotes.iter().any(is_of);
             }
             known.replaces |= name.starts_with("refs/replace/");
-            if in_git(name, false).is_some() {
-                continue;
+            if in_git(&name, false).is_some() {
+                return Ok(());
             }
             if known.left_refs.len() < MOST_NAMED {
-                known.left_refs.push(name.to_string());
+                budget.keep(name.len())?;
+                known.left_refs.push(name.into_owned());
             } else {
                 known.more_left_refs += 1;
             }
-        }
-        Ok(is_good)
+            Ok(())
+        })
     }
 
     /// `H 100644 0123… 0<tab>PATH`
@@ -651,11 +742,10 @@ impl<'a> Parts<'a> {
         &mut self,
         tree: &mut Tree,
         place: Id,
-        names: &mut Names,
-        hidden: &mut HashSet<String>,
+        seen: &mut Index,
         known: &mut Known,
     ) -> Result<bool, MoveError> {
-        let mut room = self.room;
+        let places = std::mem::take(&mut self.places);
         let is_good = self.each(|record| {
             let at = record.iter().position(|byte| *byte == b'\t');
             let (about, path) = record.split_at(at.ok_or(MoveError::Unexpected)?);
@@ -664,8 +754,8 @@ impl<'a> Parts<'a> {
             let mut about = about.split(' ');
             let (tag, mode) = (about.next().unwrap_or(""), about.next().unwrap_or(""));
             known.has_bad_index |= is_bad(mode, path);
-            if names.is_new(path) {
-                known.history.name(&String::from_utf8_lossy(path));
+            if seen.names.is_new(path) {
+                known.names.look_at(path, seen.kept)?;
             }
             let mut marks = mark::TRACKED;
             if mode == "100755" {
@@ -676,11 +766,12 @@ impl<'a> Parts<'a> {
             }
             let path = String::from_utf8_lossy(path);
             let Some(id) = tree.find(place, &path) else {
+                known.not_there += u64::from(mode != "160000");
                 let is_watched = marks & mark::UNWATCHED == 0;
                 if is_watched && mode != "160000" && is_hidden(tree, place, &path) {
-                    keep(&mut room, path.len())?;
+                    seen.lent.keep(path.len())?;
                     // One with a conflict comes three times.
-                    known.gone += u64::from(hidden.insert(path.into_owned()));
+                    known.gone += u64::from(seen.hidden.insert(path.into_owned()));
                 }
                 return Ok(());
             };
@@ -689,10 +780,15 @@ impl<'a> Parts<'a> {
                 known.unwatched +=
                     u64::from(marks & mark::UNWATCHED != 0 && !tree[id].has(mark::UNWATCHED));
                 tree[id].marks |= marks;
+            } else {
+                known.not_there += 1;
             }
+            // What is marked there counts for the inner one.
+            let mut between = tree.up(tree[id].above).take_while(|above| *above != place);
+            known.not_there += u64::from(between.any(|above| places.contains(&above)));
             Ok(())
         })?;
-        self.room = room;
+        self.places = places;
         Ok(is_good)
     }
 
@@ -718,34 +814,46 @@ impl<'a> Parts<'a> {
             Ok(())
         })
     }
-
-    fn history(&mut self, names: &mut Names, found: &mut History) -> Result<bool, MoveError> {
-        self.each(|record| {
-            if names.is_new(record) {
-                found.name(&String::from_utf8_lossy(record));
-            }
-            Ok(())
-        })
-    }
 }
 
-#[derive(Default)]
-struct Names {
+/// What is held while an index is read.
+struct Index<'a> {
+    names: &'a mut Remembered,
+    hidden: &'a mut HashSet<String>,
+    kept: &'a mut Lent,
+    lent: &'a mut Lent,
+}
+
+/// Names that were looked at.
+struct Remembered {
     seen: HashSet<u64>,
     hasher: RandomState,
+    lent: Lent,
 }
 
-impl Names {
-    fn is_new(&mut self, name: &[u8]) -> bool {
-        self.seen.len() >= MOST_REMEMBERED || self.seen.insert(self.hasher.hash_one(name))
+impl Remembered {
+    /// What one takes in the set, with room for its growth.
+    const EACH: usize = 32;
+
+    fn new(budget: &Budget) -> Remembered {
+        Remembered {
+            seen: HashSet::new(),
+            hasher: RandomState::new(),
+            lent: budget.lend(),
+        }
     }
-}
 
-/// Counts what is kept, before it is.
-fn keep(room: &mut usize, size: usize) -> Result<(), MoveError> {
-    let left = room.checked_sub(size + FOR_EACH);
-    *room = left.ok_or(MoveError::TooManyProjectFiles)?;
-    Ok(())
+    /// Without room it is only looked at once more.
+    fn is_new(&mut self, name: &[u8]) -> bool {
+        let sum = self.hasher.hash_one(name);
+        if self.seen.contains(&sum) {
+            return false;
+        }
+        if self.seen.len() < MOST_REMEMBERED && self.lent.take(Self::EACH).is_ok() {
+            self.seen.insert(sum);
+        }
+        true
+    }
 }
 
 /// Whether it is in a folder that nobody of ours could list to its end.
@@ -792,19 +900,11 @@ fn seen_of(record: &[u8]) -> Option<(String, Seen)> {
     Some((parts.next()?.to_string(), seen))
 }
 
-/// The lines of the branches whose names may come.
-fn without_bad_names(text: &[u8]) -> Vec<u8> {
-    text.split_inclusive(|byte| *byte == b'\n')
-        .filter(|line| {
-            let name = std::str::from_utf8(line).ok().and_then(|line| {
-                let (_, name) = line.trim_end_matches('\n').split_once(' ')?;
-                name.strip_prefix("refs/")
-            });
-            name.is_some_and(is_ref)
-        })
-        .flatten()
-        .copied()
-        .collect()
+/// Whether the name of this branch may come: `SUM refs/heads/NAME`.
+fn has_good_name(line: &[u8]) -> bool {
+    let line = std::str::from_utf8(line).ok();
+    let name = line.and_then(|line| line.split_once(' ')?.1.strip_prefix("refs/"));
+    name.is_some_and(is_ref)
 }
 
 /// Git would never have written such a path into its index, and the system

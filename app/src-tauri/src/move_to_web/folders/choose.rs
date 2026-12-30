@@ -10,8 +10,8 @@ use super::config::{values, Follows, Lost, Module, Remote};
 use super::links::{self, Word};
 use super::names::{is_place, Stage, IN_WORKSPACE};
 use super::repositories::{coming, Belongs, Obstacle, Repository};
-use super::search::{self, look_into};
-use super::sort::{sort, to_search, Fate, Sorted, Why};
+use super::search;
+use super::sort::{sort, Fate, Sorted, Why};
 use super::tree::{mark, Id, Kind, Seen, ROOT};
 use super::Folders;
 use crate::move_to_web::brings;
@@ -38,7 +38,8 @@ pub struct Choice {
     /// Files that look like keys, each by itself, and those that are only doubtful: a page can
     /// have one tick for all of these, and sends each that it has shown.
     pub keys: BTreeSet<String>,
-    /// Repositories whose history has names of keys, and comes all the same.
+    /// Repositories whose history comes all the same, though something is held against it
+    /// (`history.rs`).
     pub history: BTreeSet<String>,
     /// Files that can run something by themselves, and a yes to them.
     pub runs: BTreeSet<String>,
@@ -102,6 +103,8 @@ pub struct Chosen {
     /// Of skills, agents and commands: nobody has read these yet. Until then they count as
     /// something that can run.
     pub unread: BTreeSet<Id>,
+    /// Repositories that come without their history only because nobody said yes to it.
+    pub without_yes: BTreeSet<String>,
     /// Links that would lead out of their folder. They stay.
     pub left_links: BTreeSet<String>,
     /// Absolute links that became relative ones.
@@ -122,9 +125,7 @@ impl Folders {
         let ticks = self.ticks(choice)?;
         // Nobody has looked into what can be made again.
         self.sorted = sort(&self.tree, &self.repositories, &ticks);
-        let more = to_search(&self.tree, &self.sorted);
-        look_into(inside, &mut self.tree, more).await?;
-        self.sorted = sort(&self.tree, &self.repositories, &ticks);
+        self.search(inside, &ticks).await?;
 
         let is_chosen = |name: &str| choice.folders.contains(name);
         let mut chosen = self.settle(is_chosen, choice, &ticks);
@@ -238,12 +239,16 @@ impl Folders {
             .collect();
         let comes = coming(&self.tree, &mut all, |one| {
             let number = by_place[&one.place];
-            let needs_yes = self.repositories[number].needs_yes();
             is_chosen(self.tree.name(self.tree.top(one.place)))
                 && is_place(&self.tree.path(one.place))
-                && (!needs_yes || choice.history.contains(&self.tree.path(one.place)))
+                && !self.lacks_yes(number, choice)
         });
         (comes, all.into_iter().map(|one| one.obstacles).collect())
+    }
+
+    fn lacks_yes(&self, number: usize, choice: &Choice) -> bool {
+        let path = self.tree.path(self.repositories[number].place);
+        self.needs_yes(number) && !choice.history.contains(&path)
     }
 
     /// All that comes of these folders.
@@ -254,8 +259,14 @@ impl Folders {
         ticks: &HashSet<Id>,
     ) -> Chosen {
         let tree = &self.tree;
-        let (comes, _) = self.with_history(&is_chosen, choice);
+        let (comes, obstacles) = self.with_history(&is_chosen, choice);
         let mut chosen = Chosen::default();
+        for (number, one) in self.repositories.iter().enumerate() {
+            let is_here = is_chosen(tree.name(tree.top(one.place)));
+            if is_here && obstacles[number].is_empty() && self.lacks_yes(number, choice) {
+                chosen.without_yes.insert(tree.path(one.place));
+            }
+        }
         // By stage, so that all refs and indexes are read before all objects.
         let mut files: Vec<((Stage, u8, usize), File)> = Vec::new();
         let mut links: BTreeMap<String, (Id, String)> = BTreeMap::new();
@@ -428,7 +439,7 @@ impl Folders {
             room -= if is_read { size } else { 0 };
             is_read
         });
-        let look = |data: &[u8], size| {
+        let look = |_, data: &[u8], size| {
             [false, true].map(|is_agent| !brings::in_file(data, size, is_agent).is_empty())
         };
         let most = brings::MOST_READ as u64;

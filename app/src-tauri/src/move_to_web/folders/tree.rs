@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 
+use super::budget::Budget;
 use super::shown;
 use crate::move_to_web::error::MoveError;
 use crate::move_to_web::inside::{broken, Inside};
@@ -30,7 +31,7 @@ pub const MOST_NODES: usize = 2_000_000;
 /// Folders in each other. The shortest path of this depth is longer than one that may come, so
 /// nothing below could.
 pub const MOST_DEPTH: usize = 500;
-/// All names, and where the links lead.
+/// All names, and where the links lead. They are in numbers of 32 bits.
 const MOST_NAMES: usize = 128 << 20;
 /// `find` can go deeper than the longest path that Linux takes.
 const MOST_RECORD: u64 = 64 << 10;
@@ -77,6 +78,8 @@ pub mod mark {
     pub const IS_PROGRAM: u16 = 1 << 12;
     /// What is in this folder is too deep to come, and was not kept.
     pub const TOO_DEEP: u16 = 1 << 13;
+    /// It was read, and it is no text, but a picture or something like that.
+    pub const NO_WORDS: u16 = 1 << 14;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,11 +123,13 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub async fn read(inside: &Inside) -> Result<Tree, MoveError> {
-        Ok(inside.run(LIST, &[], Vec::new(), Tree::parse).await?.0)
+    pub async fn read(inside: &Inside, budget: &Budget) -> Result<Tree, MoveError> {
+        let budget = budget.clone();
+        let parse = move |from: &mut dyn Read| Tree::parse(from, &budget);
+        Ok(inside.run(LIST, &[], Vec::new(), parse).await?.0)
     }
 
-    pub fn parse(from: &mut dyn Read) -> Result<Tree, MoveError> {
+    pub fn parse(from: &mut dyn Read, budget: &Budget) -> Result<Tree, MoveError> {
         let mut found = Tree {
             nodes: vec![Node {
                 above: ROOT,
@@ -161,7 +166,9 @@ impl Tree {
                 break;
             }
             next(&mut from, &mut target)?;
-            if found.nodes.len() >= MOST_NODES || found.names.len() > MOST_NAMES {
+            // Its place in the lists is counted with it.
+            let has_room = budget.keep(record.len() + target.len()).is_ok();
+            if !has_room || found.nodes.len() >= MOST_NODES || found.names.len() > MOST_NAMES {
                 return Err(found.too_many());
             }
             found.take(&record, &target, &mut path, &mut inside)?;
