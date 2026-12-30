@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::time::{sleep_until, timeout_at};
 
@@ -32,7 +32,7 @@ use crate::files::{
     Sum, Upload, Use,
 };
 use crate::serve::Place;
-use crate::settings;
+use crate::settings::{self, Files};
 use crate::systems::{self, SystemId};
 use crate::AppState;
 
@@ -45,16 +45,25 @@ pub struct Folder {
     from: u32,
 }
 
-/// What is in a folder. It changes nothing, and is no GET, so that the path is in no address.
+/// What is in a folder, and what the settings let the person do, so that a page offers no more.
+#[derive(Serialize)]
+pub struct Listed {
+    #[serde(flatten)]
+    listing: Listing,
+    allowed: Files,
+}
+
+/// It changes nothing, and is no GET, so that the path is in no address.
 pub async fn list(
     State(state): State<AppState>,
     user: CurrentUser,
     Id(id): Id,
     ApiJson(Folder { path, from }): ApiJson<Folder>,
-) -> Result<Json<Listing>, ApiError> {
-    let agent = admit(&state, &user, SystemId(id), Use::Look).await?;
+) -> Result<Json<Listed>, ApiError> {
+    let (agent, allowed) = admit(&state, &user, SystemId(id), Use::Look).await?;
     let path = RawPath::parse(&path)?;
-    Ok(Json(files::list(&agent, &path, from).await?))
+    let listing = files::list(&agent, &path, from).await?;
+    Ok(Json(Listed { listing, allowed }))
 }
 
 #[derive(Deserialize)]
@@ -72,7 +81,7 @@ pub async fn rename(
     Id(id): Id,
     ApiJson(Renamed { folder, name, new }): ApiJson<Renamed>,
 ) -> Result<StatusCode, ApiError> {
-    let agent = admit(&state, &user, SystemId(id), Use::Change).await?;
+    let (agent, _) = admit(&state, &user, SystemId(id), Use::Change).await?;
     let (folder, name) = (RawPath::parse(&folder)?, RawName::parse(&name)?);
     files::rename(&agent, &folder, &name, &NewName::parse(&new)?).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -92,7 +101,7 @@ pub async fn make_folder(
     Id(id): Id,
     ApiJson(NewFolder { folder, name }): ApiJson<NewFolder>,
 ) -> Result<StatusCode, ApiError> {
-    let agent = admit(&state, &user, SystemId(id), Use::Change).await?;
+    let (agent, _) = admit(&state, &user, SystemId(id), Use::Change).await?;
     files::make_folder(&agent, &RawPath::parse(&folder)?, &NewName::parse(&name)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -133,7 +142,7 @@ pub async fn begin_upload(
     Id(id): Id,
     ApiJson(about): ApiJson<About>,
 ) -> Result<Json<Value>, ApiError> {
-    let agent = admit(&state, &user, SystemId(id), Use::Change).await?;
+    let (agent, _) = admit(&state, &user, SystemId(id), Use::Change).await?;
     let begun = files::begun(&agent, &about.upload()?).await?;
     Ok(answer(&state, &user, &begun))
 }
@@ -144,7 +153,7 @@ pub async fn give_up_upload(
     Id(id): Id,
     ApiJson(about): ApiJson<About>,
 ) -> Result<StatusCode, ApiError> {
-    let agent = admit(&state, &user, SystemId(id), Use::Change).await?;
+    let (agent, _) = admit(&state, &user, SystemId(id), Use::Change).await?;
     files::give_up(&agent, &about.upload()?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -192,7 +201,7 @@ pub async fn add_piece(
     state.activity_limit.upload(user.id, Instant::now())?;
     // Before it is asked whether they may: that has to hold when it is done.
     let place = state.uploads.place(user.id).await.map_err(ApiError::File)?;
-    let agent = admitted(&state, &user, system, Use::Change).await?;
+    let (agent, _) = admitted(&state, &user, system, Use::Change).await?;
     let (upload, piece) = piece_of(body)?;
     let target = systems::find(&state.pool, &user, system).await?.target();
     let open = state.sockets.token();
@@ -230,7 +239,7 @@ pub async fn prepare(
     ApiJson(Wanted { path }): ApiJson<Wanted>,
 ) -> Result<Json<Value>, ApiError> {
     let system = SystemId(id);
-    let agent = admit(&state, &user, system, Use::Read).await?;
+    let (agent, _) = admit(&state, &user, system, Use::Read).await?;
     let file = RawPath::parse(&path)?;
     let found = files::look(&agent, &file).await?;
     if let Some(problem) = state.downloads.why_none(user.id).await {
@@ -260,7 +269,7 @@ pub async fn content(
     place: Option<Extension<Place>>,
 ) -> Result<Response, ApiError> {
     let system = SystemId(id);
-    let agent = admit(&state, &user, system, Use::Read).await?;
+    let (agent, _) = admit(&state, &user, system, Use::Read).await?;
     let link = parameters(query).remove("link").unwrap_or_default();
     let link = Link::open(&link, &state.sealer, user.id, system, Utc::now());
     let link = link.map_err(ApiError::File)?;
@@ -436,13 +445,14 @@ impl Sending {
 }
 
 /// The way to a system for `user`, if it is theirs and the settings let them do this with its
-/// files now. That they use its files is recorded once in 10 minutes, and never which.
+/// files now. With all that the settings let them do. That they use its files is recorded once
+/// in 10 minutes, and never which.
 async fn admit(
     state: &AppState,
     user: &CurrentUser,
     system: SystemId,
     wanted: Use,
-) -> Result<AgentClient, ApiError> {
+) -> Result<(AgentClient, Files), ApiError> {
     // Before the database is asked anything: it is the same for everybody.
     state.activity_limit.browse(user.id, Instant::now())?;
     admitted(state, user, system, wanted).await
@@ -454,13 +464,14 @@ async fn admitted(
     user: &CurrentUser,
     system: SystemId,
     wanted: Use,
-) -> Result<AgentClient, ApiError> {
+) -> Result<(AgentClient, Files), ApiError> {
     let context = "cannot let somebody use the files of a system";
     let mut tx = state.pool.begin().await.context(context)?;
     let user = authorize_change(&mut tx, user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, system).await?;
     let levels = settings::find(&mut *tx, Some(user.id), Some(system.id)).await?;
-    if let Some(why) = files::why_not(&levels.effective().files, wanted) {
+    let applied = levels.effective().files;
+    if let Some(why) = files::why_not(&applied, wanted) {
         return Err(ApiError::Refused(why.into()));
     }
     let agent = state.hub.agent(system.id).map_err(|error| match error {
@@ -484,5 +495,5 @@ async fn admitted(
     if is_first {
         state.activity_limit.browsed(browsing, Instant::now());
     }
-    Ok(agent)
+    Ok((agent, applied.value.unwrap_or_default()))
 }

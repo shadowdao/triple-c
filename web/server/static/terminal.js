@@ -448,6 +448,7 @@ function leave() {
   element("again").hidden = true;
   element("soon").hidden = true;
   element("finish").hidden = true;
+  element("files").hidden = true;
   box.hidden = true;
 }
 
@@ -633,6 +634,7 @@ function sayTerminal({ name, kind, backend, system }) {
   element("title").textContent = name ?? "Unnamed";
   element("place").textContent = `${what}${system.name}`;
   setTitle(name ?? "Unnamed");
+  leadToFiles(element("files"), system);
 }
 
 // `find` gives what is not known yet, once the system is there.
@@ -646,6 +648,7 @@ function openTerminal(terminal, find = null) {
   element("list").textContent = "All systems";
   element("new").hidden = true;
   element("finish").hidden = false;
+  element("files").hidden = false;
   element("systems").replaceChildren();
   box.hidden = false;
   say("Attaching.", "busy");
@@ -722,8 +725,9 @@ async function ask(path, options = {}) {
     const isUnknown = [502, 504].includes(response.status) || (response.ok && answer === null);
     const isOwn = typeof answer?.error === "string";
     const message = isOwn ? answer.error : `the service answered ${response.status}`;
-    const { code } = answer ?? {};
-    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code, wait });
+    // `needed` and `free` in bytes, if a disk has too little room.
+    const { code, needed, free } = answer ?? {};
+    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code, wait, needed, free });
   }
   return answer;
 }
