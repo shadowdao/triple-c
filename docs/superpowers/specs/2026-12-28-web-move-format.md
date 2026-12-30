@@ -1,7 +1,7 @@
 # Copy to Triple-C Web: the format, and the program in the system
 
 Date: 2026-12-28
-Status: version 1
+Status: version 1. [Format 2](2026-12-29-web-move-format-2.md) brings the files of the project too; no service offers it yet.
 
 "Copy to Triple-C Web" takes the conversations of a project of the desktop app, Claude's memory, plans and own skills,
 agents and commands into a system of the web service. The project on the computer stays as it is. In code, and here, one
