@@ -1,0 +1,1458 @@
+"""The files of the project: the second part of `triple-c-move`, which runs this among its own
+names before it begins. What comes in is described in
+docs/superpowers/specs/2026-12-29-web-move-format-2.md.
+
+What must hold besides, whatever is sent, killed or cut off:
+- A folder in /workspace gets its name in one step, as a whole, or not at all. What is there
+  is never changed.
+- Nothing in a `.git` comes but what is in a short list, and that runs nothing. The config is
+  written here, from values that were checked.
+- No link leads out of its folder.
+- A folder is only removed again if everything in it is as it was placed.
+"""
+
+# It has no names of its own to import from: they are those of the first part.
+# ruff: noqa: F821
+import gzip
+import select
+import subprocess
+
+WORKSPACE = "/workspace"
+# Below /workspace, as a folder can only get its name in one step within one mount.
+OUTSIDE = ".triple-c-moves"
+IN_WORKSPACE = "workspace/"
+
+MOST_NAME = 255
+MOST_TOP = 200
+MOST_REPOSITORIES = 1_000
+MOST_FOLDERS = 1_000
+MOST_HOPS = 40
+# How many parts of paths are looked at for all links together.
+MOST_STEPS = 20_000_000
+MOST_BESIDE = 99
+MOST_SHOWN = 5
+GIT_SECONDS = 1_800
+
+HEX = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+IN_GIT = re.compile(
+    rf"HEAD|index|sharedindex\.{HEX}|logs/HEAD|packed-refs|shallow|info/exclude|(?:logs/)?refs/.+"
+    rf"|objects/[0-9a-f]{{2}}/(?:[0-9a-f]{{38}}|[0-9a-f]{{62}})|objects/pack/pack-{HEX}\.(?:pack|idx)"
+    r"|lfs/objects/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{64}",
+    re.S,
+)
+IN_WORKTREE = re.compile(rf"HEAD|index|sharedindex\.{HEX}|logs/HEAD")
+INDEX = re.compile(rf"index|sharedindex\.{HEX}")
+# What some system takes for the same name: git refuses these too, and we a few more.
+LIKE_GIT = re.compile(r"(?:\.git|git~[0-9]+)[ .]*(?::.*)?", re.I | re.S)
+LIKE_MODULES = re.compile(r"(?:\.gitmodules|gitmod~[0-9]+|gi7eba~[0-9]+)[ .]*(?::.*)?", re.I | re.S)
+HOST = r"(?:[A-Za-z0-9][A-Za-z0-9._-]*|\[[0-9A-Fa-f:.]+\])"
+USER = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
+ADDRESS = re.compile(
+    rf"(?:https?|git)://{HOST}(?::[0-9]{{1,5}})?(?:/.*)?|ssh://(?:{USER}@)?{HOST}(?::[0-9]{{1,5}})?/(?!-).*"
+    # One letter is a disk of Windows, and an `@` in the path had a password before it.
+    rf"|(?:{USER}@|(?!.:)){HOST}:(?!-|//)[^@]+"
+)
+NOT_IN_ADDRESS = re.compile(r"[^!-~]|[\"'\\?#`<>]|%(?:00|0a|0d)|::", re.I)
+RUNS = (
+    ("claude-settings", re.compile(r"(?:.*/)?\.claude/settings(?:\.local)?\.json", re.S)),
+    ("mcp", re.compile(r"(?:.*/)?\.mcp\.json", re.S)),
+    ("vscode-tasks", re.compile(r"(?:.*/)?\.vscode/tasks\.json", re.S)),
+    ("envrc", re.compile(r"(?:.*/)?\.envrc", re.S)),
+)
+
+Mine = collections.namedtuple("Mine", "path size time run private sha256 staged")
+
+
+# What may come
+
+
+def is_part_of_path(part):
+    return (
+        0 < len(part.encode("utf-8", "replace")) <= MOST_NAME
+        and part not in (".", "..")
+        and not any(unicodedata.category(one) in ("Cc", "Cs", "Zl", "Zp") for one in part)
+    )
+
+
+def is_like(pattern, part):
+    """Also behind a `\\`, where another system would see the end of a folder."""
+    plain = "".join(one for one in part if unicodedata.category(one) != "Cf")
+    return any(pattern.fullmatch(one) for one in plain.split("\\"))
+
+
+def is_like_git(part):
+    return is_like(LIKE_GIT, part)
+
+
+def is_top(name):
+    """The name of something in /workspace itself."""
+    return (
+        is_part_of_path(name)
+        and "/" not in name
+        and len(name.encode()) <= MOST_TOP
+        and not is_like_git(name)
+        and not name.lower().startswith(".triple-c")
+        and name != "lost+found"
+    )
+
+
+def is_in_git(rest):
+    """Whether it can be something of a `.git`, for whatever submodules and worktrees there are.
+    Whether there are such is seen when everything is here."""
+    parts = rest.split("/")
+    # From which part on, and whether what follows is of a worktree.
+    todo, seen = [(0, False)], set()
+    while todo:
+        at = todo.pop()
+        if at in seen or at[0] >= len(parts):
+            continue
+        seen.add(at)
+        start, is_worktree = at
+        if fits_git("/".join(parts[start:]), is_worktree):
+            return True
+        if parts[start] == "worktrees" and is_ref("/".join(parts[start + 1 : start + 2])):
+            todo.append((start + 2, True))
+        if parts[start] == "modules":
+            for end in range(start + 1, len(parts)):
+                if not is_ref(parts[end]):
+                    break
+                todo.append((end + 1, False))
+    return False
+
+
+def fits_git(rest, is_worktree):
+    if not (IN_WORKTREE if is_worktree else IN_GIT).fullmatch(rest):
+        return False
+    _, found, name = rest.partition("refs/")
+    return not found or not rest.startswith(("refs/", "logs/refs/")) or is_ref(name)
+
+
+def is_ref(name):
+    """The name of a branch, a tag, a remote, a submodule or a worktree."""
+    return isinstance(name, str) and len(name) <= MOST_PATH and all(map(is_part_of_ref, name.split("/")))
+
+
+def is_part_of_ref(part):
+    return (
+        is_name(part)
+        and part[-1] != "."
+        and not part.endswith(".lock")
+        and ".." not in part
+        and "@{" not in part
+        and not any(one in " ~^:?*[" for one in part)
+    )
+
+
+def is_place(path):
+    """A path in a folder of the project, and not in a `.git`."""
+    if not isinstance(path, str) or len(path.encode("utf-8", "replace")) > MOST_PATH - len(IN_WORKSPACE):
+        return False
+    parts = path.split("/")
+    return is_top(parts[0]) and all(is_part_of_path(part) and not is_like_git(part) for part in parts)
+
+
+def is_path(path):
+    """The same, or something that may come of a `.git`."""
+    if not isinstance(path, str):
+        return False
+    before, found, rest = path.partition("/.git/")
+    if not found:
+        return is_place(path)
+    return is_place(before) and len(path.encode()) <= MOST_PATH - len(IN_WORKSPACE) and is_in_git(rest)
+
+
+def is_link(path):
+    return is_place(path) and "/" in path and not is_like(LIKE_MODULES, path.split("/")[-1])
+
+
+def is_target(text):
+    if not isinstance(text, str) or not 0 < len(text.encode("utf-8", "replace")) <= MOST_PATH or text[0] == "/":
+        return False
+    return all(part in ("", ".", "..") or (is_part_of_path(part) and not is_like_git(part)) for part in text.split("/"))
+
+
+def is_address(text):
+    return isinstance(text, str) and len(text) <= 1_000 and not NOT_IN_ADDRESS.search(text) and bool(ADDRESS.fullmatch(text))
+
+
+def is_rule(text):
+    """`+refs/heads/*:refs/remotes/origin/*`"""
+    if not isinstance(text, str) or len(text) > 1_000:
+        return False
+    sides = text[text.startswith("+") :].split(":")
+    return len(sides) <= 2 and all(
+        side.startswith("refs/") and side.count("*") <= 1 and is_ref(re.sub(r"(?<=/)\*(?=/|\Z)", "x", side)) for side in sides
+    )
+
+
+def or_none(fits_in):
+    return lambda value: value is None or fits_in(value)
+
+
+def is_bool(value):
+    return isinstance(value, bool)
+
+
+class Files:
+    """What `triple-c-move` asks of another format."""
+
+    PLAN = {
+        "format": is_number(2, 2),
+        "from": PLAN["from"],
+        "project": PLAN["project"],
+        "files": is_number(1, MOST_FILES),
+        "bytes": is_number(0, MOST_BYTES),
+        "workspace_files": is_number(0, MOST_FILES),
+        "workspace_bytes": is_number(0, MOST_BYTES),
+        "largest": is_number(0, MOST_BYTES),
+        "memory": PLAN["memory"],
+    }
+    HEAD = {
+        "format": is_number(2, 2),
+        "move": HEAD["move"],
+        "bundle": HEAD["bundle"],
+        "files": is_number(0, MOST_BUNDLE_FILES),
+        "bytes": HEAD["bytes"],
+        "more": is_number(0, 2 * MOST_FILES),
+    }
+    FILE = {**FILE, "private": is_bool}
+    MORE = {
+        "folder": {
+            "folder": lambda value: isinstance(value, str) and is_top(value),
+            "files": is_number(0, MOST_FILES),
+            "bytes": is_number(0, MOST_BYTES),
+            "links": is_number(0, MOST_FILES),
+        },
+        "link": {"link": is_link, "to": is_target},
+        "gone": {"gone": is_path},
+        "repository": {
+            "repository": is_place,
+            "kind": lambda value: value in ("own", "module", "worktree"),
+            "of": or_none(is_place),
+            "name": or_none(is_ref),
+            "objects": lambda value: value in ("sha1", "sha256"),
+            "filemode": is_bool,
+            "ignorecase": is_bool,
+            "autocrlf": lambda value: value in (None, "true", "false", "input"),
+            "head": or_none(is_text(re.compile(HEX))),
+            "branch": or_none(is_ref),
+            **{what: is_number(0, 1 << 30) for what in ("branches", "stashes", "changed", "new")},
+        },
+        "remote": {
+            "remote": is_ref,
+            "of": is_place,
+            "url": is_address,
+            "push": or_none(is_address),
+            "fetch": lambda value: isinstance(value, list) and len(value) <= 8 and all(map(is_rule, value)),
+        },
+        "follows": {
+            "follows": is_ref,
+            "of": is_place,
+            "remote": lambda value: value == "." or is_ref(value),
+            "merge": lambda value: is_ref(value) and value.startswith("refs/"),
+            "rebase": or_none(is_bool),
+        },
+        "module": {"module": is_ref, "of": is_place, "url": is_address},
+    }
+
+    # Beginning, and one bundle after another
+
+    @staticmethod
+    def pieces(move):
+        return outside(move) + "/pieces"
+
+    @staticmethod
+    def is_ours(move):
+        for path in (outside(), outside(move), outside(move) + "/pieces", outside(move) + "/bundles", outside(move) + "/trees"):
+            if os.path.islink(path):
+                stop("failed", why="our own folder is a link")
+
+    @staticmethod
+    def room(plan):
+        if plan["workspace_files"] > plan["files"] or plan["workspace_bytes"] > plan["bytes"]:
+            stop("usage", why="the plan is not as it has to be")
+        there = plan["workspace_bytes"], plan["workspace_files"]
+        here = plan["bytes"] - there[0], plan["files"] - there[1]
+        needed_there, needed_here = (size + size // 10 + files * BLOCK + LEAST_FREE for size, files in (there, here))
+        needed_there += plan["largest"]
+        if os.stat(WORKSPACE).st_dev == os.stat(CLAUDE).st_dev:
+            fits(needed_there + needed_here - LEAST_FREE, plan["files"], WORKSPACE, at="workspace")
+        else:
+            fits(needed_there, there[1], WORKSPACE, at="workspace")
+            fits(needed_here, here[1], CLAUDE, at="home")
+
+    @staticmethod
+    def open(move):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(outside(), 0o700)
+        if any(map(os.path.islink, (outside(), outside(move)))):
+            stop("failed", why="our own folder is a link")
+        drop_waiting(outside(move))
+        for path in (outside(move), outside(move) + "/bundles"):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(path, 0o700)
+
+    @staticmethod
+    def begin_part(move, bundle):
+        for name in ("part", str(bundle)):
+            drop(f"{outside(move)}/bundles/{name}")
+        os.mkdir(outside(move) + "/bundles/part", 0o700)
+
+    @staticmethod
+    def drop_part(move):
+        drop(outside(move) + "/bundles/part")
+
+    @staticmethod
+    def end_part(move, bundle):
+        """Before the part at home gets its number, which says that the bundle is here."""
+        os.rename(outside(move) + "/bundles/part", f"{outside(move)}/bundles/{bundle}")
+        sync_directory(outside(move) + "/bundles")
+
+    @staticmethod
+    def fits(entries):
+        for path, at, those in (
+            (WORKSPACE, "workspace", [entry for entry in entries if isinstance(entry, Mine)]),
+            (CLAUDE, "home", [entry for entry in entries if not isinstance(entry, Mine)]),
+        ):
+            fits(sum(entry.size for entry in those) + len(those) * BLOCK + LEAST_FREE, len(those), path, at=at)
+
+    @staticmethod
+    def read_list(read, size, name, bundle, staged):
+        """The head, the files, and what else is said, by its kind."""
+        if size > MOST_LIST:
+            refuse("the list is too long")
+        all_lines = lines(read, size)
+        head = record(next(all_lines, b""), Files.HEAD)
+        if not head:
+            refuse("the list does not begin as it has to")
+        if (head["move"], head["bundle"]) != (name, bundle):
+            refuse("the list is of another bundle")
+        there = f"{outside()}/{name}/bundles/{os.path.basename(staged)}"
+        found, paths = [], set()
+        for number in range(head["files"]):
+            entry = record(next(all_lines, b""), Files.FILE)
+            if not entry:
+                refuse("a line of the list is not as it has to be")
+            path = entry["path"]
+            if path in paths:
+                refuse("a file is there twice")
+            paths.add(path)
+            if path.startswith(IN_WORKSPACE):
+                if not is_path(path[len(IN_WORKSPACE) :]):
+                    refuse("the name of a file is not one that may be copied")
+                if entry["run"] and "/.git/" in path:
+                    refuse("a file in .git cannot be run")
+                found.append(Mine(staged=f"{there}/{number}", **{**entry, "path": path[len(IN_WORKSPACE) :]}))
+                continue
+            kind, _ = where(path)
+            if (entry["run"] and kind != "skill") or entry.pop("private"):
+                refuse("only a file of a skill can be run")
+            found.append(Entry(staged=f"{staged}/{number}", **entry))
+        if sum(entry.size for entry in found) != head["bytes"]:
+            refuse("the list is not what its head says")
+        others = {kind: [] for kind in Files.MORE}
+        for _ in range(head["more"]):
+            line = next(all_lines, b"")
+            kind, said = one_more(line)
+            others[kind].append(said)
+        if next(all_lines, None) is not None:
+            refuse("the list is not what its head says")
+        return head, found, others
+
+    @staticmethod
+    def at_home(move, read, size, bundle, staged):
+        return [entry for entry in Files.read_list(read, size, move.name, bundle, staged)[1] if not isinstance(entry, Mine)]
+
+    # What is said of it
+
+    @staticmethod
+    def answer(move=None):
+        try:
+            return {"workspace_free": free(WORKSPACE)}
+        except OSError:
+            return {"workspace_free": 0}
+
+    @staticmethod
+    def items(move):
+        hidden = ("step", "ino", "ties", "indexes", "tied", "sha256", "number", "run")
+        return [
+            (name, {key: value for key, value in item.items() if key not in hidden})
+            for name, item in Record(move).found.items()
+            if item["step"] in ENDED
+        ]  # fmt: skip
+
+    # Placing
+
+    @staticmethod
+    def gather(move, bundles):
+        """Looks at everything before anything is placed."""
+        project = Project(move, bundles)
+        # Saved with the next state: if our record is lost, it is known of how much.
+        move.state["workspace_things"] = len(project.loose) + len(project.order)
+
+    @staticmethod
+    def place(move, counts):
+        """The files and bytes that got a place."""
+        mask = os.umask(0o022)
+        try:
+            project = Project(move, move.state["bundles"])
+            with Record(move) as log:
+                for entry in project.loose:
+                    if not log.is_done(entry.path):
+                        place_loose(log, entry)
+                for name in project.order:
+                    if not log.is_done(name):
+                        place_folder(log, project, name)
+                files = size = 0
+                for item in log.found.values():
+                    of_kind = counts.setdefault(item["kind"], {})
+                    of_kind[item["status"]] = of_kind.get(item["status"], 0) + 1
+                    if item["status"] == "placed":
+                        files += item["files"]
+                        size += item["bytes"]
+                return files, size
+        finally:
+            os.umask(mask)
+
+    # The end
+
+    @staticmethod
+    def make_room(move):
+        if not os.path.islink(outside()):
+            drop_waiting(outside(move))
+
+    @staticmethod
+    def tidy(move, keep):
+        Files.make_room(move)
+        with contextlib.suppress(OSError):
+            os.rmdir(outside())
+        if move.state["state"] == "cancelled":
+            return keep
+        return (*keep, "folders", *(name for name in names_in(move.path) if name.startswith("folder-")))
+
+    @staticmethod
+    def clean_up(now):
+        """What is left in /workspace of a move that nobody knows here any more."""
+        for name in names_in(outside()):
+            path = f"{outside()}/{name}"
+            if ID.fullmatch(name) and not Move(name).state and now - os.lstat(path).st_mtime > DAY:
+                drop_waiting(path)
+        with contextlib.suppress(OSError):
+            os.rmdir(outside())
+
+    @staticmethod
+    def take_back(move):
+        """How many files were removed, how many things stayed, and of how many nobody knows."""
+        with Record(move) as log:
+            unplaced = 0
+            if move.state.get("is_half"):
+                for name, item in list(log.found.items()):
+                    if item["step"] == "moving":
+                        settle(log, name, item)
+                # Those that had not got their turn are only in our own folder.
+                with contextlib.suppress(Stop, OSError):
+                    unplaced = Project(move, move.state["bundles"]).unplaced(log)
+            removed, stayed = take_folders_back(log)
+            return removed, stayed, max(0, move.state.get("workspace_things", 0) - len(log.found) - unplaced)
+
+
+def drop_waiting(path):
+    """All that waits in our own folder, but nothing that was taken back out of /workspace and is
+    still here: it could be somebody's work."""
+    clear(path, ("back",))
+    for one in (path + "/back", path):
+        with contextlib.suppress(OSError):
+            os.rmdir(one)
+
+
+def one_more(line):
+    try:
+        keys = list(json.loads(line))
+    except (ValueError, RecursionError, TypeError):
+        keys = []
+    for kind, shape in Files.MORE.items():
+        if set(keys) == shape.keys():
+            said = record(line, shape)
+            if said:
+                return kind, said
+    return refuse("a line of the list is not as it has to be")
+
+
+def outside(move=None):
+    path = f"{WORKSPACE}/{OUTSIDE}"
+    return f"{path}/{move.name}" if move else path
+
+
+def look(names):
+    try:
+        names = json.loads(names)
+    except (ValueError, RecursionError):
+        names = None
+    if not isinstance(names, list) or not 0 < len(names) <= 200 or not all(isinstance(one, str) and is_top(one) for one in names):
+        stop("usage")
+    return {"places": [next((n for n in range(MOST_BESIDE + 1) if is_free(beside(one, n))), None) for one in names], **Files.answer()}
+
+
+def beside(name, number):
+    return name if not number else f"{name}-desktop" + (f"-{number}" if number > 1 else "")
+
+
+def is_free(name):
+    """Nothing is there, or an empty folder."""
+    path = f"{WORKSPACE}/{name}"
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode) and not os.listdir(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+# All of it, compared
+
+
+class Repository:
+    def __init__(self, said):
+        self.said = said
+        self.place, self.kind, self.of = said["repository"], said["kind"], said["of"]
+        self.top = top_of(self.place)
+        self.git = None
+        self.remotes, self.follows, self.modules = [], [], []
+
+
+class Project:
+    """What a move brings into /workspace. Whatever does not fit together is refused here, when
+    nothing has been placed yet."""
+
+    def __init__(self, move, bundles):
+        self.move = move
+        files, others = {}, None
+        for bundle in range(1, bundles + 1):
+            staged = f"{move.bundles}/{bundle}"
+            with open(staged + "/list", "rb") as file:
+                size = os.fstat(file.fileno()).st_size
+                _, entries, others = Files.read_list(file.read, size, move.name, bundle, staged)
+            for one in others["gone"]:
+                files.pop(one["gone"], None)
+            files.update((entry.path, entry) for entry in entries if isinstance(entry, Mine))
+        self.links = {}
+        for one in others["link"]:
+            if self.links.setdefault(one["link"], one["to"]) is not one["to"]:
+                refuse("a link is there twice")
+        self.loose = [entry for path, entry in files.items() if "/" not in path]
+        self.files = {}
+        for path, entry in files.items():
+            if "/" in path:
+                self.files.setdefault(top_of(path), {})[path] = entry
+        self.folders = {one["folder"]: one for one in others["folder"]}
+        if len(self.folders) > MOST_FOLDERS:
+            refuse("there are too many folders")
+        if len(self.folders) != len(others["folder"]):
+            refuse("a folder is there twice")
+        self.find_repositories(others)
+        self.look_at_paths(files)
+        self.count()
+        left = self.follow_links()
+        # Those that are made, by their folder.
+        self.links_of = {name: {} for name in self.folders}
+        for path, to in self.links.items():
+            if path not in left:
+                self.links_of[top_of(path)][path] = to
+        self.order = self.in_order()
+
+    def find_repositories(self, others):
+        self.repositories = {}
+        for one in map(Repository, others["repository"]):
+            if one.place in self.repositories or len(self.repositories) >= MOST_REPOSITORIES:
+                refuse("a repository is there twice, or there are too many")
+            if one.top not in self.folders or (one.kind == "own") != (one.of is None) or (one.of is None) != (one.said["name"] is None):
+                refuse("a repository is not as it has to be")
+            if (one.said["head"] and len(one.said["head"])) not in (None, 40 if one.said["objects"] == "sha1" else 64):
+                refuse("a repository is not as it has to be")
+            self.repositories[one.place] = one
+        for one in self.repositories.values():
+            self.find_git(one, 0)
+        self.gits = {one.git: one for one in self.repositories.values()}
+        if len(self.gits) != len(self.repositories):
+            refuse("two repositories have one .git")
+        for git in self.gits:
+            # `modules/a` and `modules/a/b` would lie in each other.
+            above = git
+            while "/" in above:
+                above = above.rpartition("/")[0]
+                if above in self.gits and not git[len(above) + 1 :].startswith(("modules/", "worktrees/")):
+                    refuse("two repositories lie in each other")
+        for kind in ("remote", "follows", "module"):
+            seen = set()
+            for one in others[kind]:
+                of = self.repositories.get(one["of"])
+                if not of or of.kind == "worktree" or (one["of"], one[kind]) in seen:
+                    refuse("something of a repository is there twice, or without it")
+                seen.add((one["of"], one[kind]))
+                {"remote": of.remotes, "follows": of.follows, "module": of.modules}[kind].append(one)
+
+    def find_git(self, one, depth):
+        if one.git:
+            return one.git
+        if one.kind == "own":
+            one.git = one.place + "/.git"
+            return one.git
+        above = self.repositories.get(one.of)
+        if not above or depth > MOST_HOPS:
+            refuse("a repository belongs to none that is there")
+        name, git = one.said["name"], self.find_git(above, depth + 1)
+        if one.kind == "worktree":
+            if above.kind != "own" or "/" in name:
+                refuse("a worktree is not as it has to be")
+            one.git = f"{git}/worktrees/{name}"
+        else:
+            if not one.place.startswith(above.place + "/") or top_of(git) != one.top:
+                refuse("a submodule is not where it belongs")
+            one.git = f"{git}/modules/{name}"
+        if len(one.git.encode()) > MOST_PATH:
+            refuse("a repository is not as it has to be")
+        return one.git
+
+    def look_at_paths(self, files):
+        for path in files:
+            before, found, rest = path.partition("/.git/")
+            if not found:
+                continue
+            git = f"{before}/.git"
+            # The one that is the furthest inside.
+            parts = rest.split("/")
+            owner = next(
+                (n for n in range(len(parts) - 1, -1, -1) if "/".join([git, *parts[:n]]) in self.gits), None
+            )  # fmt: skip
+            if owner is None:
+                refuse("something of a .git is there without its repository")
+            one = self.gits["/".join([git, *parts[:owner]])]
+            if not fits_git("/".join(parts[owner:]), one.kind == "worktree"):
+                refuse("something is in a .git that may not be copied")
+        for one in self.repositories.values():
+            if one.git + "/HEAD" not in files:
+                refuse("a repository has no HEAD")
+        self.made = {name: {} for name in self.folders}
+        for one in self.repositories.values():
+            if one.kind == "worktree":
+                self.made[top_of(one.git)][one.git + "/commondir"] = "../..\n"
+            else:
+                self.made[one.top][one.git + "/config"] = config_of(one)
+        taken = {*files, *self.links, *(path for made in self.made.values() for path in made)}
+        for one in self.repositories.values():
+            if one.kind != "own":
+                taken.add(one.place + "/.git")
+        self.folders_of = {name: {name} for name in self.folders}
+        if len(taken) != len(files) + len(self.links) + sum(map(len, self.made.values())) + sum(
+            one.kind != "own" for one in self.repositories.values()
+        ):  # fmt: skip
+            refuse("a file is there twice")
+        wanted = [os.path.dirname(path) for path in taken if "/" in path]
+        for one in self.repositories.values():
+            wanted.append(one.place)
+            wanted += [one.git] if one.kind == "worktree" else [one.git + more for more in EMPTY]
+        for path in wanted:
+            top = top_of(path)
+            if top not in self.folders:
+                refuse("a file is in no folder that was announced")
+            while path and path not in self.folders_of[top]:
+                self.folders_of[top].add(path)
+                path = os.path.dirname(path)
+        if any(path in taken for paths in self.folders_of.values() for path in paths):
+            refuse("a file has the name of a folder")
+
+    def count(self):
+        links = collections.Counter(top_of(path) for path in self.links)
+        for name, said in self.folders.items():
+            files = self.files.get(name, {}).values()
+            if (said["files"], said["bytes"], said["links"]) != (len(files), sum(entry.size for entry in files), links[name]):
+                refuse("a folder is not what was said of it")
+
+    def follow_links(self):
+        """Those that lead to nothing. One that leaves its folder, even for a moment, is refused:
+        beside, or in another system, that would be another place."""
+        left, steps = set(), 0
+        files = {path for files in self.files.values() for path in files}
+        folders = set().union(*self.folders_of.values())
+        for link, to in self.links.items():
+            at, todo, hops = link.split("/")[:-1], to.split("/")[::-1], 0
+            while todo:
+                steps += 1
+                if steps > MOST_STEPS:
+                    refuse("the links take too long to follow")
+                part = todo.pop()
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    if len(at) == 1:
+                        refuse("a link leads out of its folder")
+                    at.pop()
+                    continue
+                path = "/".join([*at, part])
+                if path in self.links:
+                    hops += 1
+                    if hops > MOST_HOPS:
+                        left.add(link)
+                        break
+                    todo += self.links[path].split("/")[::-1]
+                elif path in folders:
+                    at.append(part)
+                elif path in files and not todo:
+                    break
+                else:
+                    left.add(link)
+                    break
+        return left
+
+    def in_order(self):
+        """A repository before its worktrees in other folders."""
+        needs = {name: set() for name in self.folders}
+        for one in self.repositories.values():
+            above = top_of(one.git)
+            if above != one.top:
+                needs[one.top].add(above)
+        found = []
+        while needs:
+            done = set(found)
+            ready = [name for name, those in needs.items() if those <= done]
+            if not ready:
+                refuse("the folders need each other in a circle")
+            found += ready
+            for name in ready:
+                del needs[name]
+        self.tied = {name: {name} for name in found}
+        for one in self.repositories.values():
+            both = self.tied[one.top] | self.tied[top_of(one.git)]
+            for name in both:
+                self.tied[name] = both
+        return found
+
+    def unplaced(self, log):
+        """How many are still here as a whole, or in a tree of ours."""
+        found = sum(entry.path not in log.found and os.lstat(entry.staged).st_nlink == 1 for entry in self.loose)
+        for number, name in enumerate(self.folders):
+            if name not in log.found:
+                staged = [entry.staged for entry in self.files.get(name, {}).values()]
+                found += os.path.lexists(tree_of(self.move, number)) or all(map(os.path.lexists, staged))
+        return found
+
+    def ties(self, name, base):
+        """The files that say where a repository or a worktree is, by the path of each folder."""
+        found = {}
+        for one in self.repositories.values():
+            above = top_of(one.git)
+            if one.kind == "module" and one.top == name:
+                found[one.place + "/.git"] = f"gitdir: {os.path.relpath('/' + one.git, '/' + one.place)}\n"
+            if one.kind == "worktree":
+                if one.top == name:
+                    found[one.place + "/.git"] = f"gitdir: {base(above)}{one.git[len(above) :]}\n"
+                if above == name:
+                    found[one.git + "/gitdir"] = f"{base(one.top)}{one.place[len(one.top) :]}/.git\n"
+        return found
+
+
+# Git does not take a folder for a repository without these.
+EMPTY = ("/refs/heads", "/refs/tags", "/objects/info", "/objects/pack")
+
+
+def quoted(text):
+    # Neither has a control character: that was looked at.
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def config_of(one):
+    said, yes = one.said, {True: "true", False: "false"}
+    is_new = said["objects"] == "sha256"
+    found = ["[core]", f"\trepositoryformatversion = {int(is_new)}", f"\tfilemode = {yes[said['filemode']]}", "\tbare = false"]
+    found.append("\tlogallrefupdates = true")
+    if said["ignorecase"]:
+        found.append("\tignorecase = true")
+    if said["autocrlf"]:
+        found.append(f"\tautocrlf = {said['autocrlf']}")
+    if one.kind == "module":
+        found.append(f"\tworktree = {quoted(os.path.relpath('/' + one.place, '/' + one.git))}")
+    if is_new:
+        found += ["[extensions]", "\tobjectformat = sha256"]
+    for remote in one.remotes:
+        found += [f"[remote {quoted(remote['remote'])}]", f"\turl = {quoted(remote['url'])}"]
+        if remote["push"]:
+            found.append(f"\tpushurl = {quoted(remote['push'])}")
+        found += [f"\tfetch = {quoted(rule)}" for rule in remote["fetch"]]
+    for branch in one.follows:
+        found += [f"[branch {quoted(branch['follows'])}]", f"\tremote = {quoted(branch['remote'])}", f"\tmerge = {quoted(branch['merge'])}"]
+        if branch["rebase"] is not None:
+            found.append(f"\trebase = {yes[branch['rebase']]}")
+    for module in one.modules:
+        found += [f"[submodule {quoted(module['module'])}]", "\tactive = true", f"\turl = {quoted(module['url'])}"]
+    return "\n".join(found) + "\n"
+
+
+# What became of each folder and loose file
+
+ENDED = ("ended", "removing", "removed", "stayed")
+STEPS = ("moving", *ENDED)
+THING = {
+    "step": lambda value: value in STEPS,
+    "kind": lambda value: value in ("folder", "file"),
+    "status": lambda value: value in ("placed", "same", "kept", "failed"),
+    "files": is_number(0, MOST_FILES),
+    "bytes": is_number(0, MOST_BYTES),
+}
+
+
+class Record:
+    """One line for each step, of which the last one counts. It is on the disk before we go on:
+    there are few of them, and only it tells what is ours."""
+
+    def __init__(self, move):
+        self.move, self.found, self.size, self.descriptor = move, {}, 0, None
+        with contextlib.suppress(FileNotFoundError), open(move.path + "/folders", "rb") as file:
+            for line in file:
+                try:
+                    name, item = json.loads(line)
+                    is_ours = line.endswith(b"\n") and isinstance(name, str) and is_top(name) and has_all(item, THING)
+                except (ValueError, TypeError, RecursionError):
+                    is_ours = False
+                if not is_ours:
+                    break
+                self.found[name] = item
+                self.size += len(line)
+
+    def __enter__(self):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+        self.descriptor = os.open(self.move.path + "/folders", flags, 0o600)
+        os.ftruncate(self.descriptor, self.size)
+        sync_directory(self.move.path)
+        return self
+
+    def __exit__(self, *_):
+        os.close(self.descriptor)
+
+    def note(self, name, item):
+        write_all(self.descriptor, json.dumps([name, item]).encode() + b"\n")
+        os.fsync(self.descriptor)
+        self.found[name] = item
+
+    def is_done(self, name):
+        item = self.found.get(name)
+        if item and item["step"] == "moving":
+            return settle(self, name, item)
+        return bool(item)
+
+
+def settle(log, name, item):
+    """Whether something that was about to get its name has got it."""
+    if item["kind"] == "folder":
+        # Nobody else takes it out of our own folder.
+        is_there = not os.path.lexists(tree_of(log.move, item["number"]))
+    else:
+        try:
+            is_there = os.lstat(f"{WORKSPACE}/{name}").st_ino == item["ino"]
+        except OSError:
+            is_there = False
+    if is_there:
+        log.note(name, {**item, "step": "ended"})
+    return is_there
+
+
+def tree_of(move, number):
+    return f"{outside(move)}/trees/{number}"
+
+
+def put(move, descriptor, name, text):
+    """A small file of our own making, as a whole."""
+    new = outside(move) + "/made"
+    remove(new)
+    with contextlib.closing(Copy(new, 0o644)) as file:
+        file.write(text.encode())
+        os.fsync(file.descriptor)
+    os.rename(new, name, dst_dir_fd=descriptor)
+
+
+def place_loose(log, entry):
+    item = {"kind": "file", "files": 1, "bytes": entry.size, "sha256": entry.sha256, "run": entry.run}
+    runs = runs_of([entry.path])
+    if runs:
+        item["runs"] = runs
+    # `folder` and `compare` know only the other place. This one is not in any folder.
+    try:
+        if not is_whole(entry):
+            log.note(entry.path, {**item, "step": "ended", "status": "failed", "why": "damaged"})
+            return
+        finish(entry)
+        item["ino"] = os.lstat(entry.staged).st_ino
+        log.note(entry.path, {**item, "step": "moving", "status": "placed"})
+        os.link(entry.staged, f"{WORKSPACE}/{entry.path}", follow_symlinks=False)
+        sync_directory(WORKSPACE)
+        said = {"status": "placed"}
+    except FileExistsError:
+        is_same = is_as(f"{WORKSPACE}/{entry.path}", entry.size, entry.sha256)
+        said = {"status": "same"} if is_same else {"status": "kept", "why": "other"}
+    except OSError as error:
+        said = why_not(error)
+    log.note(entry.path, {**item, "step": "ended", **said})
+
+
+def why_not(error):
+    if error.errno in (*FULL, errno.EIO, errno.EROFS):
+        raise error
+    return {"status": "failed", "why": errno.errorcode.get(error.errno, "?")}
+
+
+def is_as(path, size, sha256):
+    """Whether there is a file with this content, which is no link."""
+    try:
+        file = os.open(path, READ)
+    except OSError:
+        return False
+    try:
+        there = os.fstat(file)
+        return stat.S_ISREG(there.st_mode) and there.st_size == size and sum_of(file, size) == sha256
+    finally:
+        os.close(file)
+
+
+def finish(entry):
+    """Its rights and its time. It is still under its number."""
+    os.chmod(entry.staged, (0o600 if entry.private else 0o644) | (0o700 if entry.private else 0o755) * entry.run)
+    at = min(entry.time, time.time())
+    os.utime(entry.staged, (at, at))
+
+
+def runs_of(paths):
+    found = {word for path in paths for word, pattern in RUNS if pattern.fullmatch(path)}
+    folders = {path.rpartition("/")[0] for path in paths if path.endswith("/HEAD") and "/.git/" not in path}
+    if folders:
+        # Git needs all three, and both folders come only with something in them.
+        for what in ("objects", "refs"):
+            inside = set()
+            for path in paths:
+                parts = path.split("/")
+                inside.update("/".join(parts[:n]) for n, part in enumerate(parts[:-1]) if part == what)
+            folders &= inside
+        if folders:
+            found.add("bare-repository")
+    return sorted(found)
+
+
+def place_folder(log, project, name):
+    move, said = log.move, project.folders[name]
+    number = list(project.folders).index(name)
+    item = {"kind": "folder", "number": number, "files": said["files"], "bytes": said["bytes"]}
+    above = {top_of(one.git) for one in project.repositories.values() if one.top == name}
+    try:
+        if any(log.found[other]["status"] != "placed" for other in above - {name}):
+            log.note(name, {**item, "step": "ended", "status": "failed", "why": "no-repository"})
+            return
+        if not build(move, project, name, number):
+            log.note(name, {**item, "step": "ended", "status": "failed", "why": "damaged"})
+            return
+        links = project.links_of[name]
+        item["links"], item["links_left"] = len(links), said["links"] - len(links)
+        runs = runs_of([*project.files.get(name, {}), *links])
+        if runs:
+            item["runs"] = runs
+        check(log, project, name, number, item)
+        # Those of repositories that are placed already have their paths in here.
+        item["tied"] = sorted(project.tied[name])
+        save_manifest(move, project, name, number)
+        os.sync()
+        give_name(log, project, name, number, item)
+    except OSError as error:
+        log.note(name, {**item, "step": "ended", **why_not(error)})
+
+
+def build(move, project, name, number):
+    """Makes the folder beside its place. False if a file is not as it came."""
+    tree = tree_of(move, number)
+    for path in (outside(move) + "/trees", tree):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o755)
+    os.chmod(tree, 0o755)
+    inside = {}
+    for path in project.folders_of[name]:
+        inside[path] = [], [], []
+    for path, entry in project.files.get(name, {}).items():
+        inside[os.path.dirname(path)][0].append(entry)
+    for path, to in project.links_of[name].items():
+        inside[os.path.dirname(path)][1].append((path, to))
+    for path, text in project.made[name].items():
+        inside[os.path.dirname(path)][2].append((path, text))
+    for path in sorted(inside):
+        with folder(path[len(name) + 1 :], lambda _: None, tree, 0o755) as descriptor:
+            entries, _, made = inside[path]
+            for entry in entries:
+                last = os.path.basename(entry.path)
+                try:
+                    is_good = is_whole(entry)
+                except FileNotFoundError:
+                    # It was moved before we were killed, and had been looked at.
+                    try:
+                        there = os.stat(last, dir_fd=descriptor, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return False
+                    if not stat.S_ISREG(there.st_mode) or there.st_size != entry.size:
+                        return False
+                    continue
+                if not is_good:
+                    return False
+                finish(entry)
+                os.rename(entry.staged, last, dst_dir_fd=descriptor)
+            for made_path, text in made:
+                put(move, descriptor, os.path.basename(made_path), text)
+    # Only now, when nothing is written any more.
+    for path in sorted(inside):
+        for link, to in inside[path][1]:
+            with folder(path[len(name) + 1 :], None, tree) as descriptor, contextlib.suppress(FileExistsError):
+                os.symlink(to, os.path.basename(link), dir_fd=descriptor)
+    return True
+
+
+def write_ties(move, name, tree, ties):
+    for path, text in ties.items():
+        above, last = os.path.split(path[len(name) + 1 :])
+        with folder(above, None, tree) as descriptor:
+            put(move, descriptor, last, text)
+
+
+def give_name(log, project, name, number, item):
+    move, tree = log.move, tree_of(log.move, number)
+    is_other = bool(item.get("differs"))
+    for beside_number in range(is_other, MOST_BESIDE + 1):
+        to = beside(name, beside_number)
+        if not is_free(to):
+            continue
+        names = {**names_of(log), name: to}
+        ties = project.ties(name, lambda top: f"{WORKSPACE}/{names.get(top, top)}")
+        write_ties(move, name, tree, ties)
+        item["ties"] = ties
+        if to != name:
+            item.update(to=to, why="differs" if is_other else "taken")
+        os.sync()
+        log.note(name, {**item, "step": "moving", "status": "placed"})
+        try:
+            os.rename(tree, f"{WORKSPACE}/{to}")
+        except OSError as error:
+            # Somebody was quicker.
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR, errno.EBUSY, errno.EISDIR):
+                continue
+            raise
+        sync_directory(WORKSPACE)
+        log.note(name, {**item, "step": "ended", "status": "placed"})
+        tell_the_others(log, project, name)
+        return
+    for key in ("to", "why", "ties"):
+        item.pop(key, None)
+    log.note(name, {**item, "step": "ended", "status": "failed", "why": "in-the-way"})
+
+
+def names_of(log):
+    return {name: item.get("to", name) for name, item in log.found.items() if item["kind"] == "folder"}
+
+
+def tell_the_others(log, project, name):
+    """A repository that got its place before says where its worktrees are. That can only have
+    become wrong if this one went beside."""
+    names = names_of(log)
+    for other in {top_of(one.git) for one in project.repositories.values() if one.top == name} - {name}:
+        item = log.found[other]
+        ties = project.ties(other, lambda top: f"{WORKSPACE}/{names.get(top, top)}")
+        changed = {path: text for path, text in ties.items() if item["ties"].get(path) != text}
+        if changed:
+            log.note(other, {**item, "ties": ties})
+            with contextlib.suppress(Blocked, FileNotFoundError):
+                write_ties(log.move, other, f"{WORKSPACE}/{names[other]}", changed)
+
+
+# Git
+
+
+def ask_git(git, place, *arguments, send=None):
+    """What it prints, in parts. It runs nothing that a repository says, and changes nothing."""
+    command = [
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.excludesFile=/dev/null",
+        "-c", "core.attributesFile=/dev/null", "-c", "core.untrackedCache=false", *arguments,
+    ]  # fmt: skip
+    environment = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C", "GIT_DIR": git, "GIT_WORK_TREE": place,
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
+    }  # fmt: skip
+    end = time.monotonic() + GIT_SECONDS
+    source = open(send, "rb") if send else subprocess.DEVNULL
+    try:
+        running = subprocess.Popen(
+            command, cwd=place, env=environment, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )  # fmt: skip
+    except OSError:
+        raise NoGit from None
+    finally:
+        if send:
+            source.close()
+    try:
+        while True:
+            if not select.select([running.stdout], [], [], max(0, end - time.monotonic()))[0]:
+                raise NoGit
+            data = os.read(running.stdout.fileno(), 64 << 10)
+            if not data:
+                break
+            yield data
+        if running.wait(max(1, end - time.monotonic())):
+            raise NoGit
+    except subprocess.TimeoutExpired:
+        raise NoGit from None
+    finally:
+        running.stdout.close()
+        if running.poll() is None:
+            running.kill()
+            running.wait()
+
+
+class NoGit(Exception):
+    """It is not there, says that something is wrong, or does not come to an end."""
+
+
+def said_by_git(*arguments):
+    found = b""
+    for data in ask_git(*arguments):
+        found += data
+        if len(found) > MOST_LINE:
+            raise NoGit
+    return found.decode("utf-8", "replace").strip("\n")
+
+
+def parts_by_git(*arguments, end=b"\0", **more):
+    rest = b""
+    for data in ask_git(*arguments, **more):
+        *whole, rest = (rest + data).split(end)
+        yield from whole
+        if len(rest) > 1 << 20:
+            raise NoGit
+    if rest:
+        yield rest
+
+
+def found_by_git(move, one, git, place):
+    """The numbers that the app has sent too, and how many files were not counted."""
+    found = {"head": None, "branch": None}
+    with contextlib.suppress(NoGit):
+        found["head"] = said_by_git(git, place, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    with contextlib.suppress(NoGit):
+        found["branch"] = said_by_git(git, place, "symbolic-ref", "--quiet", "--short", "HEAD")
+    found["branches"] = sum(1 for _ in parts_by_git(git, place, "for-each-ref", "--format=x", "refs/heads", end=b"\n"))
+    found["stashes"] = sum(1 for _ in parts_by_git(git, place, "stash", "list", "--format=%H", end=b"\n"))
+    changed = new = 0
+    asked = outside(move) + "/asked"
+    remove(asked)
+    with contextlib.closing(Copy(asked)) as file:
+        for line in parts_by_git(
+            git, place, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"
+        ):  # fmt: skip
+            if line.startswith(b"??"):
+                new += 1
+            else:
+                changed += 1
+                file.write(line[3:] + b"\0")
+    filtered = 0
+    if changed:
+        for number, value in enumerate(parts_by_git(git, place, "check-attr", "-z", "--stdin", "filter", send=asked)):
+            filtered += number % 3 == 2 and value not in (b"unspecified", b"unset")
+    return {**found, "changed": changed - filtered, "new": new}, filtered
+
+
+def index_of(git, place):
+    """What git reads in its index. The file itself is another one after each `git status`."""
+    found = hashlib.sha256()
+    for data in ask_git(git, place, "ls-files", "-z", "--stage", "-v"):
+        found.update(data)
+    return found.hexdigest()
+
+
+def check(log, project, name, number, item):
+    """Whether git sees the same here as on the desktop."""
+    move, tree = log.move, tree_of(log.move, number)
+    names = names_of(log)
+
+    def base(top):
+        return tree if top == name else f"{WORKSPACE}/{names.get(top, top)}"
+
+    # Git looks behind them, so for now they say where everything is right now.
+    write_ties(move, name, tree, project.ties(name, base))
+    those = [one for one in project.repositories.values() if one.top == name]
+    item["repositories"], item["indexes"], differs, filtered = len(those), {}, [], 0
+    for one in those:
+        above = top_of(one.git)
+        git, place = base(above) + one.git[len(above) :], tree + one.place[len(name) :]
+        words = []
+        try:
+            found, more = found_by_git(move, one, git, place)
+            filtered += more
+            words = [what for what in ("head", "branch", "branches", "stashes", "changed", "new") if found[what] != one.said[what]]
+            if one.place == name:
+                item["git"] = found
+            item["indexes"][one.place] = [one.git, index_of(git, place)]
+            if one.kind != "worktree":
+                try:
+                    for _ in ask_git(git, place, "fsck", "--connectivity-only", "--no-dangling", "--no-progress"):
+                        pass
+                except NoGit:
+                    words.append("fsck")
+        except NoGit:
+            words = ["git"]
+        if words:
+            differs.append({"repository": one.place, "what": words})
+    if differs:
+        item["differs"] = differs[:MOST_SHOWN]
+    if filtered:
+        item["filtered"] = filtered
+
+
+# Back
+
+
+def save_manifest(move, project, name, number):
+    """What the folder is made of, to know one day whether it is still the same."""
+    new = f"{move.path}/folder-{number}.new"
+    remove(new)
+    with contextlib.closing(Copy(new)) as raw, gzip.GzipFile(fileobj=Writes(raw), mode="wb", compresslevel=6, mtime=0) as file:
+        def write(*what):
+            file.write(json.dumps(what).encode() + b"\n")
+
+        for path in project.folders_of[name]:
+            write("folder", path)
+        for path, entry in project.files.get(name, {}).items():
+            write("file", path, entry.size, entry.sha256, entry.run)
+        for path, text in project.made[name].items():
+            write("file", path, len(text.encode()), hashlib.sha256(text.encode()).hexdigest(), False)
+        for path, to in project.links_of[name].items():
+            write("link", path, to)
+        write("end")
+    os.rename(new, f"{move.path}/folder-{number}")
+    sync_directory(move.path)
+
+
+class Writes:
+    def __init__(self, copy):
+        self.write = lambda data: len(copy.write(bytes(data)))
+
+    def flush(self):
+        pass
+
+
+def read_manifest(move, number):
+    """None if it cannot be read to its end."""
+    found = {}
+    try:
+        with gzip.open(f"{move.path}/folder-{number}", "rb") as file:
+            for line in file:
+                kind, *rest = json.loads(line)
+                if kind == "end":
+                    return found
+                found[rest[0]] = (kind, *rest[1:])
+    except (OSError, EOFError, ValueError, TypeError, IndexError, zlib.error):
+        pass
+    return None
+
+
+def seen_in(root, is_known):
+    """Whether everything in a folder is known. For each thing, what tells whether it was touched
+    since. None if something is not."""
+    seen, blocked = {}, []
+    for above, folders, files, descriptor in os.fwalk(root, onerror=blocked.append, follow_symlinks=False):
+        inside = os.path.relpath(above, root)
+        for name in (*folders, *files):
+            there = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            path = name if inside == "." else f"{inside}/{name}"
+            if not is_known(path, name, there, descriptor):
+                return None
+            # Git gives this one a new time when it only reads it, as we let it do.
+            at = 0 if name.startswith("sharedindex.") else there.st_mtime_ns
+            seen[path] = (there.st_ino, there.st_mode, there.st_size, at)
+    return None if blocked else seen
+
+
+def is_unchanged(log, name, item):
+    """What was seen in it, or None."""
+    manifest = read_manifest(log.move, item["number"])
+    if manifest is None:
+        return None
+    root = f"{WORKSPACE}/{item.get('to', name)}"
+    indexes, ties = item.get("indexes", {}), item.get("ties", {})
+    if len(indexes) != item["repositories"]:
+        # Git could not look at one of them then, so nobody can tell now.
+        return None
+    # That of a worktree in another folder is here too. Its own folder says what is in it.
+    tied = [log.found[other] for other in item["tied"] if log.found.get(other, {}).get("status") == "placed"]
+    of_index = {git for other in tied for git, _ in other["indexes"].values()}
+    wanted = {path for path in manifest if path != name and not is_index(path, of_index)} | set(ties)
+    met = set()
+
+    def is_known(path, last, there, descriptor):
+        path = f"{name}/{path}"
+        if is_index(path, of_index):
+            return stat.S_ISREG(there.st_mode)
+        met.add(path)
+        kind, *rest = manifest.get(path, (None,))
+        if path in ties:
+            text = ties[path].encode()
+            kind, rest = "file", [len(text), hashlib.sha256(text).hexdigest(), False]
+        if kind == "folder":
+            return stat.S_ISDIR(there.st_mode)
+        if kind == "link":
+            return stat.S_ISLNK(there.st_mode) and os.readlink(last, dir_fd=descriptor) == rest[0]
+        if kind != "file" or not stat.S_ISREG(there.st_mode) or there.st_size != rest[0] or bool(there.st_mode & 0o100) != rest[2]:
+            return False
+        file = os.open(last, READ, dir_fd=descriptor)
+        try:
+            return sum_of(file, rest[0]) == rest[1]
+        finally:
+            os.close(file)
+
+    try:
+        if os.path.islink(root) or not os.path.isdir(root):
+            return None
+        seen = seen_in(root, is_known)
+    except OSError:
+        return None
+    if seen is None or wanted - met:
+        return None
+    names = names_of(log)
+    try:
+        # Only now, when the config is known to be ours.
+        for place, (git, wanted_index) in indexes.items():
+            git = f"{WORKSPACE}/{names.get(top_of(git), top_of(git))}{git[len(top_of(git)) :]}"
+            if index_of(git, root + place[len(name) :]) != wanted_index:
+                return None
+    except NoGit:
+        return None
+    return seen
+
+
+def top_of(path):
+    return path.split("/")[0]
+
+
+def is_index(path, gits):
+    above, _, last = path.rpartition("/")
+    return above in gits and bool(INDEX.fullmatch(last))
+
+
+def take_folders_back(log):
+    removed = stayed = 0
+    for name, item in list(log.found.items()):
+        if item["status"] != "placed" or item["step"] == "moving":
+            continue
+        item = log.found[name]
+        if item["step"] in ("ended", "removing"):
+            if item["kind"] == "file":
+                take_loose(log, name, item)
+            else:
+                take_group(log, [other for other in item["tied"] if log.found.get(other, {}).get("status") == "placed"])
+        item = log.found[name]
+        if item["step"] == "removed":
+            removed += item["files"]
+        else:
+            stayed += 1
+    return removed, stayed
+
+
+def note_back(log, name, step):
+    log.note(name, {**log.found[name], "step": step, "back": step})
+
+
+def take_loose(log, name, item):
+    path = f"{WORKSPACE}/{name}"
+    try:
+        there = os.lstat(path)
+    except FileNotFoundError:
+        return note_back(log, name, "removed")
+    if not is_as(path, item["bytes"], item["sha256"]) or bool(there.st_mode & 0o100) != item["run"]:
+        return note_back(log, name, "stayed")
+    now = os.lstat(path)
+    if (now.st_ino, now.st_size, now.st_mtime_ns) != (there.st_ino, there.st_size, there.st_mtime_ns):
+        return note_back(log, name, "stayed")
+    os.remove(path)
+    return note_back(log, name, "removed")
+
+
+def take_group(log, names):
+    """All of them, or none: a worktree is nothing without its repository."""
+    move = log.move
+    away = {name: f"{outside(move)}/back/{log.found[name]['number']}" for name in names}
+    if any(log.found[name]["step"] == "removing" for name in names):
+        # It was decided, and all had been moved away.
+        return finish_group(log, names, away)
+    for path in (outside(), outside(move), outside(move) + "/back"):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o700)
+    Files.is_ours(move)
+    # Of one that was killed while it moved them.
+    put_back(log, names, away)
+    there = [name for name in names if os.path.lexists(place_of(log, name))]
+    seen = {}
+    for name in there:
+        seen[name] = is_unchanged(log, name, log.found[name])
+        if seen[name] is None:
+            break
+    if there and (len(seen) != len(names) or None in seen.values()):
+        for name in names:
+            note_back(log, name, "stayed")
+        return None
+    for name in there:
+        try:
+            os.rename(place_of(log, name), away[name])
+        except OSError:
+            seen[name] = None
+            break
+    # Whoever changed something while we looked keeps it.
+    if any(seen[name] is None or touched(away[name], seen[name]) for name in there):
+        put_back(log, names, away)
+        for name in names:
+            note_back(log, name, "stayed")
+        return None
+    sync_directory(outside(move) + "/back")
+    for name in names:
+        log.note(name, {**log.found[name], "step": "removing"})
+    return finish_group(log, names, away)
+
+
+def finish_group(log, names, away):
+    for name in names:
+        drop(away[name])
+        note_back(log, name, "removed")
+
+
+def place_of(log, name):
+    return f"{WORKSPACE}/{log.found[name].get('to', name)}"
+
+
+def touched(root, seen):
+    try:
+        return seen_in(root, lambda *_: True) != seen
+    except OSError:
+        return True
+
+
+def put_back(log, names, away):
+    for name in names:
+        if not os.path.lexists(away[name]):
+            continue
+        for number in range(MOST_BESIDE + 1):
+            to = log.found[name].get("to", name) if not number else beside(name, number)
+            if not is_free(to):
+                continue
+            try:
+                os.rename(away[name], f"{WORKSPACE}/{to}")
+            except OSError:
+                continue
+            if to != log.found[name].get("to", name):
+                log.note(name, {**log.found[name], "to": to, "why": "taken"})
+            break
+        else:
+            # It stays where it is, and nothing of this move is cleared away.
+            stop("failed", why="a folder could not be put back")
+
+
+FORMATS = (1, 2)
+FORMS[2] = Files
+MORE_VERBS["look"] = (look, [(lambda text: len(text) <= MOST_PLAN,)])
