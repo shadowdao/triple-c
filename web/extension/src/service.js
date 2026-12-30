@@ -62,7 +62,7 @@ export const addService = (service) =>
 
 export const removeService = (service) => changeServices((services) => services.filter((one) => one !== service));
 
-// For which one a sign-in was opened last, or the button pressed.
+// For which one the button was pressed last. What a page opens by itself does not count.
 export async function getLast() {
   const { last } = await chrome.storage.local.get("last");
   return last ?? null;

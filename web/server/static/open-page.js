@@ -187,11 +187,11 @@ function addOffer(mine, { href, host, isOfSystem, signIn, isLink = false, isWait
   added(whole, "summary", "Whole address");
   added(whole, "code", href, "value");
   const actions = added(place, "div", "", "actions");
-  const answer = () => {
+  const noteAnswer = () => {
     answeredOffers = [...answeredOffers, { href, at: performance.now() }].slice(-MOST_OFFERS);
   };
   const leaveIt = () => {
-    answer();
+    noteAnswer();
     dropOffer(offer);
     shown?.term.focus();
   };
@@ -231,22 +231,31 @@ function addOffer(mine, { href, host, isOfSystem, signIn, isLink = false, isWait
         return leaveIt();
       }
       const canTake = theExtension.canTake(signIn);
-      let isBrought = false;
-      if (canTake) {
+      let answer = "no";
+      if (theExtension.canHear(signIn)) {
         // First, as a provider that knows somebody already is quick. A browser lets a page
         // open a window for some seconds after a press.
         open.ariaDisabled = "true";
-        isBrought = await theExtension.expect(signIn);
+        answer = await theExtension.expect(signIn);
         if (!offers.includes(offer)) return;
       }
+      const isBrought = answer === "yes";
       window.open(href, "_blank", isBrought ? signInWindow() : "noopener,noreferrer");
-      answer();
+      noteAnswer();
       offersChanged = performance.now();
       offer.sayEnd = null;
       offer.isUnderWay = true;
       if (isWaited) offer.signIn = signIn;
       const rest = "If it ends at a page that your browser cannot open, copy the whole address of that page and finish it here.";
-      if (!isBrought) {
+      // Also if that is known only later.
+      offer.sayBlocked = (end) => {
+        if (end !== signIn.end) return;
+        tellIn(about, "Your browser extension cannot tell this sign-in from one of another service. So it does not bring it.", rest);
+        offer.finish.className = "primary";
+      };
+      if (answer === "blocked") {
+        tellIn(about, "It was opened in a new tab. Your browser extension cannot tell this sign-in from one of another service. So it does not bring it.", rest);
+      } else if (!isBrought) {
         const canWait = canTake && theExtension.version !== null;
         const hint = "Your browser extension cannot wait for this one by itself: press “Wait for a sign-in” in it before you sign in.";
         tellIn(about, `It was opened in a new tab. ${canWait ? hint : rest}`, ...(canWait ? [rest] : []));
@@ -290,6 +299,10 @@ function signInWindow() {
 // It may be set up while this is open.
 window.addEventListener("extension", () => {
   for (const { sayEnd } of offers) sayEnd?.();
+});
+
+window.addEventListener("sign-in-blocked", ({ detail }) => {
+  for (const { sayBlocked } of offers) sayBlocked?.(detail);
 });
 
 // A sign-in that was opened here has come to /finish, which gives its address to this page. It

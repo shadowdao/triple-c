@@ -116,6 +116,26 @@ const says = async (tab, message, answer) =>
   )) ?? null;
 const isHeard = (tab) => until("the extension answers the page", async () => (await says(tab, { kind: "hello" }, "here")) !== null);
 const isExpected = async (tab, end, state) => (await says(tab, { kind: "expect", end, state }, "expected"))?.isExpected;
+const isBlocked = async (tab, end, state) => {
+  const { isExpected, isBlocked } = (await says(tab, { kind: "expect", end, state }, "expected")) ?? {};
+  return isExpected === false && isBlocked === true;
+};
+// As the button does it. In a page that has just come: one that was left has nothing.
+const waitFor = (own, service) => own.evaluate(async (one) => (await import(chrome.runtime.getURL("waiting.js"))).wait(one), service);
+// Whom these reach: neither service, but what listens on this computer.
+async function reachNobody(browser, addresses) {
+  for (const address of addresses) {
+    const tab = await browser.open();
+    await tab.go(address);
+    check((await tab.title()) === "Program", `${address.slice(0, 120)} went to ${await tab.url()}`);
+    await tab.close();
+  }
+}
+const remove = async (own, service) => {
+  await own.click(`Remove ${service}`);
+  await until("it asks", async () => (await own.text()).includes("Remove it?"));
+  await own.click(`Yes, remove ${service}`);
+};
 
 // The page of the service from which a sign-in is opened, that the extension hears.
 async function openTerminal(browser, service) {
@@ -304,7 +324,7 @@ const TESTS = {
     await isGiven(tab, address);
   },
 
-  async it_expects_five_at_most_and_ten_minutes_at_most({ browser, servers, local }) {
+  async it_expects_five_of_a_service_at_most_and_ten_minutes_at_most({ browser, servers, local }) {
     const own = await setUp(browser, servers);
     const terminal = await openTerminal(browser, servers.service);
     const state = (n) => `number-${n}-0123456789`;
@@ -458,6 +478,14 @@ const TESTS = {
     const outside = await browser.open();
     await outside.go(servers.provider("/frame", `${servers.service}/speaker?end=${encodeURIComponent(end)}&state=${encodeURIComponent(state)}`));
     await until("that frame has spoken too", () => servers.asked.spoken > 1);
+    // One of the service's own in its page, that speaks to the page.
+    await terminal.evaluate((src) => new Promise((resolve) => {
+      const frame = document.createElement("iframe");
+      frame.onload = resolve;
+      frame.src = src;
+      document.body.append(frame);
+    }), `${servers.service}/speaker?end=${encodeURIComponent(end)}&state=${encodeURIComponent(state)}`);
+    await until("the third has spoken", () => servers.asked.spoken > 2);
     await outside.evaluate(() => new Promise((resolve) => setTimeout(resolve, 2000)));
     check(await isIdle(own), "it listened to a frame");
     // Nor one of the service's own, should the script ever get into it.
@@ -1024,7 +1052,7 @@ const TESTS = {
     servers.way.finish = "page";
     await setUp(browser, servers, servers.other);
     await isFor(["other.example", "service.example"], "with two");
-    await own.click(`Remove ${servers.service}`);
+    await remove(own, servers.service);
     await until("it is removed", async () => (await own.text()).includes("Removed: "));
     await isFor(["other.example"], "after one was removed");
     // Taken away in the browser's settings: the button is still good, the rest is not.
@@ -1103,6 +1131,7 @@ const TESTS = {
     await terminal.go(`${servers.service}/terminal`);
     // It waits while the update comes.
     const oldPopup = await browser.openOwn("popup.html");
+    await until("the button is there", async () => (await oldPopup.text()).includes("Wait for a sign-in"));
     await oldPopup.click("Wait for a sign-in");
     await until("it waits", async () => (await stateOf(old)).badge === "ON");
     const asks = await browser.updateFrom();
@@ -1170,6 +1199,274 @@ const TESTS = {
     await idle(own);
   },
 
+  async sign_ins_that_look_alike_go_to_neither_service({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    // What each page hears of the end that is blocked.
+    for (const tab of [one, other]) {
+      await tab.evaluate(() => {
+        window.told = [];
+        addEventListener("message", ({ data }) => data?.kind === "blocked" && data.from && window.told.push(data.end));
+      });
+    }
+    const told = (tab) => tab.evaluate(() => window.told.join());
+    const at = (end, state) => `${end}?code=1&state=${encodeURIComponent(state)}`;
+    // Longer than what any browser compares, and as some programs make theirs: how much of that
+    // is compared, each browser says itself.
+    const long = (n) => `${"x".repeat(300)}${n}`;
+    const json = (n) => JSON.stringify({ provider: "example", return_to: "/settings/connections", workspace: "main", nonce: `0123456789${n}` });
+    let count = 0;
+    for (const [name, make] of [["long", long], ["json", json]]) {
+      const end = `${local}/${name}`;
+      await expects(one, end, make(1));
+      if (name === "json" && (await isExpected(other, end, make(2)))) {
+        // Compared as a whole: each gets its own.
+        const tab = await browser.open();
+        for (const [n, service] of [[1, servers.service], [2, servers.other]]) {
+          await tab.go(at(end, make(n)));
+          await isGiven(tab, at(end, make(n)));
+          check((await tab.url()) === `${service}/finish`, "it went to the other one");
+        }
+        continue;
+      }
+      if (name === "long") check(await isBlocked(other, end, make(2)), "both are waited for");
+      count += 1;
+      await until("the first page hears of it", async () => (await told(one)).endsWith(end));
+      // A third, whatever its `state`: a rule for it would be no harm, but nobody could say when it ends.
+      check(await isBlocked(one, end, STATE), "one is waited for there");
+      await reachNobody(browser, [at(end, make(1)), at(end, make(2)), at(end, STATE), end]);
+    }
+    check((await told(other)) === "", "the other page hears what it knows");
+    const { stored, badge } = await stateOf(own);
+    check(stored.blocked.length === count && badge === "", `${JSON.stringify(stored.blocked)}, "${badge}"`);
+    check(stored.blocked.every((all) => Object.keys(all).sort().join() === "end,until"), "more than end and time is stored");
+    check(!JSON.stringify(stored).includes("xxx"), "a state is stored");
+    check(stored.blocked[0].end === `${local}/long`, "it is another end");
+    // Not by the button either, for one or the other, and the popup says why. Other ends are.
+    const popup = await browser.openOwn("popup.html");
+    await until("the popup says it", async () => (await popup.text()).includes(`nothing is taken at ${new URL(local).host}`));
+    for (const service of [servers.service, servers.other]) {
+      await own.reload();
+      await waitFor(own, service);
+      await reachNobody(browser, [at(`${local}/long`, long(1)), at(`${local}/long`, long(2))]);
+      check((await stateOf(own)).badge === "ON", "one that was left alone has ended it");
+    }
+    const tab = await browser.open();
+    await tab.go(at(`${local}/longer`, long(1)));
+    await isGiven(tab, at(`${local}/longer`, long(1)));
+    // Nor after the worker has ended, or somebody has stopped all waiting.
+    await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).stop());
+    await one.close();
+    await other.close();
+    await popup.close();
+    await own.go("about:blank");
+    await browser.stopBackground?.();
+    const again = await openTerminal(browser, servers.other);
+    check(await isBlocked(again, `${local}/long`, long(2)), "it is forgotten");
+    await reachNobody(browser, [at(`${local}/long`, long(1)), at(`${local}/long`, long(2))]);
+  },
+
+  // One that ends just where the browser stops to compare the other: only the rule of the longer
+  // one would take both. Where that is, each browser knows itself.
+  async no_length_of_a_state_leads_to_the_other_service({ browser, servers, local }) {
+    await setUp(browser, servers, servers.service, servers.other);
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    let blocked = 0;
+    const lengths = [16, 24, 32, 48, 64, 80, 96, 128, 256].map((length) => [length, "x".repeat(300)]);
+    // And one with characters that cost Chromium more, so that it stops before them, after 32: the
+    // other one is longer than that, and compared as a whole.
+    lengths.push([40, `${"x".repeat(32)}${"ü".repeat(20)}`]);
+    for (const [length, long] of lengths) {
+      const at = (state) => `${local}/of-${length}-${long.length}?state=${encodeURIComponent(state)}`;
+      const short = "x".repeat(length);
+      await isExpected(one, `${local}/of-${length}-${long.length}`, short);
+      if (await isBlocked(other, `${local}/of-${length}-${long.length}`, long)) blocked += 1;
+      for (const [state, others] of [[short, servers.other], [long, servers.service]]) {
+        const tab = await browser.open();
+        // Twice, as after a reload: when its own rule is gone, that of the other one is still there.
+        for (let n = 0; n < 2; n += 1) {
+          await tab.go(at(state));
+          check(!(await tab.url()).startsWith(others), `one of ${length} went to the other service`);
+        }
+        await tab.close();
+      }
+    }
+    check(blocked > 0, "none was alike");
+  },
+
+  async what_is_blocked_stays_so_until_it_is_over({ browser, servers, local }) {
+    let own = await setUp(browser, servers, servers.service, servers.other);
+    const end = `${local}/callback`;
+    const long = (n) => `${"x".repeat(300)}${n}`;
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    const untilWhen = async () => (await stateOf(own)).stored.blocked[0].until;
+    const before = Date.now();
+    await expects(one, end, long(1));
+    check(await isBlocked(other, end, long(2)), "both are waited for");
+    const first = await untilWhen();
+    check(first >= before + 10 * 60_000 && first <= Date.now() + 10 * 60_000, `it is until ${first}`);
+    // A third may take as long, from then on.
+    await until("time goes on", () => Date.now() > first - 10 * 60_000);
+    check(await isBlocked(one, end, STATE), "a third is waited for");
+    check((await untilWhen()) > first, "it is over before the third one is");
+    if (browser.restart) {
+      const setting = (await stateOf(own)).stored.blocked;
+      await browser.restart();
+      own = await browser.openOwn("setup.html");
+      await until("its rule is back", async () => (await stateOf(own)).rules === 1);
+      check(JSON.stringify((await stateOf(own)).stored.blocked) === JSON.stringify(setting), "it is another time");
+      await waitFor(own, servers.other);
+      await reachNobody(browser, [`${end}?state=${long(1)}`]);
+      await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).stop());
+    }
+    const store = (until) =>
+      own.evaluate(async (until) => {
+        const { blocked } = await chrome.storage.local.get("blocked");
+        await chrome.storage.local.set({ blocked: blocked.map((all) => ({ ...all, until })) });
+        // The browser rings this whenever it wakes up.
+        await chrome.alarms.create("unblock", { when: Date.now() });
+      }, until);
+    // The clock was set back by a day: no longer than ten minutes from now.
+    await store(Date.now() + 24 * 60 * 60_000);
+    await until("it is no longer than that", async () => (await untilWhen()) <= Date.now() + 10 * 60_000);
+    check((await stateOf(own)).rules === 1, "it is not blocked any more");
+    // The time was over while nothing ran.
+    await store(Date.now() - 60_000);
+    await idle(own);
+    check(!("blocked" in (await stateOf(own)).stored), "it is still stored");
+    const terminal = await openTerminal(browser, servers.other);
+    await expects(terminal, end, long(2));
+    // Without the alarm too, whoever looks first.
+    await own.evaluate((end) => chrome.storage.local.set({ blocked: [{ end, until: Date.now() - 1 }] }), end);
+    const tab = await browser.open();
+    await tab.go(`${end}?state=${long(2)}`);
+    await isGiven(tab, `${end}?state=${long(2)}`);
+  },
+
+  async there_are_so_many_blocked_ends_and_then_all_are({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const terminal = await openTerminal(browser, servers.other);
+    await own.reload();
+    await waitFor(own, servers.service);
+    const ends = Array.from({ length: 19 }, (_, at) => `${local}/end-${at}`);
+    for (const end of ends) check(await isBlocked(terminal, end, "short"), `${end} is not blocked`);
+    check((await stateOf(own)).stored.blocked.map(({ end }) => end).join() === ends.join(), "others are");
+    // One of them once more needs no other place.
+    check(await isBlocked(terminal, ends[0], "short"), "it is not blocked any more");
+    check((await stateOf(own)).stored.blocked.every(({ end }) => end !== "*"), "all are blocked too early");
+    check(await isBlocked(terminal, `${local}/more`, "short"), "it is not blocked");
+    const isAll = async () => {
+      const { blocked } = (await stateOf(own)).stored;
+      return blocked.length <= 20 && blocked.filter(({ end }) => end === "*").length === 1;
+    };
+    check(await isAll(), "not all are");
+    // Again, and one that has its own place.
+    check(await isBlocked(terminal, `${local}/again`, STATE), "it is not blocked");
+    check(await isBlocked(terminal, ends[0], STATE), "it is not blocked");
+    check(await isAll(), "not all are any more");
+    await reachNobody(browser, [`${local}/never-named?state=${STATE}`, `${ends[3]}?state=${STATE}`]);
+    const popup = await browser.openOwn("popup.html");
+    await until("the popup says it", async () => (await popup.text()).includes("nothing is taken on localhost"));
+  },
+
+  async what_a_page_opens_beside_the_button_of_another_service({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const terminal = await openTerminal(browser, servers.other);
+    const tab = await browser.open();
+    await own.reload();
+    await waitFor(own, servers.service);
+    // One that nobody could take for another: it is brought to its own, and the button goes on.
+    await expects(terminal, `${local}/callback`, "of-the-other-one-01");
+    await tab.go(`${local}/callback?code=1&state=of-the-other-one-01`);
+    await until("it has come", async () => (await tab.url()) === `${servers.other}/finish`);
+    const goesOn = async () => {
+      const { badge, alarms } = await stateOf(own);
+      return badge === "ON" && "stop-waiting" in alarms;
+    };
+    check(await goesOn(), "the page ended what the button began");
+    await expects(terminal, `${local}/callback`, "of-the-other-one-02");
+    // Any other could be the one that the button waits for, or be taken for it. The page opens it
+    // all the same, and then the button must not bring it to its service.
+    const long = "x".repeat(300);
+    const unsure = [
+      ["none", null], ["empty", ""], ["number", 5], ["short", "0123456789abcde"], ["long", `${long}1`], ["longer", "x".repeat(5000)],
+    ];
+    for (const [name, state] of unsure) {
+      check(await isBlocked(terminal, `${local}/${name}`, state), `${name} is not blocked`);
+      await reachNobody(browser, [`${local}/${name}?code=1${typeof state === "string" ? `&state=${state.slice(0, 1000)}` : ""}`]);
+      check(await goesOn(), `${name} ended what the button began`);
+    }
+    // Longer than an expression may be: then it is all.
+    check(await isBlocked(terminal, `${local}/${"long".repeat(500)}`, STATE), "a long end is not blocked");
+    check((await stateOf(own)).stored.blocked.at(-1).end === "*", "not all ends are blocked");
+    await reachNobody(browser, [`${local}/${"long".repeat(500)}?state=${STATE}`]);
+    const popup = await browser.openOwn("popup.html");
+    await until("the popup says it", async () => (await popup.text()).includes("nothing is taken"));
+  },
+
+  async the_button_does_not_trust_what_another_page_waits_for({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    const long = "x".repeat(300);
+    await expects(other, `${local}/long`, `${long}1`);
+    await expects(other, `${local}/exact`, STATE);
+    await own.reload();
+    // Its own is no matter, and one that is compared as a whole.
+    await waitFor(own, servers.other);
+    check(!("blocked" in (await stateOf(own)).stored), "its own is blocked");
+    // Nor what its page opens beside its own button.
+    await expects(other, `${local}/long`, `${long}1`);
+    await waitFor(own, servers.service);
+    check((await stateOf(own)).stored.blocked.map(({ end }) => end).join() === `${local}/long`, "another end is blocked");
+    await reachNobody(browser, [`${local}/long?state=${long}2`]);
+    const tab = await browser.open();
+    await tab.go(`${local}/exact?state=${encodeURIComponent(STATE)}`);
+    await until("it has come", async () => (await tab.url()) === `${servers.other}/finish`);
+    await tab.go(`${local}/any?state=1`);
+    await until("the button takes the next", async () => (await tab.url()) === `${servers.service}/finish`);
+    await idle(await browser.openOwn("manifest.json")).catch(() => {});
+    await isHeard(one);
+  },
+
+  async each_service_has_five_of_its_own({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    const state = (n) => `number-${n}-0123456789`;
+    await expects(one, `${local}/one`, STATE);
+    for (let n = 0; n < 7; n += 1) await expects(other, `${local}/other`, state(n));
+    check((await stateOf(own)).rules === 6, "it expects another number");
+    const tab = await browser.open();
+    await tab.go(`${local}/other?state=${state(1)}`);
+    check((await tab.title()) === "Program", "the oldest did not go");
+    await tab.go(`${local}/one?state=${encodeURIComponent(STATE)}`);
+    await until("it has come", async () => (await tab.url()) === `${servers.service}/finish`);
+  },
+
+  async a_permission_that_is_taken_away_ends_only_what_is_its_own({ browser, servers }) {
+    // In Chromium it is in the manifest of the copy, as nothing can answer the question.
+    if (!browser.answer) return "skipped";
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    await own.reload();
+    await waitFor(own, servers.service);
+    const take = (service) => own.evaluate((host) => chrome.permissions.remove({ origins: [`https://${host}/*`] }), new URL(service).hostname);
+    const scripts = () => own.evaluate(async () => (await chrome.scripting.getRegisteredContentScripts()).flatMap(({ matches }) => matches).length);
+    await take(servers.other);
+    await until("its script is gone", async () => (await scripts()) === 1);
+    check((await stateOf(own)).badge === "ON", "the button's waiting for the other ended");
+    // The button works without the permission, and only its own service's may end it.
+    await waitFor(own, servers.other);
+    await take(servers.service);
+    await until("no script is left", async () => (await scripts()) === 0);
+    check((await stateOf(own)).badge === "ON", "the button's waiting for one without the permission ended");
+    await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).stop());
+    await add(browser, own, servers.other);
+    await until("it is allowed again", async () => (await scripts()) === 1);
+    await until("it is said", async () => (await own.text()).includes("Allowed."));
+    await waitFor(own, servers.other);
+    await take(servers.other);
+    await idle(own);
+  },
+
   async a_state_that_begins_like_that_of_another_service_is_not_expected({ browser, servers, local }) {
     const own = await setUp(browser, servers, servers.service, servers.other);
     const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
@@ -1177,12 +1474,17 @@ const TESTS = {
     // Longer than what any browser compares.
     const long = "x".repeat(300);
     await expects(one, end, `${long}1`);
-    check((await isExpected(other, end, `${long}2`)) === false, "the code could go to the other service");
-    check((await isExpected(other, end, `${long}1`)) === false, "the same state is waited for twice");
-    check((await stateOf(own)).rules === 1, "the first one is gone");
     // Another end, or the same service, is no matter.
-    await expects(other, `${local}/other`, `${long}2`);
     await expects(one, end, `${long}2`);
+    await expects(other, `${local}/other`, `${long}2`);
+    // The same one twice, compared as a whole.
+    await expects(one, `${local}/same`, STATE);
+    check(await isBlocked(other, `${local}/same`, STATE), "the same state is waited for twice");
+    // The first two are one for the browser, as they begin alike.
+    check((await stateOf(own)).stored.expected.length === 2, "one at another end is gone");
+    // One that this browser takes no rule for, but the rule of the other would take it.
+    await expects(one, `${local}/most`, "x".repeat(4000));
+    check(await isBlocked(other, `${local}/most`, "x".repeat(5000)), "the other could get it");
     // One that is compared as a whole, and is only the beginning of the other.
     await expects(one, `${local}/short`, "0123456789abcdef");
     await expects(other, `${local}/short`, "0123456789abcdef0");
@@ -1197,7 +1499,7 @@ const TESTS = {
     const of = (name) => `${local}/callback?code=1&state=${name}-0123456789abc`;
     await expects(one, of("one"), "one-0123456789abc");
     await expects(other, of("other"), "other-0123456789abc");
-    await own.click(`Remove ${servers.service}`);
+    await remove(own, servers.service);
     await until("it is removed", async () => (await own.text()).includes("Removed: "));
     check((await servicesOf(own)).join() === servers.other, "it is still there");
     const { rules, badge } = await stateOf(own);
@@ -1217,10 +1519,10 @@ const TESTS = {
     const wait = (service) => own.evaluate(async (one) => (await import(chrome.runtime.getURL("waiting.js"))).wait(one), service);
     await own.reload();
     await wait(servers.other);
-    await own.click(`Remove ${servers.service}`);
+    await remove(own, servers.service);
     await until("it is removed", async () => (await own.text()).includes("Removed: "));
     check((await stateOf(own)).badge === "ON", "the button's waiting for the other ended");
-    await own.click(`Remove ${servers.other}`);
+    await remove(own, servers.other);
     await idle(own);
     check((await servicesOf(own)).length === 0, "one is left");
     await tab.go(address);
@@ -1233,7 +1535,7 @@ const TESTS = {
     const of = (name) => `${local}/callback?state=${name}-0123456789abc`;
     await expects(one, of("one"), "one-0123456789abc");
     await expects(twin, of("twin"), "twin-0123456789abc");
-    await own.click(`Remove ${servers.twin}`);
+    await remove(own, servers.twin);
     await until("it is removed", async () => (await own.text()).includes("Removed: "));
     // The one permission is for both, and stays.
     check(await isGranted(own, servers.service), "the permission of the other is gone");
@@ -1248,8 +1550,8 @@ const TESTS = {
         const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: id }, func, args: [end] });
         return result;
       }, [service, `${local}/asked`]);
-    check((await answers(servers.twin)) === false, "a page that is not on the list is heard");
-    check((await answers(servers.service)) === true, "one that is there is not");
+    check((await answers(servers.twin)).isExpected !== true, "a page that is not on the list is heard");
+    check((await answers(servers.service)).isExpected === true, "one that is there is not");
     const tab = await browser.open();
     await tab.go(of("twin"));
     check((await tab.title()) === "Program", "the removed one still catches");
@@ -1288,7 +1590,7 @@ const TESTS = {
     const popup = await browser.openOwn("popup.html");
     const chosen = () => popup.evaluate(() => (document.getElementById("which").hidden ? "" : document.getElementById("for").value));
     await until("the first is chosen", async () => (await chosen()) === servers.service);
-    // The one that was used last.
+    // What a page opens is not what somebody used.
     const terminal = await openTerminal(browser, servers.other);
     await expects(terminal, `${local}/callback`, STATE);
     await until("it names it", async () => (await popup.text()).includes(`opened in ${other}`));
@@ -1298,6 +1600,15 @@ const TESTS = {
     const isThere = async () => (await chosen()) !== "";
     // Firefox brings a tab to the front as soon as it is driven.
     const toFront = (tab) => (tab.page ? tab.page.bringToFront() : tab.title());
+    await toFront(popup);
+    await popup.reload();
+    await until("it is there", isThere);
+    check((await chosen()) === servers.service && !("last" in (await stateOf(own)).stored), "a page has chosen it");
+    // The one that somebody presses the button for.
+    await waitFor(own, servers.other);
+    await until("it names it", async () => (await popup.text()).includes(`for ${other}`));
+    await popup.click("Stop waiting");
+    await idle(own);
     await toFront(popup);
     await popup.reload();
     await until("it is there", isThere);
@@ -1317,20 +1628,99 @@ const TESTS = {
     await idle(own);
     // That of the tab in front, before the one that was used last.
     check((await stateOf(own)).stored.last === servers.service, "it is not noted");
-    await popup.evaluate(() => void setTimeout(() => location.reload(), 2000));
-    await toFront(terminal);
-    await terminal.evaluate(() => new Promise((resolve) => setTimeout(resolve, 5000)));
-    await until("it is there again", isThere);
-    check((await chosen()) === servers.other, "not the one of the tab in front");
+    // As it is not a popup here, it is drawn while the other is in front: until the browser has done both.
+    for (let round = 0; (await chosen()) !== servers.other; round += 1) {
+      check(round < 20, "not the one of the tab in front");
+      await popup.evaluate(() => void setTimeout(() => location.reload(), 1000));
+      await toFront(terminal);
+      await terminal.evaluate(() => new Promise((resolve) => setTimeout(resolve, 3000)));
+      await until("it is there again", isThere);
+    }
     await popup.click("Wait for a sign-in");
     await until("it names this one", async () => (await popup.text()).includes(`Waiting for any sign-in, for ${other}`));
     await popup.click("Stop waiting");
     await idle(own);
     // With one there is nothing to choose, and nothing more is kept.
     await own.reload();
-    await own.click(`Remove ${servers.other}`);
+    await remove(own, servers.other);
     await until("it asks no more", async () => (await chosen()) === "" && (await popup.text()).includes(`Service: ${servers.service}`));
     check((await own.evaluate(async () => Object.keys(await chrome.storage.local.get()))).join() === "services", "it keeps more");
+  },
+
+  async what_is_said_of_a_service_is_at_its_row({ browser, servers }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    // What is there, and where the focus is.
+    const rowOf = (service) =>
+      own.evaluate((service) => {
+        const row = [...document.querySelectorAll("#services li")].find((one) => one.dataset.service === service);
+        const { activeElement } = document;
+        return {
+          said: row?.querySelector(".said")?.textContent ?? "",
+          buttons: [...(row?.querySelectorAll("button") ?? [])].map((one) => one.textContent).join(),
+          focus: row?.contains(activeElement) ? activeElement.textContent : activeElement.id,
+          heard: document.getElementById("heard").textContent,
+          message: document.getElementById("message").textContent,
+        };
+      }, service);
+    const isSo = (what, service, wanted) =>
+      until(what, async () => {
+        const row = await rowOf(service);
+        return Object.entries(wanted).every(([name, text]) => (text instanceof RegExp ? text.test(row[name]) : row[name] === text));
+      });
+    // To remove one takes two buttons, and the first press leads to the one that does nothing.
+    await own.click(`Remove ${servers.other}`);
+    await isSo("it asks there", servers.other, { said: /^Remove it\?/, heard: /^Remove it\?/, buttons: "Keep,Yes, remove", focus: "Keep", message: "" });
+    check((await rowOf(servers.service)).buttons === "Remove", "it asks at the other one too");
+    await own.click(`Keep ${servers.other}`);
+    await isSo("it is as before", servers.other, { said: "", buttons: "Remove", focus: "Remove" });
+    check((await servicesOf(own)).length === 2, "it is removed");
+    await remove(own, servers.other);
+    // The focus is on what is said, not on the button of the next one.
+    await isSo("it is removed", servers.service, { buttons: "Remove", focus: "removed", heard: `Removed: ${servers.other}` });
+    check((await own.text()).includes(`Removed: ${servers.other}`), "nobody sees it");
+    check((await servicesOf(own)).join() === servers.service, "another one is left");
+    if (browser.answer) {
+      // Allowing one again, with a service that is not well, then one that is.
+      await own.evaluate(() => chrome.permissions.remove({ origins: ["https://service.example/*"] }));
+      await isSo("it can be allowed", servers.service, { buttons: "Allow,Remove" });
+      servers.way.finish = "missing";
+      await press(browser, own, `Allow ${servers.service}`, servers.service);
+      await isSo("it is not", servers.service, { said: /^Not allowed\. .*no page to finish/, buttons: "Allow,Remove", focus: "Allow", message: "" });
+      servers.way.finish = "page";
+      await press(browser, own, `Allow ${servers.service}`, servers.service);
+      await isSo("it is", servers.service, { said: /^Allowed\./, buttons: "Remove", focus: servers.service, message: "" });
+      check((await own.text()).split("Allowed.").length <= 3, "it is said in several places");
+      await own.evaluate(() => chrome.permissions.remove({ origins: ["https://service.example/*"] }));
+      await isSo("it can be allowed", servers.service, { buttons: "Allow,Remove" });
+      await own.click(`Allow ${servers.service}`);
+      await browser.answer(false);
+      await isSo("no is an answer", servers.service, { said: /^Not allowed, because/, focus: "Allow" });
+    }
+    // The last one takes the list along.
+    await remove(own, servers.service);
+    await isSo("it is said below", servers.service, { message: `Removed: ${servers.service}`, focus: "address" });
+  },
+
+  async a_long_address_can_be_told_from_one_that_begins_alike({ browser }) {
+    const own = await browser.openOwn("setup.html");
+    const services = ["one", "two"].map((name) => `https://triple-c.a-long-name-of-a-department.${name}.example`);
+    await own.evaluate((services) => void chrome.storage.local.set({ services }), services);
+    const popup = await browser.openOwn("popup.html");
+    const seen = () =>
+      popup.evaluate(() => {
+        const choice = document.getElementById("for");
+        return { names: [...choice.options].map(({ textContent }) => textContent), whole: document.getElementById("whole").textContent };
+      });
+    await until("both are there", async () => (await seen()).names.length === 2);
+    const { names, whole } = await seen();
+    check(names.every((name, at) => name.length <= 30 && name.endsWith(services[at].slice(-12))), `they are ${names}`);
+    check(whole === services[0].slice("https://".length), `the whole one is ${whole}`);
+    await popup.evaluate((service) => {
+      const choice = document.getElementById("for");
+      choice.value = service;
+      choice.dispatchEvent(new Event("change"));
+    }, services[1]);
+    await until("it says the other one", async () => (await seen()).whole === services[1].slice("https://".length));
   },
 
   async a_service_is_on_the_list_once_and_there_are_ten_at_most({ browser, servers }) {
@@ -1349,8 +1739,12 @@ const TESTS = {
     const list = await servicesOf(own);
     check(list.length === 10 && new Set(list).size === 10 && refused === 6, `${list.length} are there, ${refused} were refused`);
     await own.reload();
-    await add(browser, own, servers.twin);
+    // It says so at once: the browser does not ask first.
+    await own.fill("Address of the service", servers.other);
+    await own.click("Add");
     await until("it says so", async () => (await own.text()).includes("there can be 10 services"));
+    if (browser.answer) check(!(await isGranted(own, servers.other)), "it has the permission");
+    check(servers.asked.service.length === 0, "the service was asked");
     // All of them have a rule while the button waits.
     await own.evaluate(async (one) => (await import(chrome.runtime.getURL("waiting.js"))).wait(one), servers.service);
     check((await stateOf(own)).rules === 11, "one of them could be caught");
@@ -1364,6 +1758,15 @@ const NEEDS = {
   the_service_of_version_1_0_is_taken_over_and_one_press_gives_the_rest: { before: "1.0.0", ...(process.argv[3] === "firefox" ? {} : { allowed: [] }) },
   two_services_wait_at_the_same_port_and_each_gets_its_own: TWO,
   a_state_that_begins_like_that_of_another_service_is_not_expected: TWO,
+  sign_ins_that_look_alike_go_to_neither_service: TWO,
+  what_is_blocked_stays_so_until_it_is_over: TWO,
+  there_are_so_many_blocked_ends_and_then_all_are: TWO,
+  what_a_page_opens_beside_the_button_of_another_service: TWO,
+  the_button_does_not_trust_what_another_page_waits_for: TWO,
+  each_service_has_five_of_its_own: TWO,
+  a_permission_that_is_taken_away_ends_only_what_is_its_own: TWO,
+  what_is_said_of_a_service_is_at_its_row: TWO,
+  no_length_of_a_state_leads_to_the_other_service: TWO,
   one_that_is_removed_ends_only_what_is_its_own: TWO,
   the_popup_says_for_which_service_and_can_be_told: TWO,
 };

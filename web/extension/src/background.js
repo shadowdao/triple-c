@@ -29,7 +29,7 @@ async function answer({ kind, end, state }, { id, origin, frameId, tab }) {
   // A page that was open when the permission was taken away still speaks.
   if (!(await isLinked(origin))) return false;
   // For which service it is, the page does not say.
-  if (kind === "expect") return expect(end, state, origin);
+  if (kind === "expect") return expect(end, state, origin, tab.id);
   if (kind === "close") await closeWindow(tab.id, origin);
   return false;
 }

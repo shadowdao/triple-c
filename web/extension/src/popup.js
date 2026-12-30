@@ -39,10 +39,19 @@ function openSetup() {
   window.close();
 }
 
+const leftAlone = ({ end, until }) => {
+  const where = end === "*" ? "on localhost" : `at ${new URL(end).host}`;
+  return `Until ${timeOf(until)} nothing is taken ${where}, as sign-ins of two services could be mixed up there. Copy the address at which yours ends, and choose “Finish a sign-in” in Triple-C.`;
+};
+
 const choice = element("for");
+// The choice cuts a long one at its end, where it may differ from another.
+const LONGEST_NAME = 30;
+const shortOf = (name) => (name.length > LONGEST_NAME ? `${name.slice(0, 8)}…${name.slice(9 - LONGEST_NAME)}` : name);
 // For which one the button is: that of the tab in front if it is one, or else the one that was
 // used last. The browser says the address only of tabs that this may use.
 async function likely(services) {
+  if (services.length === 1) return services[0];
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const front = tab?.url ? new URL(tab.url).origin : null;
   const last = await getLast();
@@ -52,7 +61,7 @@ let offered = "";
 async function offer(services) {
   if (offered === services.join()) return;
   const chosen = services.includes(choice.value) ? choice.value : await likely(services);
-  choice.replaceChildren(...services.map((service) => new Option(nameOf(service), service)));
+  choice.replaceChildren(...services.map((service) => new Option(shortOf(nameOf(service)), service)));
   choice.value = chosen;
   offered = services.join();
 }
@@ -62,9 +71,9 @@ async function show() {
   const isSetUp = services.length > 0 && (await isAllowed());
   if (isSetUp) await offer(services);
   const linked = await Promise.all(services.map(isLinked));
-  const { waits, expects } = isSetUp ? await settle() : { waits: null, expects: [] };
+  const { waits, expects, blocked } = isSetUp ? await settle() : { waits: null, expects: [], blocked: [] };
   const isWaiting = waits !== null || expects.length > 0;
-  const now = JSON.stringify([services, isSetUp, linked, waits, expects, choice.value]);
+  const now = JSON.stringify([services, isSetUp, linked, waits, expects, blocked, choice.value]);
   // What has not changed is not said again by a screen reader.
   if (now === shown) return;
   shown = now;
@@ -80,6 +89,9 @@ async function show() {
     ...texts.map((text) => Object.assign(document.createElement("p"), { textContent: text })),
   );
   element("state").classList.toggle("waiting", isWaiting);
+  element("blocked").textContent = blocked.map(leftAlone).join(" ");
+  const whole = nameOf(choice.value);
+  element("whole").textContent = whole.length > LONGEST_NAME ? whole : "";
   element("which").hidden = !isSetUp || !areSeveral || isWaiting;
   element("act").textContent = name;
   element("act").classList.toggle("quiet", isWaiting);

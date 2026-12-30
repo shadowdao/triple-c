@@ -11,9 +11,11 @@
     <main>
       <h1>Finish a sign-in</h1>
       <div id="state" role="status"></div>
+      <p id="blocked" class="note" role="status"></p>
       <p id="which" hidden>
         <label for="for">For which service</label>
-        <select id="for"></select>
+        <select id="for" aria-describedby="whole"></select>
+        <span id="whole" class="note"></span>
       </p>
       <button id="act" type="button" hidden></button>
       <p id="error" role="alert"></p>

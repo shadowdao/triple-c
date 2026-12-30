@@ -19,8 +19,8 @@
     if (kind === "hello") say({ kind: "here", version: chrome.runtime.getManifest().version });
     if (kind === "close") await chrome.runtime.sendMessage({ kind });
     if (kind === "expect") {
-      const isExpected = await chrome.runtime.sendMessage({ kind, end, state });
-      say({ kind: "expected", id, isExpected: isExpected === true });
+      const answer = await chrome.runtime.sendMessage({ kind, end, state });
+      say({ kind: "expected", id, isExpected: answer?.isExpected === true, isBlocked: answer?.isBlocked === true });
     }
   }
 
@@ -28,7 +28,16 @@
   // answer, and goes on without it.
   const listen = (event) => void hear(event).catch(() => {});
   window.addEventListener("message", listen);
-  globalThis.leavePage = () => window.removeEventListener("message", listen);
+  // One that this page has opened is not brought after all.
+  const pass = ({ kind, service, end }) => {
+    if (kind === "blocked" && service === location.origin) say({ kind, end });
+  };
+  chrome.runtime.onMessage.addListener(pass);
+  globalThis.leavePage = () => {
+    window.removeEventListener("message", listen);
+    // Not possible any more after an update, and not needed then.
+    chrome.runtime?.onMessage?.removeListener(pass);
+  };
   // The page may have asked before this was there.
   listen({ source: window, origin: location.origin, data: { to: NAME, kind: "hello" } });
 })();
