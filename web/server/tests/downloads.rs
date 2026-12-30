@@ -130,7 +130,7 @@ impl World {
         assert!(begin.elapsed() < within, "{:?}", begin.elapsed());
     }
 
-    /// The downloads in the log, the oldest first, once there are so many.
+    /// The entries of downloads in the log, the oldest first, once they are of so many parts.
     async fn recorded(&self, count: usize) -> Vec<(String, Value)> {
         let begin = Instant::now();
         loop {
@@ -138,8 +138,10 @@ impl World {
             let mut rows = rows.unwrap();
             rows.reverse();
             rows.retain(|row| row.action == "download_file");
-            if rows.len() >= count {
-                assert_eq!(rows.len(), count);
+            let parts = rows.iter().map(|row| row.detail["parts"].as_u64().unwrap());
+            if parts.sum::<u64>() >= count as u64 {
+                // All of this is within a minute.
+                assert!(rows.len() <= 2, "{rows:?}");
                 assert!(rows.iter().all(|row| row.target_id == Some(self.system.0)));
                 return rows
                     .into_iter()
@@ -480,7 +482,8 @@ async fn a_download_that_is_not_whole_breaks_off() {
         world.has_ended(Duration::from_secs(5)).await;
     }
     let all = world.recorded(3).await;
-    assert!(all.iter().all(|(result, _)| result == "failed"));
+    assert_eq!((all.len(), &all[0].0[..]), (1, "failed"));
+    assert_eq!(all[0].1["parts"], 3);
     world.setup.finish().await;
 }
 
@@ -503,12 +506,17 @@ async fn after_a_cancel_nothing_runs_in_the_system() {
         drop(answer);
         world.has_ended(Duration::from_secs(2)).await;
     }
-    for (result, detail) in world.recorded(2).await {
-        assert_eq!(result, "failed");
-        assert_eq!(detail["of"], LARGE);
-        let bytes = detail["bytes"].as_u64().unwrap();
-        assert!((1000..LARGE).contains(&bytes), "{bytes}");
-    }
+    let all = world.recorded(2).await;
+    let [(result, detail)] = &all[..] else {
+        panic!("{all:?}");
+    };
+    assert_eq!(result, "failed");
+    assert_eq!(
+        (&detail["parts"], &detail["of"]),
+        (&2.into(), &(2 * LARGE).into())
+    );
+    let bytes = detail["bytes"].as_u64().unwrap();
+    assert!((1000..2 * LARGE).contains(&bytes), "{bytes}");
     world.setup.finish().await;
 }
 
@@ -733,10 +741,10 @@ async fn a_download_is_recorded_with_its_size_and_without_its_name() {
         .await;
     assert_eq!(
         world.recorded(2).await,
-        [100_000, 50_000].map(|bytes| {
-            let detail = json!({ "files": 1, "bytes": bytes, "of": bytes });
-            ("ok".to_owned(), detail)
-        })
+        [(
+            "ok".to_owned(),
+            json!({ "parts": 2, "bytes": 150_000, "of": 150_000 })
+        )]
     );
     let rows = triple_c_web::activity::list(&world.setup.pool, None, 200).await;
     assert!(!format!(

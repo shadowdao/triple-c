@@ -64,7 +64,7 @@ pub enum ApiError {
     Full,
     /// Something about a file of a system. With a code, so that a page can act on it.
     File(Problem),
-    /// Something of a copy from the desktop app, which goes on by the code.
+    /// Something of a copy from the desktop app, which goes on by the code, or of an upload.
     Copy(Box<Refusal>),
     Internal(anyhow::Error),
 }

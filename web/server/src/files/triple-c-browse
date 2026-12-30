@@ -8,6 +8,11 @@ It runs there as the user `claude`, so Linux itself says what may be read and wr
   look FILE                how large a file is, and which one it is: its version
   send FILE VERSION SIZE FROM TO
                            what is in it, from one byte up to another, if it is still that one
+  begun FOLDER NAME KEY SIZE
+                           how much of an upload is there, and what has its name already
+  add FOLDER NAME KEY SIZE FROM LENGTH BEFORE AFTER VERSION
+                           a piece of an upload, which comes in; the last gives it its name
+  give-up FOLDER KEY SIZE  forgets what is there of an upload
 
 FOLDER, NAME and NEW are bytes in hexadecimal digits: on Linux a name need not be a text. Each
 call prints one line of JSON, and ends soon: whoever starts it gives it a few seconds.
@@ -17,20 +22,34 @@ granted: each line of its input is a number of bytes more. Its end is the end of
 since nobody listens any more then: the agent would go on reading and throw all of it away.
 If the file has changed it stops at once, with fewer bytes than were asked for.
 
+**An upload waits in a file of its own** until all of it is there, in UPLOADS of the place where
+it goes, or beside its folder if that is on another disk. KEY says which file of somebody's
+computer it is. How much is there, and its sum, are in the name of the waiting file: so both
+change at once, and only after the bytes are on the disk. Whatever ends this program, the next
+piece goes on from there. The sum of nothing is NOTHING, and that of more is the SHA-256 of the
+sum before it and the next BLOCK bytes. A piece is only added to what it was cut off from, so
+what gets the name is what was sent, also if somebody goes on with another file. What waits for
+longer than a day is removed by the next upload. So is a file that was taken out of its place, if
+the program ended before it could look whether that was the right one.
+
 What must hold, whatever is there and whatever changes meanwhile:
 - A path is opened once, by the kernel. Where that leads is then asked of the kernel, and all
   else is done through the open folder. So a link that is exchanged afterwards changes nothing.
 - Nothing is changed outside of PLACES.
-- Nothing that is there is ever replaced.
+- Nothing that is there is ever replaced, but for an ordinary file by an upload that names its
+  VERSION: so whoever sent it has seen just this one, and wants that.
 - Only folders and ordinary files are opened, so no pipe and no device can keep it waiting.
 - An entry that does not answer, such as a network disk that is gone, keeps no list waiting.
 """
 
 import contextlib
 import errno
+import fcntl
+import hashlib
 import json
 import os
 import queue
+import re
 import select
 import stat
 import sys
@@ -53,7 +72,22 @@ PIECE = 64 << 10
 # How long nobody may grant anything, in seconds.
 GRANT_PATIENCE = 150
 
+UPLOADS = b".triple-c-uploads"
+# In front of the name of what waits elsewhere.
+BESIDE = b".triple-c-upload-"
+MOST_UPLOAD = 4 << 30
+MOST_ADDED = 512 << 10
+BLOCK = 32 << 10
+NOTHING = bytes(32)
+# So much stays free, or the system itself could not go on.
+LEAST_FREE = 256 << 20
+# How long somebody can go on with an upload, in seconds.
+KEPT = 24 * 60 * 60
+# How long an upload waits for another one that works in the same folder, in seconds.
+TURN = 5
+
 RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
 
 WORDS = {
     errno.ENOENT: "gone",
@@ -70,10 +104,13 @@ WORDS = {
 }
 
 
+CANNOT = (errno.EINVAL, errno.ENOSYS, errno.EXDEV)
+
+
 class Stop(Exception):
-    def __init__(self, word):
+    def __init__(self, word, **more):
         super().__init__(word)
-        self.word = word
+        self.word, self.more = word, more
 
 
 # Folders
@@ -210,18 +247,22 @@ def listed(folder, start):
     }
 
 
-def rename(folder, name, new):
-    descriptor = to_change(folder)
+def renamed(folder, name, to, new, how):
     try:
         import ctypes
 
         renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
     except (ImportError, AttributeError):
         raise Stop("too-old") from None
-    if renameat2(descriptor, name, descriptor, new, RENAME_NOREPLACE) != 0:
+    if renameat2(folder, name, to, new, how) != 0:
         error = ctypes.get_errno()
         # The disk cannot do it without the danger of replacing something.
-        raise Stop("cannot-here") if error in (errno.EINVAL, errno.ENOSYS) else OSError(error, "")
+        raise Stop("cannot-here") if error in CANNOT else OSError(error, "")
+
+
+def rename(folder, name, new):
+    descriptor = to_change(folder)
+    renamed(descriptor, name, descriptor, new, RENAME_NOREPLACE)
     return {}
 
 
@@ -245,11 +286,15 @@ def opened_file(path):
     return descriptor
 
 
-def state_of(descriptor):
-    about = os.fstat(descriptor)
+def version_of(about):
     # Whoever writes can set back the time of the content, but not the one of any change.
     times = about.st_mtime_ns, about.st_ctime_ns
-    return b"%x-%x-%x" % (about.st_ino, *times), about.st_size
+    return b"%x-%x-%x" % (about.st_ino, *times)
+
+
+def state_of(descriptor):
+    about = os.fstat(descriptor)
+    return version_of(about), about.st_size
 
 
 def look(path):
@@ -309,6 +354,356 @@ def sent(descriptor, state, at, end, out):
     return True
 
 
+# Uploads
+
+
+def chained(chain, data):
+    for start in range(0, len(data), BLOCK):
+        chain = hashlib.sha256(chain + data[start : start + BLOCK]).digest()
+    return chain
+
+
+def mount_of(descriptor):
+    with open(f"/proc/self/fdinfo/{descriptor}", "rb") as about:
+        return next(line for line in about if line.startswith(b"mnt_id:"))
+
+
+def uploads_of(place, disk=None, is_made=False):
+    """The folder of what waits in one of PLACES, if there is one that is ours, and on `disk`."""
+    root = os.open(place, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        if disk not in (None, mount_of(root)):
+            return None
+        if is_made:
+            with contextlib.suppress(OSError):
+                os.mkdir(UPLOADS, 0o700, dir_fd=root)
+        how = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        found = os.open(UPLOADS, how, dir_fd=root)
+        if os.fstat(found).st_uid == os.geteuid() and mount_of(found) == mount_of(root):
+            return found
+        # Somebody else's, who could see and change what is in it.
+        os.close(found)
+    except OSError:
+        pass
+    finally:
+        os.close(root)
+    return None
+
+
+def is_free(descriptor):
+    """Whether it is this program's turn in a folder. It is until the folder is closed."""
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+class Waiting:
+    """Where an upload waits, and what of it does. Nobody else works there meanwhile."""
+
+    def __init__(self, folder, key, size, is_made=False):
+        self.target = to_change(folder)
+        place = os.readlink(b"/proc/self/fd/%d" % self.target)
+        about = in_line([place.hex(), key.hex(), size])
+        self.id = hashlib.sha256(about).hexdigest()[:32].encode()
+        end = time.monotonic() + TURN
+        while not self.is_mine(place, is_made):
+            os.close(self.folder)
+            if time.monotonic() > end:
+                raise Stop("busy")
+            time.sleep(0.05)
+        self.look()
+
+    def is_mine(self, place, is_made):
+        ours = next(one for one in PLACES if place == one or place.startswith(one + b"/"))
+        self.folder, self.before = uploads_of(ours, mount_of(self.target), is_made), b""
+        if self.folder is None:
+            # Not where others can look, but where it can get its name from.
+            how = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+            self.before = BESIDE
+            try:
+                self.folder = os.open(b".", how, dir_fd=self.target)
+            except PermissionError:
+                if is_made:
+                    raise
+                # So nothing waits here, and nothing is said against another place.
+                self.folder, self.names = os.dup(self.target), lambda: ()
+                return True
+        # Whoever had it before may have removed it.
+        return is_free(self.folder) and os.fstat(self.folder).st_nlink > 0
+
+    def names(self):
+        return [one for one in waiting_in(self.folder, self.before) if one[1][1] == self.id]
+
+    def look(self):
+        """What is there of it: a name, and how much with which sum."""
+        self.name, self.received, self.chain = None, 0, NOTHING
+        for name, about in self.names():
+            if about[2]:
+                self.name, self.received, self.chain = name, int(about[2]), bytes.fromhex(about[3].decode())
+
+    def called(self, received, chain):
+        return self.before + b"%s-%d-%s" % (self.id, received, chain.hex().encode())
+
+    def is_now(self, received, chain):
+        name = self.called(received, chain)
+        os.rename(self.name, name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
+        self.name, self.received, self.chain = name, received, chain
+
+    def says(self):
+        return {"received": self.received, "chain": self.chain.hex()}
+
+    def leave(self):
+        """Without a trace, if nothing waits there."""
+        if not self.before:
+            with contextlib.suppress(OSError):
+                os.rmdir(b"/proc/self/fd/%d/../" % self.folder + UPLOADS)
+
+
+def waiting_in(folder, before):
+    """All that are ours. Somebody else can give the same names where all can write."""
+    form = rb"([0-9a-f]{32})-(?:([0-9]{1,10})-([0-9a-f]{64})|new|old-[0-9a-f]{16})"
+    form = re.compile(re.escape(before) + form)
+    for name in map(os.fsencode, os.listdir(folder)):
+        if about := form.fullmatch(name):
+            with contextlib.suppress(FileNotFoundError):
+                if os.stat(name, dir_fd=folder, follow_symlinks=False).st_uid == os.geteuid():
+                    yield name, about
+
+
+def clear(folder, before):
+    """Removes what somebody has given up."""
+    for name, _ in waiting_in(folder, before):
+        about = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        # Since it got this name, however old its content is: it can be a file of the user's
+        # that was just taken out of its place.
+        if stat.S_ISREG(about.st_mode) and time.time() - about.st_ctime > KEPT:
+            os.unlink(name, dir_fd=folder)
+
+
+def clear_all(mine):
+    clear(mine.folder, mine.before)
+    for place in PLACES:
+        with contextlib.suppress(OSError):
+            folder = uploads_of(place)
+            if folder is None:
+                continue
+            # What another upload works on is not old.
+            if is_free(folder):
+                clear(folder, b"")
+            os.close(folder)
+
+
+def may_write(folder):
+    if not os.access(b"/proc/self/fd/%d" % folder, os.W_OK | os.X_OK):
+        raise Stop("not-allowed")
+
+
+def has_room(folder, needed):
+    about = os.statvfs(folder)
+    free = max(0, about.f_bavail * about.f_frsize - LEAST_FREE)
+    if free < needed:
+        raise Stop("no-room", needed=needed, free=free)
+
+
+def there(folder, name):
+    """What has the name already."""
+    try:
+        about = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    found = {"kind": kind_of(about.st_mode), "at": about.st_mtime_ns // 10**9}
+    if found["kind"] == "file":
+        found.update(size=about.st_size, version=version_of(about).decode())
+    return found
+
+
+def begun(folder, name, key, size):
+    if size > MOST_UPLOAD:
+        raise Stop("usage")
+    waiting = Waiting(folder, key, size)
+    may_write(waiting.target)
+    found = there(waiting.target, name)
+    # One of this size may be this very file, whose last answer was lost. It needs no room.
+    if found is None or found.get("size") != size:
+        has_room(waiting.folder, size - waiting.received)
+    return {**waiting.says(), "there": found}
+
+
+def add(folder, name, key, size, start, length, before, after, version):
+    end = start + length
+    is_last = end == size
+    if not (
+        size <= MOST_UPLOAD
+        and length <= MOST_ADDED
+        and end <= size
+        and (start % BLOCK == 0 or start == size)
+        and (length % BLOCK == 0 and length or is_last)
+    ):
+        raise Stop("usage")
+    data = b""
+    while len(data) < length:
+        more = os.read(0, length - len(data))
+        if not more:
+            raise Stop("damaged")
+        data += more
+    if chained(before, data) != after or start == 0 and before != NOTHING:
+        raise Stop("damaged")
+    waiting = Waiting(folder, key, size, start == 0)
+    try:
+        return added(waiting, name, size, start, data, before, after, version)
+    finally:
+        waiting.leave()
+
+
+def added(waiting, name, size, start, data, before, after, version):
+    is_last = start + len(data) == size
+    if waiting.name is None:
+        if is_last and is_there(waiting.target, name, size, after):
+            # It was done before, and whoever sent it does not know.
+            return {"received": size, "chain": after.hex(), "done": True, "again": True}
+        if start == 0:
+            clear_all(waiting)
+            may_write(waiting.target)
+            has_room(waiting.folder, size)
+            create(waiting)
+    if waiting.name is None or (waiting.received, waiting.chain) != (start, before):
+        # Whoever sends goes on from here, if it is the same file up to there.
+        return {**waiting.says(), "done": False}
+    descriptor = written(waiting, data, after)
+    if not is_last:
+        return {**waiting.says(), "done": False}
+    try:
+        is_replaced = finish(waiting, descriptor, name, version)
+    except (Stop, OSError):
+        # It waits on, and is written again.
+        os.fchmod(descriptor, 0o600)
+        raise
+    return {"received": size, "chain": after.hex(), "done": True, "replaced": is_replaced}
+
+
+def create(waiting):
+    """An empty one. The second name shows, before anything is sent, that this disk can give one
+    without the danger of replacing something."""
+    first = waiting.before + waiting.id + b"-new"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(first, dir_fd=waiting.folder)
+    how = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+    os.close(os.open(first, how, 0o600, dir_fd=waiting.folder))
+    name = waiting.called(0, NOTHING)
+    try:
+        renamed(waiting.folder, first, waiting.folder, name, RENAME_NOREPLACE)
+    except (Stop, OSError):
+        os.unlink(first, dir_fd=waiting.folder)
+        raise
+    waiting.name = name
+
+
+def written(waiting, data, after):
+    """The waiting file, open, with this at its end."""
+    how = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    found = os.open(waiting.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=waiting.folder)
+    if stat.S_ISREG(os.fstat(found).st_mode):
+        # What was ended in the middle can have those of the file that it was to replace.
+        os.chmod(b"/proc/self/fd/%d" % found, 0o600)
+    os.close(found)
+    descriptor = os.open(waiting.name, how, dir_fd=waiting.folder)
+    start = waiting.received
+    if os.fstat(descriptor).st_size < start:
+        # Somebody else has been at it.
+        os.unlink(waiting.name, dir_fd=waiting.folder)
+        raise Stop("changed")
+    if not data:
+        return descriptor
+    has_room(descriptor, len(data))
+    # Over what a piece left there that did not come to its end.
+    try:
+        at = 0
+        while at < len(data):
+            at += os.pwrite(descriptor, data[at:], start + at)
+        os.fdatasync(descriptor)
+    except OSError:
+        os.ftruncate(descriptor, start)
+        raise
+    waiting.is_now(start + len(data), after)
+    return descriptor
+
+
+def is_there(folder, name, size, chain):
+    """Whether just this is there under the name."""
+    try:
+        about = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        if not stat.S_ISREG(about.st_mode) or about.st_size != size:
+            return False
+        descriptor = opened_file(b"/proc/self/fd/%d/%s" % (folder, name))
+    except (OSError, Stop):
+        return False
+    found, state = NOTHING, state_of(descriptor)
+    for at in range(0, size, MOST_ADDED):
+        found = chained(found, os.pread(descriptor, MOST_ADDED, at))
+    return found == chain and state_of(descriptor) == state
+
+
+def is_safe(folder, descriptor):
+    """The new name of a file outlasts a power cut from here on."""
+    try:
+        opened = os.open(b"/proc/self/fd/%d" % folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except PermissionError:
+        # A folder that nobody may look into. Most disks do the same for this.
+        opened = descriptor
+    # The name is given. That a disk cannot promise it is no reason to say that it is not.
+    with contextlib.suppress(OSError):
+        os.fsync(opened)
+
+
+def finish(waiting, descriptor, name, version):
+    """Gives it its name. Whether it took the place of the file with this version."""
+    old = None
+    if version is not None:
+        with contextlib.suppress(FileNotFoundError):
+            old = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=waiting.target)
+    if old is None:
+        os.fchmod(descriptor, 0o644)
+        os.fsync(descriptor)
+        renamed(waiting.folder, waiting.name, waiting.target, name, RENAME_NOREPLACE)
+        is_safe(waiting.target, descriptor)
+        return False
+    was = os.fstat(old)
+    if not stat.S_ISREG(was.st_mode) or version_of(was) != version:
+        raise Stop("changed")
+    os.fchmod(descriptor, stat.S_IMODE(was.st_mode) & 0o777)
+    os.fsync(descriptor)
+    # Not by the name of what waits: if this is ended in the middle, the old one has it, and it
+    # may be one that nobody has seen. So it stays for a day, and no other gets its name.
+    kept, between = waiting.name, waiting.before + waiting.id + b"-old-%016x" % time.time_ns()
+    os.rename(kept, between, src_dir_fd=waiting.folder, dst_dir_fd=waiting.folder)
+    try:
+        renamed(waiting.folder, between, waiting.target, name, RENAME_EXCHANGE)
+    except (Stop, OSError) as error:
+        os.rename(between, kept, src_dir_fd=waiting.folder, dst_dir_fd=waiting.folder)
+        raise Stop("changed") if isinstance(error, FileNotFoundError) else error
+    out = os.stat(between, dir_fd=waiting.folder, follow_symlinks=False)
+    # Not the time of any change: another name is one.
+    out, was = [(one.st_ino, one.st_mtime_ns, one.st_size) for one in (out, was)]
+    if out != was:
+        renamed(waiting.folder, between, waiting.target, name, RENAME_EXCHANGE)
+        os.rename(between, kept, src_dir_fd=waiting.folder, dst_dir_fd=waiting.folder)
+        raise Stop("changed")
+    is_safe(waiting.target, descriptor)
+    os.unlink(between, dir_fd=waiting.folder)
+    return True
+
+
+def give_up(folder, key, size):
+    waiting = Waiting(folder, key, size)
+    for name, about in waiting.names():
+        if about[2]:
+            os.unlink(name, dir_fd=waiting.folder)
+    waiting.leave()
+    return {}
+
+
 # How it is called
 
 
@@ -337,12 +732,26 @@ def a_version(text):
     return text.encode("ascii")
 
 
+def a_version_or_none(text):
+    return None if text == "none" else a_version(text)
+
+
+def a_sum(text):
+    found = bytes.fromhex(text)
+    if len(found) != 32:
+        raise ValueError
+    return found
+
+
 VERBS = {
     "list": (listed, a_path, a_number),
     "rename": (rename, a_path, a_name, a_name),
     "make-folder": (make_folder, a_path, a_name),
     "look": (look, a_path),
     "send": (send, a_path, a_version, a_number, a_number, a_number),
+    "begun": (begun, a_path, a_name, a_sum, a_number),
+    "add": (add, a_path, a_name, a_sum, *[a_number] * 3, a_sum, a_sum, a_version_or_none),
+    "give-up": (give_up, a_path, a_sum, a_number),
 }
 
 
@@ -375,21 +784,22 @@ def apart(arguments):
     os.close(its_in)
     os.close(its_out)
     try:
-        return passed_on(to_it, from_it, arguments[:1] == ["send"])
+        verb = arguments[:1]
+        return passed_on(to_it, from_it, verb in (["send"], ["add"]), verb == ["send"])
     except OSError:
         # Nobody listens, or somebody says more than can be right.
         return 1
 
 
-def passed_on(to_it, from_it, is_file):
+def passed_on(to_it, from_it, is_told, is_file):
     """One line, or a file for as long as somebody listens. A file that broke off is too short;
-    no more is said of it."""
+    no more is said of it. If it is told something, the end of that ends all."""
     out, poll = sys.stdout.fileno(), select.poll()
     os.set_blocking(to_it, False)
-    if is_file:
+    if is_told:
         os.set_blocking(out, False)
         poll.register(0, select.POLLIN)
-    waiting, is_good = memoryview(b""), None
+    said, waiting, is_good = memoryview(b""), memoryview(b""), None
     while True:
         if waiting:
             poll.register(out, select.POLLOUT)
@@ -399,11 +809,20 @@ def passed_on(to_it, from_it, is_file):
         if not ready:
             return 1
         if 0 in ready:
-            said = os.read(0, 4096)
+            said = memoryview(os.read(0, PIECE))
             if not said:
                 return 1
-            with contextlib.suppress(BrokenPipeError):
-                os.write(to_it, said)
+            poll.unregister(0)
+            poll.register(to_it, select.POLLOUT)
+        elif to_it in ready:
+            try:
+                said = said[os.write(to_it, said) :]
+            except BrokenPipeError:
+                # It needs no more. What it says comes yet.
+                said = said[:0]
+            if not said:
+                poll.unregister(to_it)
+                poll.register(0, select.POLLIN)
         if from_it in ready:
             waiting = memoryview(os.read(from_it, PIECE))
             if not waiting:
@@ -429,7 +848,7 @@ def main(arguments):
             return answer
         answer = {"ok": True, **answer}
     except Stop as stop:
-        answer, code = {"ok": False, "error": stop.word}, 1
+        answer, code = {"ok": False, "error": stop.word, **stop.more}, 1
     except OSError as error:
         # Not the text of it: that has a name in it.
         answer, code = {"ok": False, "error": WORDS.get(error.errno, "failed")}, 1

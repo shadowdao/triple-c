@@ -91,6 +91,7 @@ impl Tree {
         );
         let limit = match command[8].as_str() {
             "send" => "86400",
+            "add" => "40",
             _ => "10",
         };
         let begin = ["timeout", "-k", "1", limit, "/usr/bin/python3", "-I", "-c"];

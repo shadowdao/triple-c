@@ -1,4 +1,4 @@
-//! How long a key in a terminal takes to show while files are downloaded, with the real agent
+//! How long a key in a terminal takes to show while files are downloaded or uploaded, with the real agent
 //! and the real program, over lines that are far or narrow: between the service and the system,
 //! or between the browser and the service. What it finds is printed, and the goal is checked:
 //! 99 of 100 keys at most 50 ms slower at 40 ms and 20 Mbit a second. It is not checked in front
@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use axum::http::{Method, StatusCode};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -215,9 +216,99 @@ async fn download(ann: &Client, system: SystemId, file: &str, through: SocketAdd
     stream
 }
 
+/// What goes on while somebody types.
+#[derive(Clone, Copy)]
+enum Load {
+    Nothing,
+    Downloads(usize),
+    /// In pieces of so many KiB, and of so many while the person types.
+    Upload(u64, u64),
+}
+
+impl Load {
+    fn name(self) -> String {
+        match self {
+            Load::Nothing => "nothing".into(),
+            Load::Downloads(count) => format!("downloads: {count}"),
+            Load::Upload(most, typing) => format!("upload: {most}, {typing} KiB"),
+        }
+    }
+}
+
+/// Uploads as a page does, and counts what has come.
+async fn upload(
+    ann: Client,
+    (system, folder): (SystemId, String),
+    through: SocketAddr,
+    [most, typing]: [u64; 2],
+    come: Arc<AtomicU64>,
+) {
+    let mut stream = TcpStream::connect(through).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let about = json!({
+        "folder": folder, "name": "up", "source": "up", "size": 4u64 << 30, "changed": 1
+    });
+    let path = format!("/api/systems/{}/files/uploads", system.0);
+    let request = ann.request(Method::PUT, &path).body(()).unwrap();
+    let mut headers = String::new();
+    for (name, value) in request.headers() {
+        headers += &format!("{name}: {}\r\n", value.to_str().unwrap());
+    }
+    let (mut from, mut sum, mut is_typing) = (0, [0; 32], false);
+    loop {
+        let size = 1024 * if is_typing { typing } else { most };
+        let hex = |sum: &[u8]| sum.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let before = hex(&sum);
+        let piece = vec![0; size as usize];
+        for block in piece.chunks(32 << 10) {
+            sum = Sha256::digest([&sum, block].concat()).into();
+        }
+        let head = json!({ "upload": about, "from": from, "before": before, "after": hex(&sum) });
+        let body = [format!("{head}\n").as_bytes(), &piece].concat();
+        let head = format!(
+            "PUT {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n{headers}\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        let mut said = Vec::new();
+        while !said.ends_with(b"\r\n\r\n") {
+            said.push(stream.read_u8().await.unwrap());
+        }
+        let said = String::from_utf8(said).unwrap().to_lowercase();
+        let length = said.split("content-length: ").nth(1).unwrap();
+        let length = length.split("\r\n").next().unwrap().parse().unwrap();
+        let mut answer = vec![0; length];
+        stream.read_exact(&mut answer).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        from += size;
+        assert_eq!(answer["received"], from, "{answer}");
+        is_typing = answer["typing"].as_bool().unwrap();
+        come.fetch_add(size, Ordering::Relaxed);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs a real agent: see above"]
 async fn keys_stay_quick_while_files_are_downloaded() {
+    measure(&[Load::Nothing, Load::Downloads(1), Load::Downloads(2)]).await;
+}
+
+/// What a page does decides what waits in front of its own line, so the goal is checked there
+/// too, but for the first keys after a pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "needs a real agent: see above"]
+async fn keys_stay_quick_while_files_are_uploaded() {
+    let loads = std::env::var("LIVE_FILES_PIECES").unwrap_or("512-32".into());
+    let mut all = vec![Load::Nothing];
+    all.extend(loads.split(',').map(|load| {
+        let (most, typing) = load.split_once('-').unwrap();
+        Load::Upload(most.parse().unwrap(), typing.parse().unwrap())
+    }));
+    measure(&all).await;
+}
+
+async fn measure(loads: &[Load]) {
     let to: SocketAddr = std::env::var("TCW_LIVE_AGENT").unwrap().parse().unwrap();
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("large");
@@ -228,7 +319,7 @@ async fn keys_stay_quick_while_files_are_downloaded() {
     let file = file.to_str().unwrap();
     let mut missed = Vec::new();
     let only = std::env::var("LIVE_FILES_ONLY").unwrap_or_default();
-    println!("| line | downloads | MB/s alone | while typing | key 50 % | 90 % | 99 % | longest | first key after a pause: middle, longest |");
+    println!("| line | load | MB/s alone | while typing | key 50 % | 90 % | 99 % | longest | first key after a pause: middle, longest |");
     for (name, narrow, delay, mbit) in [
         ("same machine", "system", 0, 1e6),
         ("system 40 ms, wide", "system", 40, 1e6),
@@ -279,10 +370,26 @@ async fn keys_stay_quick_while_files_are_downloaded() {
         let ann = setup.ann().await;
         let through = of_browser.to(setup.address).await;
         let mut before = 0.0;
-        for count in [0, 1, 2] {
+        for load in loads.iter().copied() {
             // From here on nobody has typed for a while.
             sleep(Duration::from_millis(5500)).await;
             let (come, mut tasks) = (Arc::new(AtomicU64::new(0)), Vec::new());
+            if let Load::Upload(most, typing) = load {
+                let to = (system, folder.path().to_str().unwrap().to_owned());
+                let sizes = [most, typing];
+                let client = setup.ann().await;
+                tasks.push(tokio::spawn(upload(
+                    client,
+                    to,
+                    through,
+                    sizes,
+                    come.clone(),
+                )));
+            }
+            let count = match load {
+                Load::Downloads(count) => count,
+                _ => 0,
+            };
             for _ in 0..count {
                 let (mut stream, come) =
                     (download(&ann, system, file, through).await, come.clone());
@@ -301,7 +408,7 @@ async fn keys_stay_quick_while_files_are_downloaded() {
             };
             let alone = speed(Duration::from_secs(3)).await;
             let mut firsts = Vec::new();
-            for _ in 0..if count == 0 { 0 } else { 5 } {
+            for _ in 0..if matches!(load, Load::Nothing) { 0 } else { 5 } {
                 firsts.push(typist.types().await);
                 sleep(Duration::from_millis(5500)).await;
             }
@@ -311,19 +418,35 @@ async fn keys_stay_quick_while_files_are_downloaded() {
                 speed(Duration::from_secs(25))
             );
             let [middle, most, nearly, longest] = [0.5, 0.9, 0.99, 1.0].map(|part| at(&keys, part));
-            let firsts = match count {
-                0 => String::new(),
+            let firsts = match load {
+                Load::Nothing => String::new(),
                 _ => format!("{:.0}, {:.0}", at(&firsts, 0.5), at(&firsts, 1.0)),
             };
             println!(
-                    "| {name} | {count} | {alone:.1} | {meanwhile:.1} | {middle:.0} | {most:.0} | {nearly:.0} | {longest:.0} | {firsts} |"
+                    "| {name} | {} | {alone:.1} | {meanwhile:.1} | {middle:.0} | {most:.0} | {nearly:.0} | {longest:.0} | {firsts} |",
+                    load.name()
                 );
-            if count == 0 {
+            if matches!(load, Load::Nothing) {
                 before = nearly;
             } else if narrow == "system" && nearly > before + 50.0 {
-                missed.push(format!("{name}, {count}: {:.0} ms", nearly - before));
+                missed.push(format!(
+                    "{name}, {}: {:.0} ms",
+                    load.name(),
+                    nearly - before
+                ));
             }
             tasks.iter().for_each(|task| task.abort());
+            if matches!(load, Load::Upload(..)) {
+                // The piece that is on its way comes to its end.
+                sleep(Duration::from_secs(2)).await;
+                let path = format!("/api/systems/{}/files/uploads/give-up", system.0);
+                let folder = folder.path().to_str().unwrap();
+                let about = json!({
+                    "folder": folder, "name": "up", "source": "up", "size": 4u64 << 30, "changed": 1
+                });
+                let reply = ann.send(Method::POST, &path, Some(about)).await;
+                assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+            }
         }
         setup.finish().await;
     }

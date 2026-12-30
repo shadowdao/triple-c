@@ -144,6 +144,8 @@ pub struct AppState {
     pub file_timing: files::FileTiming,
     /// The downloads that are running.
     pub downloads: Arc<files::Downloads>,
+    /// The pieces of uploads that are on their way.
+    pub uploads: Arc<files::Uploads>,
     /// Whether copies can bring the files of a project: see [`config::Config::copies_files`].
     pub copies_files: bool,
     /// When systems were asked about their updates in vain.
@@ -249,6 +251,7 @@ impl AppState {
             move_timing: moves::MoveTiming::default(),
             file_timing: files::FileTiming::default(),
             downloads: Arc::default(),
+            uploads: Arc::default(),
             looks: Arc::default(),
             at_work: Arc::default(),
             wake_jobs: Arc::default(),

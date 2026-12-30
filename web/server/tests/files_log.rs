@@ -4,6 +4,7 @@
 use axum::http::Method;
 use serde_json::json;
 use tracing::Level;
+use triple_c_web::files::BLOCK;
 
 mod common;
 
@@ -12,6 +13,7 @@ use common::files::Tree;
 use common::log::Log;
 use common::machine::Machine;
 use common::terminals::Setup;
+use common::uploads::Upload;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_name_and_no_path_is_in_the_log() {
@@ -57,6 +59,32 @@ async fn no_name_and_no_path_is_in_the_log() {
         }
     }
     assert_eq!(statuses[..7], [200, 409, 400, 204, 400, 409, 204]);
+    let mut statuses = Vec::new();
+    for says in [None, Some(("s3cret".into(), 9))] {
+        tree.knobs().says = says;
+        for name in ["s3cret-new", "s3cret-there", "s3cret/new"] {
+            let upload = Upload {
+                system: system.0,
+                folder: at.to_str().unwrap().into(),
+                name: name.into(),
+                content: b"s3cret".repeat(BLOCK as usize),
+            };
+            let end = 2 * BLOCK as usize;
+            for reply in [
+                upload.begin(&ann).await,
+                upload.piece(&ann, 0, end).await,
+                upload.piece(&ann, end, upload.content.len()).await,
+                upload.give_up(&ann).await,
+                upload.give(&ann, br#"{"s3cret":1}"#.to_vec()).await,
+                upload.give(&ann, b"{\"s3cret\":1}\n".to_vec()).await,
+            ] {
+                statuses.push(reply.status.as_u16());
+            }
+        }
+    }
+    let good = [200, 200, 200, 204, 400, 400];
+    let exists = [200, 200, 409, 204, 400, 400];
+    assert_eq!(statuses[..12], [good, exists].concat());
     let logged = log.take();
     // The database's own queries are in it: so it is not just empty.
     assert!(!logged.is_empty());

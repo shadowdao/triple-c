@@ -1,5 +1,5 @@
 //! How much memory the service holds for downloads, if as many run as there can be and no browser
-//! takes anything. In a test binary of its own with one test, which counts what is allocated by
+//! takes anything, and for uploads, if no system does. In a test binary of its own with one test, which counts what is allocated by
 //! the service, and not what the browsers and the systems beside it take.
 //!
 //! Run it with a limit on its memory: `prlimit --data=6442450944`.
@@ -15,8 +15,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::time::{sleep, Instant};
-use triple_c_web::files::{MOST_DOWNLOADS, MOST_DOWNLOADS_PER_USER};
-use triple_c_web::memory::{REQUEST, STREAM};
+use triple_c_web::files::{MOST_DOWNLOADS, MOST_DOWNLOADS_PER_USER, MOST_PIECE, MOST_UPLOADS};
+use triple_c_web::memory::{BODY, REQUEST, STREAM};
+use triple_c_web::routes::UPLOAD_BODY;
 
 mod common;
 
@@ -25,6 +26,7 @@ use common::enrol::{add_system, enrol, with_credential};
 use common::files::Tree;
 use common::machine::{forever, soon, until, Machine};
 use common::terminals::Setup;
+use common::uploads::Upload;
 
 const KIB: usize = 1 << 10;
 
@@ -109,7 +111,7 @@ async fn settled() -> usize {
 }
 
 #[tokio::test]
-async fn downloads_hold_no_more_than_is_counted_for_them() {
+async fn downloads_and_uploads_hold_no_more_than_is_counted_for_them() {
     let other = elsewhere();
     let setup = Setup::empty(|_| {}).await;
     let tree = Tree::new();
@@ -117,6 +119,7 @@ async fn downloads_hold_no_more_than_is_counted_for_them() {
     let made = std::fs::File::create(&file).unwrap();
     made.set_len(1 << 30).unwrap();
     let (mut machines, mut requests) = (Vec::new(), Vec::new());
+    let mut uploads = Vec::new();
     for number in 0..MOST_DOWNLOADS / MOST_DOWNLOADS_PER_USER {
         let name = format!("user{number}");
         let user = add_user(&setup.pool, &name, false, &[]).await;
@@ -139,6 +142,23 @@ async fn downloads_hold_no_more_than_is_counted_for_them() {
             }
             requests.push(head + "\r\n");
         }
+        let upload = Upload {
+            system: system.0,
+            folder: tree.path("workspace").to_str().unwrap().into(),
+            name: "new".into(),
+            content: vec![0; MOST_PIECE],
+        };
+        let request = client
+            .request(Method::PUT, &upload.path())
+            .body(())
+            .unwrap();
+        let body = upload.body(0, MOST_PIECE, None);
+        let mut head = format!("PUT {} HTTP/1.1\r\nhost: localhost\r\n", upload.path());
+        for (name, value) in request.headers() {
+            head += &format!("{name}: {}\r\n", value.to_str().unwrap());
+        }
+        head += &format!("content-length: {}\r\n\r\n", body.len());
+        uploads.push([head.into_bytes(), body].concat());
     }
     let before = settled().await;
     let mut browsers = Vec::new();
@@ -163,6 +183,27 @@ async fn downloads_hold_no_more_than_is_counted_for_them() {
     );
     // Something of the file waits in the service, or nothing was measured.
     assert!((64 * KIB..STREAM + REQUEST).contains(&each), "{each}");
+    drop(browsers);
+    until(|| tree.knobs().sending == 0).await;
+
+    tree.knobs().is_deaf = true;
+    let before = settled().await;
+    let (mut browsers, count) = (Vec::new(), uploads.len());
+    assert_eq!(count, MOST_UPLOADS);
+    for request in uploads {
+        let address = setup.address;
+        let browser = other.spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            stream
+        });
+        browsers.push(browser.await.unwrap());
+    }
+    until(|| tree.knobs().sending == MOST_UPLOADS).await;
+    let each = settled().await.saturating_sub(before) / MOST_UPLOADS;
+    let counted = STREAM + REQUEST + BODY * UPLOAD_BODY;
+    println!("{} KiB of {} for each upload", each / KIB, counted / KIB);
+    assert!((64 * KIB..counted).contains(&each), "{each}");
     drop((browsers, machines));
     setup.finish().await;
 }
