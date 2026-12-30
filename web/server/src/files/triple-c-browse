@@ -15,13 +15,17 @@ What must hold, whatever is there and whatever changes meanwhile:
 - Nothing is changed outside of PLACES.
 - Nothing that is there is ever replaced.
 - Only folders are opened, so no pipe and no device can keep it waiting.
+- An entry that does not answer, such as a network disk that is gone, keeps no list waiting.
 """
 
 import errno
 import json
 import os
+import queue
 import stat
 import sys
+import threading
+import time
 
 OLDEST_PYTHON = (3, 9)
 
@@ -32,6 +36,9 @@ MOST_ROWS = 500
 # Of the rows of one answer. What is around them has room beside that.
 MOST_BYTES = 48 << 10
 MOST_TARGET = 1_024
+# How long an entry may take, and all that take long together, in seconds.
+PATIENCE = 1
+MOST_PATIENCE = 4
 
 RENAME_NOREPLACE = 1
 
@@ -63,8 +70,13 @@ def opened(folder, how):
     """The folder, and where it really is. Links on the way are followed."""
     descriptor = os.open(folder, how | os.O_DIRECTORY | os.O_CLOEXEC)
     place = os.readlink(b"/proc/self/fd/%d" % descriptor)
-    is_deleted = place.endswith(b" (deleted)") and os.fstat(descriptor).st_nlink == 0
+    here = os.fstat(descriptor)
+    is_deleted = place.endswith(b" (deleted)") and here.st_nlink == 0
     if is_deleted or not place.startswith(b"/"):
+        raise Stop("gone")
+    # Of a folder that other programs see elsewhere, the kernel tells the place that they see.
+    there = os.stat(place, follow_symlinks=False)
+    if (there.st_dev, there.st_ino) != (here.st_dev, here.st_ino):
         raise Stop("gone")
     return descriptor, place
 
@@ -96,20 +108,26 @@ def kind_of(mode):
     return "link" if stat.S_ISLNK(mode) else "other"
 
 
-def row_of(descriptor, name):
-    """What is known of an entry, or None if it has gone meanwhile."""
+def named(name):
+    """An entry of which no more is known than its name."""
     raw = os.fsencode(name)
     try:
         row = {"name": raw.decode()}
     except UnicodeDecodeError:
         row = {"hex": raw.hex()}
+    return {**row, "kind": "unknown"}
+
+
+def look_at(descriptor, name, row):
+    """Adds what is known of an entry to its row, bit by bit. False if it has gone meanwhile."""
+    raw = os.fsencode(name)
     try:
         about = os.stat(raw, dir_fd=descriptor, follow_symlinks=False)
     except FileNotFoundError:
-        return None
+        return False
     except OSError:
         # Whoever may read a folder and not enter it sees the names in it and no more.
-        return {**row, "kind": "unknown"}
+        return True
     row.update(kind=kind_of(about.st_mode), at=about.st_mtime_ns // 10**9)
     if row["kind"] == "file":
         row["size"] = about.st_size
@@ -120,7 +138,34 @@ def row_of(descriptor, name):
         except OSError:
             # To nothing, in a circle, or to where one may not look.
             pass
-    return row
+    return True
+
+
+def rows_of(descriptor, names):
+    """The row of each entry in turn, or None if it has gone. Nothing can end a look at a disk
+    that does not answer, so another thread looks. If it is stuck, it is left behind."""
+    patience, looks, done = MOST_PATIENCE, None, None
+    for name in names:
+        if looks is None:
+            looks, done = queue.SimpleQueue(), queue.SimpleQueue()
+            threading.Thread(target=look_on, args=(descriptor, looks, done), daemon=True).start()
+        row, begun = named(name), time.monotonic()
+        if patience <= 0:
+            yield row
+            continue
+        looks.put((name, row))
+        try:
+            is_there = done.get(timeout=min(PATIENCE, patience))
+        except queue.Empty:
+            patience -= time.monotonic() - begun
+            # What is known by now. The thread may still add to its own.
+            is_there, row, looks = True, dict(row), None
+        yield row if is_there else None
+
+
+def look_on(descriptor, looks, done):
+    while True:
+        done.put(look_at(descriptor, *looks.get()))
 
 
 def listed(folder, start):
@@ -135,8 +180,7 @@ def listed(folder, start):
             entries.append((not entry.is_dir(follow_symlinks=False), entry.name.casefold(), entry.name))
     entries.sort()
     rows, size, at = [], 0, start
-    for _, _, name in entries[start : start + MOST_ROWS]:
-        row = row_of(descriptor, name)
+    for row in rows_of(descriptor, [name for *_, name in entries[start : start + MOST_ROWS]]):
         if row is not None:
             size += len(in_line(row)) + 1
             if size > MOST_BYTES:

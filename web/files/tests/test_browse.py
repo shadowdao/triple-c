@@ -17,6 +17,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -25,6 +27,15 @@ PROGRAM = Path(__file__).resolve().parents[2] / "server/src/files/triple-c-brows
 STARTER = 'import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-browse", "exec"))'
 # What the service takes of an answer.
 MOST_ANSWER = 60 << 10
+
+# A look at anything called `a` never ends.
+STUCK = """
+def _stuck(path, _real=os.stat, **named):
+    while path == b"a":
+        __import__("time").sleep(1)
+    return _real(path, **named)
+os.stat = _stuck
+"""
 
 sys.dont_write_bytecode = True
 
@@ -228,6 +239,20 @@ class Listing(Test):
             with self.assertRaisesRegex(self.kit.Stop, "gone"):
                 does()
 
+    def test_a_folder_that_only_other_programs_see_there_is_not_used(self):
+        """As through `/proc/PID/root` of a program with mounts of its own."""
+        (self.outside / "file").touch()
+        outside = os.fsencode(self.outside)
+        self.kit.os = types.SimpleNamespace(**{**vars(os), "readlink": lambda _: self.places[0]})
+        for does in (
+            lambda: self.kit.listed(outside, 0),
+            lambda: self.kit.make_folder(outside, b"new"),
+            lambda: self.kit.rename(outside, b"file", b"new"),
+        ):
+            with self.assertRaisesRegex(self.kit.Stop, "gone"):
+                does()
+        self.assertEqual(os.listdir(self.outside), ["file"])
+
     def test_what_may_not_be_read_is_not(self):
         for name, mode in {"closed": 0o000, "names": 0o400, "through": 0o100}.items():
             (self.work / name).mkdir()
@@ -323,6 +348,49 @@ class Listing(Test):
         answer = self.kit.listed(os.fsencode(self.work), 0)
         self.assertEqual([row["name"] for row in answer["rows"]], ["a", "c"])
         self.assertIsNone(answer["next"])
+
+    def stuck(self, *stuck):
+        """Looking at these takes until the test is over, whether as links or as what they are."""
+        real, over = os.stat, threading.Event()
+        self.addCleanup(over.set)
+
+        def stat(path, **named):
+            if (path, named.get("follow_symlinks", True)) in stuck:
+                over.wait(60)
+            return real(path, **named)
+
+        self.kit.os = types.SimpleNamespace(**{**vars(os), "stat": stat})
+
+    def test_an_entry_that_does_not_answer_is_shown_by_its_name(self):
+        for name in "abd":
+            (self.work / name).touch()
+        (self.work / "c").symlink_to("a")
+        self.stuck((b"b", False), (b"c", True))
+        rows = self.kit.listed(os.fsencode(self.work), 0)["rows"]
+        self.assertEqual([row["name"] for row in rows], ["a", "b", "c", "d"])
+        self.assertEqual(rows[1], {"name": "b", "kind": "unknown"})
+        self.assertEqual((rows[2]["kind"], rows[2]["to"], "leads" in rows[2]), ("link", "a", False))
+        self.assertEqual([rows[0]["kind"], rows[3]["kind"]], ["file", "file"])
+
+    def test_many_entries_that_do_not_answer_take_no_longer_than_a_few_seconds(self):
+        names = [f"{number:02}" for number in range(40)]
+        for name in names:
+            (self.work / name).touch()
+        self.stuck(*((name.encode(), False) for name in names))
+        begun = time.monotonic()
+        rows = self.kit.listed(os.fsencode(self.work), 0)["rows"]
+        self.assertLess(time.monotonic() - begun, 8)
+        self.assertEqual(rows, [{"name": name, "kind": "unknown"} for name in names])
+
+    def test_the_program_ends_although_an_entry_does_not_answer(self):
+        (self.work / "a").touch()
+        text = PROGRAM.read_text().replace("import stat\n", "import stat\n" + STUCK)
+        self.assertIn(STUCK, text)
+        env = {"BROWSE": text.replace("PLACES = (", f"PLACES = ({self.places[0]!r}, ")}
+        command = [sys.executable, "-I", "-c", STARTER, "list", digits(self.work), "0"]
+        done = subprocess.run(command, env=env, capture_output=True, timeout=30, check=True)
+        self.assertEqual(json.loads(done.stdout)["rows"], [{"name": "a", "kind": "unknown"}])
+        self.assertEqual(done.stderr, b"")
 
     def test_the_version_is_another_once_something_came_or_went(self):
         (self.work / "a").touch()
@@ -448,8 +516,8 @@ class Changing(Test):
                 outcomes.add(outcome)
                 at += 1
             self.assertGreater(at, 3, verb)
-            # Both happened: too late to matter, and early enough to be refused.
-            self.assertEqual(outcomes, {"done", "seen"} if verb == "list" else {"done", "outside"})
+            # All happened: too late to matter, early enough to be refused or seen, and just between.
+            self.assertEqual(outcomes, {"done", "gone", "seen" if verb == "list" else "outside"})
 
     def exchanged(self, verb, at):
         import ctypes
