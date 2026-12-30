@@ -331,9 +331,10 @@ Only a repository that uses up a whole call alone is given up, and named: its fo
 read and the rest took too long, with its history as `NAME-desktop` and `time` in `differs`.
 
 **What the service does then:** it calls `place` again, at once and without asking anybody. `steps` has grown after each such call, so it is
-no "call without progress", and there is no limit for how often. (A program that says `time` without more `steps` is called three times more,
+no "call without progress". (A program that says `time` without more `steps` is called three times more,
 as with any other end.) People see that it is still at work, and not an error. A move with
-many large repositories can take hours in this way; it always ends.
+many large repositories can take hours in this way. After 200 calls in all it is an error like any other, see "What the service does by
+itself": with half an hour of git in each of them, that is more than four days.
 
 In `take-back` nothing is lost if the time runs out: what could not be looked at stays, `unsure`, and another call looks again.
 
@@ -375,7 +376,8 @@ folder that is called so goes beside, and `look` says so before; a loose file is
 
 **How long, and what is progress.** `place` can be called again after any end. What has its place is not done again; a folder that
 was cut off is checked from its beginning. `steps` in the answer to `state` grows with everything that is done, while `place` or
-`take-back` is still at work too. **A call without progress is one after which `steps` is as before**, and only those count for "not
+`take-back` is still at work too. A `take-back` that comes to its end adds one even if there was nothing left to do, so
+that its answer can be told from that of the time before. **A call without progress is one after which `steps` is as before**, and only those count for "not
 more than three times" of format 1. One repository can take as long as git needs for it, at most the 30 minutes, without a new step.
 
 **The way out of `placing`**, if `place` was called three times without progress:
@@ -412,7 +414,9 @@ Loose files are looked at in the same way, without 4.
 
 The words of `back_why`: `in-use`, `changed`, `borrowed`, `unsure`, `left`, and `given-up` after a `cancel`.
 
-**Called again** in the state `taken-back`, it looks again at everything that stayed. So "close the terminal and try again" works.
+**Called again** in the state `taken-back`, it looks again at everything in `/workspace` that stayed, also of a move that was only half
+placed, and after `given-up`. So "close the terminal and try again" works. What stayed in `~/.claude` is not looked at again, as in format 1, but after
+`given-up`.
 
 **If it fails**, the state stays `taking-back`, and no other move can begin, of either format. The folder that it was at may lie in
 `/workspace/.triple-c-moves/MOVE/back/`, which nobody clears by himself. Call it again, at most three times without progress. Then call **`cancel`,
@@ -513,7 +517,8 @@ format 2.
 
 While it is off, the service is as it was: it sends the program without its second part, so `formats` is `[1]`, a plan of format 2 and
 `look` are `409` `other_format`, pieces come one after another, and no answer has a key that it did not have. A move of format 2 that has
-begun is brought to its end all the same, and can be taken back.
+begun is brought to its end all the same, and can be taken back. Its app is still offered both formats, and can send its plan again. One that is not in the
+database (it may be older than the system) is in nobody's way either.
 
 **An app asks `GET /api/move/system` and reads `formats`.** The version of the service says nothing. An app that knows format 1 only notices
 nothing in either case: it finds the 1 in `formats`, does not look at keys that it does not know, and sends its pieces one after another.
@@ -529,7 +534,18 @@ As for format 1, with the pass of the move. New or different:
 | `PUT /api/move/plan` | `format` 2, and `workspace_files`, `workspace_bytes` and `largest`. The project's name comes as it is. A bundle over `largest` is `413` `too_much` |
 | `PUT /api/move/bundles/N/OFFSET` | also `&ahead=yes`, see below |
 | `507` `no_room`, and `failure` with `no-room` | also `disk`: `home` or `workspace` |
-| `POST /api/systems/ID/moves/MOVE/take-back` | for the owner on the page: allowed again as long as something has `stayed` |
+| `GET /api/move` | also `steps`, see below |
+| `POST /api/systems/ID/moves/MOVE/take-back` | for the owner on the page: allowed again as long as something has `stayed`, also if the move was only half placed |
+
+**While it is placed.** From the moment that the system begins with `place`, nobody can cancel the move or take it back (`409` `placing`), until everything
+has its place or it has failed. Mostly that is seconds. Git may need up to half an hour for each time that it is begun, and it is begun
+at most 200 times, so in the worst case it is days. There is no limit for one that is at work without an end: then only a
+restart of the system helps, after which it is begun again and counted. Once it has failed, the owner can have it placed again or taken back, on the
+page.
+
+Meanwhile, `steps` in `GET /api/move`, and in the list of the page, says how much the system has done: a number that grows, as long as `work` is
+`place` or `take-back` and once the system has said it. Nobody knows how large it will get, so show no share of a whole, but that it goes on.
+One large repository can take long without a new step. It is not there in format 1.
 
 ### Two pieces at once
 
@@ -546,13 +562,62 @@ system. If the key is not there, it is 1.
 - **While two pieces are on their way, everything else has to wait:** a third is `429`, and so can be a question with a body, since a copy has room for
   1 MiB. Other questions wait until both are done.
 
+**Two at once ends with each bundle.** Nothing of the next one is taken before this one is unpacked (`unpacked` in `GET /api/move`) and the next is
+announced. So a few large bundles are faster than many small ones.
+
 The service keeps no piece. It notes from where to where the one behind the gap goes, so a restart loses nothing.
+
+### What it answers if it does not do it
+
+Every answer that is no success has `error`, a sentence for people, and mostly `code`. With `Retry-After` the same may be sent again after so many seconds. These
+are the codes of both formats:
+
+| | `code` | What it means, and what the app does |
+|---|---|---|
+| 400 | `wrong_plan` | more files or bytes than one move can have (`most_files`, `most_bytes`), or no name of a project |
+| 400 | `wrong_checksum` | the piece came damaged: send it again |
+| 401 | `copy_pass_ended` | the move has ended, or was cancelled on the page |
+| 409 | `other_format` | not offered, see `formats` |
+| 409 | `other_plan` | the system has this move with another plan, or in another state |
+| 409 | `begin_again` | the system does not know the move any more: send the plan, and everything from bundle 1 on |
+| 409 | `wrong_bundle` | another one comes next, or this one was not announced. `unpacked` says how many are unpacked, `bundle` which one is announced |
+| 409 | `wrong_offset` | go on at `received` |
+| 409 | `incomplete` | not all of the bundle has come: go on at `received` |
+| 409 | `at_work` | the system is at `work`: ask `GET /api/move` until it is done |
+| 409 | `placing`, `placed` | it is too late for that: it is being placed, or is in its place |
+| 409 | `not_placed` | on the page: there is nothing to place again or to take back |
+| 409 | `other_copy_failed` | an earlier move cannot be brought to its end, `reason` and `why` say why. Its owner has to do something on the page. If the service does not know it, it is tried again with each plan |
+| 413 | `too_much` | the bundle is larger than all that was announced can be, or than `largest`; or the piece goes over its end |
+| 502 | `failed` | the program says no, `reason` and `why` say why |
+| 502, 504 | `unexpected`, `no_answer` | the system answers wrongly, or not in time |
+| 503 | `not_connected`, `starting`, `absent`, `shut` | the system is not there now |
+| 503 | `busy`, `full` | too much is going on in the system or in the service |
+| 503 | `one_at_a_time` | another request of the same copy is not answered yet |
+| 503 | `other_copy` | an earlier move is brought to its end first |
+| 507 | `no_room` | `needed` and `free`, in bytes, and `disk` |
+
+`400`, `409` and `429` can also come without a code: the call itself is wrong, something was changed at the same moment (look again), or there were too many
+calls.
+
+**`failure`** in `GET /api/move` and in the list has `work` and `error`, and maybe `why`, `needed`, `free` and `disk`. `error` is a word of the program, or one of these, which
+only the service says:
+
+| `error` | |
+|---|---|
+| `cut-off` | it ended before its end each time: four times without progress, or 200 times in all |
+| `gone` | the system knows nothing of the move any more. It is at bundle 0, and the app sends the plan again |
+| `went-back` | the system has another number of bundles than before, such as after going back to a snapshot. `unpacked` is right again: the app goes on from there |
+| `unexpected` | the system did not answer in a way that can be understood, four times |
 
 ### What the service does by itself
 
 - `place` that ended because the time ran out is begun again at once, and is no failure for anybody.
-- What was cut off is begun again. It counts as one of the three times only if `steps` is as before.
+- What was cut off is begun again. It counts as one of the three times only if `steps` is not larger than it ever was before.
+- **Nothing is begun more than 200 times in all**, however often `steps` grows: only the system says that it got further. After that `place` has failed, and
+  `take-back` goes on with `cancel`. If the owner asks for it once more, this is counted anew.
 - `take-back` that fails is begun again after a pause, three times. After that it calls `cancel`, also up to three times, which ends it.
+- A second `take-back` counts as done when `steps` has grown since it was begun. The state is `taken-back` before too.
+- What the program says of its end counts when it is not `working` any more: it removes the bundles after it has said so.
 - It never calls `cancel` for a move that is `taking-back` for any other reason, for instance to make way for a new one. It calls `take-back` for
   it. Only for a move that is not in its database, whose `take-back` keeps failing, does it call `cancel` in the end.
 
