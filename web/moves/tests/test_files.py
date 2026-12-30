@@ -2165,7 +2165,23 @@ class Named(Desk):
             self.fresh()
             steps.append(self.works("state", MOVE)["steps"])
         steps += [self.works(what, MOVE, *more)["steps"] for what, more in (("place", [1]), ("take-back", []))]
+        # Also if nothing is left to do, or it is ended.
+        steps += [self.works("take-back", MOVE)["steps"] for _ in range(2)]
         self.assertEqual(steps, sorted(set(steps)))
+
+    def test_a_take_back_that_is_ended_can_be_told_from_the_one_before(self):
+        self.copy(*self.folders(a={"x": b"x"}))
+        (self.workspace / "a/new").write_bytes(b"new")
+        before = self.works("take-back", MOVE)["steps"]
+
+        def cut(_):
+            raise Cut
+
+        self.kit.Files.take_back = cut
+        with self.assertRaises(Cut):
+            self.call("take-back", MOVE)
+        self.fresh()
+        self.assertGreater(self.works("cancel", MOVE)["steps"], before)
 
     def test_a_damaged_line_does_not_hide_those_behind_it(self):
         self.bring(*self.folders(a={"x": b"x"}, b={"x": b"x"}, c={"x": b"x"}))

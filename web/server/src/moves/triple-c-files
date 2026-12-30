@@ -478,7 +478,8 @@ class Files:
         except OSError:
             found = {"workspace_free": 0}
         if move and move.state["state"] != "sending":
-            found["steps"] = sum(lines_in(f"{move.path}/{name}") for name in ("log", "folders"))
+            # A take back that comes to its end is one too, even if there was nothing left to do.
+            found["steps"] = move.state.get("backs", 0) + sum(lines_in(f"{move.path}/{name}") for name in ("log", "folders"))
         return found
 
     @staticmethod

@@ -402,8 +402,8 @@ pub async fn place_again(
         _ => {}
     }
     sqlx::query(
-        "UPDATE moves SET work = 'place', tries = 0, begun_at = NULL, look_at = NULL,
-             failure = NULL
+        "UPDATE moves SET work = 'place', tries = 0, starts = 0, steps = NULL, steps_seen = NULL,
+             begun_at = NULL, look_at = NULL, failure = NULL
          WHERE id = $1",
     )
     .bind(id)
@@ -438,13 +438,16 @@ pub async fn take_back(
     match found.work {
         // Twice is once, but what has failed is begun again at once.
         Some(Work::TakeBack) if !found.has_failed => return Ok(()),
+        // Once taken back, one that was only half in its place does not look different any more.
+        _ if found.is_back => {}
         _ if !found.is_placed && !found.is_placing => return Err(sending::not_placed()),
         _ if !found.is_placed && !found.has_failed => return Err(sending::is_placing(false)),
         _ => {}
     }
     sqlx::query(
-        "UPDATE moves SET work = 'take-back', tries = 0, steps = NULL, begun_at = NULL,
-             look_at = NULL, failure = NULL, failure_noted = false, pass_hash = NULL,
+        "UPDATE moves SET work = 'take-back', tries = 0, starts = 0, steps = NULL,
+             steps_seen = NULL, begun_at = NULL, look_at = NULL, failure = NULL,
+             failure_noted = false, pass_hash = NULL,
              state = CASE WHEN state <> 'open' THEN state
                           WHEN placed IS NULL THEN 'cancelled' ELSE 'finished' END,
              ended_at = coalesce(ended_at, $2)
@@ -506,7 +509,14 @@ pub struct Progress {
     pub placed: Option<Value>,
     /// What came of taking it back.
     pub back: Option<Value>,
+    /// How much the system has done of what it is at work on, if it says so: of the files of a
+    /// project. Nobody knows how much it will be, only that it goes on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<i64>,
 }
+
+/// The same in a query.
+const STEPS: &str = "CASE WHEN work IN ('place', 'take-back') THEN steps_seen END AS steps";
 
 /// The moves into a system of `user`, the newest first, without codes that were not used in
 /// time.
@@ -516,20 +526,21 @@ pub async fn list(
     system: SystemId,
     now: DateTime<Utc>,
 ) -> Result<Vec<Listed>> {
-    let mut found: Vec<Listed> = sqlx::query_as(
+    let query = format!(
         "SELECT id, state, created_at, started_at, used_at, ended_at, plan_files, plan_bytes,
-             unpacked, work, failure, is_placing, placed, back, sent + received AS arrived
+             unpacked, work, failure, is_placing, placed, back, sent + received AS arrived, {STEPS}
          FROM moves
          WHERE system_id = $1 AND owner_id = $2 AND (state <> 'waiting' OR created_at > $3)
-         ORDER BY created_at DESC, id LIMIT $4",
-    )
-    .bind(system)
-    .bind(user.id)
-    .bind(now - CODE_LASTS)
-    .bind(MOST_LISTED)
-    .fetch_all(db)
-    .await
-    .context("cannot list the moves of a system")?;
+         ORDER BY created_at DESC, id LIMIT $4"
+    );
+    let mut found: Vec<Listed> = sqlx::query_as(sql(query))
+        .bind(system)
+        .bind(user.id)
+        .bind(now - CODE_LASTS)
+        .bind(MOST_LISTED)
+        .fetch_all(db)
+        .await
+        .context("cannot list the moves of a system")?;
     for one in &mut found {
         one.until = match (one.state, one.started_at, one.used_at) {
             (State::Waiting, ..) => Some(one.created_at + CODE_LASTS),

@@ -1428,7 +1428,12 @@ async fn a_copy_that_can_never_be_placed_can_be_taken_back() {
         assert_eq!(world.one("state").await, state);
         assert_eq!(world.one("work IS NULL AND NOT left_over").await, true);
         assert!(world.mover.files().is_empty());
-        assert_eq!(world.mover.left(), 0);
+        soon(async {
+            while world.mover.left() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         // And the next one is not held up.
         world.run("UPDATE moves SET id = gen_random_uuid()").await;
         let next = App::started(&world.setup.router, &world.client, world.system).await;

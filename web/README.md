@@ -3680,7 +3680,7 @@ lost. The newer version can be started on the restored database at any time, and
 **To go back to the version whose copies from the desktop app could not bring the files of a project**, no backup is needed, as
 long as no later version has changed the database. (No app offers these files yet, so there is nothing else to look after.) Stop
 the service (`docker compose stop web`), and in the database run
-`ALTER TABLE moves DROP COLUMN format, DROP COLUMN plan_largest, DROP COLUMN ahead_from, DROP COLUMN ahead_to, DROP COLUMN steps; DELETE FROM _sqlx_migrations WHERE description = 'move files';`.
+`ALTER TABLE moves DROP COLUMN format, DROP COLUMN plan_largest, DROP COLUMN ahead_from, DROP COLUMN ahead_to, DROP COLUMN steps, DROP COLUMN steps_seen, DROP COLUMN starts; DELETE FROM _sqlx_migrations WHERE description = 'move files';`.
 Then get the older source and run `docker compose up -d --build`. Copies that are under way go on.
 
 **To go back to the version from before SSH keys**, no backup is needed, as long as no later version has changed the

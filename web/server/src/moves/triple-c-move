@@ -1591,7 +1591,13 @@ def give_up(move):
         else:
             stayed += bool(placed)
     more = move.form.give_up(move)
-    move.become("taken-back", back={"removed": removed + more[0], "stayed": stayed + more[1]})
+    is_back(move, {"removed": removed + more[0], "stayed": stayed + more[1]})
+
+
+def is_back(move, back):
+    """It is counted how often that came to its end: the answer of the time before is no other."""
+    count = {"backs": move.state.get("backs", 0) + 1} if move.form else {}
+    move.become("taken-back", back=back, **count)
 
 
 def take_back(name):
@@ -1623,7 +1629,9 @@ def take_back(name):
             os.sync()
             back = {"removed": removed, "stayed": stayed}
             # The log was damaged. What it does not tell stays where it is.
-            move.become("taken-back", back={**back, "unknown": unknown} if unknown > 0 else back)
+            is_back(move, {**back, "unknown": unknown} if unknown > 0 else back)
+        elif move.form:
+            is_back(move, move.state["back"])
         tidy(move)
         return move.answer()
 

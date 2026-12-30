@@ -18,7 +18,7 @@ mod common;
 
 use common::copying::{accepted, ok, quick, refused, World, MOVE, PIECE};
 use common::machine::soon;
-use common::moves::App;
+use common::moves::{sum, App};
 use common::{process_id, wait_for_blocked};
 
 const FIRST: &[u8] = include_bytes!("../../moves/samples-2/good-1.tar.gz");
@@ -309,6 +309,40 @@ async fn a_copy_that_brings_files_comes_to_its_end_after_they_are_not_offered_an
     assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
     world.until("back IS NOT NULL").await;
     assert!(world.mover.projects().is_empty());
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn one_that_has_begun_with_files_can_also_begin_anew_when_they_are_not_offered_any_more() {
+    let mut world = offering().await;
+    let app = begun(&world).await;
+    app.send_bundle(1, FIRST, PIECE).await;
+    accepted(app.unpack(1).await);
+    app.rest().await;
+    world.stop_working().await;
+    world.setup.state.copies_files = false;
+    world.work();
+    let router = router(world.setup.state.clone());
+    let app = App::with(&router, &app.secret);
+    // The same plan once more, as after each break.
+    ok(app.plan_files().await);
+    assert_eq!(world.one("unpacked").await, 1);
+    let system = ok(app.send(Method::GET, "/api/move/system").await);
+    assert_eq!(system["formats"], json!([1, 2]));
+    ok(look(&app, &json!(["shop"])).await);
+    // The system has lost it.
+    let own = world.mover.own(MOVE);
+    std::fs::rename(&own, world.mover.workspace().join("lost")).unwrap();
+    refused(&app.announce(2, SECOND).await, 409, "begin_again");
+    ok(app.plan_files().await);
+    assert_eq!(world.one("format").await, 2);
+    ok(app.announce(1, FIRST).await);
+    // But not another one.
+    assert_eq!(app.give_up().await, StatusCode::NO_CONTENT);
+    world.until("NOT left_over").await;
+    world.run("UPDATE moves SET id = gen_random_uuid()").await;
+    let next = App::started(&router, &world.client, world.system).await;
+    refused(&next.plan_files().await, 409, "other_format");
     world.finish().await;
 }
 
@@ -644,6 +678,18 @@ async fn a_gap_that_is_never_filled_holds_nothing_and_ends_nothing() {
     std::fs::create_dir(&pieces).unwrap();
     assert_eq!(ok(app.announce(1, FIRST).await)["received"], 0);
     assert_eq!(world.one("ahead_from").await, Value::Null);
+    // Nor does it count for a size that it does not fit in.
+    ok(app.ahead(1, FIRST, 500, &FIRST[500..900]).await);
+    let smaller = async |size: usize| {
+        let about = json!({ "size": size, "sha256": sum(FIRST) });
+        let path = "/api/move/bundles/1";
+        ok(app.send_json(Method::POST, path, about).await)
+    };
+    smaller(900).await;
+    assert_eq!(world.one("ahead_to").await, 900);
+    assert_eq!(smaller(899).await["received"], 0);
+    assert_eq!(world.one("ahead_from").await, Value::Null);
+    ok(app.announce(1, FIRST).await);
     // What ends with a gap leaves nothing.
     ok(app.ahead(1, FIRST, 500, &FIRST[500..]).await);
     assert_eq!(app.give_up().await, StatusCode::NO_CONTENT);
@@ -826,6 +872,104 @@ async fn what_is_cut_off_counts_only_if_it_got_no_further() {
     world.finish().await;
 }
 
+/// What it says now and then does not count twice.
+#[tokio::test]
+async fn a_system_that_goes_back_and_forth_gets_no_further() {
+    let grace = Duration::ZERO;
+    let timing = MoveTiming { grace, ..quick() };
+    let world = World::of(timing, true).await;
+    let app = unpacked(&world).await;
+    world.mover.knobs().cut_off = usize::MAX;
+    says(&world, |n| {
+        state("placing", json!({ "steps": 9 - 5 * (n % 2) }))
+    });
+    accepted(app.place(2).await);
+    assert_eq!(app.rest().await["failure"]["error"], "cut-off");
+    assert_eq!(begun_as(&world, "place"), 4);
+    world.finish().await;
+}
+
+/// Its owner has to get out of that: while something is placed, nobody can cancel it.
+#[tokio::test]
+async fn a_system_that_always_says_that_it_got_further_is_not_begun_for_ever() {
+    let grace = Duration::ZERO;
+    let timing = MoveTiming { grace, ..quick() };
+    let world = World::of(timing, true).await;
+    let app = unpacked(&world).await;
+    let sent = world.path(&format!("/{MOVE}/place"));
+    let place = async || world.client.send(Method::POST, &sent, None).await;
+    world.mover.knobs().cut_off = usize::MAX;
+    // As often as this, whether it says that the time ran out or nothing.
+    says(&world, |n| {
+        let failed = (n < 100).then(|| time_ran_out(n));
+        state("placing", json!({ "steps": n, "failed": failed }))
+    });
+    accepted(app.place(2).await);
+    let shown = app.rest().await;
+    assert_eq!(
+        shown["failure"],
+        json!({ "work": "place", "error": "cut-off" })
+    );
+    assert_eq!(begun_as(&world, "place"), 200);
+    // Whoever asks for it gets as many again.
+    assert_eq!(place().await.status, StatusCode::ACCEPTED);
+    world.until("failure IS NOT NULL").await;
+    assert_eq!(begun_as(&world, "place"), 400);
+    says(&world, |n| state("taking-back", json!({ "steps": n })));
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("failure IS NOT NULL").await;
+    assert_eq!(
+        (begun_as(&world, "take-back"), begun_as(&world, "cancel")),
+        (200, 3)
+    );
+    world.mover.knobs().cut_off = 0;
+    world.mover.knobs().says = None;
+    world
+        .mover
+        .change_state(MOVE, json!({ "state": "sending" }));
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("back IS NOT NULL").await;
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn whoever_waits_sees_that_it_goes_on() {
+    let world = offering().await;
+    let app = unpacked(&world).await;
+    let mine = world.path("");
+    let steps = async || {
+        let listed = ok(world.client.send(Method::GET, &mine, None).await);
+        let shown = ok(app.show().await);
+        (
+            shown.get("steps").cloned(),
+            listed.to_string().contains("\"steps\""),
+        )
+    };
+    assert_eq!(steps().await, (None, false));
+    world.mover.knobs().cut_off = usize::MAX;
+    says(&world, |n| {
+        state("placing", json!({ "steps": n.min(12), "working": true }))
+    });
+    accepted(app.place(2).await);
+    world.until("steps_seen = 12").await;
+    assert_eq!(steps().await, (Some(json!(12)), true));
+    // It ended, and that it was seen is no reason to count this as nothing.
+    world.run("UPDATE moves SET tries = 4").await;
+    says(&world, |_| state("placing", json!({ "steps": 12 })));
+    world
+        .run("UPDATE moves SET begun_at = now() - interval '1 minute'")
+        .await;
+    world.until("tries = 1 AND steps = 12").await;
+    world.mover.knobs().cut_off = 0;
+    world.mover.knobs().says = None;
+    world
+        .run("UPDATE moves SET begun_at = now() - interval '1 minute'")
+        .await;
+    assert!(app.rest().await["placed"].is_object());
+    assert_eq!(steps().await, (None, false));
+    world.finish().await;
+}
+
 #[tokio::test]
 async fn placing_that_cannot_go_on_is_taken_back_and_not_cancelled() {
     let world = offering().await;
@@ -891,6 +1035,122 @@ async fn the_answer_of_the_first_time_is_not_taken_for_that_of_the_second() {
         .await;
     world.until("work IS NULL").await;
     assert_eq!(world.one("back->'stayed'").await, 0);
+    world.finish().await;
+}
+
+/// Placed but for the last words, so that it counts as half of it.
+async fn half_placed(world: &World) {
+    placed(world).await;
+    world
+        .mover
+        .change_state(MOVE, json!({ "state": "placing" }));
+    world
+        .run(
+            "UPDATE moves SET placed = NULL,
+                 failure = '{\"work\":\"place\",\"error\":\"cut-off\"}'",
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn what_stayed_of_a_copy_that_was_only_half_placed_can_be_taken_back_again() {
+    let world = offering().await;
+    half_placed(&world).await;
+    let new = world.mover.workspace().join("docs/new");
+    std::fs::write(&new, "new").unwrap();
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("back IS NOT NULL").await;
+    assert_eq!(world.one("back->'stayed'").await, 1);
+    std::fs::rename(&new, world.mover.workspace().join("elsewhere")).unwrap();
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("back->'stayed' = '0'").await;
+    assert_eq!(world.mover.projects(), ["elsewhere"]);
+    // Now there is nothing more to do.
+    assert_eq!(take_back(&world).await, StatusCode::CONFLICT);
+    world.finish().await;
+}
+
+#[tokio::test]
+async fn what_was_given_up_of_a_half_placed_copy_can_be_taken_back_again() {
+    let grace = Duration::from_secs(2);
+    let timing = MoveTiming { grace, ..quick() };
+    let world = World::of(timing, true).await;
+    half_placed(&world).await;
+    let half = json!({ "state": "taking-back", "is_half": true });
+    world.mover.change_state(MOVE, half);
+    // It never gets anywhere, until it is ended.
+    world.mover.knobs().cut_off = 4;
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("back IS NOT NULL").await;
+    assert_eq!(begun_as(&world, "cancel"), 1);
+    assert_eq!(projects(&world), BROUGHT);
+    // The conversation too.
+    assert_eq!(world.one("back->'stayed'").await, 4);
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("back->'stayed' = '0'").await;
+    assert!(world.mover.projects().is_empty());
+    world.finish().await;
+}
+
+/// Else nobody would hear that nothing was done: the answer of the first time is still there.
+#[tokio::test]
+async fn a_second_time_whose_start_was_lost_is_begun_again() {
+    let grace = Duration::from_secs(2);
+    let timing = MoveTiming { grace, ..quick() };
+    let world = World::of(timing, true).await;
+    let app = placed(&world).await;
+    assert_eq!(app.finish().await, StatusCode::NO_CONTENT);
+    let new = world.mover.workspace().join("docs/new");
+    std::fs::write(&new, "new").unwrap();
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("back IS NOT NULL").await;
+    std::fs::rename(&new, world.mover.workspace().join("elsewhere")).unwrap();
+    world.mover.knobs().cut_off = 1;
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("work IS NULL").await;
+    assert_eq!(world.one("back->'stayed'").await, 0);
+    assert_eq!(begun_as(&world, "take-back"), 3);
+    world.finish().await;
+}
+
+/// What is not in `/workspace` is not looked at again, as in format 1.
+#[tokio::test]
+async fn a_second_time_with_nothing_to_do_is_over_too() {
+    let world = offering().await;
+    let app = placed(&world).await;
+    assert_eq!(app.finish().await, StatusCode::NO_CONTENT);
+    let files = world.mover.files();
+    assert_eq!(files.len(), 1);
+    std::fs::write(world.mover.claude().join(&files[0]), "changed").unwrap();
+    for _ in 0..3 {
+        assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+        world.until("work IS NULL").await;
+        assert_eq!(world.one("back->'stayed'").await, 1);
+        assert_eq!(world.one("failure IS NULL").await, true);
+    }
+    // Each time once.
+    assert_eq!(begun_as(&world, "take-back"), 3);
+    world.finish().await;
+}
+
+/// The program says so first, and removes its bundles after that.
+#[tokio::test]
+async fn it_is_over_when_the_program_has_cleared_up_too() {
+    let world = offering().await;
+    let app = unpacked(&world).await;
+    world.mover.knobs().cut_off = usize::MAX;
+    let count = says(&world, |n| {
+        state("done", json!({ "steps": 4, "working": n < 5 }))
+    });
+    accepted(app.place(2).await);
+    assert!(app.rest().await["placed"].is_object());
+    assert_eq!(count.load(Ordering::Relaxed), 6);
+    let count = says(&world, |n| {
+        state("taken-back", json!({ "steps": 4, "working": n < 5 }))
+    });
+    assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
+    world.until("back IS NOT NULL").await;
+    assert_eq!(count.load(Ordering::Relaxed), 6);
     world.finish().await;
 }
 
@@ -1025,6 +1285,73 @@ async fn who_begins_another_copy_gives_up_nothing_of_the_one_that_is_being_taken
         );
         world.finish().await;
     }
+}
+
+/// The service knows no files any more, but there they are.
+#[tokio::test]
+async fn one_with_files_that_nobody_knows_is_in_nobodys_way_when_they_are_not_offered() {
+    for stage in ["placing", "sending"] {
+        let mut world = offering().await;
+        unpacked(&world).await;
+        if stage == "placing" {
+            world.mover.begin_placing(MOVE, 2);
+        }
+        world.stop_working().await;
+        world.run("DELETE FROM moves").await;
+        world.setup.state.copies_files = false;
+        world.work();
+        let router = router(world.setup.state.clone());
+        let next = App::started(&router, &world.client, world.system).await;
+        let mut said = Vec::new();
+        soon(async {
+            loop {
+                let reply = next.plan().await;
+                if reply.status == StatusCode::OK {
+                    return;
+                }
+                said.push(reply.json()["code"].as_str().unwrap().to_owned());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        said.dedup();
+        assert!(!said.contains(&"other_format".into()), "{said:?}");
+        assert_eq!(said.contains(&"other_copy".into()), stage == "placing");
+        // What had begun to be placed comes to its end. Of the other nothing is left.
+        assert_eq!(projects(&world).is_empty(), stage == "sending");
+        assert!(!waiting(&world).join("pieces").exists());
+        world.setup.finish().await;
+    }
+}
+
+/// `cancel` would give up what is still being taken back. If nobody knows whether it is, that
+/// can wait.
+#[tokio::test]
+async fn nothing_is_cancelled_before_the_system_has_said_how_it_is() {
+    let mut world = offering().await;
+    placed(&world).await;
+    world.stop_working().await;
+    let half = json!({ "state": "taking-back", "is_half": false });
+    world.mover.change_state(MOVE, half);
+    world
+        .run(
+            "UPDATE moves SET state = 'ended', ended_at = now(), pass_hash = NULL, work = NULL,
+                 is_placing = false, placed = NULL, left_over = true",
+        )
+        .await;
+    let asked = Arc::new(AtomicU64::new(0));
+    let count = asked.clone();
+    world.mover.knobs().says = Some(Box::new(move |arguments| {
+        let is_first = arguments[0] == "state" && count.fetch_add(1, Ordering::Relaxed) < 3;
+        is_first.then(|| "nothing sensible".into())
+    }));
+    world.work();
+    world.until("back IS NOT NULL").await;
+    assert!(asked.load(Ordering::Relaxed) > 3);
+    assert_eq!(asked_for(&world, "cancel"), 0);
+    assert_eq!(world.one("back->'stayed'").await, 0);
+    assert!(world.mover.projects().is_empty());
+    world.finish().await;
 }
 
 #[tokio::test]

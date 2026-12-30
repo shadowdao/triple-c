@@ -33,6 +33,9 @@ use crate::{users, AppState};
 const MOST_TRIES: i32 = 4;
 /// How often after that taking files back is given up, which can be cut off too.
 const MOST_ENDS: i32 = 3;
+/// How often in all, however much further it gets each time: only the system says that it does.
+/// What takes its time ends when git had half an hour, so this is more than four days.
+const MOST_STARTS: i32 = 200;
 /// How many systems are asked at once. One that does not answer keeps nobody else waiting.
 const MOST_AT_ONCE: usize = 8;
 /// More than there ever is between two looks at something that works.
@@ -59,8 +62,10 @@ struct Row {
     is_placed: bool,
     /// Whether it was taken back before.
     is_back: bool,
-    /// How much was done when it was begun last.
+    /// The most that was done whenever it was begun.
     steps: Option<i64>,
+    /// How often it was begun since somebody asked for it.
+    starts: i32,
 }
 
 /// Looks after all moves until the service stops.
@@ -128,8 +133,8 @@ async fn due(state: &AppState, busy: &HashSet<Uuid>) -> Result<Vec<Row>> {
     let busy: Vec<Uuid> = busy.iter().copied().collect();
     sqlx::query_as(
         "SELECT * FROM (SELECT DISTINCT ON (m.owner_id) m.id, m.system_id, m.owner_id, m.state,
-             m.format, m.steps, m.work, m.unpacked, m.bundle_sha256, m.bundle_size, m.tries,
-             m.begun_at, m.failed_at, m.plan_files, m.plan_bytes, m.placed IS NOT NULL AS is_placed,
+             m.format, m.steps, m.starts, m.work, m.unpacked, m.bundle_sha256, m.bundle_size,
+             m.tries, m.begun_at, m.failed_at, m.plan_files, m.plan_bytes, m.placed IS NOT NULL AS is_placed,
              m.back IS NOT NULL AS is_back, m.look_at
          FROM moves m JOIN systems s ON s.id = m.system_id AND s.owner_id = m.owner_id
              JOIN users u ON u.id = m.owner_id AND NOT u.blocked
@@ -214,6 +219,12 @@ impl Look<'_> {
         }
         let unpacked = answer.unpacked.unwrap_or_default().bundles;
         let next = row.unpacked.unsigned_abs() + 1;
+        let steps = answer.steps.map(|steps| steps.min(i64::MAX as u64) as i64);
+        let steps = steps.max(row.steps);
+        // Of one that is taken back again, this may still be from the time before. If it had
+        // come to its end once more, that would be a step.
+        let is_from_before =
+            row.is_back && (row.begun_at.is_none() || steps.is_some() && steps == row.steps);
         match (work, answer.state) {
             (Work::Unpack, Some(Stage::Sending)) if unpacked == next => {
                 return self.unpacked().await;
@@ -221,11 +232,11 @@ impl Look<'_> {
             (Work::Unpack | Work::Place, Some(Stage::Sending)) if unpacked != next - 1 => {
                 return self.went_back(work, unpacked).await;
             }
+            // It says so first, and then removes what it does not need any more.
+            (Work::Place, Some(Stage::Done)) | (Work::TakeBack, Some(Stage::TakenBack))
+                if answer.working => {}
             (Work::Place, Some(Stage::Done)) => return self.placed(&answer).await,
-            // Of one that is taken back again this is still from the time before.
-            (Work::TakeBack, Some(Stage::TakenBack)) if row.is_back && row.tries == 0 => {}
-            (Work::TakeBack, Some(Stage::TakenBack))
-                if row.is_back && (answer.working || self.has_just_begun()) => {}
+            (Work::TakeBack, Some(Stage::TakenBack)) if is_from_before => {}
             (Work::TakeBack, Some(Stage::TakenBack)) => return self.taken_back(&answer).await,
             (Work::TakeBack, Some(Stage::Sending | Stage::Cancelled)) => {
                 return self.never_placed().await;
@@ -236,6 +247,7 @@ impl Look<'_> {
             _ => {}
         }
         if answer.working {
+            self.has_come_to(steps).await?;
             return later(self.state, row, self.pace(), false).await;
         }
         // The one from before the start is not news.
@@ -244,8 +256,9 @@ impl Look<'_> {
             row.begun_at.is_some() && failed.verb == work && Some(failed.at) != row.failed_at
         });
         let is_before_placing = answer.state == Some(Stage::Sending);
-        let steps = answer.steps.map(|steps| steps.min(i64::MAX as u64) as i64);
         let tries = match steps > row.steps {
+            // Then it goes on as if it had got no further, and comes to an end.
+            _ if row.starts >= MOST_STARTS => row.tries.max(MOST_TRIES),
             true => 0,
             false => row.tries,
         };
@@ -300,12 +313,31 @@ impl Look<'_> {
         self.row.tries > 0 && self.since_begun() < self.state.move_timing.grace
     }
 
+    /// So that people see that it is not stuck.
+    async fn has_come_to(&self, steps: Option<i64>) -> Result<()> {
+        if steps.is_none() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE moves SET steps_seen = $3
+             WHERE id = $1 AND work = $2 AND steps_seen IS DISTINCT FROM $3",
+        )
+        .bind(self.row.id)
+        .bind(self.row.work)
+        .bind(steps)
+        .execute(&self.state.pool)
+        .await
+        .context("cannot save how far a system is with a move")?;
+        Ok(())
+    }
+
     /// Whatever kept it from taking files back may be over soon. At the next look it is as if
     /// it had not been begun, and that failure is not news.
     async fn wait_after(&self, failed: &Failed, tries: i32, steps: Option<i64>) -> Result<()> {
         let row = &self.row;
         sqlx::query(
-            "UPDATE moves SET tries = $4, begun_at = NULL, failed_at = $5, look_at = $6, steps = $7
+            "UPDATE moves SET tries = $4, begun_at = NULL, failed_at = $5, look_at = $6, steps = $7,
+                 steps_seen = $7
              WHERE id = $1 AND work = $2 AND tries = $3",
         )
         .bind(row.id)
@@ -373,8 +405,8 @@ impl Look<'_> {
         };
         let look = self.state.move_timing.look;
         let begun = sqlx::query(
-            "UPDATE moves SET tries = $8 + 1, steps = $9, begun_at = $5, failed_at = $6,
-                 look_at = $7,
+            "UPDATE moves SET tries = $8 + 1, starts = starts + 1, steps = $9, steps_seen = $9,
+                 begun_at = $5, failed_at = $6, look_at = $7,
                  is_placing = is_placing OR work = 'place'
              WHERE id = $1 AND work = $2 AND tries = $3 AND state = $4",
         )
@@ -478,7 +510,8 @@ impl Look<'_> {
         let mut tx = self.state.pool.begin().await.context(context)?;
         hold(&mut tx, row.owner_id, row.system_id).await?;
         sqlx::query(
-            "UPDATE moves SET work = 'take-back', is_placing = true, tries = 0, begun_at = NULL,
+            "UPDATE moves SET work = 'take-back', is_placing = true, tries = 0, starts = 0,
+                 steps = NULL, steps_seen = NULL, begun_at = NULL,
                  look_at = NULL, failure = NULL, pass_hash = NULL, bundle_sha256 = NULL,
                  bundle_size = NULL, received = 0, ahead_from = NULL, ahead_to = NULL,
                  ended_at = coalesce(ended_at, $3),
@@ -619,14 +652,13 @@ impl Look<'_> {
     async fn clean_up(&self) -> Result<()> {
         let row = &self.row;
         // Of one with files `cancel` would give up what the system is still taking back.
-        let before = match row.format {
-            WITH_FILES => self.ask("state").await,
-            _ => None,
-        };
-        let is_going_back = |answer: &Answer| answer.state == Some(Stage::TakingBack);
-        let answer = match before.filter(is_going_back) {
-            Some(before) => Some(before),
-            None => self.ask("cancel").await,
+        let answer = match row.format {
+            WITH_FILES => match self.ask("state").await {
+                Some(before) if before.state != Some(Stage::TakingBack) => self.ask("cancel").await,
+                // Also if it did not say how it is.
+                before => before,
+            },
+            _ => self.ask("cancel").await,
         };
         let (is_clean, goes_on) = match answer.map(|answer| (answer.error, answer.state)) {
             Some((None, Some(Stage::TakingBack))) => (false, Some(Work::TakeBack)),

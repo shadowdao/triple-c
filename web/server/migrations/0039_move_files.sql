@@ -9,8 +9,12 @@ ALTER TABLE moves
     -- goes in the bundle.
     ADD COLUMN ahead_from   bigint,
     ADD COLUMN ahead_to     bigint,
-    -- How much the system had done of it when something was begun there last.
+    -- The most that the system had done of it whenever something was begun there.
     ADD COLUMN steps        bigint,
+    -- The same whenever it was looked at, for people to see.
+    ADD COLUMN steps_seen   bigint,
+    -- How often something was begun there since somebody asked for it.
+    ADD COLUMN starts       integer NOT NULL DEFAULT 0,
     ADD CONSTRAINT moves_ahead CHECK ((ahead_from IS NULL) = (ahead_to IS NULL)
         AND (ahead_from IS NULL OR bundle_size IS NOT NULL
              AND ahead_from > received AND ahead_to > ahead_from AND ahead_to <= bundle_size));

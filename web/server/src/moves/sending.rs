@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::program::{self, Answer, By, Digest, Fault, Program, Stage, Work};
 use super::program::{Disk, WITHOUT_FILES, WITH_FILES};
-use super::{Items, MoveId, Progress};
+use super::{sql, Items, MoveId, Progress, STEPS};
 use crate::activity::{self, Entry, Outcome};
 use crate::agent::{AgentClient, AgentError};
 use crate::auth::move_pass::CurrentMove;
@@ -514,7 +514,8 @@ async fn was_changed(pool: &PgPool, current: &CurrentMove) -> ApiError {
 /// What the system has already, and how much room.
 pub async fn system(state: &AppState, current: &CurrentMove) -> Result<Value, ApiError> {
     let (owner, system) = (current.system.owner_id, current.system.id);
-    let talk = Talk::soon(state, owner, system, WITHOUT_FILES).await?;
+    let format = Row::read(&state.pool, current).await?.format;
+    let talk = Talk::soon(state, owner, system, format).await?;
     // It may have ended while others had their turn.
     Row::read(&state.pool, current).await?;
     let answer = talk.ask(&["state"]).await?;
@@ -546,9 +547,7 @@ pub async fn look(
     current: &CurrentMove,
     names: Names,
 ) -> Result<Value, ApiError> {
-    if !state.copies_files {
-        return Err(other_format(vec![WITHOUT_FILES as u32]));
-    }
+    offers_files(state, current).await?;
     let text = json!(names.names).to_string();
     let count = names.names.len();
     if !(1..=MOST_NAMES).contains(&count) || text.chars().count() > MOST_OF_NAMES {
@@ -573,12 +572,21 @@ pub async fn look(
     Ok(json!({ "places": places }))
 }
 
+/// Whether this move may bring files: also one that has begun with them before they were not
+/// offered any more. It goes on to its end.
+async fn offers_files(state: &AppState, current: &CurrentMove) -> Result<(), ApiError> {
+    if state.copies_files || Row::read(&state.pool, current).await?.format == WITH_FILES {
+        return Ok(());
+    }
+    Err(other_format(vec![WITHOUT_FILES as u32]))
+}
+
 /// Opens the move in the system. The same plan can come again and again.
 pub async fn begin(state: &AppState, current: &CurrentMove, plan: Plan) -> Result<(), ApiError> {
     // One that is no such number, the program does not know either.
     let format = i32::try_from(plan.format).unwrap_or(i32::MAX);
-    if format == WITH_FILES && !state.copies_files {
-        return Err(other_format(vec![WITHOUT_FILES as u32]));
+    if format == WITH_FILES {
+        offers_files(state, current).await?;
     }
     plan.check()?;
     let row = Row::read(&state.pool, current).await?;
@@ -680,7 +688,9 @@ async fn clear_away(
     .fetch_optional(&state.pool)
     .await
     .context("cannot look up an earlier move")?;
-    let (format, is_known, has_failed) = known.unwrap_or((WITHOUT_FILES, false, false));
+    // One that nobody knows may have files, whether they are offered now or not. This is right for
+    // one without them too.
+    let (format, is_known, has_failed) = known.unwrap_or((WITH_FILES, false, false));
     let id = other;
     let other = other.to_string();
     let program = program(state, talk.program.client.clone(), format);
@@ -792,8 +802,9 @@ async fn give_to_owner(
     let mut tx = state.pool.begin().await.context(context)?;
     let current = current.again(&mut tx, Utc::now()).await?;
     let done = sqlx::query(
-        "UPDATE moves SET work = 'take-back', is_placing = true, tries = 0, begun_at = NULL,
-             look_at = NULL, failure = NULL, failure_noted = false
+        "UPDATE moves SET work = 'take-back', is_placing = true, tries = 0, starts = 0,
+             steps = NULL, steps_seen = NULL, begun_at = NULL, look_at = NULL, failure = NULL,
+             failure_noted = false
          WHERE id = $1 AND system_id = $2 AND owner_id = $3 AND state NOT IN ('waiting', 'open')
              AND work IS NULL AND NOT is_placing",
     )
@@ -894,12 +905,13 @@ pub async fn announce(
     let received = received.ok_or_else(|| out_of_reach(AgentError::Broken))?;
     let done = sqlx::query(
         // The system does not say whether a piece that is ahead is still there. It is, unless
-        // something else is gone too. Forgotten, another one would come beside it each time.
+        // something else is gone too. Forgotten, another one would come beside it each time. If
+        // it goes beyond the end, the bundle was announced with another size before.
         "UPDATE moves SET bundle_sha256 = $2, bundle_size = $3, received = $4, failure = NULL,
              ahead_from = CASE WHEN bundle_sha256 = $2 AND received <= $4 AND ahead_from > $4
-                 THEN ahead_from END,
+                 AND ahead_to <= $3 THEN ahead_from END,
              ahead_to = CASE WHEN bundle_sha256 = $2 AND received <= $4 AND ahead_from > $4
-                 THEN ahead_to END
+                 AND ahead_to <= $3 THEN ahead_to END
          WHERE id = $1 AND state = 'open' AND work IS NULL AND NOT is_placing AND unpacked = $5",
     )
     .bind(current.id)
@@ -1130,7 +1142,8 @@ async fn want(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE moves SET work = $2, tries = 0, begun_at = NULL, look_at = NULL, failure = NULL
+        "UPDATE moves SET work = $2, tries = 0, starts = 0, steps = NULL, steps_seen = NULL,
+             begun_at = NULL, look_at = NULL, failure = NULL
          WHERE id = $1",
     )
     .bind(current.id)
@@ -1153,16 +1166,17 @@ pub async fn shown(state: &AppState, current: &CurrentMove) -> Result<Value, Api
         bundle_size: Option<i64>,
         received: i64,
     }
-    let shown: Shown = sqlx::query_as(
+    let query = format!(
         "SELECT plan_files, plan_bytes, unpacked, work, failure, is_placing, placed, back,
-             bundle_sha256, bundle_size, received
-         FROM moves WHERE id = $1",
-    )
-    .bind(current.id)
-    .fetch_optional(&state.pool)
-    .await
-    .context("cannot look how far a move is")?
-    .ok_or(ApiError::CopyPassEnded)?;
+             bundle_sha256, bundle_size, received, {STEPS}
+         FROM moves WHERE id = $1"
+    );
+    let shown: Shown = sqlx::query_as(sql(query))
+        .bind(current.id)
+        .fetch_optional(&state.pool)
+        .await
+        .context("cannot look how far a move is")?
+        .ok_or(ApiError::CopyPassEnded)?;
     let bundle = shown.bundle_sha256.map(|sha256| {
         json!({
             "number": shown.progress.unpacked + 1,
