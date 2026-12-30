@@ -916,7 +916,9 @@ async fn a_history_of_which_the_disk_cannot_read_a_part_says_so() {
     let pack = format!("shop/.git/objects/pack/{pack}");
     // Git takes the right to write from it, and `half_read` needs that.
     set_rights(&world, &pack, 0o644);
-    world.before_tar(&half_read(&pack, 0, READ_ERROR), false);
+    // Somebody is at work in it, too.
+    let works = "sleep 1.1; touch shop/.git/HEAD; ".to_string();
+    world.before_tar(&(works + &half_read(&pack, 0, READ_ERROR)), false);
     let mut copying = world.begin_files(&choice()).await;
     let mut sent = Sent::default();
     sent.rest(&world, &mut copying).await;
@@ -1358,6 +1360,26 @@ async fn a_file_that_grows_too_large_to_be_searched_while_it_is_read_stays() {
     sent.arrives_well(&told(&copying));
 }
 
+/// It is another one at each look, and read each time it would never come to an end.
+#[tokio::test]
+async fn a_large_log_that_grows_on_and_on_does_not_keep_the_copy_from_its_end() {
+    let world = project();
+    let most = super::super::folders::search::MOST_WHOLE as usize;
+    let file = world.work("shed/app.log", "a line\n");
+    let mut copying = world.begin_files(&choice()).await;
+    world.work("shed/app.log", "a line\n".repeat(most / 7 + 10));
+    let grows = format!("trap \"echo more >>'{}'\" EXIT", file.display());
+    world.before_tar(&grows, false);
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(!sent.has("shed/app.log"));
+    assert_eq!(
+        why_of(&copying, "shed/app.log"),
+        Some(StayedWhy::Unsearched)
+    );
+    sent.arrives_well(&told(&copying));
+}
+
 /// Whoever chose it was told so, and said yes. It goes on, whatever it grows to, until
 /// something is found in what can be searched of it.
 #[tokio::test]
@@ -1484,6 +1506,23 @@ async fn another_folder_of_the_same_name_does_not_come() {
         let why = (!comes).then_some(StayedWhy::Changed);
         assert_eq!(why_of(&copying, "shed"), why);
     }
+}
+
+/// Somebody made room in it, and has begun something else.
+#[tokio::test]
+async fn a_folder_without_git_in_which_all_is_new_goes_on() {
+    let world = project();
+    let mut copying = world.begin_files(&only(&["shed", "shop"])).await;
+    let (shed, old) = (world.workspace.join("shed"), world.home.join("old"));
+    std::fs::create_dir(&old).unwrap();
+    for name in ["a.txt", "b"] {
+        std::fs::rename(shed.join(name), old.join(name)).unwrap();
+    }
+    world.work("shed/other.txt", "something\n");
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(sent.has("shed/other.txt"));
+    assert_eq!(why_of(&copying, "shed"), None);
 }
 
 /// Cloned anew, or with its only commit made anew: it is the same.

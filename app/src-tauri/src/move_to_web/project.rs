@@ -402,12 +402,9 @@ async fn step(
         ..Sent::default()
     };
     let is_last = is_only && sent.held.is_empty() && {
-        let mut restless: BTreeMap<String, Obstacle> = BTreeMap::new();
-        for (of, why) in came.others.iter().flatten() {
-            // That it cannot be read is no matter of time.
-            let known = restless.entry(of.clone()).or_insert(*why);
-            *known = (*known).min(*why);
-        }
+        // Those that cannot be read are the last ones, and that is the reason that counts.
+        let restless = came.others.iter().flatten().cloned();
+        let restless: BTreeMap<String, Obstacle> = restless.collect();
         if came.others.is_empty() {
             true
         } else if state.looks < LOOKS {
