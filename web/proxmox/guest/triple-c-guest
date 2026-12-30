@@ -440,6 +440,8 @@ def start_container(image):
     # The token goes in as a file: a variable would show in `docker inspect`.
     # The agent listens on all addresses of the container, or Docker could not
     # pass the port on, which on this machine is on loopback only.
+    # `--init` clears up after processes whose parent has ended. The file browser
+    # (`triple-c-browse`) leaves one behind for each question.
     run(
         "docker", "run", "-d", "--init", "--name", "workspace",
         "--hostname", os.uname().nodename, "--restart", "unless-stopped",

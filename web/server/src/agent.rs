@@ -502,6 +502,19 @@ impl AgentClient {
         .await
     }
 
+    /// Starts a command that is given input and prints bytes, without a terminal. `room` is
+    /// taken for at least as long as its stream holds anything. Dropped, the command's input
+    /// ends, and nothing else ends the command.
+    pub async fn pipe_in(&self, room: TerminalRoom, spec: &ExecSpec) -> Result<Piped, AgentError> {
+        let spec = Message::text(spec.to_json(false, json!({ "attach_stdin": true })));
+        within(TIMEOUT, async {
+            let mut socket = self.socket(room, "/v1/attach").await?;
+            self.start(&mut socket, spec).await?;
+            Ok(Piped(socket))
+        })
+        .await
+    }
+
     /// A way to what listens on `port` of the system's loopback. It takes the
     /// room of a short call, and none of a terminal's.
     ///
@@ -921,6 +934,31 @@ pub struct Attached {
     pub id: ExecId,
     pub input: TerminalInput,
     pub output: TerminalOutput,
+}
+
+/// A command without a terminal: see [`AgentClient::pipe_in`]. What it is given is nothing
+/// that somebody types.
+pub struct Piped(WebSocketStream<Stream>);
+
+impl Piped {
+    pub async fn send(&mut self, input: Bytes) -> Result<(), AgentError> {
+        let sent = self.0.send(Message::Binary(input)).await;
+        sent.map_err(|_| AgentError::Broken)
+    }
+
+    /// Waits for more of what it prints. While nobody asks, the system is held up. If this is
+    /// dropped before it is done, nothing is lost.
+    pub async fn next(&mut self) -> Result<Output, AgentError> {
+        loop {
+            match next(&mut self.0).await.ok_or(AgentError::Broken)? {
+                Said::Output(data) => return Ok(Output::Data(data)),
+                Said::Exit(code) => return Ok(Output::Ended(code)),
+                Said::Failed => return Err(AgentError::Broken),
+                // Also what it complains about, which comes on channel 2.
+                Said::Started(_) | Said::Other => {}
+            }
+        }
+    }
 }
 
 pub struct TerminalInput(SplitSink<WebSocketStream<Stream>, Message>, Typed);

@@ -1729,7 +1729,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 
 | | At most | Each holds at most | Together |
 |---|---|---|---|
-| Requests to systems, among them attached terminals | 482 | 1600 KiB: 960 for its stream, 640 for a terminal's way to the browser | 753 MiB |
+| Requests to systems, among them attached terminals and [downloads](#files-of-a-system) | 482 | 1600 KiB: 960 for its stream, 640 for a terminal's or a file's way to the browser | 753 MiB |
 | Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
 | Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
 | Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
@@ -1785,7 +1785,7 @@ small part of it. So the machine needs not have all of it free, but what it has 
   not count for it. Four connections are kept for the health check.
 - A connection has 10 seconds for the headers of a request. After 2 minutes it is closed, or once the
   request that runs then is answered, for which it has 2 minutes more. That is not for WebSockets, nor
-  for what is passed on to a port.
+  for downloads or what is passed on to a port.
 - **Requests to ports take no place from anything else.** One person can have 112 of the 200, and 6 of the
   64 streams for ordinary requests, beside 12 for what lasts: WebSockets, and events. At most 36 of all streams
   can last, so the other 28 are always for ordinary requests, which wait for a stream if there is none. A
@@ -2511,7 +2511,7 @@ and `is_broken` if the one that is there did not start.
 ### Files of a system
 
 No page shows this yet: so far the service only answers for it, and only to the owner of a system who is signed
-in. They can look into every folder that the user `claude` can read there, and make folders and change names in
+in. They can look into every folder that the user `claude` can read there, download what they can read, and make folders and change names in
 `/workspace`, `/home/claude` and `/tmp`. Nothing that is there is replaced, and links that lead out of these
 three places are not followed for a change. Admins cannot see the files of others, and API tokens reach none.
 
@@ -2523,8 +2523,34 @@ In the activity log is once in 10 minutes that somebody used the files of a syst
 name. A person can ask 120 times a minute. The system needs Python 3.9, which the workspace has; if it is older,
 the answer says that the system has to be rebuilt.
 
-Something in a folder that does not answer, such as a network disk that is gone, is shown by its name alone. At
-most two questions about files run at once in a system, so that terminals can always start.
+Something in a folder that does not answer, such as a network disk that is gone, is shown by its name alone after
+a second, and if there is more of it, all that follows after four. A folder that is itself on such a disk cannot
+be listed. Linux cannot end a program that waits for some of these disks (`sshfs`, for one), so one small process
+stays in the system for each time that somebody looked, until the disk answers. At most two questions about files
+run at once in a system, so that terminals can always start.
+
+**Downloads.** `POST /api/systems/ID/files/download` with `{"path": ...}` looks at a file and answers with a link, which
+the browser gets by itself. The link works for 24 hours, for the same person and only while they are signed in. If a
+download is cut off, the browser can go on where it was (`Range`), as long as the file is still the same. **A file
+that changes while it is sent breaks off**, and one that something always writes to, such as a log, never comes as a
+whole: copy it first. A new name or other rights for it, or another file put in its place, end the download too. Only a
+program that writes through memory (`mmap`, as some databases do) can go unnoticed for a while, and then the file that
+comes can be mixed from old and new.
+
+- A person can have 2 downloads at once, and all together 12. A file can have 16 GB.
+- All downloads of a person together get at most 20 MB a second, and 512 KB while they type in a terminal. On a narrow
+  line between the service and a system no more is on its way than the line carries, so keys stay quick there. In
+  front of a narrow line to the browser the first keys after a pause can take 0.1 seconds longer, as beside any other
+  download.
+- A file always comes as something to save (`Content-Disposition: attachment`), without its type, and is never shown as
+  a page: what is in it could be anybody's.
+- Downloads end when the person signs out or may no longer do it, which is looked at every 10 seconds, when a system
+  is updated, and if the browser takes nothing for a minute, or the system gives nothing. So do those that bring less
+  than 64 KiB in a minute, unless the service itself slows them down; the last 256 KiB have ten minutes. The program in
+  the system ends with them.
+- The activity log has each as `download_file`, with the bytes that were sent and no name.
+- A proxy in front of the service must not end a request that takes long, and should pass on what it gets at once;
+  nginx is told so by a header.
 
 ## Rebuild a system
 
