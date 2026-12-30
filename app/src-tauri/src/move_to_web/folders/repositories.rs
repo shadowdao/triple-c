@@ -411,9 +411,10 @@ async fn split_indexes(
 /// The bytes of a sum that was looked at.
 fn raw(sum: &str) -> Vec<u8> {
     let digits: Vec<u32> = sum.chars().filter_map(|digit| digit.to_digit(16)).collect();
-    digits
-        .chunks_exact(2)
-        .map(|two| (two[0] * 16 + two[1]) as u8)
+    let (pairs, _) = digits.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|[high, low]| (high * 16 + low) as u8)
         .collect()
 }
 
