@@ -178,8 +178,10 @@ impl Tree {
             found.take(&record, &target, &mut path, &mut inside)?;
             let id = found.nodes.len() as Id - 1;
             if id == before && found[id].has(mark::NO_TEXT) {
+                // Only names in one folder are compared, and there can be many.
                 let path = record.splitn(7, |byte| *byte == b'\t').last();
-                odd_names.insert(id, path.unwrap_or_default().to_vec());
+                let name = path.and_then(|path| path.rsplit(|byte| *byte == b'/').next());
+                odd_names.insert(id, name.unwrap_or_default().to_vec());
             }
         }
         found.sort(odd_names)?;
