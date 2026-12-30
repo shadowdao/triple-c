@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::folders::{only, strings};
+use super::folders::{agreed, only, strings};
 use super::project::{a_key, choice, is_there, project, there, Sent};
 use super::secrets::{listen_to_the_log, log_so_far};
 use super::sending::{memory, open_with, App, FAST};
@@ -148,6 +148,8 @@ async fn files_of_the_project_go_the_whole_way_and_nothing_stays_here() {
 async fn ticks_are_added_up_and_ask_for_a_yes() {
     let world = project();
     world.work("shed/.envrc", "x\n");
+    world.work("shop/id_ed25519", "x\n");
+    world.commit("shop", "a key");
     let app = App::of(world, memory());
     let check = |choice: FolderChoice| {
         let app = &app;
@@ -177,6 +179,12 @@ async fn ticks_are_added_up_and_ask_for_a_yes() {
     assert_eq!((checked.files, checked.bytes), (3, 6));
     assert_eq!(checked.folders[0].path, "shed");
     assert_eq!(check(FolderChoice::default()).await.unwrap().files, 0);
+    // Without a yes to its history the files come, and that is said.
+    let without = check(only(&["shop"])).await.unwrap().without_yes;
+    assert_eq!(without.len(), 1);
+    assert_eq!(without[0].path, "shop");
+    let with = check(agreed(&["shop"], &["shop"])).await.unwrap();
+    assert!(with.without_yes.is_empty() && with.files > 0);
     // Nobody can name something that was not found, or is somewhere else.
     for odd in ["../home", "/etc", "shed/..", "nowhere"] {
         assert!(check(only(&[odd])).await.is_err(), "{odd}");
