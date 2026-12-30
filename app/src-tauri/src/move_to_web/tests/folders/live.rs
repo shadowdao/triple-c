@@ -127,7 +127,8 @@ async fn whatever_git_starts_ends_with_its_time_and_with_the_app() {
             } else {
                 asking.await.unwrap();
                 let took = started.elapsed().as_secs();
-                assert!((4..60).contains(&took), "{name}: {took} s");
+                // Its clock knows whole seconds only.
+                assert!((3..60).contains(&took), "{name}: {took} s");
             }
             let over = Instant::now();
             while left() != before {

@@ -767,14 +767,15 @@ impl<'a> Parts<'a> {
             if tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()) {
                 marks |= mark::UNWATCHED;
             }
-            let is_text = std::str::from_utf8(path).is_ok();
+            // Another one may have the same name here, and that one was looked at.
+            known.not_seen += u64::from(std::str::from_utf8(path).is_err());
             let path = String::from_utf8_lossy(path);
             let Some(id) = tree.find(place, &path) else {
                 if mode == "160000" {
                     return Ok(());
                 }
                 let is_hidden = is_hidden(tree, place, &path);
-                if is_hidden || !is_text {
+                if is_hidden {
                     known.not_seen += 1;
                 } else {
                     known.not_there += 1;
