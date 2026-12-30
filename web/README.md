@@ -1678,6 +1678,12 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
   not allow that, the page asks for Ctrl+Shift+C. To select without the program, hold Shift while you drag, on a Mac
   Option. A program can put text into your clipboard only in the seconds after you pressed a key or a button,
   and never reads it. Look at what you paste if the page says "Copied" and you copied nothing.
+- **On a phone or a tablet** one finger scrolls as the wheel of a mouse does: through the lines that have scrolled away, or,
+  where a program uses the mouse itself, in that program, as in Claude Code. In a program such as `less`, which fills the screen and
+  does not use the mouse, neither does anything useful: Page up and Page down do. Two fingers zoom. Under the terminal is a row of
+  keys that such keyboards lack: arrows, Enter, Esc, Tab, Shift+Tab, Ctrl+C, Page up and Page down. It is there where the
+  main pointer is a finger, and leaves the keyboard of the device open or closed, as it is. Where there is little height, as
+  above that keyboard, the page leaves out its top line and some texts so that the terminal keeps its lines.
 - **What scrolled away while you were not attached is not shown.** Attaching, also after a lost
   connection, shows what is on the terminal's screen at that moment, and what is printed from then
   on.
@@ -4022,7 +4028,7 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, `copies.js` the copies from the desktop app, and
+has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `touch.js` scrolling with a finger and the row of keys there, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, `copies.js` the copies from the desktop app, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/move` is where the line of a copy leads to; its `move.js` only takes the code out of the address. `/admin` has `admin.js` and `voice-admin.js`, and uses the helpers of `terminal.js`,
 `manage.js` and `memory.js`, so it has every element that `terminal.js` looks for when it starts.

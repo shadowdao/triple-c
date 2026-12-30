@@ -2231,6 +2231,10 @@ main:has(#terminal:not([hidden])) #notice[data-tone="news"] {
 #terminal {
   flex: 1;
   min-height: 0;
+  /* What xterm.js has for the keyboard stays where the cursor was when the page gets smaller, and
+     a browser moves all of this to show it. The second cannot be moved at all. */
+  overflow: hidden;
+  overflow: clip;
   border-top: 2px solid var(--border-color);
   background: var(--terminal-bg);
 }
@@ -2519,6 +2523,84 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
 
   main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
     margin-right: 0;
+  }
+}
+
+/* The keys under a terminal, and what else is for fingers there. */
+
+#touch-keys {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  /* Pulled down at a terminal, the page is not loaded again: what is in the box would be lost. */
+  :root:has(#terminal:not([hidden])),
+  :root:has(#terminal:not([hidden])) .app-page {
+    overscroll-behavior: none;
+  }
+
+  /* A finger scrolls in the terminal, and two make the page larger. It ends at what scrolls. */
+  #terminal,
+  #terminal * {
+    touch-action: pinch-zoom;
+  }
+
+  #terminal:not([hidden]) ~ #touch-keys {
+    display: flex;
+    flex: none;
+    gap: var(--space-1);
+    padding: var(--space-1) var(--space-2);
+    overflow-x: auto;
+    border-top: 1px solid var(--border-color);
+    scrollbar-width: none;
+    touch-action: pan-x;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  #touch-keys button {
+    flex: none;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    touch-action: pan-x;
+  }
+
+  /* After a finger has gone, a browser goes on as if it were there. */
+  #touch-keys button:not(:active) {
+    background: var(--bg-secondary);
+  }
+
+  /* On a phone on its side, or above its keyboard: see touch.js. The terminal gets the rest. */
+  body:is([data-room="little"], [data-room="least"]):has(#terminal:not([hidden])):has(#writing:not([hidden])) .top,
+  body[data-room="least"]:has(#terminal:not([hidden])) .top,
+  body:is([data-room="little"], [data-room="least"]) #writing :is(.checks, .keys) {
+    display: none;
+  }
+
+  /* Still the name of the field. */
+  body:is([data-room="little"], [data-room="least"]) #writing .title {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+
+  /* There is room for the terminal and one thing more: where one types. */
+  body[data-room="least"] main:has(#writing:not([hidden]):focus-within) :is(.bar, #touch-keys, #notice:is([data-tone="ok"], [data-tone="busy"])) {
+    display: none;
+  }
+
+  /* Not taken away, so that it can get the focus, and then it is seen. */
+  body[data-room="least"] #terminal:not([hidden]) ~ #writing:not(:focus-within) {
+    position: absolute;
+    right: 0;
+    left: 0;
+    overflow: hidden;
+    height: 0;
+    padding: 0;
+    border: 0;
   }
 }
 

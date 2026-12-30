@@ -817,6 +817,7 @@ const canRun =
   typeof addOverview === "function" &&
   typeof addDevice === "function" &&
   typeof startWriting === "function" &&
+  typeof scrollTerminal === "function" &&
   typeof startDictating === "function" &&
   typeof showAloud === "function" &&
   typeof setTitle === "function";

@@ -119,10 +119,10 @@ function sendTyped({ socket }, bytes) {
 }
 
 // Keeps the session alive. Only for what a person does: xterm.js also sends
-// answers of its own as if they were typed.
-function noteUse(event) {
+// answers of its own as if they were typed. `kind` is what it stands for, if it is another event.
+function noteUse(event, kind = event.type) {
   const now = performance.now();
-  if (event.isTrusted && shown) globalThis.wakeForTyping?.(shown, event.type);
+  if (event.isTrusted && shown) globalThis.wakeForTyping?.(shown, kind);
   if (!event.isTrusted || !isOpen(shown?.socket) || now - shown.lastUsed < USED_EVERY) return;
   shown.lastUsed = now;
   shown.socket.send(JSON.stringify({ type: "used" }));

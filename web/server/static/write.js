@@ -134,6 +134,8 @@ function startWriting(mine, kind) {
   // The height of one line of the terminal, about.
   const line = mine.term.options.fontSize * 1.25;
   const fitField = () => {
+    // It can be open without being seen: see app.css.
+    toggle.ariaExpanded = String(place.clientHeight > 0);
     if (place.hidden) return;
     field.rows = LEAST_LINES;
     while (field.rows < MOST_LINES && field.scrollHeight > field.clientHeight) field.rows += 1;
@@ -155,7 +157,6 @@ function startWriting(mine, kind) {
 
   const show = (isShown) => {
     place.hidden = !isShown;
-    toggle.ariaExpanded = String(isShown);
     // Nobody would see that the microphone is on.
     if (!isShown) dictating?.finish();
     fitField();
@@ -382,6 +383,7 @@ function startWriting(mine, kind) {
     mine,
     show,
     keep,
+    fit: fitField,
     focus: () => field.focus(),
     addPictures,
   };
@@ -430,7 +432,8 @@ function goToWriting() {
 }
 
 element("write").addEventListener("click", () => {
-  const isShown = element("writing").hidden;
+  // Also if it is open and not seen.
+  const isShown = element("writing").clientHeight === 0;
   writing.show(isShown);
   writing.keep(isShown);
   if (isShown) writing.focus();
