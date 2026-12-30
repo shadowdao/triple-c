@@ -44,6 +44,9 @@ services:
     stop_grace_period: 15s
 volumes:
   go:
+networks:
+  default:
+    ipam: {{config: [{{subnet: "{subnet}"}}]}}
 """
 TABLES = """
 CREATE TABLE _sqlx_migrations (version text);
@@ -78,6 +81,13 @@ exec {docker} "$@"
 """
 
 
+def subnet():
+    """Docker has about 30 to give by itself, and other jobs on the same computer may hold most
+    of them. These are for tests alone (RFC 2544), and there are 8192 of this size."""
+    at = random.randrange(8192) * 16
+    return f"198.{18 + (at >> 16)}.{at >> 8 & 255}.{at & 255}/28"
+
+
 def docker(*command, **more):
     try:
         return subprocess.run(["docker", *command], check=True, capture_output=True, text=True, **more).stdout
@@ -110,7 +120,7 @@ class Test(kit.Case):
         shim.write_text(SHIM.format(directory=self.directory, docker=real))
         shim.chmod(0o755)
         self.old = f"{kit.NAME}:{version}"
-        (self.directory / "compose.yml").write_text(COMPOSE.format(name=self.name, image=self.old, size=size))
+        (self.directory / "compose.yml").write_text(COMPOSE.format(name=self.name, image=self.old, size=size, subnet=subnet()))
         self.addCleanup(self.stop)
         self.compose("up", "-d", "--wait", "db")
         self.sql(TABLES)

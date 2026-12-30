@@ -343,7 +343,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "spell_check", "shared_memory", "web_ports"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "spell_check", "shared_memory", "web_ports", "files"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -8803,8 +8803,8 @@ const TESTS = {
     await modeRule.selectOption("Default");
     await says(most, "People choose freely up to Accept edits.");
 
-    // Somebody else changes it meanwhile.
-    await api("PUT", "/api/settings", { settings: allSettings({ effort: ruled("low") }), max_permission_mode: null, version });
+    // Somebody else changes it meanwhile, also what has no field here.
+    await api("PUT", "/api/settings", { settings: allSettings({ effort: ruled("low"), files: ruled("download") }), max_permission_mode: null, version });
     await effort.selectOption("Medium");
     await save.click();
     await sees(page, "Nothing was saved: this was changed meanwhile");
@@ -8818,7 +8818,9 @@ const TESTS = {
     check(await rule.isDisabled(), "a rule for nothing");
     await save.click();
     await saysSaved(page);
-    check((await api("GET", "/api/settings")).settings.effort === null, "it is still set");
+    const saved = (await api("GET", "/api/settings")).settings;
+    check(saved.effort === null, "it is still set");
+    check(JSON.stringify(inOrder(saved.files)) === JSON.stringify(inOrder(ruled("download"))), "what has no field was lost");
     await isWithin(page, "the form for everybody");
 
     // Refresh shows another's change, but not over what is being typed.
@@ -9388,10 +9390,18 @@ const TESTS = {
     way.meddle = (asked) => (asked.method === "PUT" ? { status: 204 } : undefined);
     const before = count(way, "PUT", MINE);
     const saves = () => count(way, "PUT", MINE) - before;
+    // The page's time stands still while something is under way, however slow this computer is.
+    const under = new Set();
+    still.on("request", (asked) => under.add(asked));
+    for (const end of ["requestfinished", "requestfailed"]) still.on(end, (asked) => under.delete(asked));
+    const isQuiet = () => until("all is answered", () => under.size === 0);
     for (let at = 0; at < 60; at += 1) {
       await effort.selectOption(["Low", "High", "Medium"][at % 3]);
       await still.clock.runFor(1000);
+      await isQuiet();
+      // After a save the page asks once more, and that has begun when this is answered.
       await still.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+      await isQuiet();
     }
     check(saves() > 5 && saves() <= 25, `there were ${saves()} in a minute`);
     await still.close();
@@ -13007,10 +13017,17 @@ const TESTS = {
     const id = await create("box");
     const path = `/api/systems/${id}/moves`;
     const page = await openStill(world, "/terminal");
+    // The page has to know the new copy before it can miss it.
+    const listed = page.waitForResponse(
+      async (answer) => answer.request().method() === "GET" && new URL(answer.url()).pathname === path && /"waiting"/.test(await answer.text()),
+      { timeout: LONGEST },
+    );
     await copyHere(page).click({ isAtOnce: true });
     const code = (await lineIn(page)).split("#")[1];
     // The service says that it is over.
-    await until("it was listed", () => count(way, "GET", path) >= 3);
+    await listed;
+    // What was asked for later is answered later.
+    await page.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
     way.meddle = (asked) => (asked.method === "GET" && asked.path === path ? copiesAre([]) : undefined);
     await page.clock.runFor(4000);
     await sees(page, "The code was not used in time, or was withdrawn. It is good for nothing now.");

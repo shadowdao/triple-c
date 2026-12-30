@@ -104,6 +104,9 @@ async fn fixture_for(
     let (url, body) = match path {
         "/api/systems/{id}/terminals"
         | "/api/systems/{id}/conversations"
+        | "/api/systems/{id}/files/list"
+        | "/api/systems/{id}/files/rename"
+        | "/api/systems/{id}/files/folders"
         | "/api/systems/{id}/terminals/{terminal}"
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"
@@ -152,6 +155,13 @@ async fn fixture_for(
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 "/api/systems/{id}/ports" => json!({ "port": 3000 }),
+                "/api/systems/{id}/files/list" => json!({ "path": "/workspace" }),
+                "/api/systems/{id}/files/rename" => {
+                    json!({ "folder": "/workspace", "name": "a", "new": "b" })
+                }
+                "/api/systems/{id}/files/folders" => {
+                    json!({ "folder": "/workspace", "name": "new" })
+                }
                 "/api/systems/{id}/editor" | "/api/systems/{id}/backend/wake" => json!({}),
                 "/api/systems/{id}/terminals/{terminal}/message" => {
                     json!({ "text": "hello", "send": true })
@@ -910,7 +920,7 @@ fn window() -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 21] = [
+const NOT_LIMITED: [&str; 24] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
     // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
@@ -926,6 +936,11 @@ const NOT_LIMITED: [&str; 21] = [
     "POST /api/ports/{name}/enter",
     // The same: see `tests/waking.rs`.
     "POST /api/systems/{id}/backend/wake",
+    // The first changes nothing, and the others only what is in the owner's system. They have
+    // 120 a minute together, and are in the log once in 10 minutes: see `tests/files.rs`.
+    "POST /api/systems/{id}/files/list",
+    "POST /api/systems/{id}/files/rename",
+    "POST /api/systems/{id}/files/folders",
     // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
     // `tests/mcp.rs` and `tests/notes.rs`.
     "POST /mcp",
