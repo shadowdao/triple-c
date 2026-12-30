@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import random
+import select
 import shutil
 import signal
 import socket
@@ -28,13 +29,20 @@ STARTER = 'import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-browse", 
 # What the service takes of an answer.
 MOST_ANSWER = 60 << 10
 
-# A look at anything called `a` never ends.
+# This call never ends if it is about `a` or an open file, and what waits for it keeps all that it has open even when it is killed:
+# another process has the same, out of reach of whoever ends the program. That stands for a disk
+# that waits in the kernel (sshfs). It cannot show that the kernel ends no such process: that
+# needs such a disk, and so rights that a test has not. After half a minute it lets go.
 STUCK = """
-def _stuck(path, _real=os.stat, **named):
-    while path == b"a":
-        __import__("time").sleep(1)
-    return _real(path, **named)
-os.stat = _stuck
+def _stuck(what, *_, _real=os.%s, **named):
+    if type(what) is bytes and what != b"a":
+        return _real(what, **named)
+    if os.fork() == 0:
+        os.setsid()
+        __import__("time").sleep(30)
+        os._exit(0)
+    __import__("time").sleep(600)
+os.%s = _stuck
 """
 
 sys.dont_write_bytecode = True
@@ -105,6 +113,26 @@ class Test(unittest.TestCase):
         answer = json.loads(done.stdout)
         self.assertEqual(answer["ok"], done.returncode == 0)
         return answer
+
+    def started(self, *arguments, before=(), change=lambda text: text):
+        """The same, with somebody at both ends of it."""
+        text = PROGRAM.read_text().replace('PLACES = (', f"PLACES = ({self.places[0]!r}, ")
+        env = {"BROWSE": change(text), "PATH": "/usr/bin:/bin"}
+        command = [*before, sys.executable, "-I", "-c", STARTER, *map(str, arguments)]
+        pipes = {name: subprocess.PIPE for name in ("stdin", "stdout")}
+        program = subprocess.Popen(command, env=env, bufsize=0, **pipes)
+        self.addCleanup(program.stdin.close)
+        self.addCleanup(program.stdout.close)
+        self.addCleanup(program.wait, 60)
+        self.addCleanup(program.kill)
+        return program
+
+    def stuck_at(self, call, *arguments, **named):
+        def change(text):
+            self.assertIn("import stat\n", text)
+            return text.replace("import stat\n", "import stat\n" + STUCK % (call, call))
+
+        return self.started(*arguments, change=change, **named)
 
     def works(self, *arguments):
         answer = self.run_it(*arguments)
@@ -401,15 +429,21 @@ class Listing(Test):
         self.assertLess(time.monotonic() - begun, 8)
         self.assertEqual(rows, [{"name": name, "kind": "unknown"} for name in names])
 
-    def test_the_program_ends_although_an_entry_does_not_answer(self):
+    def test_the_list_arrives_although_what_looks_can_never_be_ended(self):
         (self.work / "a").touch()
-        text = PROGRAM.read_text().replace("import stat\n", "import stat\n" + STUCK)
-        self.assertIn(STUCK, text)
-        env = {"BROWSE": text.replace("PLACES = (", f"PLACES = ({self.places[0]!r}, ")}
-        command = [sys.executable, "-I", "-c", STARTER, "list", digits(self.work), "0"]
-        done = subprocess.run(command, env=env, capture_output=True, timeout=30, check=True)
-        self.assertEqual(json.loads(done.stdout)["rows"], [{"name": "a", "kind": "unknown"}])
-        self.assertEqual(done.stderr, b"")
+        begun = time.monotonic()
+        with self.stuck_at("stat", "list", digits(self.work), "0") as program:
+            said = program.stdout.read()
+            self.assertEqual(program.wait(15), 0)
+        self.assertLess(time.monotonic() - begun, 15)
+        self.assertEqual(json.loads(said)["rows"], [{"name": "a", "kind": "unknown"}])
+
+    def test_nothing_is_held_if_the_folder_itself_never_answers(self):
+        begun = time.monotonic()
+        with self.stuck_at("scandir", "list", digits(self.work), "0", before=("timeout", "-k", "1", "2")) as program:
+            self.assertEqual(program.stdout.read(), b"")
+            self.assertEqual(program.wait(15), 124)
+        self.assertLess(time.monotonic() - begun, 15)
 
     def test_the_version_is_another_once_something_came_or_went(self):
         (self.work / "a").touch()
@@ -596,6 +630,193 @@ class Changing(Test):
         else:
             self.assertEqual(os.listdir(mine), ["file"])
         return outcome, steps[0] <= at
+
+
+class Sending(Test):
+    def setUp(self):
+        super().setUp()
+        self.file = self.work / "file"
+        self.content = random.Random(1).randbytes(300_000)
+        self.file.write_bytes(self.content)
+
+    def refuses_to_send(self, word, *arguments):
+        """Not `refuses`, which gives it no input: then nobody listens."""
+        program = self.started("send", *arguments)
+        self.assertEqual(json.loads(program.stdout.read()), {"ok": False, "error": word})
+        self.assertEqual(program.wait(10), 1)
+
+    def look(self):
+        found = self.works("look", digits(self.file))
+        return found["version"], found["size"]
+
+    def send(self, start=0, end=None, **named):
+        version, size = self.look()
+        end = size if end is None else end
+        return self.started("send", digits(self.file), version, size, start, end, **named)
+
+    def begun(self, **named):
+        program = self.send(**named)
+        self.assertEqual(program.stdout.readline(), b'{"ok":true}\n')
+        return program
+
+    def read(self, program, count):
+        found = b""
+        while len(found) < count and (more := program.stdout.read(count - len(found))):
+            found += more
+        return found
+
+    def ends(self, program, within=2):
+        """Soon, and then nothing of it is left that holds its output."""
+        begun = time.monotonic()
+        program.wait(within + 10)
+        while program.stdout.read(1 << 16):
+            pass
+        self.assertLess(time.monotonic() - begun, within)
+
+    def test_a_file_comes_as_it_is(self):
+        program = self.begun()
+        program.stdin.write(b"100000\n200")
+        found = self.read(program, 100_000)
+        program.stdin.write(b"000\n")
+        self.assertEqual(found + self.read(program, 1 << 20), self.content)
+        self.assertEqual(program.wait(10), 0)
+
+    def test_a_part_comes_alone(self):
+        program = self.begun(start=70_001, end=270_002)
+        program.stdin.write(b"1000000\n")
+        self.assertEqual(self.read(program, 1 << 20), self.content[70_001:270_002])
+        self.assertEqual(program.wait(10), 0)
+
+    def test_no_more_comes_than_was_granted(self):
+        program = self.begun()
+        program.stdin.write(b"1000\n")
+        self.assertEqual(self.read(program, 1000), self.content[:1000])
+        self.assertEqual(select.select([program.stdout], [], [], 0.5)[0], [])
+        program.stdin.write(b"5\n")
+        self.assertEqual(self.read(program, 5), self.content[1000:1005])
+
+    def test_it_ends_soon_once_nobody_listens(self):
+        for granted, taken in ((0, 0), (100, 100), (300_000, 0)):
+            with self.subTest(granted=granted, taken=taken):
+                program = self.begun()
+                program.stdin.write(b"%d\n" % granted)
+                self.read(program, taken)
+                program.stdin.close()
+                begun = time.monotonic()
+                program.wait(20)
+                self.assertLess(time.monotonic() - begun, 2)
+                self.ends(program)
+
+    def test_it_ends_if_nobody_wants_anything_for_long(self):
+        program = self.begun(change=lambda text: text.replace("GRANT_PATIENCE = 150", "GRANT_PATIENCE = 1"))
+        self.ends(program, 10)
+
+    def test_it_ends_although_what_reads_can_never_be_ended(self):
+        with self.stuck_at("pread", "send", digits(self.file), *self.look(), 0, 300_000) as program:
+            self.assertEqual(program.stdout.readline(), b'{"ok":true}\n')
+            program.stdin.write(b"1000\n")
+            self.assertEqual(select.select([program.stdout], [], [], 1)[0], [])
+            program.stdin.close()
+            self.ends(program)
+
+    def test_what_makes_no_sense_ends_it(self):
+        for said in (b"x\n", b"-\n", b"1" * 40):
+            program = self.begun()
+            program.stdin.write(said)
+            self.ends(program, 10)
+
+    def test_a_file_that_changes_meanwhile_breaks_off(self):
+        def grows():
+            with self.file.open("ab") as file:
+                file.write(b"more")
+
+        def is_exchanged():
+            (self.work / "new").write_bytes(b"x" * 300_000)
+            os.replace(self.work / "new", self.file)
+
+        def is_written_and_looks_old():
+            self.file.write_bytes(b"x" * 300_000)
+            os.utime(self.file, (1, 1))
+
+        for change in (
+            None,
+            grows,
+            lambda: os.truncate(self.file, 100_000),
+            lambda: self.file.write_bytes(b"x" * 300_000),
+            is_written_and_looks_old,
+            is_exchanged,
+        ):
+            self.file.write_bytes(self.content)
+            os.utime(self.file, (1, 1))
+            program = self.begun()
+            program.stdin.write(b"1000\n")
+            found = self.read(program, 1000)
+            if change:
+                change()
+            program.stdin.write(b"299000\n")
+            found += self.read(program, 1 << 20)
+            self.assertEqual(found, self.content[: len(found)])
+            self.assertEqual(len(found) == 300_000, not change)
+            program.wait(10)
+
+    def test_another_file_is_not_sent(self):
+        version, size = self.look()
+        for wrong in ((version, size + 1), ("1-1", size)):
+            self.refuses_to_send("changed", digits(self.file), *wrong, 0, 1)
+        self.refuses_to_send("usage", digits(self.file), version, size, 0, size + 1)
+        self.refuses_to_send("usage", digits(self.file), version, size, 2, 1)
+        # Whoever writes to it can set its time, as builds do that always give the same.
+        about = self.file.stat()
+        self.file.write_bytes(b"x" * size)
+        os.utime(self.file, ns=(about.st_atime_ns, about.st_mtime_ns))
+        self.refuses_to_send("changed", digits(self.file), version, size, 0, 1)
+
+    def test_only_ordinary_files_are_opened(self):
+        os.mkfifo(self.work / "pipe")
+        with socket.socket(socket.AF_UNIX) as one:
+            os.chdir(self.work)
+            one.bind("socket")
+        (self.work / "folder").mkdir()
+        (self.work / "to-pipe").symlink_to("pipe")
+        (self.work / "nowhere").symlink_to("missing")
+        for name, word in {
+            "pipe": "no-file",
+            "socket": "no-file",
+            "folder": "no-file",
+            "to-pipe": "no-file",
+            "/dev/zero": "no-file",
+            "/dev/tty": "no-file",
+            "/proc/self/status": "no-file",
+            "missing": "gone",
+            "nowhere": "gone",
+            "file/x": "no-folder",
+        }.items():
+            path = digits(self.work / name)
+            self.refuses(word, "look", path)
+            self.refuses_to_send("changed" if name.startswith("/proc") else word, path, "1-1", 0, 0, 0)
+
+    def test_a_file_that_may_not_be_read_is_not(self):
+        self.file.chmod(0o200)
+        self.assertEqual(self.run_it("look", digits(self.file)), {"ok": False, "error": "not-allowed"})
+
+    def test_an_empty_file_and_a_link_to_one_are_files(self):
+        self.file.write_bytes(b"")
+        (self.work / "link").symlink_to("file")
+        self.assertEqual(self.works("look", digits(self.work / "link")), {"ok": True, "version": self.look()[0], "size": 0})
+
+    def test_a_file_exchanged_before_it_is_opened_changes_nothing(self):
+        """What was looked at is what is opened, and never a pipe that has its name by then."""
+        real = os.open
+
+        def exchanged(path, how, **named):
+            descriptor = real(path, how, **named)
+            if how & os.O_PATH:
+                os.rename(self.file, self.work / "aside")
+                os.mkfifo(self.file)
+            return descriptor
+
+        self.kit.os = types.SimpleNamespace(**{**vars(os), "open": exchanged})
+        self.assertEqual(self.kit.look(os.fsencode(self.file))["size"], 300_000)
 
 
 class Calling(Test):
