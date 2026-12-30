@@ -429,7 +429,7 @@ impl Fake {
                 if script.contains("BROWSE") =>
             {
                 let empty = json!({ "ok": true, "path": folder, "rows": [], "next": null,
-                    "are_all": true, "version": "0", "can_change": true });
+                    "are_all": true, "version": "0", "can_change": true, "size": 1 });
                 return (empty.to_string(), 0);
             }
             ["timeout", "-k", "1", "10", "/usr/bin/python3", "-I", "-c", script, ref what @ ..] => {
@@ -1036,6 +1036,15 @@ impl Setup {
 
     /// As [`Self::empty`], at an address of this machine's.
     pub async fn empty_at(ip: Ipv4Addr, change: impl FnOnce(&mut AppState)) -> Setup {
+        Setup::with_limits(ip, change, |_| {}).await
+    }
+
+    /// And `limit` has it on the connections.
+    pub async fn with_limits(
+        ip: Ipv4Addr,
+        change: impl FnOnce(&mut AppState),
+        limit: impl FnOnce(&mut Limits),
+    ) -> Setup {
         let pool = super::test_db().await;
         let mut state = super::state(pool.clone());
         state.installation = triple_c_web::platforms::installation(&pool).await.unwrap();
@@ -1063,6 +1072,7 @@ impl Setup {
         };
         let mut limits = Limits::from(hour);
         limits.known = triple_c_web::hosts::known(&state);
+        limit(&mut limits);
         let server = serve(listener, router.clone(), stopped, closing, limits, hour);
         let server = tokio::spawn(server);
         let ann = add_user(&pool, "ann", false, &[]).await;

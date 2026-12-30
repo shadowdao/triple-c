@@ -1,5 +1,5 @@
 //! The files of a system, for whoever owns it: what is in a folder, another name, a new
-//! folder.
+//! folder, and what is in a file.
 //!
 //! A program that this service sends along does the work there as `claude`: see
 //! `files/triple-c-browse` and [`program`]. So Linux itself decides what may be read and
@@ -13,11 +13,18 @@ use crate::agent::{AgentClient, AgentError};
 use crate::error::ApiError;
 use crate::settings::{Applied, Files, Source};
 
+mod download;
+mod link;
 mod names;
 mod program;
 
+pub use download::{
+    pipe, Download, DownloadRoom, Downloads, FileTiming, Giver, Pace, MOST_DOWNLOADS,
+    MOST_DOWNLOADS_PER_USER,
+};
+pub use link::{Link, Part};
 pub use names::{NewName, RawName, RawPath};
-pub use program::{Entry, Kind, Listing};
+pub use program::{Entry, Kind, Listing, State};
 
 /// Why something is not done with a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +43,19 @@ pub enum Problem {
     NoRoom,
     /// The disk has no way to give a name without the danger of replacing something.
     CannotHere,
+    /// A folder, a pipe, a device, or a file of the kernel's.
+    NoFile,
+    TooLarge,
+    /// For a link, which is an address and not as long as a path can be.
+    PathTooLong,
+    /// It is another file than the one that was asked for, or has other contents.
+    Changed,
+    /// The link has served its time, or was never one for whoever has it.
+    LinkOver,
+    /// The person has as many downloads as one can have.
+    TwoRunning,
+    /// All together have.
+    AllRunning,
     /// The system has no Python that is new enough.
     TooOld,
     NotConnected,
@@ -57,6 +77,13 @@ impl Problem {
             Problem::InUse => "in_use",
             Problem::NoRoom => "no_room",
             Problem::CannotHere => "cannot_here",
+            Problem::NoFile => "no_file",
+            Problem::TooLarge => "too_large",
+            Problem::PathTooLong => "path_too_long",
+            Problem::Changed => "changed",
+            Problem::LinkOver => "link_over",
+            Problem::TwoRunning => "two_running",
+            Problem::AllRunning => "all_running",
             Problem::TooOld => "too_old",
             Problem::NotConnected => "not_connected",
             Problem::Failed => "failed",
@@ -71,10 +98,15 @@ impl Problem {
             | Problem::Exists
             | Problem::Circle
             | Problem::InUse
-            | Problem::CannotHere => StatusCode::CONFLICT,
-            Problem::TooLong => StatusCode::BAD_REQUEST,
+            | Problem::CannotHere
+            | Problem::NoFile
+            | Problem::TooLarge
+            | Problem::Changed
+            | Problem::TwoRunning => StatusCode::CONFLICT,
+            Problem::TooLong | Problem::PathTooLong => StatusCode::BAD_REQUEST,
+            Problem::LinkOver => StatusCode::GONE,
             Problem::NoRoom => StatusCode::INSUFFICIENT_STORAGE,
-            Problem::TooOld | Problem::NotConnected | Problem::Failed => {
+            Problem::TooOld | Problem::NotConnected | Problem::AllRunning | Problem::Failed => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
         }
@@ -98,6 +130,17 @@ impl Problem {
             Problem::CannotHere => {
                 "this disk cannot give a new name without the danger of replacing something; do it \
                  in a terminal"
+            }
+            Problem::NoFile => "this is no ordinary file",
+            Problem::TooLarge => "this file is too large: at most 16 GB can be downloaded here",
+            Problem::PathTooLong => {
+                "the path is too long to download; rename a folder, or copy the file elsewhere"
+            }
+            Problem::Changed => "this file has changed meanwhile; choose it again",
+            Problem::LinkOver => "this download is over; choose the file again",
+            Problem::TwoRunning => "two downloads are running; wait for one, or cancel it",
+            Problem::AllRunning => {
+                "the service is busy with other downloads; try again in a few minutes"
             }
             Problem::TooOld => "the workspace of this system is too old for this; rebuild it",
             Problem::NotConnected => AgentError::NotConnected.message(),
@@ -180,18 +223,44 @@ pub async fn make_folder(
     program::change(agent, &arguments).await.map_err(of_change)
 }
 
+/// The largest file that can be downloaded.
+pub const MOST_BYTES: u64 = 16 << 30;
+
+/// Which file is there now, for a [`Link`] to it.
+pub async fn look(agent: &AgentClient, file: &RawPath) -> Result<State, ApiError> {
+    if !file.fits_link() {
+        return Err(ApiError::File(Problem::PathTooLong));
+    }
+    let state = program::look(agent, file).await?;
+    match state.size > MOST_BYTES {
+        true => Err(ApiError::File(Problem::TooLarge)),
+        false => Ok(state),
+    }
+}
+
 /// What somebody wants to do with files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
     /// See what is there, but nothing that is in a file.
     Look,
+    /// Get what is in one.
+    Read,
     Change,
 }
 
 /// Why it cannot be done, if the settings say so.
 pub fn why_not(applied: &Applied<Option<Files>>, wanted: Use) -> Option<&'static str> {
     let is_download = match (applied.value.unwrap_or_default(), wanted) {
-        (Files::Allowed | Files::Upload, _) | (Files::Download, Use::Look) => return None,
+        (Files::Allowed, _)
+        | (Files::Upload, Use::Look | Use::Change)
+        | (Files::Download, Use::Look | Use::Read) => return None,
+        (Files::Upload, Use::Read) => {
+            return Some(match applied.source {
+                Source::System => "the settings of this system let files be uploaded and not read",
+                Source::User => "the settings of your account let files be uploaded and not read",
+                _ => "an admin lets files be uploaded and not read",
+            })
+        }
         (Files::Download, Use::Change) => true,
         (Files::Off, _) => false,
     };
@@ -217,13 +286,13 @@ mod tests {
     #[test]
     fn each_value_of_the_setting_allows_what_it_says() {
         let all = [
-            (None, true, true),
-            (Some(Files::Allowed), true, true),
-            (Some(Files::Upload), true, true),
-            (Some(Files::Download), true, false),
-            (Some(Files::Off), false, false),
+            (None, true, true, true),
+            (Some(Files::Allowed), true, true, true),
+            (Some(Files::Upload), true, false, true),
+            (Some(Files::Download), true, true, false),
+            (Some(Files::Off), false, false, false),
         ];
-        for (value, can_look, can_change) in all {
+        for (value, can_look, can_read, can_change) in all {
             for (source, whose) in [
                 (Source::Everybody, "an admin"),
                 (Source::User, "your account"),
@@ -234,7 +303,11 @@ mod tests {
                     source,
                     enforced: false,
                 };
-                for (wanted, can) in [(Use::Look, can_look), (Use::Change, can_change)] {
+                for (wanted, can) in [
+                    (Use::Look, can_look),
+                    (Use::Read, can_read),
+                    (Use::Change, can_change),
+                ] {
                     let why = why_not(&applied, wanted);
                     assert_eq!(why.is_none(), can, "{value:?} {wanted:?}");
                     assert!(why.is_none_or(|why| why.contains(whose)), "{why:?}");

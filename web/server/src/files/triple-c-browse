@@ -5,23 +5,33 @@ It runs there as the user `claude`, so Linux itself says what may be read and wr
   list FOLDER FROM         what is in a folder, from one number on
   rename FOLDER NAME NEW   gives something in it another name
   make-folder FOLDER NAME  makes a folder in it
+  look FILE                how large a file is, and which one it is: its version
+  send FILE VERSION SIZE FROM TO
+                           what is in it, from one byte up to another, if it is still that one
 
 FOLDER, NAME and NEW are bytes in hexadecimal digits: on Linux a name need not be a text. Each
 call prints one line of JSON, and ends soon: whoever starts it gives it a few seconds.
+
+`send` goes on after its line with the bytes themselves. It sends only as many as it was
+granted: each line of its input is a number of bytes more. Its end is the end of that input,
+since nobody listens any more then: the agent would go on reading and throw all of it away.
+If the file has changed it stops at once, with fewer bytes than were asked for.
 
 What must hold, whatever is there and whatever changes meanwhile:
 - A path is opened once, by the kernel. Where that leads is then asked of the kernel, and all
   else is done through the open folder. So a link that is exchanged afterwards changes nothing.
 - Nothing is changed outside of PLACES.
 - Nothing that is there is ever replaced.
-- Only folders are opened, so no pipe and no device can keep it waiting.
+- Only folders and ordinary files are opened, so no pipe and no device can keep it waiting.
 - An entry that does not answer, such as a network disk that is gone, keeps no list waiting.
 """
 
+import contextlib
 import errno
 import json
 import os
 import queue
+import select
 import stat
 import sys
 import threading
@@ -39,6 +49,9 @@ MOST_TARGET = 1_024
 # How long an entry may take, and all that take long together, in seconds.
 PATIENCE = 1
 MOST_PATIENCE = 4
+PIECE = 64 << 10
+# How long nobody may grant anything, in seconds.
+GRANT_PATIENCE = 150
 
 RENAME_NOREPLACE = 1
 
@@ -217,6 +230,85 @@ def make_folder(folder, name):
     return {}
 
 
+# Files
+
+
+def opened_file(path):
+    """An ordinary file. What it is, is seen before it is opened: that alone can wait for
+    ever, or set a device going."""
+    found = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    if not stat.S_ISREG(os.fstat(found).st_mode):
+        raise Stop("no-file")
+    # The same one, whatever has its name by now.
+    descriptor = os.open(b"/proc/self/fd/%d" % found, os.O_RDONLY | os.O_CLOEXEC)
+    os.close(found)
+    return descriptor
+
+
+def state_of(descriptor):
+    about = os.fstat(descriptor)
+    # Whoever writes can set back the time of the content, but not the one of any change.
+    times = about.st_mtime_ns, about.st_ctime_ns
+    return b"%x-%x-%x" % (about.st_ino, *times), about.st_size
+
+
+def look(path):
+    descriptor = opened_file(path)
+    version, size = state_of(descriptor)
+    # The kernel's own files say that they are empty, and are not.
+    if size == 0 and os.pread(descriptor, 1, 0):
+        raise Stop("no-file")
+    return {"version": version.decode(), "size": size}
+
+
+def send(path, version, size, start, end):
+    descriptor = opened_file(path)
+    if state_of(descriptor) != (version, size):
+        raise Stop("changed")
+    if not start <= end <= size:
+        raise Stop("usage")
+    out = sys.stdout.fileno()
+    os.write(out, in_line({"ok": True}) + b"\n")
+    try:
+        return 0 if sent(descriptor, (version, size), start, end, out) else 1
+    except (OSError, ValueError):
+        # Nothing more is said: it would be taken for a part of the file.
+        return 1
+
+
+def sent(descriptor, state, at, end, out):
+    """Whether all of it was sent."""
+    granted, begun, waiting = 0, b"", memoryview(b"")
+    os.set_blocking(out, False)
+    poll = select.poll()
+    poll.register(0, select.POLLIN)
+    while at < end or waiting:
+        if not waiting and granted:
+            piece = os.pread(descriptor, min(PIECE, granted, end - at), at)
+            # After the reading: so what is sent was there while the file was still the same.
+            if not piece or state_of(descriptor) != state:
+                return False
+            at += len(piece)
+            granted -= len(piece)
+            waiting = memoryview(piece)
+        if waiting:
+            poll.register(out, select.POLLOUT)
+        ready = dict(poll.poll())
+        if 0 in ready:
+            read = os.read(0, 4096)
+            if not read:
+                return False
+            *lines, begun = (begun + read).split(b"\n")
+            if len(begun) > 20:
+                return False
+            granted += sum(int(line) for line in lines)
+        if out in ready:
+            waiting = waiting[os.write(out, waiting) :]
+            if not waiting:
+                poll.unregister(out)
+    return True
+
+
 # How it is called
 
 
@@ -241,10 +333,16 @@ def a_number(text):
     return int(text)
 
 
+def a_version(text):
+    return text.encode("ascii")
+
+
 VERBS = {
     "list": (listed, a_path, a_number),
     "rename": (rename, a_path, a_name, a_name),
     "make-folder": (make_folder, a_path, a_name),
+    "look": (look, a_path),
+    "send": (send, a_path, a_version, a_number, a_number, a_number),
 }
 
 
@@ -263,9 +361,73 @@ def call(arguments):
     return does(*rest)
 
 
+def apart(arguments):
+    """Works in a process of its own, and only passes on what goes in and out. Linux cannot end
+    a process that waits for some disks (sshfs, for one), not even with KILL. Such a one is
+    left behind, and holds nothing that somebody waits for."""
+    (its_in, to_it), (from_it, its_out) = os.pipe(), os.pipe()
+    if os.fork() == 0:
+        nothing = os.open("/dev/null", os.O_WRONLY)
+        for one, place in ((its_in, 0), (its_out, 1), (nothing, 2)):
+            os.dup2(one, place)
+        os.closerange(3, max(its_in, to_it, from_it, its_out, nothing) + 1)
+        os._exit(main(arguments))
+    os.close(its_in)
+    os.close(its_out)
+    try:
+        return passed_on(to_it, from_it, arguments[:1] == ["send"])
+    except OSError:
+        # Nobody listens, or somebody says more than can be right.
+        return 1
+
+
+def passed_on(to_it, from_it, is_file):
+    """One line, or a file for as long as somebody listens. A file that broke off is too short;
+    no more is said of it."""
+    out, poll = sys.stdout.fileno(), select.poll()
+    os.set_blocking(to_it, False)
+    if is_file:
+        os.set_blocking(out, False)
+        poll.register(0, select.POLLIN)
+    waiting, is_good = memoryview(b""), None
+    while True:
+        if waiting:
+            poll.register(out, select.POLLOUT)
+        else:
+            poll.register(from_it, select.POLLIN)
+        ready = dict(poll.poll(GRANT_PATIENCE * 1000))
+        if not ready:
+            return 1
+        if 0 in ready:
+            said = os.read(0, 4096)
+            if not said:
+                return 1
+            with contextlib.suppress(BrokenPipeError):
+                os.write(to_it, said)
+        if from_it in ready:
+            waiting = memoryview(os.read(from_it, PIECE))
+            if not waiting:
+                return 0 if is_good else 1
+            poll.unregister(from_it)
+            if is_good is None:
+                # It writes this much at once.
+                is_good = bytes(waiting[:10]) == b'{"ok":true'
+        elif out in ready:
+            is_line = not is_file and waiting[-1:] == b"\n"
+            waiting = waiting[os.write(out, waiting) :]
+            if not waiting:
+                if is_line:
+                    return 0 if is_good else 1
+                poll.unregister(out)
+
+
 def main(arguments):
     try:
-        answer, code = {"ok": True, **call(arguments)}, 0
+        answer, code = call(arguments), 0
+        if isinstance(answer, int):
+            # It has said all there is to say.
+            return answer
+        answer = {"ok": True, **answer}
     except Stop as stop:
         answer, code = {"ok": False, "error": stop.word}, 1
     except OSError as error:
@@ -277,4 +439,4 @@ def main(arguments):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(apart(sys.argv[1:]))

@@ -211,6 +211,8 @@ pub struct Checked {
     pub bytes: u64,
     /// Nobody said yes to these, and they can run something by themselves.
     pub runs: Vec<Runs>,
+    /// Repositories that come without their history only because nobody said yes to it.
+    pub without_yes: Vec<shown::Thing>,
     pub over: Option<OverLimit>,
 }
 
@@ -602,10 +604,7 @@ impl Copies {
         let chosen = match checked? {
             Ok(Answer::Ready(chosen)) => chosen,
             Ok(Answer::Ask(runs)) => {
-                let runs = runs.into_iter().map(|(word, path)| Runs {
-                    thing: shown::thing(path),
-                    word,
-                });
+                let runs = runs.into_iter().map(|(word, path)| Runs::of(word, path));
                 return Ok(Checked {
                     runs: runs.collect(),
                     ..Checked::default()
@@ -629,6 +628,7 @@ impl Copies {
                 .into_iter()
                 .map(|(path, amount)| CheckedFolder { path, amount })
                 .collect(),
+            without_yes: chosen.without_yes.into_iter().map(shown::thing).collect(),
             ..Checked::default()
         })
     }

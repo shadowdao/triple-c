@@ -118,6 +118,8 @@ pub enum StayedWhy {
     History(Obstacle),
     /// The same, since something in it looks like a key.
     HistoryHasKey,
+    /// The same, since something of it is not known any more that was known when it was chosen.
+    HistoryUnsure,
 }
 
 /// A bundle that lies on this computer.

@@ -135,7 +135,49 @@ pub struct RawName(Vec<u8>);
 raw!(RawPath);
 raw!(RawName);
 
+/// The longest path that a link can hold: it is a part of an address.
+pub(super) const MOST_IN_LINK: usize = 1000;
+
 impl RawPath {
+    pub(super) fn fits_link(&self) -> bool {
+        self.0.len() <= MOST_IN_LINK
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// A name for the file on somebody's computer: the last part, without what is odd and
+    /// what Windows refuses.
+    pub fn to_save_as(&self) -> String {
+        let last = self
+            .0
+            .rsplit(|byte| *byte == b'/')
+            .find(|part| !part.is_empty());
+        let last = String::from_utf8_lossy(last.unwrap_or_default());
+        let is_bad = |c| is_odd(c) || c == '\u{fffd}' || r#"<>:"/\|?*"#.contains(c);
+        let clean: String = last
+            .chars()
+            .map(|c| if is_bad(c) { '_' } else { c })
+            .collect();
+        let clean = clean.trim_end_matches(['.', ' ']).trim_start_matches(' ');
+        let stem = clean
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let is_device = matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.chars().count() == 4
+                && stem.ends_with(|c: char| c.is_ascii_digit() || "¹²³".contains(c));
+        match (clean, is_device) {
+            ("", _) => "download".into(),
+            (clean, true) => format!("_{clean}"),
+            (clean, false) => clean.into(),
+        }
+    }
+
     pub(super) fn checked(bytes: Vec<u8>) -> Result<RawPath, ApiError> {
         if !bytes.starts_with(b"/") || bytes.contains(&0) {
             return invalid("a path must begin with / and have no NUL in it");
@@ -185,6 +227,33 @@ impl NewName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_saved_under_a_name_that_every_system_takes() {
+        for (path, name) in [
+            ("/a/b.txt", "b.txt"),
+            ("/a/b/", "b"),
+            ("/", "download"),
+            ("/a/.bashrc", ".bashrc"),
+            ("/a/...", "download"),
+            ("/a/ b. ", "b"),
+            ("/a/a:b*c?d\"e<f>g|h\\i", "a_b_c_d_e_f_g_h_i"),
+            ("/a/x%FFy%0Az", "x_y_z"),
+            ("/a/x\u{202e}y", "x_y"),
+            ("/a/nul", "_nul"),
+            ("/a/Com1.tar.gz", "_Com1.tar.gz"),
+            ("/a/lpt\u{b9}", "_lpt\u{b9}"),
+            ("/a/com10", "com10"),
+            ("/a/console", "console"),
+            ("/a/\u{1f600}.png", "\u{1f600}.png"),
+        ] {
+            assert_eq!(
+                RawPath::parse(path).ok().unwrap().to_save_as(),
+                name,
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn what_is_written_names_the_same_again() {

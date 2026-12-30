@@ -29,7 +29,8 @@ const ONE: &str =
 async fn a_bare_repository_arrives_as_one_and_asks_first() {
     let world = World::new();
     sh(&world, &format!("{ONE} git tag v1; cd ..; mkdir store; git clone -q --bare shop store/one.git; git clone -q --mirror shop store/two.git
-        git init -q --bare store/new.git; git clone -q --bare -s shop store/poor.git"));
+        git init -q --bare store/new.git; git clone -q --bare -s shop store/poor.git
+        git clone -q --bare shop good.git; git clone -q --bare -s shop poor.git; git init -q --bare new.git"));
     let shown = world.folders().await.shown();
     let bare = ["store/one.git/HEAD", "store/two.git/HEAD"];
     let asked: Vec<_> = shown
@@ -43,6 +44,13 @@ async fn a_bare_repository_arrives_as_one_and_asks_first() {
     let broken = aside(&shown, "store", Aside::BareRepository);
     assert_eq!(broken, ["store/new.git", "store/poor.git"]);
     assert!(aside(&shown, "store", Aside::EmptyFolder).is_empty());
+    // Directly in `/workspace` it is the folder itself.
+    for (name, wanted) in [("good.git", 0), ("poor.git", 1), ("new.git", 1)] {
+        let found = &folder(&shown, name).aside;
+        let count = found.get(&Aside::BareRepository).map_or(0, |one| one.count);
+        assert_eq!(count, wanted, "{name}");
+        assert!(!found.contains_key(&Aside::EmptyFolder), "{name}");
+    }
 
     let choice = Choice {
         runs: shown
@@ -50,12 +58,12 @@ async fn a_bare_repository_arrives_as_one_and_asks_first() {
             .iter()
             .map(|one| one.thing.path.clone())
             .collect(),
-        ..only(&["store"])
+        ..only(&["store", "good.git"])
     };
     let Some(root) = world.arrives(&choice).await else {
         return;
     };
-    for name in ["store/one.git", "store/two.git"] {
+    for name in ["store/one.git", "store/two.git", "good.git"] {
         compare(
             &world,
             &root,
@@ -88,6 +96,70 @@ async fn work_that_has_no_folder_here_is_named() {
         ["shop/.git/worktrees/away"]
     );
     world.arrives(&only(&["shop"])).await;
+}
+
+/// Whoever cannot look into a folder of these does not know what stays with it.
+#[tokio::test]
+async fn folders_of_submodules_and_worktrees_that_nobody_can_read_are_named() {
+    if is_root() {
+        return;
+    }
+    let world = World::new();
+    sh(&world, &format!("{ONE} cd ..; for n in 1 2 3; do cp -a shop s$n; done
+        cd s1; mkdir -p .git/modules/lib .git/modules/deep/er; git init -q x; mv x/.git .git/modules/whole; mkdir .git/modules/whole/closed; chmod 000 .git/modules/lib .git/modules/deep/er .git/modules/whole/closed; cd ..
+        cd s2; mkdir .git/modules; chmod 000 .git/modules; cd ..
+        cd s3; mkdir .git/worktrees; chmod 000 .git/worktrees"));
+    let shown = world.folders().await.shown();
+    let mut modules = aside(&shown, "s1", Aside::Submodule);
+    modules.sort_unstable();
+    let wanted = ["deep/er", "lib", "whole"].map(|name| format!("s1/.git/modules/{name}"));
+    assert_eq!(modules, wanted);
+    assert_eq!(aside(&shown, "s2", Aside::Submodule), ["s2/.git/modules"]);
+    assert_eq!(aside(&shown, "s3", Aside::Worktree), ["s3/.git/worktrees"]);
+    // What is staged in those worktrees is not known either.
+    let of = |place| &repository(&shown, place).history.open;
+    assert!(of("shop").is_empty() && of("s3") == &[Open::Worktree].into());
+    sh(&world, "chmod -R u+rwx s1/.git s2/.git s3/.git");
+}
+
+/// Also what a repository can do without, such as its list of ignored files.
+#[tokio::test]
+async fn whatever_cannot_be_read_in_a_git_keeps_its_history_and_asks() {
+    if is_root() {
+        return;
+    }
+    for path in ["info/exclude", "logs/HEAD", "refs/heads/main", "index"] {
+        let world = World::new();
+        sh(&world, &format!("{ONE} chmod 000 .git/{path}"));
+        let mut folders = world.folders().await;
+        let shown = folders.shown();
+        let shop = repository(&shown, "shop");
+        assert!(shop.obstacles.contains(&Obstacle::Unreadable), "{path}");
+        assert!(shop.history.open.contains(&Open::Git), "{path}");
+        assert!(shop.history.needs_yes, "{path}");
+        let chosen = ready(folders.choose(&world.inside(), &only(&["shop"])).await);
+        assert!(chosen.repositories.is_empty(), "{path}");
+    }
+}
+
+/// Zero would say that there is nothing that could be lost.
+#[tokio::test]
+async fn where_git_was_not_asked_nobody_says_that_nothing_is_changed() {
+    let world = World::new();
+    sh(
+        &world,
+        &format!(
+            "{ONE} echo c >a; git stash -q; echo d >a; git add a; git update-index --split-index"
+        ),
+    );
+    let shown = world.folders().await.shown();
+    let shop = repository(&shown, "shop");
+    assert_eq!(shop.obstacles, [Obstacle::SplitIndex].into());
+    assert_eq!((shop.ahead, shop.changed, shop.stashes), (None, None, None));
+    assert_eq!(
+        shop.pushed,
+        super::super::super::folders::shown::Pushed::Unknown
+    );
 }
 
 #[tokio::test]
@@ -143,7 +215,7 @@ async fn input_in_the_own_settings_counts_the_same_on_both_sides() {
             {ONE} printf 'made on windows\\r\\n' >w.txt; GIT_CONFIG_GLOBAL=$HOME/.gitconfig git add .; git commit -qm two; sleep 0.05; touch w.txt"));
         assert_eq!(
             repository(&world.folders().await.shown(), "shop").changed,
-            0,
+            Some(0),
             "{word}"
         );
         world.arrives(&only(&["shop"])).await;
@@ -385,7 +457,7 @@ async fn a_history_that_was_not_looked_through_to_its_end_needs_a_yes() {
     let first = "head -c 400000000";
     for (from, to) in [(first, "head -c 3"), ("T=$4 L=$5", "T=$4 L=0.000000001")] {
         let world = World::new();
-        world.repository("shop");
+        sh(&world, ONE);
         assert!(
             !repository(&world.folders().await.shown(), "shop")
                 .history
@@ -395,7 +467,10 @@ async fn a_history_that_was_not_looked_through_to_its_end_needs_a_yes() {
         world.instead("diff-tree", &ask::ASK.replace(from, to));
         let shown = world.folders().await.shown();
         let history = &repository(&shown, "shop").history;
-        assert!(history.is_unsure && history.needs_yes, "{to}");
+        assert!(
+            history.open.contains(&Open::Names) && history.needs_yes,
+            "{to}"
+        );
         assert!(
             world.chosen(&only(&["shop"])).await.repositories.is_empty(),
             "{to}"
@@ -456,9 +531,9 @@ async fn a_file_that_nobody_watches_is_no_change_on_both_sides() {
     sh(&world, &format!("{ONE} git update-index --assume-unchanged a; git update-index --skip-worktree b; mv a $HOME/a; mv b $HOME/b"));
     assert_eq!(
         repository(&world.folders().await.shown(), "shop").changed,
-        0
+        Some(0)
     );
-    world.arrives(&only(&["shop"])).await;
+    world.arrives(&agreed(&["shop"], &["shop"])).await;
 }
 
 #[tokio::test]
@@ -485,6 +560,7 @@ async fn nobody_waits_for_a_pipe() {
         ".git/refs/heads/pipe",
         ".gitattributes",
         "dir/.gitignore",
+        ".mailmap",
         ".git/worktrees/x/HEAD",
     ] {
         let world = World::new();

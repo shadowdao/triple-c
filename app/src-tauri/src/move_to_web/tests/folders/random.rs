@@ -40,7 +40,9 @@ pub fn compare(world: &World, root: &tempfile::TempDir, place: &str, asked: &[&[
 
 const STEPS: &str = r#"
 git init -q -b main shop; cd shop
-r() { echo $((RANDOM % $1)); }
+# `RANDOM` begins anew by chance in each subshell. All of them read on in the same pipe.
+exec 9< <(awk -v x="$SEED" 'BEGIN { for (;;) { x = (x * 16807) % 2147483647; print x } }' 2>/dev/null)
+r() { local n; read -r n <&9; echo $((n / 1000 % $1)); }
 f() { local d=(. d d/e 'ü x' t.d); echo "${d[$(r 5)]}/f$(r 12)$( [ $(r 3) = 0 ] && echo .log)"; }
 new() { p=$(f); mkdir -p "$(dirname "$p")"; [ -d "$p" ] || { [ -L "$p" ] && mv "$p" "$HOME/old$RANDOM$RANDOM"; echo "$RANDOM" >"$p"; }; }
 one() { git ls-files | sort -R --random-source=<(yes "$SEED$step") | head -1; }
@@ -81,7 +83,11 @@ async fn git_says_the_same_of_whatever_happened() {
         let shown = folders.shown();
         let one = repository(&shown, "shop");
         assert!(one.obstacles.is_empty(), "{seed} {:?}", one.obstacles);
-        let chosen = ready(folders.choose(&world.inside(), &only(&["shop"])).await);
+        let chosen = ready(
+            folders
+                .choose(&world.inside(), &agreed(&["shop"], &["shop"]))
+                .await,
+        );
         let Some((root, items)) = world.place(&chosen) else {
             return;
         };
@@ -136,10 +142,11 @@ async fn git_says_the_same_of_whatever_happened() {
         let lines = git(&here, &["status", "--porcelain", "-uall", "--no-renames"]);
         let lines: BTreeSet<&str> = lines.lines().map(|line| &line[3..]).collect();
         let lines = lines.len() as u64;
-        assert_eq!(one.changed, lines, "{seed}");
+        assert_eq!(one.changed, Some(lines), "{seed}");
         stashes += chosen.repositories[0].stashes;
         changed += lines;
     }
+    println!("dice {stashes} {changed}");
     // Else nothing was tried.
     assert!(stashes > 2 && changed > 30, "{stashes} {changed}");
 }

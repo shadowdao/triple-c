@@ -1,11 +1,12 @@
 //! Which repositories there are, how they belong to each other, and which of
 //! them cannot come with their history.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::ask::Known;
+use super::budget::Budget;
 use super::names::{in_git, is_ref, is_sum, MOST_INSIDE};
 use super::search;
 use super::tree::{mark, Id, Kind, Tree, ROOT};
@@ -133,16 +134,6 @@ impl Repository {
         }
     }
 
-    /// There may be a key in its history, or nobody could look through all of it. So it
-    /// only comes if somebody says yes to that. Of a worktree the main repository is asked
-    /// about, which has its objects.
-    pub fn needs_yes(&self) -> bool {
-        let Some(known) = &self.known else {
-            return false;
-        };
-        !known.history.keys.is_empty() || known.history.more > 0 || known.history.is_unsure
-    }
-
     /// Then `packed-refs` is written anew without them.
     pub fn has_left_refs(&self) -> bool {
         let known = self.known.as_ref();
@@ -181,7 +172,11 @@ pub fn is_git(tree: &Tree, git: Id) -> bool {
 }
 
 /// Finds all of them, each after the one in whose folder it is.
-pub async fn find(inside: &Inside, tree: &Tree) -> Result<Vec<Repository>, MoveError> {
+pub async fn find(
+    inside: &Inside,
+    tree: &Tree,
+    budget: &Budget,
+) -> Result<Vec<Repository>, MoveError> {
     let root = inside.workspace();
     let dots: Vec<Id> = tree
         .ids()
@@ -212,6 +207,11 @@ pub async fn find(inside: &Inside, tree: &Tree) -> Result<Vec<Repository>, MoveE
     }
     ties.retain(|id| tree[*id].kind == Kind::File && tree[*id].size <= MOST_TIE);
     ties.truncate(MOST_TIES);
+    // What each may be, before any of them is kept.
+    let mut lent = budget.lend();
+    for _ in &ties {
+        lent.keep(MOST_TIE as usize)?;
+    }
     let texts = read_ties(inside, tree, ties).await?;
 
     let mut found: Vec<Repository> = Vec::new();
@@ -312,10 +312,22 @@ pub async fn find(inside: &Inside, tree: &Tree) -> Result<Vec<Repository>, MoveE
         let Some(git) = one.git.filter(|_| !one.is_worktree()) else {
             continue;
         };
-        let modules = tree.child(git, "modules").into_iter();
-        let modules = modules.flat_map(|id| tree.all_in(id));
-        one.left_modules = modules
-            .filter(|id| tree.name(*id) != "modules" && is_git(tree, *id) && !gits.contains_key(id))
+        // Nobody can say what is in such a folder, so it is named as if one were in it.
+        let is_closed = |id: Id| tree[id].kind == Kind::Folder && tree[id].has(mark::UNREADABLE);
+        let modules = tree.child(git, "modules");
+        let of_modules = modules
+            .into_iter()
+            .flat_map(|id| std::iter::once(id).chain(tree.all_in(id)));
+        one.left_modules = of_modules
+            .filter(|id| {
+                let is_one = tree.name(*id) != "modules" && is_git(tree, *id);
+                // Within one that is named, it is enough to name that.
+                let is_in_one = || {
+                    let mut above = tree.up(*id).skip_while(|above| above == id);
+                    above.any(|above| above != git && is_git(tree, above))
+                };
+                !gits.contains_key(id) && (is_one || is_closed(*id) && !is_in_one())
+            })
             // That of one in one that is there is named with that.
             .filter(|id| tree.up(*id).find(|id| gits.contains_key(id)) == Some(git))
             .collect();
@@ -325,6 +337,7 @@ pub async fn find(inside: &Inside, tree: &Tree) -> Result<Vec<Repository>, MoveE
             .iter()
             .copied()
             .filter(|id| tree[*id].kind == Kind::Folder && !gits.contains_key(id))
+            .chain(worktrees.filter(|id| is_closed(*id)))
             .collect();
     }
     // Git reads these in each folder.
@@ -337,7 +350,7 @@ pub async fn find(inside: &Inside, tree: &Tree) -> Result<Vec<Repository>, MoveE
         tree[*id].kind == Kind::Other
             && matches!(
                 tree.name(*id),
-                ".gitattributes" | ".gitignore" | ".gitmodules"
+                ".gitattributes" | ".gitignore" | ".gitmodules" | ".mailmap"
             )
     };
     for id in tree.ids().filter(is_read) {
@@ -347,7 +360,7 @@ pub async fn find(inside: &Inside, tree: &Tree) -> Result<Vec<Repository>, MoveE
             found[number].obstacles.insert(Obstacle::Unreadable);
         }
     }
-    let split = split_indexes(inside, tree, &found).await?;
+    let split = split_indexes(inside, tree, &found, budget).await?;
     for one in &mut found {
         if one.git.is_some_and(|git| split.contains(&git)) {
             one.can_ask = false;
@@ -372,21 +385,31 @@ fn set_inside(tree: &Tree, all: &mut [Repository]) {
 }
 
 /// Each `.git` whose index names a second file. One that nobody names any more can lie there
-/// for weeks, and git does not touch it.
+/// for weeks, and git does not touch it. Each index is looked at while it is read, and none is
+/// kept.
 async fn split_indexes(
     inside: &Inside,
     tree: &Tree,
     all: &[Repository],
+    budget: &Budget,
 ) -> Result<BTreeSet<Id>, MoveError> {
     // The sum in the name of the second file, as it is in the first.
-    let mut sums: HashMap<Id, (Id, Vec<Vec<u8>>)> = HashMap::new();
+    let mut sums: HashMap<Id, (Id, HashSet<Vec<u8>>)> = HashMap::new();
+    let mut lent = budget.lend();
     for git in all.iter().filter_map(|one| one.git) {
         let parts = tree.children(git).iter().map(|id| tree.name(*id));
         let shared = parts.filter_map(|name| name.strip_prefix("sharedindex."));
-        let shared: Vec<Vec<u8>> = shared.filter(|sum| is_sum(sum)).map(raw).collect();
         let index = tree.child(git, "index");
-        if let Some(index) = index.filter(|id| !shared.is_empty() && tree[*id].kind == Kind::File) {
-            sums.insert(index, (git, shared));
+        let Some(index) = index.filter(|id| tree[*id].kind == Kind::File) else {
+            continue;
+        };
+        let mut named = HashSet::new();
+        for sum in shared.filter(|sum| is_sum(sum)) {
+            lent.keep(sum.len())?;
+            named.insert(raw(sum));
+        }
+        if !named.is_empty() {
+            sums.insert(index, (git, named));
         }
     }
     // One in two files is small. A large one is taken for such a one unread.
@@ -397,15 +420,24 @@ async fn split_indexes(
         .map(|(_, (git, _))| *git)
         .collect();
     let small = sums.keys().copied().filter(|id| !is_large(id)).collect();
-    let read = search::read(inside, tree, small, MOST_INDEX, |data, _| data.to_vec()).await?;
-    for (id, data) in read {
-        let (git, shared) = &sums[&id];
-        let names = |sum: &Vec<u8>| data.windows(sum.len()).any(|part| part == &sum[..]);
-        if shared.iter().any(names) {
-            found.insert(*git);
-        }
-    }
+    let look = move |id: Id, data: &[u8], _| {
+        let (git, named) = sums.get(&id)?;
+        names_one(data, named).then_some(*git)
+    };
+    let read = search::read(inside, tree, small, MOST_INDEX, look).await?;
+    found.extend(read.into_iter().filter_map(|(_, git)| git));
     Ok(found)
+}
+
+/// Such an index has a part `link`: that word, its length in four bytes, and the sum.
+fn names_one(index: &[u8], sums: &HashSet<Vec<u8>>) -> bool {
+    let begins = |(at, byte): &(usize, &u8)| **byte == b'l' && index[*at..].starts_with(b"link");
+    index.iter().enumerate().filter(begins).any(|(at, _)| {
+        [20, 32].iter().any(|length| {
+            let sum = index.get(at + 8..at + 8 + length);
+            sum.is_some_and(|sum| sums.contains(sum))
+        })
+    })
 }
 
 /// The bytes of a sum that was looked at.
@@ -441,7 +473,7 @@ async fn read_ties(
     ties: Vec<Id>,
 ) -> Result<HashMap<Id, String>, MoveError> {
     let mut found = HashMap::new();
-    let read = search::read(inside, tree, ties, MOST_TIE, |data, _| {
+    let read = search::read(inside, tree, ties, MOST_TIE, |_, data, _| {
         String::from_utf8(data.to_vec()).ok()
     });
     for (id, text) in read.await? {

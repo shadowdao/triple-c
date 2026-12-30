@@ -13,6 +13,8 @@ use crate::move_to_web::{doubt, keys};
 /// So much is asked for at once: files, and what is read of them.
 const AT_ONCE: usize = 10_000;
 const BYTES_AT_ONCE: u64 = 256 << 20;
+/// A text up to this size is looked through as a whole, piece by piece.
+const MOST_WHOLE: u64 = 16 << 20;
 /// In all files together, so much is read to look for keys.
 pub const MOST_LOOKED: u64 = 2 << 30;
 
@@ -23,7 +25,7 @@ pub async fn read<T: Send + 'static>(
     tree: &Tree,
     ids: Vec<Id>,
     most: u64,
-    look: impl Fn(&[u8], u64) -> T + Send + Sync + 'static,
+    look: impl Fn(Id, &[u8], u64) -> T + Send + Sync + 'static,
 ) -> Result<Vec<(Id, T)>, MoveError> {
     let look = std::sync::Arc::new(look);
     let mut found = Vec::new();
@@ -64,7 +66,7 @@ pub async fn read<T: Send + 'static>(
                     .take(most)
                     .read_to_end(&mut beginning)
                     .map_err(broken)?;
-                found.push((id, look(&beginning, head.size)));
+                found.push((id, look(id, &beginning, head.size)));
                 Ok(())
             })?;
             Ok(found)
@@ -152,9 +154,11 @@ fn marks_of(data: &[u8], size: u64, named: Named) -> u16 {
         if !is_whole || secrets::in_text(data) || has_fixed() {
             marks |= mark::HAS_KEY;
         }
-    } else if is_binary || size > keys::MOST_READ as u64 {
+    } else if is_binary {
+        marks |= mark::NOT_SEARCHED | mark::NO_WORDS;
+    } else if size != data.len() as u64 || is_wide && data.len() > keys::MOST_READ {
         marks |= mark::NOT_SEARCHED;
-    } else if secrets::in_text(data) {
+    } else if secrets::in_long_text(data) {
         marks |= mark::HAS_KEY;
     }
     marks
@@ -174,26 +178,26 @@ pub async fn look_into(
     let (mut plain, mut doubtful, mut about) = (Vec::new(), Vec::new(), Vec::new());
     let mut size = 0;
     for (id, named) in those {
-        let (list, until_read) = match named {
-            Named::Doubtful => (&mut doubtful, mark::HAS_KEY),
-            Named::AboutKeys => (&mut about, mark::HAS_KEY),
-            _ => (&mut plain, mark::NOT_SEARCHED),
+        let whole = keys::MOST_READ as u64;
+        let (list, until_read, most) = match named {
+            Named::Doubtful => (&mut doubtful, mark::HAS_KEY, whole),
+            Named::AboutKeys => (&mut about, mark::HAS_KEY, whole),
+            _ => (&mut plain, mark::NOT_SEARCHED, MOST_WHOLE),
         };
         tree[id].marks |= mark::SEARCHED | until_read;
-        let is_small = tree[id].size <= keys::MOST_READ as u64;
-        if !is_small || size + tree[id].size > MOST_LOOKED {
+        if tree[id].size > most || size + tree[id].size > MOST_LOOKED {
             continue;
         }
         size += tree[id].size;
         list.push(id);
     }
-    for (ids, named) in [
-        (plain, Named::Fine),
-        (doubtful, Named::Doubtful),
-        (about, Named::AboutKeys),
+    let whole = keys::MOST_READ as u64;
+    for (ids, named, most) in [
+        (plain, Named::Fine, MOST_WHOLE),
+        (doubtful, Named::Doubtful, whole),
+        (about, Named::AboutKeys, whole),
     ] {
-        let most = keys::MOST_READ as u64;
-        let look = move |data: &[u8], size| marks_of(data, size, named);
+        let look = move |_, data: &[u8], size| marks_of(data, size, named);
         for (id, marks) in read(inside, tree, ids, most, look).await? {
             tree[id].marks &= !(mark::HAS_KEY | mark::NOT_SEARCHED);
             tree[id].marks |= marks;

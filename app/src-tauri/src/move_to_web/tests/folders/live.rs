@@ -4,9 +4,11 @@
 //! cargo test move_to_web::tests::folders::live -- --ignored --nocapture --test-threads=1
 //! ```
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use super::super::super::folders::ask;
 use super::super::super::folders::repositories::Obstacle;
+use super::super::super::inside;
 use super::super::live::{image, Machine};
 use super::*;
 
@@ -44,7 +46,7 @@ async fn docker_and_the_agent_say_the_same_of_a_large_project() {
     there(&machine, MAKE);
     let choice = Choice {
         more: strings(&["shop/node_modules"]),
-        ..only(&["shop", "fix", "docs"])
+        ..agreed(&["shop", "fix", "docs"], &["shop"])
     };
     let mut all = Vec::new();
     for (name, inside) in [
@@ -58,7 +60,7 @@ async fn docker_and_the_agent_say_the_same_of_a_large_project() {
         for place in ["shop", "fix"] {
             let one = repository(&shown, place);
             assert!(
-                one.obstacles.is_empty() && !one.history.needs_yes,
+                one.obstacles.is_empty() && one.history.reasons.is_empty(),
                 "{one:?}"
             );
         }
@@ -78,6 +80,66 @@ async fn docker_and_the_agent_say_the_same_of_a_large_project() {
         &machine,
         "cd /workspace/shop && git status >/dev/null && test -e ~/ran",
     );
+}
+
+/// Somebody else's `git`, which starts another program and waits for ever. That one holds the
+/// output, as the pager or a filter of the real one would.
+const WAITS: &str = r#"
+mkdir -p ~/slow && printf '#!/bin/sh\nsleep 1000 &\nsleep 1000\n' >~/slow/git && chmod +x ~/slow/git
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker and the image"]
+async fn whatever_git_starts_ends_with_its_time_and_with_the_app() {
+    let world = World::new();
+    world.repository("shop");
+    let machine = Machine::start(&image(), &world);
+    there(&machine, WAITS);
+    let left = || {
+        let look = "pgrep -x 'sleep|git|timeout|gzip' | wc -l";
+        let said = machine.exec("root", &["sh", "-c", look], b"").stdout;
+        String::from_utf8(said).unwrap().trim().to_string()
+    };
+    // The container itself sleeps too.
+    let before = left();
+    for (name, inside) in [
+        ("docker", machine.inside()),
+        ("agent", machine.agent().await),
+    ] {
+        for (seconds, is_dropped) in [("4", false), ("900", true)] {
+            let (names, mut arguments) = inside::names(["shop/.git", "shop", "="].into_iter());
+            arguments.extend([seconds, seconds, "2700"].map(str::to_string));
+            let script = format!("PATH=$HOME/slow:$PATH\n{}", ask::ASK);
+            let started = Instant::now();
+            let asking = inside.run(&script, &arguments, names, |from| {
+                std::io::copy(from, &mut std::io::sink()).map_err(inside::broken)
+            });
+            if is_dropped {
+                let begun = async {
+                    while tokio::task::block_in_place(left) == before {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                tokio::select! {
+                    done = asking => panic!("{name}: it waits for longer: {:?}", done.map(|done| done.0)),
+                    () = begun => {}
+                }
+            } else {
+                asking.await.unwrap();
+                let took = started.elapsed().as_secs();
+                assert!((4..60).contains(&took), "{name}: {took} s");
+            }
+            let over = Instant::now();
+            while left() != before {
+                assert!(over.elapsed().as_secs() < 30, "{name}: {} go on", left());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            println!(
+                "{name}, dropped {is_dropped}: nothing left after {:?}",
+                over.elapsed()
+            );
+        }
+    }
 }
 
 /// Own images may have no git. Then the files come, and the history says why not.

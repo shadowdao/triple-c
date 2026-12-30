@@ -59,16 +59,19 @@ async fn a_repository_comes_with_all_that_is_not_committed() {
     let git = repository(&shown, "shop");
     assert_eq!(git.branch.as_deref(), Some("main"));
     // Two on `main`, and `side` is in it. A stash is no branch.
-    assert_eq!((git.ahead, git.changed, git.stashes), (Some(2), 4, 1));
+    assert_eq!(
+        (git.ahead, git.changed, git.stashes),
+        (Some(2), Some(4), Some(1))
+    );
     assert!(
         git.obstacles.is_empty()
             && git.pushed == super::super::super::folders::shown::Pushed::NotAll
-            && !git.history.needs_yes
+            && git.history.open == [Open::Gone].into()
     );
 
     let choice = Choice {
         loose: strings(&["READ ME.txt"]),
-        ..only(&["shop", "docs"])
+        ..agreed(&["shop", "docs"], &["shop"])
     };
     let Some(root) = world.arrives(&choice).await else {
         return;
@@ -108,7 +111,7 @@ async fn what_is_ticked_besides_comes_too_and_changes_the_numbers() {
     world.repository("shop");
     let choice = Choice {
         more: strings(&["shop/ignored"]),
-        ..only(&["shop"])
+        ..agreed(&["shop"], &["shop"])
     };
     let chosen = world.chosen(&choice).await;
     assert!(files_of(&chosen).contains(&"shop/ignored/deep/one"));
@@ -129,7 +132,7 @@ async fn what_is_ticked_besides_comes_too_and_changes_the_numbers() {
     ] {
         let choice = Choice {
             more: strings(&[path]),
-            ..only(&["shop"])
+            ..agreed(&["shop"], &["shop"])
         };
         let mut folders = world.folders().await;
         let answer = folders.choose(&world.inside(), &choice).await;
@@ -147,10 +150,10 @@ async fn what_the_person_ignores_everywhere_is_off_too() {
     let shown = world.folders().await.shown();
     let lines = &folder(&shown, "shop").lines;
     assert!(lines.iter().any(|one| one.thing.path == "shop/notes.mine"));
-    world.arrives(&only(&["shop"])).await;
+    world.arrives(&agreed(&["shop"], &["shop"])).await;
     let choice = Choice {
         more: strings(&["shop/notes.mine"]),
-        ..only(&["shop"])
+        ..agreed(&["shop"], &["shop"])
     };
     let chosen = world.chosen(&choice).await;
     assert_eq!(chosen.repositories[0].new, 2);
@@ -192,6 +195,8 @@ async fn worktrees_and_submodules_come_with_what_they_belong_to() {
         fix.is_worktree && fix.of.as_deref() == Some("shop"),
         "{fix:?}"
     );
+    // It waits for the yes to its main repository, and that can be given.
+    assert!(repository(&shown, "shop").history.needs_yes && fix.obstacles.is_empty());
     let sub = repository(&shown, "main/sub/lib");
     assert!(
         !sub.is_worktree && sub.of.as_deref() == Some("main"),
@@ -200,7 +205,10 @@ async fn worktrees_and_submodules_come_with_what_they_belong_to() {
     // Its address is a path here, so it stays.
     assert!(repository(&shown, "main").lost.contains(&Lost::Submodule));
 
-    let all = only(&["shop", "fix", "main", "lib"]);
+    let all = agreed(
+        &["shop", "fix", "main", "lib"],
+        &["shop", "lib", "main", "main/sub/lib"],
+    );
     let chosen = world.chosen(&all).await;
     let kinds: BTreeMap<&str, &str> = chosen
         .repositories
@@ -223,7 +231,7 @@ async fn worktrees_and_submodules_come_with_what_they_belong_to() {
     assert_eq!(files_of(&alone).len(), alone.files.len());
     assert!(!files_of(&alone).contains(&"fix/.git"));
     world.arrives(&only(&["fix"])).await;
-    world.arrives(&only(&["shop"])).await;
+    world.arrives(&agreed(&["shop"], &["shop"])).await;
 }
 
 #[tokio::test]
@@ -234,7 +242,12 @@ async fn a_repository_in_another_one_is_new_to_it() {
     world.repository("shop/ignored/hidden");
     let shown = world.folders().await.shown();
     assert_eq!(folder(&shown, "shop").repositories.len(), 3);
-    let chosen = world.chosen(&only(&["shop"])).await;
+    let chosen = world
+        .chosen(&agreed(
+            &["shop"],
+            &["shop", "shop/inner", "shop/ignored/hidden"],
+        ))
+        .await;
     let places: Vec<&str> = chosen
         .repositories
         .iter()
@@ -242,10 +255,15 @@ async fn a_repository_in_another_one_is_new_to_it() {
         .collect();
     assert_eq!(places, ["shop", "shop/inner"]);
     assert!(!files_of(&chosen).iter().any(|path| path.contains("hidden")));
-    world.arrives(&only(&["shop"])).await;
+    world
+        .arrives(&agreed(
+            &["shop"],
+            &["shop", "shop/inner", "shop/ignored/hidden"],
+        ))
+        .await;
     let choice = Choice {
         more: strings(&["shop/ignored/hidden"]),
-        ..only(&["shop"])
+        ..agreed(&["shop"], &["shop", "shop/inner", "shop/ignored/hidden"])
     };
     let chosen = world.chosen(&choice).await;
     assert_eq!(chosen.repositories.len(), 3);
@@ -384,7 +402,7 @@ async fn refs_that_the_system_would_not_take_stay_also_when_they_are_packed() {
                 .any(|name| name.starts_with("refs/replace/")),
             "{left:?}"
         );
-        let Some(root) = world.arrives(&only(&["shop"])).await else {
+        let Some(root) = world.arrives(&agreed(&["shop"], &["shop"])).await else {
             return;
         };
         let refs = git(
@@ -437,9 +455,10 @@ async fn other_forms_of_repositories_come_too() {
         &world.workspace,
         &["clone", "-q", "--depth", "1", &from, "shallow"],
     );
-    let all = only(&[
+    let all = [
         "detached", "new", "long", "packed", "flagged", "lines", "rights", "shallow",
-    ]);
+    ];
+    let all = agreed(&all, &all);
     let chosen = world.chosen(&all).await;
     let places: BTreeSet<String> = chosen
         .repositories
@@ -482,14 +501,14 @@ async fn links_come_if_they_stay_in_their_folder() {
     assert_eq!(left, ["shop/away", "shop/far", "shop/over"]);
     assert_eq!(shop.stays[&Why::Link].names, ["shop/into-git"]);
     assert_eq!(shown.stays[&Why::Link].names, ["loose"]);
-    let chosen = world.chosen(&only(&["shop", "docs"])).await;
+    let chosen = world.chosen(&agreed(&["shop", "docs"], &["shop"])).await;
     assert_eq!(chosen.links["shop/turned"], "dir");
     assert_eq!(chosen.links["shop/dir/up"], "../a.txt");
     assert_eq!(chosen.links["shop/nowhere"], "nothing/here");
     assert_eq!(chosen.links.len(), 3);
     // To git the one is changed and the other gone, beside two that were so before.
     assert_eq!(chosen.repositories[0].changed, 4);
-    world.arrives(&only(&["shop", "docs"])).await;
+    world.arrives(&agreed(&["shop", "docs"], &["shop"])).await;
 }
 
 #[tokio::test]

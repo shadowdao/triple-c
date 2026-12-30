@@ -199,7 +199,8 @@ Whoever takes a line out of `packed-refs` also takes the one behind it that begi
 The program looks into none of these files but `packed-refs`, only git does. **`logs` can hold an address with a password**, which an older git wrote there when
 it cloned. **The search for keys is a help and no promise**: it knows the names and forms of many, and nobody knows all. The
 app does not say that there are none, only that it found none. In a history it looks at names alone: not at a key in an older version of a harmless
-file, nor at objects that nothing points to any more, such as a dropped stash. A page has to say both. The app searches the logs and leaves such a log out; if it is that of the stashes, the history stays too.
+file, nor at objects that nothing points to any more, such as a dropped stash. A page has to say both. **The app asks about a history unless it knows that
+it is clean**: also if the search did not come to its end, commits are hidden (`info/grafts`, `shallow`), the index of a worktree was not read, or a file that git has was not looked at. The app searches the logs and leaves such a log out; if it is that of the stashes, the history stays too.
 
 **Everything else stays**, also what git makes again by itself: `commit-graph`, `multi-pack-index`, bitmaps, `.rev`, `.keep`,
 `ORIG_HEAD`, `FETCH_HEAD`. A repository cannot come with its history, and its files are offered alone, if

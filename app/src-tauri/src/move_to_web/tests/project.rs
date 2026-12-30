@@ -8,7 +8,7 @@ use super::super::folders::choose::{Answer, Choice as FolderChoice};
 use super::super::folders::repositories::Obstacle;
 use super::super::folders::sort::Why as Cause;
 use super::super::plan::OfProject;
-use super::folders::{kit, only, strings};
+use super::folders::{agreed, kit, only, strings};
 use super::*;
 
 const PACK: &str = "--hard-dereference";
@@ -143,7 +143,7 @@ pub(super) fn project() -> World {
 pub(super) fn choice() -> FolderChoice {
     FolderChoice {
         loose: strings(&["list.txt"]),
-        ..only(&["shop", "shed"])
+        ..agreed(&["shop", "shed"], &["shop"])
     }
 }
 
@@ -475,6 +475,59 @@ async fn a_new_key_in_a_history_that_has_a_yes_needs_another() {
     assert_eq!(why_of(&copying, "shop"), Some(StayedWhy::HistoryHasKey));
     if let Some((root, _)) = sent.arrive(&told(&copying)) {
         assert!(!is_there(&root, "shop/.git") && !is_there(&root, "shop/id_ed25519"));
+    }
+}
+
+/// The yes was to what was shown, and what is not known now was known then. To delete a file is
+/// work as usual, and all that was in it when somebody chose had been looked at.
+#[tokio::test]
+async fn a_history_goes_on_as_long_as_nothing_new_is_held_against_it() {
+    for (what, comes) in [("deleted", true), ("too large", false)] {
+        let world = project();
+        world.init("yard");
+        world.work("yard/a", "a\n");
+        world.work("yard/b", "b\n");
+        world.commit("yard", "one");
+        let mut copying = world.begin_files(&only(&["yard", "shed"])).await;
+        let mut sent = Sent::default();
+        assert!(sent.next(&world, &mut copying).await);
+        if comes {
+            std::fs::remove_file(world.workspace.join("yard/b")).unwrap();
+        } else {
+            world.work("yard/long", "a line\n".repeat(2_500_000));
+        }
+        world.commit("yard", "two");
+        world.work("yard/a", "changed\n");
+        // Once more, but not committed.
+        if comes {
+            world.git("yard", &["checkout", "-q", "HEAD~1", "--", "b"]);
+            std::fs::remove_file(world.workspace.join("yard/b")).unwrap();
+        }
+        sent.rest(&world, &mut copying).await;
+        let why = (!comes).then_some(StayedWhy::HistoryUnsure);
+        assert_eq!(why_of(&copying, "yard"), why, "{what}");
+        if let Some((root, _)) = sent.arrive(&told(&copying)) {
+            assert_eq!(is_there(&root, "yard/.git"), comes, "{what}");
+            assert_eq!(there(&root, "yard/a"), "changed\n");
+        }
+    }
+}
+
+/// Somebody saw that only the files come. That stays so, also if nothing would be asked now.
+#[tokio::test]
+async fn a_history_without_a_yes_does_not_come_later_by_itself() {
+    let world = project();
+    let choice = only(&["shop", "shed"]);
+    let mut copying = world.begin_files(&choice).await;
+    world.git("shop", &["checkout", "-q", "HEAD", "--", "gone.txt"]);
+    let clean = world.folders().await;
+    assert!(clean.against.iter().all(|one| one.is_clean()));
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    // It was said before, so nobody has to hear it again.
+    assert_eq!(why_of(&copying, "shop"), None);
+    if let Some((root, _)) = sent.arrive(&told(&copying)) {
+        assert!(is_there(&root, "shop/gone.txt") && !is_there(&root, "shop/.git"));
     }
 }
 

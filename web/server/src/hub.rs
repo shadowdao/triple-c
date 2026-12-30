@@ -41,7 +41,8 @@ pub const MOST_CONNECTIONS: usize = 300;
 pub const MOST_STREAMS: usize = 482;
 /// How many of them can be on connections of one user.
 pub const MOST_STREAMS_PER_USER: usize = 80;
-/// How many of the streams can be for terminals. The rest is kept for short
+/// How many of the streams can be for terminals, and for downloads, which are few. The
+/// rest is kept for short
 /// calls, without which nobody could even end a terminal. It is more than one
 /// user can have.
 pub const MOST_TERMINALS: usize = 400;
@@ -418,6 +419,17 @@ impl Connection {
 }
 
 impl Hub {
+    /// Whether somebody types in a terminal of any of this user's systems, and would feel
+    /// what else goes over the same lines.
+    pub fn is_typing(&self, owner: Uuid) -> bool {
+        let connections = self.lock();
+        let mut theirs = connections
+            .live
+            .iter()
+            .filter(|one| one.caller.owner == owner);
+        theirs.any(|one| one.agent.is_typed_in())
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connections> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::choose::{over, Choice, Chosen, File};
+use super::history;
 use super::repositories::Obstacle;
 use super::search::{self, Named};
-use super::sort::{key, name_of, sort, to_search, Fate, Why};
+use super::sort::{key, name_of, sort, Fate, Why};
 use super::tree::{Id, Kind, Seen, ROOT};
 use super::Folders;
 use crate::move_to_web::copying::{Stayed, StayedWhy};
@@ -23,8 +24,8 @@ use crate::move_to_web::inside::Inside;
 pub struct Told {
     pub out: BTreeSet<String>,
     pub without_history: BTreeSet<String>,
-    /// What looked like a key in a history that comes all the same.
-    pub reasons: BTreeMap<String, BTreeSet<String>>,
+    /// What was held against each history that comes. Nothing against those that needed no yes.
+    pub histories: BTreeMap<String, history::Shown>,
     /// Those of the ticked keys in which nothing was found: a page has one tick for all of them.
     pub doubtful: BTreeSet<String>,
 }
@@ -190,9 +191,7 @@ impl Folders {
         let ticks: HashSet<Id> = ticks.collect();
         // There can be keys in it that nobody has looked for yet.
         self.sorted = sort(&self.tree, &self.repositories, &ticks);
-        let more = to_search(&self.tree, &self.sorted);
-        search::look_into(inside, &mut self.tree, more).await?;
-        self.sorted = sort(&self.tree, &self.repositories, &ticks);
+        self.search(inside, &ticks).await?;
 
         choice.keys.retain(|path| match there(self, path) {
             Some(id) => matches!(self.fate(id), Fate::Key(_)),
@@ -246,23 +245,23 @@ impl Folders {
             }
             true
         });
-        choice.history.retain(|path| {
-            let place = there(self, path);
-            let mut all = self.repositories.iter();
-            let Some(one) = all.find(|one| Some(one.place) == place) else {
-                return false;
+        // Exactly those that somebody could see coming, with a yes or without need of one.
+        choice.history.clear();
+        for (number, one) in self.repositories.iter().enumerate() {
+            let path = self.tree.path(one.place);
+            let Some(before) = told.histories.get(&path) else {
+                // Without it, as somebody saw it, also if nothing is held against it any more.
+                if told.without_history.contains(&path) {
+                    self.withheld.extend(one.git);
+                }
+                continue;
             };
-            let known = one.known.as_ref().map(|known| &known.history);
-            let before = told.reasons.get(path);
-            let is_new = known.into_iter().flat_map(|known| &known.keys);
-            let mut is_new =
-                is_new.filter(|(_, name)| !before.is_some_and(|before| before.contains(name)));
-            if is_new.next().is_some() {
-                gone(&format!("{path}/.git"), StayedWhy::HasKey);
-                return false;
+            if self.against[number].is_within(before) {
+                choice.history.insert(path);
+            } else if one.obstacles.is_empty() {
+                gone(&format!("{path}/.git"), self.why_unsure(number));
             }
-            true
-        });
+        }
         Ok(choice)
     }
 
@@ -329,37 +328,44 @@ impl Folders {
     fn without_history(&self, choice: &Choice) -> BTreeMap<String, StayedWhy> {
         let is_chosen = |name: &str| choice.folders.contains(name);
         let (comes, obstacles) = self.with_history(is_chosen, choice);
-        let all = self.repositories.iter().zip(comes).zip(obstacles);
-        all.filter(|((one, comes), _)| {
+        let all = self.repositories.iter().enumerate();
+        let all = all.zip(comes).zip(obstacles);
+        all.filter(|(((_, one), comes), _)| {
             !comes && is_chosen(self.tree.name(self.tree.top(one.place)))
         })
         // That is said with the line that it is in.
         .filter(|(_, obstacles)| !obstacles.contains(&Obstacle::Off))
-        .map(|((one, _), obstacles)| {
+        .map(|(((number, one), _), obstacles)| {
             let why = match obstacles.first() {
                 Some(obstacle) => StayedWhy::History(*obstacle),
-                None => StayedWhy::HistoryHasKey,
+                None => self.why_unsure(number),
             };
             (self.tree.path(one.place), why)
         })
         .collect()
     }
 
+    fn why_unsure(&self, number: usize) -> StayedWhy {
+        let against = &self.against[number];
+        match against.keys.is_empty() && against.more == 0 {
+            true => StayedWhy::HistoryUnsure,
+            false => StayedWhy::HistoryHasKey,
+        }
+    }
+
     /// What was shown of all this to whoever made the choice.
     pub fn told(&self, chosen: &Chosen, choice: &Choice) -> Told {
-        let reasons = choice.history.iter().filter_map(|path| {
-            let place = self.tree.find(ROOT, path)?;
-            let one = self.repositories.iter().find(|one| one.place == place)?;
-            let keys = &one.known.as_ref()?.history.keys;
-            Some((
-                path.clone(),
-                keys.iter().map(|(_, name)| name.clone()).collect(),
-            ))
-        });
+        let is_chosen = |name: &str| choice.folders.contains(name);
+        let (comes, _) = self.with_history(is_chosen, choice);
+        let all = self.repositories.iter().zip(&self.against).zip(comes);
+        let histories = all.filter(|(_, comes)| *comes);
+        let histories = histories
+            .map(|((one, against), _)| (self.tree.path(one.place), against.shown()))
+            .collect();
         Told {
             out: self.out(chosen, choice).into_keys().collect(),
             without_history: self.without_history(choice).into_keys().collect(),
-            reasons: reasons.collect(),
+            histories,
             doubtful: self.doubtful_of(choice),
         }
     }

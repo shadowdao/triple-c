@@ -1191,10 +1191,18 @@ never a "move".
   - **No file with a word of keys in its name is ticked from the start.** A tracked program like `secrets.rs` (`Named::AboutKeys`) in which neither
     `secrets::in_text` nor `doubt::has_fixed_value` finds anything is only *doubtful*: listed apart, for one tick for all. The
     search is a help and no promise, and the page has to say so.
-  - **What stays is said** (`shown.rs`: a line, a key, an `Obstacle`, `stays`, or `Aside`), with its folder. A history with a name of a key, or with a tracked
-    file that is a key or doubtful, needs its own yes, and only names are looked at in it. `tests/folders/random.rs` compares repositories by git itself.
-  - The look changes nothing in the container, not even a time: a repository with a split index is not asked. Each part of git's answer is counted
-    in bytes before it is kept (`keep` in `ask.rs`), and all questions about one repository share one time.
+  - **What stays is said** (`shown.rs`: a line, a key, an `Obstacle`, `stays`, or `Aside`), with its folder. Where git was not asked, a number is
+    `None` and never 0. `tests/folders/random.rs` compares repositories by git itself.
+  - **A history needs a yes unless `history::weigh` proves it clean.** It is the only place that decides that, for `shown()` and `choose()` alike. Each
+    point (names in all commits, the index, grafts and `shallow`, refs to something that is no commit, all worktrees, every tracked file looked at) counts as open
+    until something says that it is settled. A new way to know less is a new `Open` there and a line in the tables of `tests/folders/history.rs`. In
+    older versions only names are looked at, and the page has to say so.
+  - The look changes nothing in the container, not even a time: a repository with a split index is not asked.
+  - **Everything that a look holds comes from one `Budget`** (`budget.rs`), for all repositories together, and is taken before it is kept. What is only
+    held for a while is lent (`Lent`).
+  - **Each call of git has a session of its own** (`ALONE` in `ask.rs`), which ends with its time and with the app, with all that git has started: a child
+    that is left keeps the output open. GNU and BusyBox `timeout` differ in this; the live test is in `tests/folders/live.rs`. All questions about one repository
+    share one time, and all repositories another.
   - Skills, agents and commands in a `.claude` of the project need the yes of `brings.rs` (`links::in_claude`; `in_claude` in `triple-c-files`).
   - `names.rs` and `links.rs` have the same rules as `web/server/src/moves/triple-c-files`. Change both:
     `tests/folders/program.rs` asks both the same, and `World::arrives` has the real program place what was chosen.

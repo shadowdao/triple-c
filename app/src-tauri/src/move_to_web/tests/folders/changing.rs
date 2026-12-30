@@ -70,15 +70,15 @@ async fn work_and_a_new_pack_between_two_looks_are_seen() {
     let world = World::new();
     world.repository("shop");
     world.git("shop", &["repack", "-q", "-a", "-d"]);
-    let first = world.chosen(&only(&["shop"])).await;
-    let again = world.chosen(&only(&["shop"])).await;
+    let first = world.chosen(&agreed(&["shop"], &["shop"])).await;
+    let again = world.chosen(&agreed(&["shop"], &["shop"])).await;
     assert!(compare(&seen(&first), &again).is_nothing());
 
     world.work("shop/a.txt", "another\n");
     world.commit("shop", "third");
     world.git("shop", &["repack", "-q", "-a", "-d"]);
     std::fs::remove_file(world.workspace.join("shop/new file.txt")).unwrap();
-    let now = world.chosen(&only(&["shop"])).await;
+    let now = world.chosen(&agreed(&["shop"], &["shop"])).await;
     let found = compare(&seen(&first), &now);
     assert_eq!(found.repacked, strings(&["shop/.git"]));
     assert!(found.gone.contains("shop/new file.txt"));
@@ -89,7 +89,7 @@ async fn work_and_a_new_pack_between_two_looks_are_seen() {
     there.retain(|path| !found.gone.contains(path));
     there.extend(found.anew.iter().cloned());
     assert_eq!(there, seen(&now).into_keys().collect());
-    world.arrives(&only(&["shop"])).await;
+    world.arrives(&agreed(&["shop"], &["shop"])).await;
 }
 
 /// All that names an object is read before the objects.
@@ -98,7 +98,9 @@ async fn names_are_read_before_objects_and_both_before_the_files() {
     let world = World::new();
     world.repository("shop");
     world.repository("shop/inner");
-    let chosen = world.chosen(&only(&["shop"])).await;
+    let chosen = world
+        .chosen(&agreed(&["shop"], &["shop", "shop/inner"]))
+        .await;
     let stage = |path: &str| match path.split_once("/.git/") {
         // It names no object.
         None | Some((_, "info/exclude")) => 2,

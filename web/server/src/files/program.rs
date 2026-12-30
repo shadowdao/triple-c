@@ -7,13 +7,15 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use super::names::{from_hex, marked};
 use super::{Problem, RawName, RawPath, Refused};
-use crate::agent::{AgentClient, AgentError, ExecSpec};
+use crate::agent::{AgentClient, AgentError, ExecSpec, Output, Piped};
+use crate::hub::TerminalRoom;
 use crate::memory::REQUEST;
 
 const PROGRAM: &str = include_str!("triple-c-browse");
@@ -23,6 +25,11 @@ const STARTER: &str =
 const LIMIT: &str = "10";
 /// How long it may take as a whole, with the wait for its turn and the way there and back.
 const LONGEST: Duration = Duration::from_secs(20);
+
+/// The same for sending a file, which ends by itself long before if nobody listens.
+const LASTS: &str = "86400";
+/// The longest version of a file.
+pub(super) const MOST_VERSION: usize = 80;
 
 /// The largest answer, and that of a list.
 const ANSWER: usize = 1024;
@@ -55,6 +62,8 @@ enum Word {
     InUse,
     NoRoom,
     CannotHere,
+    NoFile,
+    Changed,
     Failed,
 }
 
@@ -185,8 +194,9 @@ impl SaidList {
     }
 }
 
-fn spec(arguments: &[&str]) -> ExecSpec {
-    let command = ["timeout", "-k", "1", LIMIT];
+/// `limit` is how many seconds the system lets it take.
+fn spec(limit: &str, arguments: &[&str]) -> ExecSpec {
+    let command = ["timeout", "-k", "1", limit];
     // With its path: the user can put another one before it.
     let python = ["/usr/bin/python3", "-I", "-c", STARTER];
     let command = command.iter().chain(&python).chain(arguments);
@@ -207,7 +217,7 @@ async fn ask(
 ) -> Result<Vec<u8>, Refused> {
     let run = async {
         let _turn = agent.turn_for_files().await;
-        agent.exec(&spec(arguments), limit).await
+        agent.exec(&spec(LIMIT, arguments), limit).await
     };
     let done = timeout(LONGEST, run).await;
     let done = done.unwrap_or(Err(AgentError::TimedOut))?;
@@ -218,12 +228,17 @@ async fn ask(
         127 => return Err(Problem::TooOld.into()),
         _ => return Err(AgentError::Broken.into()),
     }
-    let head = serde_json::from_slice(&done.stdout).map_err(|_| AgentError::Broken)?;
-    match head {
+    read_head(&done.stdout, denied)?;
+    Ok(done.stdout)
+}
+
+/// Whether it could do it.
+fn read_head(said: &[u8], denied: Problem) -> Result<(), Refused> {
+    match serde_json::from_slice(said).map_err(|_| AgentError::Broken)? {
         Head {
             ok: true,
             error: None,
-        } => Ok(done.stdout),
+        } => Ok(()),
         Head {
             ok: false,
             error: Some(word),
@@ -247,6 +262,8 @@ fn problem(word: Word, denied: Problem) -> Refused {
         Word::InUse => Problem::InUse,
         Word::NoRoom => Problem::NoRoom,
         Word::CannotHere => Problem::CannotHere,
+        Word::NoFile => Problem::NoFile,
+        Word::Changed => Problem::Changed,
         Word::Failed => Problem::Failed,
     })
 }
@@ -269,6 +286,94 @@ fn read_list(said: &[u8], from: u32) -> Option<Listing> {
 pub(super) async fn change(agent: &AgentClient, arguments: &[&str]) -> Result<(), Refused> {
     ask(agent, arguments, ANSWER, Problem::NotWritten).await?;
     Ok(())
+}
+
+/// Which file it is, and in which state: another one once somebody has written to it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct State {
+    pub(super) version: String,
+    pub size: u64,
+}
+
+impl State {
+    /// `None` if it is not from the program.
+    pub(super) fn checked(self) -> Option<State> {
+        let is_plain = |byte: u8| byte.is_ascii_hexdigit() || byte == b'-';
+        let version = &self.version;
+        let is_good = (1..=MOST_VERSION).contains(&version.len()) && version.bytes().all(is_plain);
+        is_good.then_some(self)
+    }
+}
+
+pub(super) async fn look(agent: &AgentClient, file: &RawPath) -> Result<State, Refused> {
+    let said = ask(agent, &["look", &file.hex()], ANSWER, Problem::NotRead).await?;
+    let state: Option<State> = serde_json::from_slice(&said).ok();
+    let state = state.and_then(State::checked);
+    state.ok_or(AgentError::Broken.into())
+}
+
+/// The program as it sends a file. It sends as many bytes as [`Sending::grant`] was called
+/// with, together, and ends when this is dropped.
+pub(super) struct Sending {
+    program: Piped,
+    /// What came with the first line.
+    begun: Bytes,
+}
+
+impl Sending {
+    /// Of the bytes from `from` up to `to`, if the file is still in this state.
+    pub(super) async fn start(
+        agent: &AgentClient,
+        room: TerminalRoom,
+        file: &RawPath,
+        state: &State,
+        (from, to): (u64, u64),
+    ) -> Result<Sending, Refused> {
+        let [size, from, to] = [state.size, from, to].map(|number| number.to_string());
+        let arguments = ["send", &file.hex(), &state.version, &size, &from, &to];
+        let mut program = agent.pipe_in(room, &spec(LASTS, &arguments)).await?;
+        let first = timeout(LONGEST, first_line(&mut program)).await;
+        let (line, begun) = first.unwrap_or(Err(AgentError::TimedOut.into()))?;
+        read_head(&line, Problem::NotRead)?;
+        Ok(Sending { program, begun })
+    }
+
+    pub(super) async fn grant(&mut self, bytes: u64) -> Result<(), AgentError> {
+        self.program.send(format!("{bytes}\n").into()).await
+    }
+
+    /// The next bytes. If this is dropped before it is done, nothing is lost.
+    pub(super) async fn next(&mut self) -> Result<Bytes, AgentError> {
+        if !self.begun.is_empty() {
+            return Ok(std::mem::take(&mut self.begun));
+        }
+        match self.program.next().await? {
+            Output::Data(data) => Ok(data),
+            // It ends when all is sent, and nobody asks for more then.
+            Output::Ended(_) => Err(AgentError::Broken),
+        }
+    }
+}
+
+/// The first line that it prints, and what came after it already.
+async fn first_line(program: &mut Piped) -> Result<(Vec<u8>, Bytes), Refused> {
+    let mut line = Vec::new();
+    loop {
+        let mut data = match program.next().await? {
+            Output::Data(data) => data,
+            Output::Ended(127) => return Err(Problem::TooOld.into()),
+            Output::Ended(_) => return Err(AgentError::Broken.into()),
+        };
+        let end = data.iter().position(|byte| *byte == b'\n');
+        let rest = data.split_off(end.map_or(data.len(), |end| end + 1));
+        line.extend_from_slice(&data);
+        if line.len() > ANSWER {
+            return Err(AgentError::Broken.into());
+        }
+        if end.is_some() {
+            return Ok((line, rest));
+        }
+    }
 }
 
 #[cfg(test)]

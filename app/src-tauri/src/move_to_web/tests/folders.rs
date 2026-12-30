@@ -8,11 +8,13 @@ use std::process::Command;
 use serde_json::{json, Value};
 
 use super::super::folders::choose::{Answer, Choice, Chosen};
+use super::super::folders::history::Open;
 use super::super::folders::shown::{Folder, Repository, Shown};
-use super::super::folders::{look, Folders};
+use super::super::folders::{look, look_within, Folders};
 use super::*;
 
 mod changing;
+mod history;
 mod hostile;
 mod keys;
 mod large;
@@ -62,7 +64,7 @@ impl World {
     }
 
     /// An empty repository.
-    fn init(&self, place: &str) {
+    pub(super) fn init(&self, place: &str) {
         std::fs::create_dir_all(self.workspace.join(place)).unwrap();
         self.git(place, &["init", "-q", "-b", "main"]);
     }
@@ -192,6 +194,15 @@ pub(super) fn only(folders: &[&str]) -> Choice {
     Choice {
         folders: strings(folders),
         ..Choice::default()
+    }
+}
+
+/// The same with a yes to these histories. That of [`World::repository`] always needs one:
+/// `gone.txt` is not there any more, so nobody could look into it.
+pub(super) fn agreed(folders: &[&str], history: &[&str]) -> Choice {
+    Choice {
+        history: strings(history),
+        ..only(folders)
     }
 }
 

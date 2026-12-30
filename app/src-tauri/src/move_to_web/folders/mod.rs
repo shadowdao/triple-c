@@ -10,6 +10,8 @@
 //! - `tree.rs`: everything that is there, as one list.
 //! - `repositories.rs`: which repositories, and how they belong together.
 //! - `ask.rs`, `config.rs`: what git says of them, and which settings come.
+//! - `history.rs`: the only place that says whether a history may go without a yes.
+//! - `budget.rs`: how much one look may hold.
 //! - `sort.rs`, `search.rs`, `secrets.rs`: what comes, what is off, and what looks like a key.
 //! - `choose.rs`, `links.rs`: what comes of the ticks of somebody.
 //! - `again.rs`: a repository that changes while it is read.
@@ -20,8 +22,10 @@ use std::collections::{HashMap, HashSet};
 
 pub mod again;
 pub mod ask;
+pub mod budget;
 pub mod choose;
 pub mod config;
+pub mod history;
 pub mod later;
 pub mod links;
 pub mod names;
@@ -34,10 +38,12 @@ pub mod tree;
 
 use super::error::MoveError;
 use super::inside::Inside;
+use budget::Budget;
+use history::Against;
 use names::is_ref;
-use repositories::{Belongs, Obstacle, Repository};
-use sort::{Sorted, Why};
-use tree::{mark, Id, Kind, Tree};
+use repositories::{Obstacle, Repository};
+use sort::Sorted;
+use tree::{Id, Kind, Tree};
 
 /// How often everything is looked at until nothing has changed meanwhile.
 const ROUNDS: usize = 3;
@@ -60,15 +66,26 @@ pub struct Folders {
     brings: HashMap<Id, [bool; 2]>,
     /// They would come, but must not: `later.rs`.
     withheld: HashSet<Id>,
+    /// By repository: what is held against its history, by all that was read until now.
+    pub against: Vec<Against>,
 }
 
 /// Looks at all folders. Nothing in the container is changed.
 pub async fn look(inside: &Inside) -> Result<Folders, MoveError> {
+    look_within(inside, Budget::default).await
+}
+
+/// With what each round may hold.
+pub async fn look_within(
+    inside: &Inside,
+    budget: impl Fn() -> Budget,
+) -> Result<Folders, MoveError> {
     let mut round = 1;
-    let (mut tree, mut repositories) = loop {
-        let tree = Tree::read(inside).await?;
-        let found = repositories::find(inside, &tree).await?;
-        let (tree, mut found) = ask::ask(inside, tree, found).await?;
+    let (tree, mut repositories) = loop {
+        let budget = budget();
+        let tree = Tree::read(inside, &budget).await?;
+        let found = repositories::find(inside, &tree, &budget).await?;
+        let (tree, mut found) = ask::ask(inside, tree, found, &budget).await?;
         let is_settled = |one: &Repository| again::is_settled(&tree, one);
         if round == ROUNDS || found.iter().all(is_settled) {
             // The files of one in which somebody works can come, but not what git knows.
@@ -90,10 +107,6 @@ pub async fn look(inside: &Inside) -> Result<Folders, MoveError> {
 
     let none = HashSet::new();
     let sorted = sort::sort(&tree, &repositories, &none);
-    let asked = sort::to_search(&tree, &sorted);
-    search::look_into(inside, &mut tree, asked).await?;
-    let sorted = sort::sort(&tree, &repositories, &none);
-    say_what_git_has(&tree, &mut repositories);
     let without_rights = sort::without_rights(&tree);
     let mut folders = Folders {
         tree,
@@ -103,48 +116,28 @@ pub async fn look(inside: &Inside) -> Result<Folders, MoveError> {
         without_rights,
         brings: HashMap::new(),
         withheld: HashSet::new(),
+        against: Vec::new(),
     };
+    folders.search(inside, &none).await?;
     let all = folders.settle(|_| true, &choose::Choice::default(), &none);
     folders.read_unread(inside, &all).await?;
     Ok(folders)
 }
 
-/// A key in a file that git has is most often in its objects too, also if the file itself
-/// stays. Those of a worktree or its index are in its main repository.
-fn say_what_git_has(tree: &Tree, all: &mut [Repository]) {
-    let places: HashMap<Id, usize> = all
-        .iter()
-        .enumerate()
-        .map(|(number, one)| (one.place, number))
-        .collect();
-    for id in tree.ids() {
-        if tree[id].kind != Kind::File || !tree[id].has(mark::TRACKED) {
-            continue;
-        }
-        let Some(why) = sort::key(tree, id) else {
-            continue;
-        };
-        let number = tree.up(id).find_map(|above| places.get(&above).copied());
-        let Some(number) = number else { continue };
-        let path = tree.path_in(id, all[number].place);
-        // All names in the index were looked at, but not the folders above the repository.
-        let is_known = why != Why::HasKey && ask::by_name(&path).is_some();
-        if let Some(known) = all[number].known.as_mut().filter(|_| !is_known) {
-            known.history.add(why, &path);
-        }
+impl Folders {
+    /// Looks into all that nobody has looked into yet, and weighs anew what that says. There is
+    /// no other way for the marks of a search to get into the tree.
+    async fn search(&mut self, inside: &Inside, ticks: &HashSet<Id>) -> Result<(), MoveError> {
+        let those = sort::to_search(&self.tree, &self.sorted);
+        search::look_into(inside, &mut self.tree, those).await?;
+        self.sorted = sort::sort(&self.tree, &self.repositories, ticks);
+        self.against = history::weigh(&self.tree, &self.repositories);
+        Ok(())
     }
-    for number in 0..all.len() {
-        let Belongs::Worktree(of, _) = all[number].belongs else {
-            continue;
-        };
-        let known = all[number].known.as_mut();
-        let found = known.map(|known| std::mem::take(&mut known.history));
-        if let (Some(found), Some(main)) = (found, &mut all[of].known) {
-            main.history.more += found.more;
-            for (why, path) in found.keys {
-                main.history.add(why, &path);
-            }
-        }
+
+    /// Of a worktree its main repository is asked about.
+    pub fn needs_yes(&self, number: usize) -> bool {
+        !self.against[number].is_clean()
     }
 }
 
@@ -189,7 +182,7 @@ async fn leave_logs(inside: &Inside, tree: &Tree, all: &mut [Repository]) -> Res
     }
     let small = logs.iter().map(|(_, id)| *id);
     let small = small.filter(|id| tree[*id].size <= MOST_LOG).collect();
-    let is_clean = |data: &[u8], size| {
+    let is_clean = |_, data: &[u8], size| {
         size <= MOST_LOG && !search::has_login(data) && !secrets::in_long_text(data)
     };
     let read = search::read(inside, tree, small, MOST_LOG, is_clean).await?;

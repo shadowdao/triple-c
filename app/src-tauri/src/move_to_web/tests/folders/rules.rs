@@ -424,6 +424,9 @@ fn a_fixed_value_behind_the_name_of_a_secret_is_found() {
     }
     // Made to take as long as they can: with twice as much of it, twice as long.
     for text in [
+        "password=\"",
+        "password a =\"\"",
+        "password: x = \"\", ",
         "=",
         "=\"",
         " =",
@@ -435,8 +438,8 @@ fn a_fixed_value_behind_the_name_of_a_secret_is_found() {
         "password a b c =\"\"",
     ] {
         let start = std::time::Instant::now();
-        has_fixed_value(&text.repeat((256 << 10) / text.len()));
-        assert!(start.elapsed().as_secs() < 30, "{text}");
+        has_fixed_value(&text.repeat((1 << 20) / text.len()));
+        assert!(start.elapsed().as_secs() < 20, "{text}");
     }
 }
 
