@@ -215,6 +215,26 @@ async fn an_upload_that_was_given_up_leaves_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn it_goes_on_only_with_what_a_page_takes_for_the_same_file() {
+    let world = World::new().await;
+    let upload = world.upload("new.txt", 2 * STEP);
+    good(&upload.piece(&world.ann, 0, STEP).await);
+    for (what, value, received) in [
+        ("name", json!("other name here"), STEP),
+        ("source", json!("another.txt"), 0),
+        ("changed", json!(1), 0),
+        ("size", json!(2 * STEP + 1), 0),
+    ] {
+        let mut about = upload.about();
+        about[what] = value;
+        let path = upload.path();
+        let begun = good(&world.ann.send(Method::POST, &path, Some(about)).await);
+        assert_eq!(begun["received"], received, "{what}");
+    }
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_piece_that_has_come_is_kept_though_the_browser_has_gone() {
     let world = World::new().await;
     let upload = world.upload("new.txt", STEP);
@@ -439,17 +459,11 @@ async fn a_page_learns_why_an_upload_does_not_go_on() {
         ),
     ] {
         world.says(&said);
-        for reply in [
-            upload.begin(&world.ann).await,
-            upload.piece(&world.ann, 0, STEP).await,
-        ] {
-            assert_eq!(
-                reply.status,
-                StatusCode::BAD_GATEWAY,
-                "{said}: {}",
-                reply.text()
-            );
-        }
+        let begun = upload.begin(&world.ann).await;
+        assert_eq!(begun.status, StatusCode::SERVICE_UNAVAILABLE, "{said}");
+        // It may have been done.
+        let piece = upload.piece(&world.ann, 0, STEP).await;
+        assert_eq!(piece.status, StatusCode::BAD_GATEWAY, "{said}");
     }
     world.setup.finish().await;
 }
