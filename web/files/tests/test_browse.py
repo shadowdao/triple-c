@@ -1,0 +1,554 @@
+"""Tests of the program that looks into the folders of a system, on a tree of real folders.
+
+  python3 -I web/files/tests/test_browse.py
+
+It runs with any Python from 3.9 on: run.sh does that. Some of it needs a user who is not root,
+for whom nothing is forbidden; run as root, it says so and fails.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import random
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+PROGRAM = Path(__file__).resolve().parents[2] / "server/src/files/triple-c-browse"
+STARTER = 'import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-browse", "exec"))'
+# What the service takes of an answer.
+MOST_ANSWER = 60 << 10
+
+sys.dont_write_bytecode = True
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("browse", str(PROGRAM))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("browse", loader))
+    loader.exec_module(module)
+    return module
+
+
+def digits(path):
+    return os.fsencode(path).hex()
+
+
+def name_of(row):
+    return bytes.fromhex(row["hex"]) if "hex" in row else row["name"].encode()
+
+
+def content(root):
+    """Everything below it, with what is in it: to see that nothing was touched."""
+    found = {}
+    for folder, folders, files in os.walk(os.fsencode(root)):
+        for name in folders + files:
+            path = os.path.join(folder, name)
+            if os.path.islink(path):
+                found[path] = ("link", os.readlink(path))
+            elif os.path.isdir(path):
+                found[path] = ("folder",)
+            elif os.path.isfile(path):
+                found[path] = ("file", Path(os.fsdecode(path)).read_bytes())
+            else:
+                found[path] = ("other",)
+    return found
+
+
+class Test(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(self.tear_down)
+        self.work, self.outside = self.root / "workspace", self.root / "outside"
+        self.home = self.root / "home"
+        for folder in (self.work, self.outside, self.home):
+            folder.mkdir()
+        self.places = tuple(os.fsencode(one) for one in (self.work, self.home))
+        self.kit = load()
+        self.kit.PLACES = self.places
+
+    def tear_down(self):
+        for folder, folders, _ in os.walk(os.fsencode(self.root)):
+            for path in (os.path.join(folder, name) for name in folders):
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
+        shutil.rmtree(self.root)
+
+    def run_it(self, *arguments):
+        """As the service calls it: a process of its own."""
+        text = PROGRAM.read_text()
+        there = 'PLACES = (b"/workspace", b"/home/claude", b"/tmp")'
+        self.assertIn(there, text)
+        env = {"BROWSE": text.replace(there, f"PLACES = {self.places!r}"), "PATH": "/usr/bin:/bin"}
+        command = [sys.executable, "-I", "-c", STARTER, *map(str, arguments)]
+        done = subprocess.run(command, env=env, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+        self.assertEqual(done.stderr, b"")
+        self.assertEqual(done.stdout.count(b"\n"), 1)
+        self.assertLess(len(done.stdout), MOST_ANSWER)
+        answer = json.loads(done.stdout)
+        self.assertEqual(answer["ok"], done.returncode == 0)
+        return answer
+
+    def works(self, *arguments):
+        answer = self.run_it(*arguments)
+        self.assertTrue(answer["ok"], answer)
+        return answer
+
+    def refuses(self, word, *arguments):
+        before = content(self.root)
+        self.assertEqual(self.run_it(*arguments), {"ok": False, "error": word})
+        self.assertEqual(content(self.root), before)
+
+    def list(self, folder, start=0):
+        return self.works("list", digits(folder), start)
+
+    def rows(self, folder):
+        return {name_of(row): row for row in self.list(folder)["rows"]}
+
+    def rename(self, folder, name, new):
+        return ("rename", digits(folder), digits(name), digits(new))
+
+    def make(self, folder, name):
+        return ("make-folder", digits(folder), digits(name))
+
+
+class Listing(Test):
+    def test_folders_come_first_and_each_says_what_it_is(self):
+        (self.work / "a.txt").write_text("four")
+        (self.work / "B.txt").write_text("")
+        (self.work / "z").mkdir()
+        (self.work / "Src").mkdir()
+        os.utime(self.work / "a.txt", (1_700_000_000, 1_700_000_000))
+        os.utime(self.work / "B.txt", (-5, -5))
+        answer = self.list(self.work)
+        self.assertEqual([row["name"] for row in answer["rows"]], ["Src", "z", "a.txt", "B.txt"])
+        rows = {row["name"]: row for row in answer["rows"]}
+        self.assertEqual(rows["a.txt"], {"name": "a.txt", "kind": "file", "size": 4, "at": 1_700_000_000})
+        self.assertEqual((rows["B.txt"]["size"], rows["B.txt"]["at"]), (0, -5))
+        self.assertEqual(rows["z"]["kind"], "folder")
+        self.assertNotIn("size", rows["z"])
+        self.assertEqual(bytes.fromhex(answer["path"]), os.fsencode(self.work))
+        self.assertEqual((answer["next"], answer["are_all"]), (None, True))
+
+    def test_any_name_comes_as_it_is(self):
+        names = [
+            b"a\nb", b"\x1b[2J", "a\u202egpj.exe".encode(), "Obst \U0001f34e".encode(), b"\xff\xfe", b"caf\xe9",
+            b"-rf", b"$(id)", b'"\\', b" ", b"%2e%2e", b"<b>", "e\u0301".encode(), "\u00e9".encode(), b"x" * 255,
+        ]  # fmt: skip
+        for name in names:
+            Path(os.fsdecode(os.fsencode(self.work) + b"/" + name)).write_text("x")
+        self.assertEqual(sorted(self.rows(self.work)), sorted(names))
+        # And can be named again.
+        for number, name in enumerate(names):
+            self.works(*self.rename(self.work, name, f"n{number}"))
+        self.assertEqual(sorted(self.rows(self.work)), sorted(f"n{number}".encode() for number in range(len(names))))
+
+    def test_a_folder_with_an_odd_name_can_be_entered(self):
+        for name in (b"a\nb", b"\xff", b"x (deleted)", b"-"):
+            folder = os.fsencode(self.work) + b"/" + name
+            os.mkdir(folder)
+            os.mkdir(folder + b"/in")
+            answer = self.list(folder)
+            self.assertEqual(bytes.fromhex(answer["path"]), folder)
+            self.assertEqual([row["name"] for row in answer["rows"]], ["in"])
+
+    def test_a_link_says_where_it_leads(self):
+        (self.outside / "file").write_text("secret")
+        for name, target in {
+            "folder": self.outside, "file": self.outside / "file", "null": "/dev/null", "broken": "no\nwhere",
+            "self": "self", "here": ".", "odd": b"\xff" * 2_000,
+        }.items():  # fmt: skip
+            os.symlink(os.fsencode(target), os.fsencode(self.work / name))
+        rows = {row["name"]: row for row in self.list(self.work)["rows"]}
+        self.assertTrue(all(row["kind"] == "link" and "size" not in row for row in rows.values()))
+        leads = {name: row.get("leads") for name, row in rows.items()}
+        self.assertEqual(leads, {
+            "folder": "folder", "file": "file", "null": "other", "broken": None, "self": None, "here": "folder", "odd": None,
+        })  # fmt: skip
+        self.assertEqual(rows["folder"]["to"], str(self.outside))
+        self.assertEqual(rows["broken"]["to"], "no\nwhere")
+        self.assertEqual(rows["odd"]["to"], "\ufffd" * 1_024)
+
+    def test_links_are_followed_and_the_real_place_is_said(self):
+        (self.outside / "in").mkdir()
+        os.symlink(self.outside, self.work / "out")
+        os.symlink("..", self.work / "up")
+        answer = self.list(self.work / "out")
+        self.assertEqual(bytes.fromhex(answer["path"]), os.fsencode(self.outside))
+        # As the kernel understands it: above the target, and not above the link.
+        answer = self.list(f"{self.work}/out/in/../..")
+        self.assertEqual(bytes.fromhex(answer["path"]), os.fsencode(self.root))
+        # However often somebody goes round.
+        answer = self.list(f"{self.work}/up/workspace/up/workspace")
+        self.assertEqual(bytes.fromhex(answer["path"]), os.fsencode(self.work))
+
+    def test_what_is_no_folder_is_not_opened(self):
+        (self.work / "file").write_text("x")
+        os.mkfifo(self.work / "pipe")
+        os.symlink("pipe", self.work / "to-pipe")
+        with socket.socket(socket.AF_UNIX) as there:
+            there.bind(str(self.work / "s"))
+        # Nobody ever writes into it: whoever opened it would wait for good.
+        for name in ("file", "pipe", "to-pipe", "s", "pipe/x"):
+            self.refuses("no-folder", "list", digits(self.work / name), 0)
+        self.refuses("no-folder", "list", digits("/dev/zero"), 0)
+        rows = {row["name"]: row["kind"] for row in self.list(self.work)["rows"]}
+        self.assertEqual(rows, {"file": "file", "pipe": "other", "s": "other", "to-pipe": "link"})
+
+    def test_what_cannot_be_opened_says_why(self):
+        os.symlink("b", self.work / "a")
+        os.symlink("a", self.work / "b")
+        self.refuses("circle", "list", digits(self.work / "a"), 0)
+        self.refuses("gone", "list", digits(self.work / "none"), 0)
+        self.refuses("too-long", "list", digits("/" + "x" * 256), 0)
+        self.refuses("too-long", "list", digits("/." * 2_100), 0)
+
+    def test_a_folder_that_was_deleted_is_gone(self):
+        (self.work / "x").mkdir()
+        real = self.kit.os.open
+
+        def then_delete(path, *more, **named):
+            descriptor = real(path, *more, **named)
+            os.rmdir(self.work / "x")
+            return descriptor
+
+        self.kit.os = types.SimpleNamespace(**{**vars(os), "open": then_delete})
+        with self.assertRaisesRegex(self.kit.Stop, "gone"):
+            self.kit.listed(os.fsencode(self.work / "x"), 0)
+
+    def test_a_folder_that_the_kernel_cannot_place_is_not_used(self):
+        self.kit.os = types.SimpleNamespace(**{**vars(os), "readlink": lambda _: b"(unreachable)" + self.places[0]})
+        for does in (lambda: self.kit.listed(self.places[0], 0), lambda: self.kit.make_folder(self.places[0], b"new")):
+            with self.assertRaisesRegex(self.kit.Stop, "gone"):
+                does()
+
+    def test_what_may_not_be_read_is_not(self):
+        for name, mode in {"closed": 0o000, "names": 0o400, "through": 0o100}.items():
+            (self.work / name).mkdir()
+            (self.work / name / "in").mkdir()
+            os.chmod(self.work / name, mode)
+        self.refuses_now("not-allowed", "closed", "through", "closed/in")
+        # The names can be read, and nothing else.
+        self.assertEqual(self.list(self.work / "names")["rows"], [{"name": "in", "kind": "unknown"}])
+        self.assertEqual(self.list(self.work / "through/in")["rows"], [])
+
+    def refuses_now(self, word, *names):
+        for name in names:
+            answer = self.run_it("list", digits(self.work / name), 0)
+            self.assertEqual(answer, {"ok": False, "error": word}, name)
+
+    def test_it_says_whether_something_can_be_changed_there(self):
+        os.symlink(self.outside, self.work / "out")
+        os.symlink(self.work, self.outside / "in")
+        (self.work / "read-only").mkdir()
+        os.chmod(self.work / "read-only", 0o500)
+        (self.root / "workspace-2").mkdir()
+        for folder, can in {
+            self.work: True, self.home: True, self.outside / "in": True, self.outside: False, self.work / "out": False,
+            self.work / "read-only": False, self.root: False, self.root / "workspace-2": False,
+        }.items():  # fmt: skip
+            self.assertEqual(self.list(folder)["can_change"], can, folder)
+
+    def walk(self, folder):
+        rows, start, answers = [], 0, 0
+        while start is not None:
+            answer = self.list(folder, start)
+            rows += answer["rows"]
+            answers += 1
+            self.assertLessEqual(len(answer["rows"]), 500)
+            self.assertTrue(answer["next"] is None or answer["next"] > start)
+            start = answer["next"]
+        return rows, answers, answer
+
+    def test_a_large_folder_comes_in_parts_and_nothing_is_left_out(self):
+        names = [f"{number:05}" for number in range(1_201)]
+        for name in random.Random(39).sample(names, len(names)):
+            (self.work / name).touch()
+        rows, answers, last = self.walk(self.work)
+        self.assertEqual([row["name"] for row in rows], names)
+        self.assertEqual((answers, last["are_all"]), (3, True))
+        self.assertEqual(self.list(self.work, 5_000)["rows"], [])
+
+    def test_long_and_odd_names_come_in_smaller_parts(self):
+        # Each of these characters takes six in JSON, and each byte that is no text two digits.
+        names = [b"\x01" * 250 + b"%03d" % number for number in range(150)]
+        names += [b"\xff" * 250 + b"%03d" % number for number in range(150)]
+        for name in names:
+            os.symlink(b"\x01" * 2_000, os.fsencode(self.work) + b"/" + name)
+        rows, answers, _ = self.walk(self.work)
+        self.assertEqual(sorted(map(name_of, rows)), sorted(names))
+        self.assertGreater(answers, 10)
+
+    def test_the_longest_path_fits_into_an_answer(self):
+        folder = os.fsencode(self.work)
+        descriptor = os.open(folder, os.O_RDONLY)
+        while len(folder) + 251 < 4_096:
+            os.mkdir(b"\x01" * 250, dir_fd=descriptor)
+            inner = os.open(b"\x01" * 250, os.O_RDONLY, dir_fd=descriptor)
+            os.close(descriptor)
+            folder, descriptor = folder + b"/" + b"\x01" * 250, inner
+        for number in range(200):
+            os.symlink(b"\x01" * 1_024, b"%d" % number, dir_fd=descriptor)
+        os.close(descriptor)
+        self.assertEqual(bytes.fromhex(self.list(folder)["path"]), folder)
+
+    def test_of_more_than_20_000_entries_the_first_are_shown(self):
+        descriptor = os.open(self.work, os.O_RDONLY)
+        for number in range(20_000):
+            os.close(os.open(f"{number}", os.O_CREAT | os.O_WRONLY, dir_fd=descriptor))
+        answer = self.list(self.work, 19_990)
+        self.assertEqual((len(answer["rows"]), answer["next"], answer["are_all"]), (10, None, True))
+        os.close(os.open("one more", os.O_CREAT | os.O_WRONLY, dir_fd=descriptor))
+        os.close(descriptor)
+        answer = self.list(self.work, 19_990)
+        self.assertEqual((len(answer["rows"]), answer["next"], answer["are_all"]), (10, None, False))
+
+    def test_what_goes_meanwhile_is_left_out(self):
+        for name in "abc":
+            (self.work / name).touch()
+        real = os.stat
+
+        def without_b(path, **named):
+            if path == b"b":
+                raise FileNotFoundError
+            return real(path, **named)
+
+        self.kit.os = types.SimpleNamespace(**{**vars(os), "stat": without_b})
+        answer = self.kit.listed(os.fsencode(self.work), 0)
+        self.assertEqual([row["name"] for row in answer["rows"]], ["a", "c"])
+        self.assertIsNone(answer["next"])
+
+    def test_the_version_is_another_once_something_came_or_went(self):
+        (self.work / "a").touch()
+        os.utime(self.work, (1, 1))
+        first = self.list(self.work)["version"]
+        self.assertEqual(self.list(self.work)["version"], first)
+        (self.work / "b").touch()
+        self.assertNotEqual(self.list(self.work)["version"], first)
+
+
+class Changing(Test):
+    def test_something_gets_another_name(self):
+        (self.work / "file").write_text("x")
+        (self.work / "folder").mkdir()
+        (self.work / "folder/in").write_text("y")
+        os.symlink(self.outside, self.work / "link")
+        os.mkfifo(self.work / "pipe")
+        for name in ("file", "folder", "link", "pipe"):
+            self.assertEqual(self.works(*self.rename(self.work, name, name + " 2")), {"ok": True})
+        self.assertEqual(sorted(os.listdir(self.work)), ["file 2", "folder 2", "link 2", "pipe 2"])
+        self.assertEqual((self.work / "folder 2/in").read_text(), "y")
+        # The link itself, and not what it leads to.
+        self.assertEqual(os.readlink(self.work / "link 2"), str(self.outside))
+
+    def test_a_folder_is_made(self):
+        self.assertEqual(self.works(*self.make(self.work, "new")), {"ok": True})
+        self.assertEqual(os.stat(self.work / "new").st_mode & 0o7777, 0o755)
+        self.works(*self.make(self.work / "new", b"\xff"))
+        self.assertEqual(os.listdir(os.fsencode(self.work / "new")), [b"\xff"])
+
+    def test_nothing_is_replaced(self):
+        (self.work / "mine").write_text("mine")
+        (self.work / "file").write_text("theirs")
+        (self.work / "empty").mkdir()
+        os.symlink("nowhere", self.work / "broken")
+        os.symlink("file", self.work / "link")
+        (self.work / "my folder").mkdir()
+        for name in ("file", "empty", "broken", "link", "mine"):
+            self.refuses("exists", *self.rename(self.work, "mine", name))
+            self.refuses("exists", *self.make(self.work, name))
+        # The kernel would do this one by itself.
+        self.refuses("exists", *self.rename(self.work, "my folder", "empty"))
+
+    def test_a_disk_that_could_replace_something_is_not_used(self):
+        for error, word in {"EINVAL": "cannot-here", "ENOSYS": "cannot-here"}.items():
+            import ctypes
+            import errno
+
+            def fails(*_, error=error):
+                ctypes.set_errno(getattr(errno, error))
+                return -1
+
+            library = ctypes.CDLL
+            ctypes.CDLL = lambda *_, **__: types.SimpleNamespace(renameat2=fails)
+            try:
+                with self.assertRaisesRegex(self.kit.Stop, word):
+                    self.kit.rename(os.fsencode(self.work), b"a", b"b")
+            finally:
+                ctypes.CDLL = library
+
+    def test_nothing_changes_outside_of_the_places(self):
+        (self.outside / "file").write_text("x")
+        (self.root / "workspace-2").mkdir()
+        (self.root / "workspace-2/file").write_text("x")
+        os.symlink(self.outside, self.work / "out")
+        os.symlink("..", self.work / "up")
+        os.symlink("/proc/self/cwd", self.work / "cwd")
+        for folder in (
+            self.outside, self.work / "out", self.work / "up/outside", f"{self.work}/../outside", self.root / "workspace-2",
+            f"/proc/self/root{self.outside}",
+        ):  # fmt: skip
+            self.refuses("outside", *self.rename(folder, "file", "other"))
+            self.refuses("outside", *self.make(folder, "new"))
+        # Nor the places themselves.
+        self.refuses("outside", *self.rename(self.root, "workspace", "other"))
+        self.refuses("outside", *self.make("/", "new"))
+
+    def test_a_link_that_leads_in_can_be_used(self):
+        (self.work / "a").mkdir()
+        os.symlink(self.work / "a", self.outside / "in")
+        self.works(*self.make(self.outside / "in", "new"))
+        self.works(*self.rename(f"{self.work}/../workspace/a/.", "new", "newer"))
+        self.assertEqual(os.listdir(self.work / "a"), ["newer"])
+
+    def test_no_name_leads_out_of_the_folder(self):
+        (self.outside / "file").write_text("x")
+        (self.work / "a").mkdir()
+        (self.work / "file").write_text("x")
+        for name in ("", ".", "..", "../outside/file", "/", "a/b", str(self.outside / "file"), b"a\0b", b"\0"):
+            self.refuses("usage", *self.rename(self.work, name, "new"))
+            self.refuses("usage", *self.rename(self.work, "file", name))
+            self.refuses("usage", *self.make(self.work, name))
+
+    def test_what_may_not_be_written_is_not(self):
+        folder = self.work / "read-only"
+        folder.mkdir()
+        (folder / "file").write_text("x")
+        os.chmod(folder, 0o500)
+        closed = self.work / "closed"
+        (closed / "in").mkdir(parents=True)
+        os.chmod(closed, 0o000)
+        for arguments in (self.rename(folder, "file", "new"), self.make(folder, "new"), self.make(closed / "in", "new")):
+            self.refuses("not-allowed", *arguments)
+        os.chmod(folder, 0o300)
+        # To write there it need not be readable.
+        self.works(*self.rename(folder, "file", "new"))
+        self.works(*self.make(folder, "newer"))
+
+    def test_what_is_not_there_says_so(self):
+        (self.work / "file").write_text("x")
+        self.refuses("gone", *self.rename(self.work, "none", "new"))
+        self.refuses("gone", *self.make(self.work / "none", "new"))
+        self.refuses("no-folder", *self.make(self.work / "file", "new"))
+        self.refuses("too-long", *self.make(self.work, "x" * 256))
+
+    def test_a_link_exchanged_at_any_step_leads_nowhere_else(self):
+        """Before each call of the system in turn, the folder becomes a link that leads out."""
+        for verb in ("rename", "make_folder", "list"):
+            at, is_past = 0, False
+            outcomes = set()
+            while not is_past:
+                outcome, is_past = self.exchanged(verb, at)
+                outcomes.add(outcome)
+                at += 1
+            self.assertGreater(at, 3, verb)
+            # Both happened: too late to matter, and early enough to be refused.
+            self.assertEqual(outcomes, {"done", "seen"} if verb == "list" else {"done", "outside"})
+
+    def exchanged(self, verb, at):
+        import ctypes
+
+        root = Path(tempfile.mkdtemp(dir=self.root))
+        work, outside = root / "workspace", root / "outside"
+        for folder in (work, work / "a", outside):
+            folder.mkdir()
+        (work / "a/file").write_text("mine")
+        (outside / "file").write_text("theirs")
+        kit = load()
+        kit.PLACES = (os.fsencode(work),)
+        steps = [0]
+
+        def step():
+            if steps[0] == at:
+                os.rename(work / "a", work / "aside")
+                os.symlink(outside, work / "a")
+            steps[0] += 1
+
+        def watched(real):
+            def call(*arguments, **named):
+                step()
+                return real(*arguments, **named)
+
+            return call
+
+        calls = ("open", "readlink", "fstat", "mkdir", "stat", "scandir", "access")
+        kit.os = types.SimpleNamespace(**{**vars(os), **{name: watched(getattr(os, name)) for name in calls}})
+        library = ctypes.CDLL
+        ctypes.CDLL = lambda *a, **b: types.SimpleNamespace(renameat2=watched(library(None, use_errno=True).renameat2))
+        folder = os.fsencode(work / "a")
+        try:
+            if verb == "rename":
+                kit.rename(folder, b"file", b"new")
+            elif verb == "make_folder":
+                kit.make_folder(folder, b"new")
+            else:
+                answer = kit.listed(folder, 0)
+        except kit.Stop as stop:
+            outcome = stop.word
+        else:
+            outcome = "done"
+            if verb == "list":
+                # Whichever of the two it was, all of it is of that one.
+                place = bytes.fromhex(answer["path"])
+                is_out = place == os.fsencode(outside)
+                self.assertEqual(answer["rows"][0]["size"], len("theirs" if is_out else "mine"))
+                self.assertEqual(answer["can_change"], not is_out)
+                outcome = "seen" if is_out else "done"
+        finally:
+            ctypes.CDLL = library
+        self.assertEqual({name: (outside / name).read_text() for name in os.listdir(outside)}, {"file": "theirs"})
+        mine = work / ("a" if steps[0] <= at else "aside")
+        if outcome == "done" and verb != "list":
+            self.assertIn("new", os.listdir(mine))
+        else:
+            self.assertEqual(os.listdir(mine), ["file"])
+        return outcome, steps[0] <= at
+
+
+class Calling(Test):
+    def test_only_what_it_knows_is_understood(self):
+        folder = digits(self.work)
+        for arguments in (
+            (), ("",), ("list",), ("list", folder), ("list", folder, "-1"), ("list", folder, "x"), ("list", folder, "\u0663"),
+            ("list", folder, "0", "0"), ("list", "zz", "0"), ("list", "", "0"), ("list", digits("workspace"), "0"),
+            ("list", digits(b"/a\0"), "0"), ("make-folder", folder), ("rename", folder, "61"), ("listed", folder, "0"),
+        ):  # fmt: skip
+            self.refuses("usage", *arguments)
+
+    def test_an_old_python_says_so(self):
+        self.kit.sys = types.SimpleNamespace(version_info=(3, 8, 9))
+        with self.assertRaisesRegex(self.kit.Stop, "too-old"):
+            self.kit.call(["list", digits(self.work), "0"])
+
+    def test_what_nobody_foresaw_has_no_name_in_it(self):
+        def fails(*_, **__):
+            raise OSError(5, "Input/output error", "/s3cret")
+
+        self.kit.os = types.SimpleNamespace(**{**vars(os), "open": fails})
+        written = []
+        out = types.SimpleNamespace(write=written.append, flush=lambda: None)
+        self.kit.sys = types.SimpleNamespace(version_info=sys.version_info, stdout=types.SimpleNamespace(buffer=out))
+        self.assertEqual(self.kit.main(["list", digits(self.work), "0"]), 1)
+        self.assertEqual(json.loads(b"".join(written)), {"ok": False, "error": "failed"})
+
+    def test_each_error_that_has_a_word_is_one_of_linux(self):
+        self.assertNotIn(0, self.kit.WORDS)
+        self.assertTrue(all(isinstance(number, int) for number in self.kit.WORDS))
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("run it as somebody who is not root: nothing is forbidden to root")
+    # Whatever hangs ends the run.
+    signal.alarm(300)
+    unittest.main()
+
+
+if __name__ == "__main__":
+    main()
