@@ -1395,6 +1395,10 @@ with_files! {
     only_what_the_settings_allow_is_offered
     the_files_of_a_system_are_found
     files_are_beside_a_terminal
+    a_tab_of_its_own_knows_nothing_of_the_uploads_of_another
+    nobody_types_into_a_terminal_that_is_covered
+    what_becomes_of_uploads_is_said_while_their_place_is_closed
+    paths_go_into_a_message_that_is_open
     files_beside_a_terminal_say_what_is_wrong
     a_phone_has_all_of_it
 }

@@ -150,6 +150,36 @@ async function showFiles(part) {
 
 // The terminal beside which files are shown, or were before it was closed: uploads go on then.
 let besideOf = null;
+// Whether somebody has seen that all is uploaded.
+let isDoneSeen = false;
+// Where somebody has typed last: in the terminal, or in the box to write.
+let typedIn = null;
+document.addEventListener("focusin", ({ target }) => {
+  if (target.closest?.("#terminal, #writing")) typedIn = target;
+});
+function goBackToTyping() {
+  typedIn?.focus();
+  if (!document.activeElement?.closest("#terminal, #writing")) shown?.term.focus();
+}
+// As in app.css. With less room they are over the terminal, as after a tablet was turned.
+const hasRoomBeside = matchMedia("(min-width: 64rem)");
+const isOverTerminal = () => !element("beside").hidden && !hasRoomBeside.matches;
+let hasMovedFocus = false;
+// Nobody would see what is typed into what is covered.
+function coverTerminal() {
+  const isOver = isOverTerminal();
+  const under = ["terminal", "touch-keys", "writing"].map(element);
+  if (isOver && under.some((one) => one.contains(document.activeElement))) {
+    hasMovedFocus = true;
+    element("beside-title").focus();
+  }
+  for (const one of under) one.inert = isOver;
+  if (isOver || !hasMovedFocus) return;
+  hasMovedFocus = false;
+  if (element("beside").contains(document.activeElement)) goBackToTyping();
+}
+hasRoomBeside.addEventListener("change", coverTerminal);
+
 // For what is left.
 function dropBeside() {
   besideOf = null;
@@ -161,11 +191,28 @@ function dropBeside() {
 function closeBeside() {
   element("beside").hidden = true;
   element("files-beside").ariaExpanded = "false";
+  coverTerminal();
+}
+// In a word, how uploads go while the place is closed.
+function noteBeside({ name }, word) {
+  if (word !== "done") isDoneSeen = false;
+  else if (!element("beside").hidden) isDoneSeen = true;
+  const news = word === "done" && isDoneSeen ? "" : word;
+  const button = element("files-beside");
+  setText(button.querySelector(".news"), news && `(${news})`);
+  button.ariaLabel = `Files of ${name}${news && `, ${news}`}`;
+}
+const areMissing = (count) => (count === 1 ? "a file is missing" : `${count} files are missing`);
+// After the page was loaded again nobody would know of them before the place is opened.
+async function noteMissing(terminal) {
+  const { length } = await takeUploadNotes(terminal.system.id);
+  if (shown === terminal && besideOf !== terminal && length > 0) noteBeside(terminal.system, areMissing(length));
 }
 function openBeside() {
   const place = element("beside");
   place.hidden = false;
   element("files-beside").ariaExpanded = "true";
+  if (element("files-beside").querySelector(".news").textContent === "(done)") noteBeside(shown.system, "done");
   if (besideOf !== shown) fillBeside(place, shown);
   element("beside-title").focus();
 }
@@ -186,22 +233,36 @@ async function fillBeside(place, terminal) {
   own.target = `triple-c-${partOfFiles(system.id)}`;
   const close = addedButton(head, "Close", "", () => {
     closeBeside();
-    terminal.term.focus();
+    goBackToTyping();
   });
   close.ariaLabel = "Close the files";
   const problem = addProblem(place);
   const beside = {
+    // Where paths go: into the message that somebody writes, or else into the terminal.
+    whereTo: () => (element("writing").clientHeight > 0 ? "message" : "terminal"),
+    // Returns whether they are there.
     putPaths: (paths) => {
-      if (!isOpen(terminal.socket)) return void (problem.textContent = "The terminal is not connected. Try again once it is.");
+      const text = `${paths.join(" ")} `;
+      const isForMessage = beside.whereTo() === "message";
+      if (!isForMessage && !isOpen(terminal.socket)) {
+        problem.textContent = "The terminal is not connected. Try again once it is.";
+        return false;
+      }
       problem.textContent = "";
-      // As one that is pasted: a program can tell it from keys, and there is no Enter.
-      terminal.term.paste(`${paths.join(" ")} `);
-      terminal.term.focus();
+      // Or nobody would see it.
+      if (isOverTerminal()) closeBeside();
+      if (isForMessage) writing.putIn(text);
+      else {
+        // As one that is pasted: a program can tell it from keys, and there is no Enter.
+        terminal.term.paste(text);
+        terminal.term.focus();
+      }
+      return true;
     },
-    note: (word) => {
-      const button = element("files-beside");
-      setText(button.querySelector(".news"), word && `(${word})`);
-      button.ariaLabel = `Files of ${system.name}${word && `, ${word}`}`;
+    note: (word) => noteBeside(system, word),
+    // For whoever does not see the button while the place is closed.
+    tell: (text) => {
+      if (element("beside").hidden) setText(element("pages-said"), `Files of ${system.name}: ${text}`);
     },
   };
   const load = async () => {
@@ -218,7 +279,11 @@ async function fillBeside(place, terminal) {
   const again = addedButton(place, "Try again", "", () => once(again, "Loading", problem, "The files cannot be shown", load));
   again.click();
 }
-element("files-beside").addEventListener("click", () => (element("beside").hidden ? openBeside() : closeBeside()));
+element("files-beside").addEventListener("click", () => {
+  if (element("beside").hidden) return openBeside();
+  closeBeside();
+  goBackToTyping();
+});
 
 // A question or a menu over the page. The focus goes back to where it was, or `comeBack` sees to
 // it if that is gone.
@@ -736,7 +801,7 @@ function addFiles(place, first, base, beside = null) {
     form.append(trouble, actions);
     const typed = beside ? typedPath(path) : null;
     if (typed) {
-      addedButton(actions, "Put the path into the terminal", "", () => {
+      addedButton(actions, `Put the path into the ${beside.whereTo()}`, "", () => {
         dialog.close();
         beside.putPaths([typed]);
       });

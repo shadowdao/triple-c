@@ -661,6 +661,7 @@ function openTerminal(terminal, find = null) {
   shown.backend = terminal.backend;
   shown.find = find;
   startWriting(shown, terminal.kind);
+  globalThis.noteMissing?.(shown);
   showAgents();
   attach(shown);
   globalThis.warnOfUpdate?.(shown);

@@ -66,7 +66,28 @@ function numbered(name, number) {
   return `${name.slice(0, end)} (${number})${name.slice(end)}`;
 }
 
-// What this tab knows of uploads that are not finished, for when it is loaded again.
+// What this tab knows of uploads that are not finished, for when it is loaded again. A browser
+// gives a tab that is opened from another one a copy of that. So each has the page that sends it,
+// and as long as that is open, which its lock says, it is no matter of another page.
+const THIS_PAGE = globalThis.crypto?.randomUUID?.() ?? null;
+const lockOf = (page) => `uploads:${page}`;
+let hasLock = false;
+function lockThisPage() {
+  if (hasLock || !THIS_PAGE || !navigator.locks) return;
+  hasLock = true;
+  navigator.locks.request(lockOf(THIS_PAGE), () => new Promise(() => {})).catch(() => {});
+}
+// The one before a reload may take a moment to end.
+const LONGEST_END_OF_PAGE = 2000;
+async function isOpenElsewhere(page) {
+  if (!page || page === THIS_PAGE || !navigator.locks) return false;
+  try {
+    await navigator.locks.request(lockOf(page), { signal: AbortSignal.timeout(LONGEST_END_OF_PAGE) }, () => {});
+    return false;
+  } catch {
+    return true;
+  }
+}
 const notesKey = (id) => `uploads:${id}`;
 function unfinishedUploads(id) {
   try {
@@ -77,13 +98,28 @@ function unfinishedUploads(id) {
   }
 }
 
+// Those that are this tab's. The others are forgotten here.
+async function takeUploadNotes(id) {
+  const pages = [...new Set(unfinishedUploads(id).map(({ page }) => page))];
+  const isElsewhere = await Promise.all(pages.map(isOpenElsewhere));
+  const others = pages.filter((_, at) => isElsewhere[at]);
+  // Meanwhile there may be more.
+  const all = unfinishedUploads(id);
+  const mine = all.filter(({ page }) => !others.includes(page));
+  if (mine.length < all.length) fileNames.keep(notesKey(id), mine.length > 0 ? JSON.stringify(mine) : null);
+  return mine;
+}
+
 // Adds the place for them, which is seen once there are some. `isThere` is told of each folder
-// into which files have come. Beside a terminal `putPaths` puts paths into that, and `note` is told
-// in a word how it goes, for when the place is closed.
-function addUploads(place, { id, files, putPaths, note }, isThere) {
+// into which files have come. Beside a terminal `putPaths` puts paths into that or into a message, as
+// `whereTo` says, and for when the place is closed `note` is told in a word how it goes, and `tell`
+// what is to be heard.
+function addUploads(place, { id, files, putPaths, whereTo, note, tell }, isThere) {
   const mine = listing;
   const isHere = () => listing === mine;
   const items = [];
+  // Notes from before of which it is not known yet whether they are this tab's.
+  let undecided = unfinishedUploads(id);
   let isWorking = false;
   // As the last answer said it. Unknown before the first.
   let isTyping = null;
@@ -134,8 +170,18 @@ function addUploads(place, { id, files, putPaths, note }, isThere) {
     isShown = !isShown;
     showAll();
   });
-  const pathsOfDone = () => items.filter(({ state }) => state === "done").map(({ folder, name }) => typedPath(inFolder(folder, writtenName(name))));
-  const put = addedButton(buttons, "", "", () => putPaths(pathsOfDone().filter(Boolean)));
+  // Those that were not put there yet.
+  const newPaths = () =>
+    items
+      .filter(({ state, isPut }) => state === "done" && !isPut)
+      .map((item) => ({ item, path: typedPath(inFolder(item.folder, writtenName(item.name))) }))
+      .filter(({ path }) => path);
+  const put = addedButton(buttons, "", "", () => {
+    const some = newPaths();
+    if (some.length === 0 || !putPaths(some.map(({ path }) => path))) return;
+    for (const { item } of some) item.isPut = true;
+    showAll();
+  });
   put.hidden = true;
   const drop = addedButton(buttons, "Remove finished", "", () => {
     for (const item of items.filter(isOver)) forget(item);
@@ -198,22 +244,30 @@ function addUploads(place, { id, files, putPaths, note }, isThere) {
     setText(drop, closes ? "Close" : "Remove finished");
     drop.ariaLabel = closes ? "Close the uploads" : null;
     keep.hidden = !isUnderWay();
-    const paths = putPaths ? pathsOfDone().filter(Boolean).length : 0;
+    const paths = putPaths ? newPaths().length : 0;
     put.hidden = paths === 0;
-    setText(put, paths === 1 ? "Put the path into the terminal" : "Put the paths into the terminal");
+    if (paths > 0) setText(put, `Put the ${paths === 1 ? "path" : "paths"} into the ${whereTo()}`);
     const has = (state) => items.some((one) => one.state === state);
-    note?.(has("asks") ? "a question" : isUnderWay() ? "uploading" : has("failed") ? "not uploaded" : "");
     cancelAll.hidden = items.filter((item) => !isOver(item)).length < 2;
     drop.hidden = !closes && !items.some(isOver);
     const missing = items.filter(({ state }) => state === "lost").length;
+    const word = has("asks") ? "a question" : isUnderWay() ? "uploading" : has("failed") ? "not uploaded" : missing > 0 ? areMissing(missing) : "";
+    if (undecided.length === 0) note?.(word || (done > 0 ? "done" : ""));
     lost.hidden = missing === 0;
-    const areMissing = missing === 1 ? "1 file is" : `${missing} files are`;
-    setText(lostText, missing > 0 ? `${areMissing} missing, since the page was closed. Choose ${missing === 1 ? "it" : "them"} again.` : "");
+    setText(lostText, missing > 0 ? `${missing === 1 ? "1 file is" : `${missing} files are`} missing, since the page was closed. Choose ${missing === 1 ? "it" : "them"} again.` : "");
     // Also those that had not begun, or they would be missing without a word.
     const kept = items.filter((item) => !isOver(item) && !item.isTooLarge);
-    const notes = kept.map((item) => ({ ...aboutOf(item), folderShown: item.folderShown, received: item.at, at: item.since }));
+    const notes = kept.map((item) => ({ ...aboutOf(item), folderShown: item.folderShown, received: item.at, at: item.since, page: THIS_PAGE }));
+    notes.push(...undecided);
+    if (kept.length > 0) lockThisPage();
     // If that fails, choosing the same file again after a reload still goes on.
     fileNames.keep(notesKey(id), notes.length > 0 ? JSON.stringify(notes) : null);
+  };
+
+  // Also if the place is closed.
+  const sayAlways = (text) => {
+    said.textContent = text;
+    tell?.(text);
   };
 
   const forget = (item) => {
@@ -435,7 +489,7 @@ function addUploads(place, { id, files, putPaths, note }, isThere) {
     if (!isHere()) return;
     showAll();
     if (folders.size === 0) return;
-    if (!isUnderWay()) said.textContent = "All uploads are finished.";
+    if (!isUnderWay()) sayAlways("All uploads are finished.");
     for (const folder of folders) isThere(folder);
   };
 
@@ -517,7 +571,7 @@ function addUploads(place, { id, files, putPaths, note }, isThere) {
     if (isClear) return void apply(item, choice);
     item.askedAt = performance.now();
     setState(item, "asks");
-    said.textContent = `${item.name} is there already. Choose under Uploads what becomes of it.`;
+    sayAlways(`${item.name} is there already. Choose under Uploads what becomes of it.`);
     item.row.scrollIntoView({ block: "nearest" });
   };
 
@@ -678,7 +732,7 @@ function addUploads(place, { id, files, putPaths, note }, isThere) {
     }
     const isFull = code === "no_room" && error.needed;
     const why = isFull ? `The system has ${sizeOf(error.free ?? 0)} free, and this needs ${sizeOf(error.needed)}.` : sentence(error.message);
-    said.textContent = `${item.name} was not uploaded. ${why}`;
+    sayAlways(`${item.name} was not uploaded. ${why}`);
     // It cannot be read any more, or is another one.
     if (code === "mixed" || code === "unreadable") item.file = null;
     setState(item, "failed", why);
@@ -710,14 +764,23 @@ function addUploads(place, { id, files, putPaths, note }, isThere) {
   };
   document.addEventListener("visibilitychange", comeBack);
   window.addEventListener("online", comeBack);
+  // The box to write was opened or closed.
+  const sayWhere = () => (isHere() ? showAll() : window.removeEventListener("writing", sayWhere));
+  if (putPaths) window.addEventListener("writing", sayWhere);
 
   isUnderWay.leaving = LEAVE_UPLOADS;
   drafts.push(isUnderWay);
 
-  for (const { received, at, ...note } of unfinishedUploads(id)) {
-    addItem({ ...note, at: received, since: at, state: "lost", file: null, hasSent: true, batch: {} });
-  }
-  showAll();
+  takeUploadNotes(id).then((found) => {
+    undecided = [];
+    if (!isHere()) return;
+    for (const { received, at, ...note } of found) {
+      // Somebody was quicker, and has chosen it already.
+      const isThis = (one) => one.folder === note.folder && one.source === note.source && one.size === note.size;
+      if (!items.some(isThis)) addItem({ ...note, at: received, since: at, state: "lost", file: null, hasSent: true, batch: {} });
+    }
+    showAll();
+  });
 
   // Files that somebody has chosen for the folder that is shown.
   const add = (some, { path, shown }) => {
