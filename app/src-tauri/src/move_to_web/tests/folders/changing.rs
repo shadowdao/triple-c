@@ -7,7 +7,7 @@ use super::super::super::folders::repositories::Obstacle;
 use super::*;
 
 /// Runs this in `shop` whenever git was asked and before it is looked at again.
-fn meanwhile(world: &World, what: &str) {
+pub(in super::super) fn meanwhile(world: &World, what: &str) {
     let script = ask::ASK.replace(
         "  part after seen\n",
         &format!("  (unset GIT_DIR GIT_WORK_TREE GIT_CONFIG_COUNT GIT_OPTIONAL_LOCKS; cd '{}/shop' && {what}) >/dev/null 2>&1\n  part after seen\n", world.workspace.display()),

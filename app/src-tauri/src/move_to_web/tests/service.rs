@@ -82,6 +82,12 @@ pub struct Inner {
     tried: usize,
     /// How many pieces are on their way now, and the most that ever were.
     under_way: (usize, usize),
+    /// Whatever else was asked while a piece was on its way.
+    pub too_early: Vec<String>,
+    /// Small ones, as they are while somebody types, that were sent beside another one.
+    pub small_ahead: usize,
+    /// Somebody types from this piece on.
+    pub types_from: usize,
     /// How often a name is taken in `/workspace`. None: no name is free.
     pub places: std::collections::BTreeMap<String, Option<u32>>,
 }
@@ -310,7 +316,8 @@ impl Inner {
                 let mut there = json!({"received": data.len()});
                 if let Some((pace, typed)) = self.says {
                     there["pace"] = pace.into();
-                    there["typing"] = (self.pieces.len() < typed).into();
+                    let types_now = self.types_from > 0 && self.pieces.len() >= self.types_from;
+                    there["typing"] = (self.pieces.len() < typed || types_now).into();
                 }
                 if let Some(at_once) = self.at_once {
                     there["at_once"] = at_once.into();
@@ -351,8 +358,12 @@ async fn handle(
         .is_some_and(|query| query.ends_with("&ahead=yes"));
     let late = {
         let mut inner = service.inner();
-        // While two pieces are on their way, everything else has to wait.
-        assert!(is_piece || inner.under_way.0 < 2, "{what}");
+        // While a piece is on its way, everything else has to wait. An assertion here would
+        // only be a line that breaks.
+        if !is_piece && inner.under_way.0 > 0 {
+            inner.too_early.push(what.clone());
+        }
+        inner.small_ahead += usize::from(is_ahead && body.len() <= 32 << 10);
         inner.under_way.0 += usize::from(is_piece);
         inner.asked_ahead += usize::from(is_ahead);
         inner.under_way.1 = inner.under_way.1.max(inner.under_way.0);

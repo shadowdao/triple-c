@@ -13,7 +13,7 @@ use super::super::folders::shown::{Folder, Repository, Shown};
 use super::super::folders::{look, look_within, Folders};
 use super::*;
 
-mod changing;
+pub(super) mod changing;
 mod history;
 mod hostile;
 mod keys;

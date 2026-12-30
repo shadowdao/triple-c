@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::super::super::folders::ask;
 use super::super::super::folders::budget::Budget;
-use super::super::super::folders::history::weigh;
+use super::super::super::folders::history::{weigh, Against};
 use super::super::super::folders::repositories::Obstacle;
 use super::super::super::folders::sort::Why;
 use super::super::super::folders::tree::mark;
@@ -569,4 +569,15 @@ async fn the_main_branch_of_a_remote_that_is_gone_is_no_reason_to_ask() {
         .history
         .clone();
     assert!(history.open.is_empty(), "{:?}", history.open);
+}
+
+/// Beyond a thousand only their number is kept, so one more is one that nobody has seen.
+#[test]
+fn a_yes_covers_no_more_reasons_than_there_were() {
+    let of = |more| Against {
+        more,
+        ..Against::default()
+    };
+    assert!(of(3).is_within(&of(3).shown()) && of(2).is_within(&of(3).shown()));
+    assert!(!of(4).is_within(&of(3).shown()));
 }

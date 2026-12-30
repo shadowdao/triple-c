@@ -72,6 +72,7 @@ fn arrives(service: &Service) -> Option<tempfile::TempDir> {
     let inner = service.inner();
     let plan = inner.plan.clone().unwrap();
     assert_eq!(plan["format"], 2);
+    assert!(inner.too_early.is_empty(), "{:?}", inner.too_early);
     Sent(inner.raw.clone()).arrives_well(&plan)
 }
 
@@ -264,6 +265,26 @@ async fn where_two_are_no_faster_one_goes_after_another() {
     assert!(inner.pieces.len() >= 10, "{} pieces", inner.pieces.len());
 }
 
+/// Whoever types is slowed down by each piece in front of his keys.
+#[tokio::test]
+async fn while_somebody_types_no_second_one_goes_beside_the_first() {
+    let service = Service::start().await;
+    service.takes_files();
+    over_a_long_line(&service);
+    service.inner().types_from = 7;
+    let timing = Timing {
+        felt: Duration::ZERO,
+        ..SOON
+    };
+    let app = App::timed(world_with(12 << 10), timing);
+    app.begun_with(&service, &choice()).await;
+    app.done().await;
+    let inner = service.inner();
+    assert!(inner.asked_ahead > 0, "never two");
+    // The last piece of all can be a small one.
+    assert!(inner.small_ahead <= 1, "{} small ones", inner.small_ahead);
+}
+
 // ── breaks ───────────────────────────────────────────────────────────────────
 
 /// The line breaks at each of these pieces once: before it came, or before its answer.
@@ -438,6 +459,17 @@ async fn a_service_without_files_gets_none_and_the_rest_if_somebody_wants_that()
     let paths = inner.files.iter().flatten().map(|file| &file.path);
     assert!(!paths.clone().any(|path| path.contains("shed")));
     assert!(paths.count() > 5);
+}
+
+/// It is switched off after it has said what it takes.
+#[tokio::test]
+async fn a_service_that_refuses_the_plan_with_files_has_none() {
+    let service = Service::start().await;
+    service.takes_files();
+    service.instead("PUT /plan", 1, 409, json!({"code": "other_format"}));
+    let app = App::of(project(), memory());
+    app.begun_with(&service, &choice()).await;
+    assert_eq!(app.stopped().await.0, "no-files");
 }
 
 /// It is switched off between the sign-in and "Start".

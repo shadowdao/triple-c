@@ -8,6 +8,7 @@ use super::super::folders::choose::{Answer, Choice as FolderChoice};
 use super::super::folders::repositories::Obstacle;
 use super::super::folders::sort::Why as Cause;
 use super::super::plan::OfProject;
+use super::folders::changing::meanwhile;
 use super::folders::{agreed, kit, only, strings};
 use super::*;
 
@@ -35,6 +36,12 @@ impl World {
     /// Conversations and all that too, if `everything` is said.
     async fn plan_files(&self, choice: &FolderChoice, has_home: bool) -> Result<Plan, MoveError> {
         let mut folders = self.folders().await;
+        if !choice.more.is_empty() {
+            // As somebody ticks it: what is in there is only known after that.
+            let mut first = choice.clone();
+            first.keys.clear();
+            folders.choose(&self.inside(), &first).await?;
+        }
         let chosen = match folders.choose(&self.inside(), choice).await? {
             Answer::Ready(chosen) => chosen,
             Answer::Ask(open) => panic!("asks for {open:?}"),
@@ -451,6 +458,47 @@ async fn a_key_that_is_written_between_the_look_and_the_reading_does_not_come() 
     sent.arrives_well(&told(&copying));
 }
 
+/// The yes was to a file with an odd name, in which nothing was found.
+#[tokio::test]
+async fn a_yes_to_a_name_is_none_to_a_key_that_is_written_into_it() {
+    let world = project();
+    let path = "shop/src/secrets.rs";
+    let file = world.work(path, "fn main() {}\n");
+    world.commit("shop", "a part of the program");
+    let write = format!("echo '// {}' >> '{}'", a_key(), file.display());
+    world.before_tar(&write, true);
+    let mut choice = choice();
+    choice.keys.insert(path.to_string());
+    let mut copying = world.begin_files(&choice).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(why_of(&copying, path), Some(StayedWhy::HasKey));
+    for number in 1..=sent.0.len() {
+        assert!(!sent.files(number).contains(&path.to_string()));
+    }
+}
+
+/// Git writes the address into its log.
+#[tokio::test]
+async fn a_password_that_gets_into_a_log_meanwhile_does_not_come() {
+    let world = project();
+    let log = world.workspace.join("shop/.git/logs/HEAD");
+    let (user, password) = ("somebody", "Kq7-made-up-9Zt");
+    let write = format!(
+        "echo '0 0 G <g@example.invalid> 1 +0000\tpull: https://{user}:{password}@example.invalid/a.git' >> '{}'",
+        log.display()
+    );
+    world.before_tar(&write, true);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    for (at, data) in sent.0.iter().enumerate() {
+        let files = unpacked(data, at as u32 + 1);
+        let has_it = |file: &Packed| String::from_utf8_lossy(&file.data).contains(password);
+        assert!(!files.iter().any(has_it), "in bundle {}", at + 1);
+    }
+}
+
 #[tokio::test]
 async fn what_can_run_something_and_is_new_stays_and_is_named() {
     let world = project();
@@ -466,6 +514,24 @@ async fn what_can_run_something_and_is_new_stays_and_is_named() {
         assert!(!is_there(&root, "shed/.envrc"));
         assert_eq!(there(&root, "shed/other.txt"), "fine\n");
     }
+}
+
+/// Nobody looks for keys in what can be made again, until it is ticked.
+#[tokio::test]
+async fn a_key_in_a_ticked_line_comes_with_its_yes() {
+    let world = project();
+    let path = "shop/node_modules/own/config.js";
+    world.work(path, format!("token = '{}'\n", a_key()));
+    let choice = FolderChoice {
+        more: strings(&["shop/node_modules"]),
+        keys: strings(&[path]),
+        ..choice()
+    };
+    let mut copying = world.begin_files(&choice).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(why_of(&copying, path), None);
+    assert!(sent.files(1).contains(&path.to_string()));
 }
 
 #[tokio::test]
@@ -562,6 +628,24 @@ async fn a_repository_in_which_somebody_never_rests_comes_without_its_history() 
         assert_eq!(there(&root, "shop/a.txt"), "changed\n");
         assert!(!is_there(&root, "shop/.git"));
     }
+}
+
+/// Three times it changes while git is asked: one look gives up then, and another one follows.
+#[tokio::test]
+async fn somebody_who_is_soon_done_in_a_repository_is_waited_for() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    let times = world.home.join("times");
+    meanwhile(
+        &world,
+        &format!(
+            "echo >>'{0}'; [ $(wc -l <'{0}') -gt 3 ] || touch .git/HEAD",
+            times.display()
+        ),
+    );
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    assert!(sent.files(1).contains(&"shop/.git/HEAD".to_string()));
 }
 
 #[tokio::test]
