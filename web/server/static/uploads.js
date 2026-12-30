@@ -220,10 +220,10 @@ function addUploads(place, { id, files }, isThere) {
   };
 
   const wordsOf = ({ state, why, at, size, changed, there, isChecking, isLate }) => {
-    const much = `${amount(at)} of ${amount(size)}`;
+    const much = `${sizeOf(at)} of ${sizeOf(size)}`;
     switch (state) {
       case "waits":
-        return at > 0 ? `${much}. It waits for its turn.` : `${amount(size)}. It waits for its turn.`;
+        return at > 0 ? `${much}. It waits for its turn.` : `${sizeOf(size)}. It waits for its turn.`;
       case "works":
         if (why) return `${much}. ${why}`;
         return isChecking ? `${much}. Comparing it with the file on your device.` : `${much}.`;
@@ -232,10 +232,10 @@ function addUploads(place, { id, files }, isThere) {
       case "paused":
         return `${much}. Paused.`;
       case "lost":
-        if (at === 0) return `${amount(size)}. It was not finished when the page was closed. Choose the same file again.`;
+        if (at === 0) return `${sizeOf(size)}. It was not finished when the page was closed. Choose the same file again.`;
         return `${much} had come, and then the page was closed. Choose the same file again, and it goes on from there.`;
       case "done":
-        return isLate ? `${amount(size)}. It was uploaded already, before it could be cancelled.` : `${amount(size)}. Uploaded.`;
+        return isLate ? `${sizeOf(size)}. It was uploaded already, before it could be cancelled.` : `${sizeOf(size)}. Uploaded.`;
       case "cancelling":
         return `It is being cancelled. Its last part was on its way already, so it is asked what became of it.`;
       case "skipped":
@@ -247,7 +247,7 @@ function addUploads(place, { id, files }, isThere) {
   const whatIsThere = ({ kind, size, changed }, mySize, myTime) => {
     if (kind !== "file") return `Something else has this name already, which cannot be replaced: a ${kind === "other" ? "device or the like" : kind}.`;
     const since = changed ? moment(changed) : "at a time that is not known";
-    return `It is there already: ${amount(size ?? 0)}, changed ${since}. Yours: ${amount(mySize)}, changed ${moment(myTime)}.`;
+    return `It is there already: ${sizeOf(size ?? 0)}, changed ${since}. Yours: ${sizeOf(mySize)}, changed ${moment(myTime)}.`;
   };
 
   const addItem = (item) => {
@@ -288,7 +288,7 @@ function addUploads(place, { id, files }, isThere) {
       input.value = "";
       if (!file || item.state !== "lost") return;
       if (file.size !== item.size) {
-        problem.textContent = `This is not the same file: it has ${amount(file.size)}, and ${item.source} had ${amount(item.size)}.`;
+        problem.textContent = `This is not the same file: it has ${sizeOf(file.size)}, and ${item.source} had ${sizeOf(item.size)}.`;
         return;
       }
       takeUp(item, file);
@@ -661,7 +661,7 @@ function addUploads(place, { id, files }, isThere) {
       return;
     }
     const isFull = code === "no_room" && error.needed;
-    const why = isFull ? `The system has ${amount(error.free ?? 0)} free, and this needs ${amount(error.needed)}.` : sentence(error.message);
+    const why = isFull ? `The system has ${sizeOf(error.free ?? 0)} free, and this needs ${sizeOf(error.needed)}.` : sentence(error.message);
     said.textContent = `${item.name} was not uploaded. ${why}`;
     // It cannot be read any more, or is another one.
     if (code === "mixed" || code === "unreadable") item.file = null;
@@ -724,7 +724,7 @@ function addUploads(place, { id, files }, isThere) {
       const about = { folder: path, folderShown: shown, name: file.name, source: file.name, size: file.size, changed: file.lastModified };
       const item = addItem({ ...about, file, batch, at: 0, since: Date.now(), isNew: true });
       if (file.size > MOST_UPLOAD) {
-        setState(item, "failed", `It has ${amount(file.size)}. At most ${amount(MOST_UPLOAD)} can be uploaded here. For more, use scp or rsync in a terminal.`);
+        setState(item, "failed", `It has ${sizeOf(file.size)}. At most ${sizeOf(MOST_UPLOAD)} can be uploaded here. For more, use scp or rsync in a terminal.`);
         [item.file, item.isTooLarge] = [null, true];
       }
     }

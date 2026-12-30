@@ -1181,7 +1181,7 @@ const TESTS = {
     await drop(page, ["a.txt", "b.txt", "c.txt", "d.txt"].map((name) => ({ name, text: "newer" })));
     for (const name of ["a.txt", "b.txt", "c.txt"]) await says(page, name, "It is there already");
     const words = await upload(page, "a.txt").locator(".seen").textContent();
-    check(/: 1 KB, changed .*2023.*Yours: 1 KB, changed .*2026/.test(words), words);
+    check(/: 3 bytes, changed .*2023.*Yours: 5 bytes, changed .*2026/.test(words), words);
     await says(page, "d.txt", "cannot be replaced: a folder.");
     check(!(await upload(page, "d.txt").getByRole("button", { name: /^Replace/ }).isVisible()), "a folder could be replaced");
     check(read("workspace/a.txt").toString() === "old", "it was replaced without a question");
