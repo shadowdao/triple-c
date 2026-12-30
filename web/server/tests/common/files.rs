@@ -36,6 +36,10 @@ pub struct Knobs {
     pub is_too_much: bool,
     /// Whether it never reads what it has said it will send.
     pub is_stuck: bool,
+    /// The Python program that runs instead of the one that sends a file.
+    pub instead: Option<String>,
+    /// Whether the agent never reads what such a program is given.
+    pub is_deaf: bool,
     /// How many programs that send a file run now, and how many did in all.
     pub sending: usize,
     pub sent: usize,
@@ -155,6 +159,11 @@ async fn attach(State(tree): State<Tree>, upgrade: WebSocketUpgrade) -> Response
             command.args(["-c", "printf %s \"$0\"; exec cat >/dev/null", &said]);
             command.stdout(Stdio::piped());
         }
+        let instead = tree.knobs().instead.clone();
+        if let Some(program) = instead {
+            command = tokio::process::Command::new("/usr/bin/python3");
+            command.args(["-I", "-c", &program]).stdout(Stdio::piped());
+        }
         let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
         {
             let mut knobs = tree.knobs();
@@ -177,6 +186,7 @@ async fn attach(State(tree): State<Tree>, upgrade: WebSocketUpgrade) -> Response
                 code.unwrap_or(137)
             })
         };
+        let is_deaf = tree.knobs().is_deaf;
         let started = json!({ "type": "started", "exec_id": "a" }).to_string();
         let _ = socket.send(Message::Text(started.into())).await;
         loop {
@@ -189,7 +199,7 @@ async fn attach(State(tree): State<Tree>, upgrade: WebSocketUpgrade) -> Response
                         break;
                     }
                 }
-                given = socket.recv() => match given {
+                given = socket.recv(), if !is_deaf => match given {
                     Some(Ok(Message::Binary(data))) if !tree.knobs().is_stuck => {
                         if let Some(input) = &mut input {
                             let _ = input.write_all(&data).await;

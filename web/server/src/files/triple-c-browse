@@ -247,7 +247,9 @@ def opened_file(path):
 
 def state_of(descriptor):
     about = os.fstat(descriptor)
-    return b"%x-%x" % (about.st_ino, about.st_mtime_ns), about.st_size
+    # Whoever writes can set back the time of the content, but not the one of any change.
+    times = about.st_mtime_ns, about.st_ctime_ns
+    return b"%x-%x-%x" % (about.st_ino, *times), about.st_size
 
 
 def look(path):

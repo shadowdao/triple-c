@@ -2527,7 +2527,9 @@ run at once in a system, so that terminals can always start.
 the browser gets by itself. The link works for 24 hours, for the same person and only while they are signed in. If a
 download is cut off, the browser can go on where it was (`Range`), as long as the file is still the same. **A file
 that changes while it is sent breaks off**, and one that something always writes to, such as a log, never comes as a
-whole: copy it first.
+whole: copy it first. A new name or other rights for it, or another file put in its place, end the download too. Only a
+program that writes through memory (`mmap`, as some databases do) can go unnoticed for a while, and then the file that
+comes can be mixed from old and new.
 
 - A person can have 2 downloads at once, and all together 12. A file can have 16 GB.
 - All downloads of a person together get at most 20 MB a second, and 512 KB while they type in a terminal. On a narrow
@@ -2537,7 +2539,9 @@ whole: copy it first.
 - A file always comes as something to save (`Content-Disposition: attachment`), without its type, and is never shown as
   a page: what is in it could be anybody's.
 - Downloads end when the person signs out or may no longer do it, which is looked at every 10 seconds, when a system
-  is updated, and if the browser takes nothing for a minute. The program in the system ends with them.
+  is updated, and if the browser takes nothing for a minute, or the system gives nothing. So do those that bring less
+  than 64 KiB in a minute, unless the service itself slows them down; the last 256 KiB have ten minutes. The program in
+  the system ends with them.
 - The activity log has each as `download_file`, with the bytes that were sent and no name.
 - A proxy in front of the service must not end a request that takes long, and should pass on what it gets at once;
   nginx is told so by a header.

@@ -166,7 +166,7 @@ pub struct Download {
     next: Next,
     hub: Hub,
     timing: FileTiming,
-    /// How long the browser may take nothing.
+    /// How long the browser may take nothing, and the system give nothing or not read.
     stuck: Duration,
 }
 
@@ -219,7 +219,9 @@ impl Download {
     /// Sends it to its end. `sent` counts what the browser was given.
     pub async fn run(mut self, to: &Giver, sent: &mut u64) -> Result<(), AgentError> {
         let mut way = Way::new(self.timing.most);
+        let mut speed = Speed::new(self.stuck);
         while self.left > 0 || way.ahead > 0 {
+            let begin = Instant::now();
             let (pace, most) = match self.hub.is_typing(self.owner) {
                 true => (self.timing.quiet, self.timing.quiet.ahead),
                 false => (self.timing.most, way.most),
@@ -228,13 +230,16 @@ impl Download {
             let may_grant = piece > 0 && (way.ahead == 0 || way.ahead + piece <= most);
             tokio::select! {
                 () = turn(&self.next, piece, pace.rate), if may_grant => {
-                    self.program.grant(piece).await?;
+                    let granted = timeout(self.stuck, self.program.grant(piece)).await;
+                    granted.map_err(|_| AgentError::TimedOut)??;
                     self.left -= piece;
                     way.is_granted(piece, Instant::now());
                 }
                 data = self.program.next() => {
                     let data = data?;
                     let count = data.len() as u64;
+                    // Not the time in which the service itself held it up.
+                    let begin = if may_grant { Instant::now() } else { begin };
                     // It says more than it was asked for.
                     if !way.has_come(count, Instant::now()) {
                         return Err(AgentError::Broken);
@@ -242,6 +247,9 @@ impl Download {
                     let given = timeout(self.stuck, to.0.send(Ok(data))).await;
                     given.map_err(|_| AgentError::TimedOut)?.map_err(|_| AgentError::NotConnected)?;
                     *sent += count;
+                    if !speed.is_enough(count, begin.elapsed(), self.left == 0) {
+                        return Err(AgentError::TimedOut);
+                    }
                 }
                 // The disk there does not answer.
                 () = sleep_until(way.waits_since + self.stuck), if way.ahead > 0 => {
@@ -250,6 +258,45 @@ impl Download {
             }
         }
         Ok(())
+    }
+}
+
+/// The least that has to come in the time in which something must, so that nobody holds a place
+/// with a byte now and then.
+const LEAST_SPEED: u64 = 64 << 10;
+/// How many times as long the rest may take, once all is granted. It can be less than that.
+const REST: u32 = 10;
+
+struct Speed {
+    time: Duration,
+    came: u64,
+    took: Duration,
+    rest_took: Duration,
+}
+
+impl Speed {
+    fn new(time: Duration) -> Speed {
+        Speed {
+            time,
+            came: 0,
+            took: Duration::ZERO,
+            rest_took: Duration::ZERO,
+        }
+    }
+
+    /// Whether it goes on fast enough, now that so much came after such a time.
+    fn is_enough(&mut self, bytes: u64, took: Duration, is_rest: bool) -> bool {
+        if is_rest {
+            self.rest_took += took;
+            return self.rest_took < self.time * REST;
+        }
+        (self.came, self.took) = (self.came + bytes, self.took + took);
+        if self.took < self.time {
+            return true;
+        }
+        let came = std::mem::take(&mut self.came);
+        self.took = Duration::ZERO;
+        came >= LEAST_SPEED
     }
 }
 
@@ -396,6 +443,18 @@ mod tests {
         };
         let (next, ()) = tokio::join!(downloads.place(user), ends);
         assert!(next.is_ok());
+    }
+
+    #[test]
+    fn a_minute_has_to_bring_something_and_the_rest_has_ten() {
+        let [second, minute] = [1, 60].map(Duration::from_secs);
+        let mut speed = Speed::new(minute);
+        // Each minute is looked at for itself.
+        assert!((0..60).all(|_| speed.is_enough(LEAST_SPEED / 60 + 1, second, false)));
+        assert!((0..59).all(|_| speed.is_enough(1, second, false)));
+        assert!(!speed.is_enough(1, second, false));
+        assert!((0..599).all(|_| speed.is_enough(1, second, true)));
+        assert!(!speed.is_enough(1, second, true));
     }
 
     #[test]

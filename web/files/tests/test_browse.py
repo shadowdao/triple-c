@@ -734,23 +734,29 @@ class Sending(Test):
             (self.work / "new").write_bytes(b"x" * 300_000)
             os.replace(self.work / "new", self.file)
 
-        for change, breaks_off in (
-            (grows, True),
-            (lambda: os.truncate(self.file, 100_000), True),
-            (lambda: self.file.write_bytes(b"x" * 300_000), True),
-            # It is still open, and still the same.
-            (is_exchanged, False),
+        def is_written_and_looks_old():
+            self.file.write_bytes(b"x" * 300_000)
+            os.utime(self.file, (1, 1))
+
+        for change in (
+            None,
+            grows,
+            lambda: os.truncate(self.file, 100_000),
+            lambda: self.file.write_bytes(b"x" * 300_000),
+            is_written_and_looks_old,
+            is_exchanged,
         ):
             self.file.write_bytes(self.content)
             os.utime(self.file, (1, 1))
             program = self.begun()
             program.stdin.write(b"1000\n")
             found = self.read(program, 1000)
-            change()
+            if change:
+                change()
             program.stdin.write(b"299000\n")
             found += self.read(program, 1 << 20)
-            self.assertEqual(found, self.content if not breaks_off else self.content[: len(found)])
-            self.assertEqual(len(found) == 300_000, not breaks_off)
+            self.assertEqual(found, self.content[: len(found)])
+            self.assertEqual(len(found) == 300_000, not change)
             program.wait(10)
 
     def test_another_file_is_not_sent(self):
@@ -759,7 +765,10 @@ class Sending(Test):
             self.refuses_to_send("changed", digits(self.file), *wrong, 0, 1)
         self.refuses_to_send("usage", digits(self.file), version, size, 0, size + 1)
         self.refuses_to_send("usage", digits(self.file), version, size, 2, 1)
-        os.utime(self.file, (1, 1))
+        # Whoever writes to it can set its time, as builds do that always give the same.
+        about = self.file.stat()
+        self.file.write_bytes(b"x" * size)
+        os.utime(self.file, ns=(about.st_atime_ns, about.st_mtime_ns))
         self.refuses_to_send("changed", digits(self.file), version, size, 0, 1)
 
     def test_only_ordinary_files_are_opened(self):

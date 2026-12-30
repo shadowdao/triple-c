@@ -29,7 +29,7 @@ const LONGEST: Duration = Duration::from_secs(20);
 /// The same for sending a file, which ends by itself long before if nobody listens.
 const LASTS: &str = "86400";
 /// The longest version of a file.
-pub(super) const MOST_VERSION: usize = 48;
+pub(super) const MOST_VERSION: usize = 80;
 
 /// The largest answer, and that of a list.
 const ANSWER: usize = 1024;

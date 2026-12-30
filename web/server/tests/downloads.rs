@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use triple_c_web::files::MOST_DOWNLOADS;
+use triple_c_web::files::{Pace, MOST_DOWNLOADS};
 use triple_c_web::systems::SystemId;
 use triple_c_web::updates::door::{Leaf, Shut};
 use triple_c_web::AppState;
@@ -444,7 +444,7 @@ async fn what_cannot_be_downloaded_says_why() {
     for state in [
         json!({ "ok": true, "version": "../x", "size": 1 }),
         json!({ "ok": true, "version": "", "size": 1 }),
-        json!({ "ok": true, "version": "a".repeat(49), "size": 1 }),
+        json!({ "ok": true, "version": "a".repeat(81), "size": 1 }),
         json!({ "ok": true, "version": "a", "size": -1 }),
     ] {
         world.tree.knobs().says = Some((state.to_string(), 0));
@@ -552,7 +552,12 @@ async fn a_download_ends_with_the_right_to_it() {
     let every = Duration::from_millis(300);
     let world = World::with(|state| state.terminal_timing.check_every = every).await;
     let pool = world.setup.pool.clone();
-    for what in ["setting", "door", "sessions"] {
+    let is_blocked = async |is_so: bool| {
+        let query = sqlx::query("UPDATE users SET blocked = $1 WHERE id = $2");
+        let query = query.bind(is_so).bind(world.setup.ann);
+        query.execute(&pool).await.unwrap();
+    };
+    for what in ["setting", "door", "blocked", "sessions"] {
         let mut answer = world.begun().await;
         // It goes on while nothing is changed.
         tokio::time::sleep(4 * every).await;
@@ -563,6 +568,7 @@ async fn a_download_ends_with_the_right_to_it() {
                 let hub = &world.setup.state.hub;
                 hub.move_door(world.system, Leaf::Closed(Shut::Update));
             }
+            "blocked" => is_blocked(true).await,
             _ => {
                 let query = sqlx::query("DELETE FROM sessions");
                 query.execute(&pool).await.unwrap();
@@ -572,7 +578,85 @@ async fn a_download_ends_with_the_right_to_it() {
         assert!((answer.rest().await as u64) < LARGE - 1000);
         world.setup.state.hub.move_door(world.system, Leaf::Open);
         world.set("allowed").await;
+        is_blocked(false).await;
     }
+    world.setup.finish().await;
+}
+
+/// A system that says `sends`, forever if need be, until its input ends.
+fn instead(sends: &str) -> Option<String> {
+    Some(format!(
+        r#"
+import os, sys, threading, time
+def ends():
+    while os.read(0, 1 << 16):
+        pass
+    os._exit(1)
+threading.Thread(target=ends, daemon=True).start()
+print('{{"ok":true}}', flush=True)
+# Until something was granted.
+time.sleep(1)
+while True:
+    {sends}
+"#
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_system_that_never_reads_what_it_is_told_holds_no_download() {
+    let world = World::with(|state| {
+        state.terminal_timing.stuck = Duration::from_secs(2);
+        // What it is told before the first byte comes is more than the way there holds.
+        state.file_timing.most = Pace {
+            rate: 1 << 40,
+            ahead: 64 << 10,
+            piece: 1,
+        };
+    })
+    .await;
+    world.tree.knobs().instead = instead("os.write(1, b'x'); time.sleep(0.1)");
+    world.tree.knobs().is_deaf = true;
+    let link = world.link("large").await;
+    let mut answer = world.get(&link, &[]).await;
+    assert_eq!(answer.status, 200);
+    let rest = timeout(Duration::from_secs(60), answer.rest()).await;
+    rest.expect("it is held");
+    world.has_ended(Duration::from_secs(5)).await;
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_that_hardly_goes_on_ends_but_not_the_rest_of_one() {
+    let stuck = Duration::from_secs(2);
+    let world = World::with(|state| state.terminal_timing.stuck = stuck).await;
+    world.write("small", &[0; 40]);
+    let small = world.link("small").await;
+    let large = world.link("large").await;
+    world.tree.knobs().instead = instead("os.write(1, b'x'); time.sleep(0.1)");
+    let mut answer = world.get(&small, &[]).await;
+    assert_eq!(answer.rest().await, 40);
+    let mut answer = world.get(&large, &[]).await;
+    assert_eq!(answer.status, 200);
+    let rest = timeout(Duration::from_secs(20), answer.rest()).await;
+    assert!(rest.expect("it goes on") > 0);
+    world.has_ended(Duration::from_secs(5)).await;
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_that_the_service_slows_down_goes_on() {
+    let world = World::with(|state| {
+        state.terminal_timing.stuck = Duration::from_secs(2);
+        state.file_timing.most = Pace {
+            rate: 8 << 10,
+            ahead: 1 << 10,
+            piece: 1 << 10,
+        };
+    })
+    .await;
+    world.write("some", &[7; 48 << 10]);
+    let link = world.link("some").await;
+    assert_eq!(world.get(&link, &[]).await.rest().await, 48 << 10);
     world.setup.finish().await;
 }
 
