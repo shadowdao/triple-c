@@ -1253,6 +1253,8 @@ def place_folder(log, project, name):
                 # Noted first: from here on files of the repositories are missing in the tree.
                 log.note(name, {**item, "step": "plain", "status": "placed", "history": lost})
                 build(move, project, name, number, lost)
+        if not lost:
+            make_modules(log, project, name)
         folders, files, links, _ = project.parts(name, lost)
         item["links"] = len(links)
         runs = runs_of(files, links, folders, project.leads)
@@ -1270,6 +1272,26 @@ def place_folder(log, project, name):
         give_name(log, project, name, number, item)
     except OSError as error:
         log.note(name, {**item, "step": "ended", **why_not(error)})
+
+
+def make_modules(log, project, name):
+    """The empty folder of each submodule that was not fetched. Without it git says that somebody
+    has removed the submodule, and the next `git commit -a` would do so."""
+    folders, tree = project.folders_of[name], tree_of(log.move, list(project.folders).index(name))
+    taken = {*project.files.get(name, ()), *project.links_of[name], *project.made[name]}
+    for one in project.repositories.values():
+        # Of an earlier version of this program there is no list.
+        found = log.asked.get(("index", one.place), {}).get("modules", ()) if one.top == name else ()
+        for module in found:
+            path = f"{one.place}/{module}"
+            above = [path]
+            while "/" in above[-1]:
+                above.append(os.path.dirname(above[-1]))
+            new = [each for each in above if each not in folders]
+            if not new or not is_place(path) or taken.intersection(new) or len(folders) + len(new) > MOST_INSIDE:
+                continue
+            with folder(path[len(name) + 1 :], lambda _: None, tree, 0o755):
+                folders.update(new)
 
 
 def build(move, project, name, number, is_plain):
@@ -1558,7 +1580,7 @@ class BadIndex(Exception):
     """It has a path that git would never have written there."""
 
 
-def index_of(git, place):
+def index_of(git, place, modules=None):
     """What git reads in its index. The file itself is another one after each `git status`. Git
     looks at a name when it adds it, and not when it reads the file: with `.git/hooks/x` in it, the
     next `git checkout -- .` would write that."""
@@ -1571,6 +1593,9 @@ def index_of(git, place):
             raise BadIndex
         if mode == b"120000" and is_like(LIKE_MODULES, parts[-1]):
             raise BadIndex
+        if mode == b"160000" and modules is not None and len(modules) < MOST_REPOSITORIES:
+            with contextlib.suppress(UnicodeDecodeError):
+                modules.append(path.decode())
     return found.hexdigest()
 
 
@@ -1605,13 +1630,14 @@ def replaces(path):
 def look_at_index(git, place):
     if replaces(git + "/packed-refs"):
         return {"words": ["replace"]}
+    modules = []
     try:
-        index_of(git, place)
+        index_of(git, place, modules)
     except BadIndex:
         return {"words": ["index"]}
     except NoGit as error:
         return {"words": [error.word]}
-    return {"words": []}
+    return {"words": [], "modules": modules}
 
 
 def history_lost(log, project, name, number):

@@ -911,6 +911,29 @@ class RealGit(Desk):
         self.assertEqual(git(there, "config", "submodule.a/lib.url").strip(), "https://git.example.com/lib.git")
         self.goes_back()
 
+    def test_a_submodule_that_was_not_fetched_does_not_look_removed(self):
+        self.with_submodule()
+        shop = self.desktop / "clone"
+        git(self.desktop, "clone", "-q", str(self.desktop / "shop"), str(shop))
+        git(shop, "worktree", "add", "-q", "--detach", "../side")
+        self.assertEqual((git(shop, "status", "--porcelain"), list((shop / "vendor/lib").iterdir())), ("", []))
+        self.arrives("clone", "side")
+        for name in ("clone", "side"):
+            there = self.workspace / name
+            self.assertEqual(git(there, "status", "--porcelain"), "", name)
+            (there / "a").write_text("again\n")
+            git(there, "commit", "-q", "-a", "-m", "Only a file")
+            self.assertEqual(git(there, "show", "--name-only", "--format="), "a\n", name)
+        self.works("take-back", MOVE)
+        self.assertTrue((self.workspace / "clone/vendor/lib").is_dir())
+
+    def test_the_folder_of_a_submodule_goes_back_too(self):
+        self.with_submodule()
+        git(self.desktop, "clone", "-q", str(self.desktop / "shop"), str(self.desktop / "clone"))
+        self.arrives("clone")
+        self.assertTrue((self.workspace / "clone/vendor/lib").is_dir())
+        self.goes_back()
+
     def test_worktrees_inside_and_beside(self):
         shop = self.with_worktrees()
         self.arrives("shop", "fix")
