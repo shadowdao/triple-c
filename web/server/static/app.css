@@ -3072,6 +3072,10 @@ main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
   }
 
   /* There is only room for a sign. */
+  main:has(#terminal:not([hidden])) #files {
+    padding-inline: var(--space-2);
+  }
+
   #files .whole {
     position: absolute;
     overflow: hidden;

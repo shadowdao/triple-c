@@ -838,7 +838,7 @@ const TESTS = {
     const page = await phone.newPage();
     page.on("pageerror", (error) => world.problems.push(`error in the page: ${error.message}`));
     page.on("console", (message) => /Content Security Policy/.test(message.text()) && world.problems.push(message.text()));
-    const { width } = page.viewportSize();
+    const { width, height } = page.viewportSize();
     const fits = async (where) => {
       const { wide, small } = await page.evaluate(() => {
         const seen = [...document.querySelectorAll(".files button, .uploads button, dialog button")].filter((one) => one.checkVisibility());
@@ -861,6 +861,17 @@ const TESTS = {
     await attach(page);
     await fits("the terminal");
     await shot("terminal");
+    // The narrowest phones, with all that can be in the bar at once.
+    await page.evaluate(() => {
+      for (const id of ["aloud", "write", "files", "finish"]) document.getElementById(id).hidden = false;
+      document.querySelector("#aloud .whole").textContent = "Read aloud";
+    });
+    await page.setViewportSize({ width: 360, height: 740 });
+    const out = await page.evaluate(() => [...document.querySelectorAll(".bar > *")].filter((one) => one.checkVisibility() && one.getBoundingClientRect().right > innerWidth).map((one) => one.id));
+    check(out.length === 0, `not on the screen: ${out}`);
+    check((await page.evaluate(() => document.documentElement.scrollWidth)) <= 360, "the bar is too wide");
+    await shot("terminal-full");
+    await page.setViewportSize({ width, height });
     await page.getByRole("link", { name: "Files of box" }).tap();
     // In the same tab: the page has all of the screen.
     await shows(page, "shop", long, "small.txt");
