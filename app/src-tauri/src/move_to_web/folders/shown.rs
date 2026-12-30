@@ -8,13 +8,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
-use super::choose::{amounts, hooks, lost, Amount, Choice};
+use super::choose::{amounts, hooks, lost, over, Amount, Choice, Chosen};
 use super::config::Lost;
 use super::links::Word;
-use super::repositories::{Belongs, Obstacle};
+use super::names::in_git;
+use super::repositories::{is_git, Belongs, Obstacle};
 use super::sort::{Fate, Why};
 use super::tree::{mark, Id, Kind, ROOT};
 use super::Folders;
+use crate::move_to_web::error::OverLimit;
 use crate::move_to_web::{keys, rules};
 
 /// A folder that is larger is only copied if somebody ticks it.
@@ -98,6 +100,36 @@ pub struct History {
     pub amount: Amount,
 }
 
+/// Whether a remote has all of it. Then to clone it there is quicker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Pushed {
+    /// Every commit that a branch, a tag, a note or a worktree names is with a remote that
+    /// can be used there, and nothing is changed or stashed. Only then may a page say so.
+    All,
+    NotAll,
+    Unknown,
+}
+
+/// What stays, or arrives in another way, and has no line, key or obstacle of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Aside {
+    /// A submodule that has no folder here, but has commits in `.git/modules`.
+    Submodule,
+    /// A worktree whose folder is outside of the project or gone. Its commits come, but
+    /// nothing names those that are on no branch, and what is staged there stays.
+    Worktree,
+    /// Git could not use this bare repository there: it is empty, or something of it stays.
+    BareRepository,
+    /// Something in a `.git` that git itself does not make.
+    InGit,
+    /// It is not made there.
+    EmptyFolder,
+    /// An absolute link into its own folder becomes a relative one. Git will call it changed.
+    TurnedLink,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Repository {
     #[serde(flatten)]
@@ -106,13 +138,14 @@ pub struct Repository {
     pub of: Option<String>,
     pub is_worktree: bool,
     pub branch: Option<String>,
-    /// Commits that no remote is known to have. None if git could not say it.
+    /// Commits that no remote is known to have, whatever names them. None if nobody can say it.
     pub ahead: Option<u64>,
     /// Files that are changed or new.
     pub changed: u64,
     pub stashes: u64,
-    /// All of it is with a remote: to clone it there is quicker.
-    pub is_all_pushed: bool,
+    /// Files that git was told not to look at: they may be changed or not.
+    pub unwatched: u64,
+    pub pushed: Pushed,
     /// Why only its files can come.
     pub obstacles: BTreeSet<Obstacle>,
     pub history: History,
@@ -144,6 +177,10 @@ pub struct Folder {
     pub more_doubtful: u64,
     pub repositories: Vec<Repository>,
     pub stays: BTreeMap<Why, Named>,
+    /// The rest of what does not come as it is, for one short list.
+    pub aside: BTreeMap<Aside, Named>,
+    /// It alone is more than one copy can hold.
+    pub over: Option<OverLimit>,
     /// Too large to be searched for keys, or no text.
     pub not_searched: Named,
     /// Links that lead out of the folder.
@@ -164,6 +201,8 @@ pub struct Shown {
     pub more_runs: u64,
     /// Some folder could not be read to its end.
     pub is_incomplete: bool,
+    /// All that is ticked from the start is more than one copy can hold.
+    pub over: Option<OverLimit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -178,6 +217,41 @@ pub struct Loose {
 /// For people, however it is called.
 pub fn name(path: &str) -> String {
     rules::shown(&keys::blanked_path(path), MOST_NAME)
+}
+
+/// In a `.git`: it comes, git makes it again, or it is said in another place.
+fn is_usual_in_git(name: &str) -> bool {
+    const USUAL: &[&str] = &[
+        "HEAD",
+        "index",
+        "packed-refs",
+        "shallow",
+        "refs",
+        "logs",
+        "objects",
+        "info",
+        "lfs",
+        "modules",
+        "worktrees",
+        "hooks",
+        "config",
+        "config.worktree",
+        "locked",
+        "description",
+        "branches",
+        "commondir",
+        "gitdir",
+        "COMMIT_EDITMSG",
+        "ORIG_HEAD",
+        "FETCH_HEAD",
+        "AUTO_MERGE",
+        "MERGE_MSG",
+        "MERGE_RR",
+        "SQUASH_MSG",
+        "gc.log",
+        "gc.pid",
+    ];
+    USUAL.contains(&name) || name.starts_with("sharedindex.") || name.starts_with("fsmonitor--")
 }
 
 fn thing(path: String) -> Thing {
@@ -206,6 +280,8 @@ impl Folders {
             })
             .collect();
 
+        // Only then does it have to be known of which.
+        let is_over = over(&all).is_some();
         let mut folders: HashMap<Id, Folder> = HashMap::new();
         for id in tree.children(ROOT).iter().copied() {
             let path = tree.path(id);
@@ -213,9 +289,14 @@ impl Folders {
                 (Fate::Folder, Kind::Folder) => {
                     let amount = all.folders.get(&path).cloned().unwrap_or_default();
                     let is_empty = amount.files + amount.links == 0;
+                    let is_alone = |one: &str| one == path;
+                    let over = is_over
+                        .then(|| over(&self.settle(is_alone, &none, &HashSet::new())))
+                        .flatten();
                     let folder = Folder {
                         name: name(&path),
-                        is_on: !is_empty && amount.bytes <= MOST_TICKED,
+                        is_on: !is_empty && amount.bytes <= MOST_TICKED && over.is_none(),
+                        over,
                         amount,
                         path,
                         ..Folder::default()
@@ -245,7 +326,16 @@ impl Folders {
                 _ => {}
             }
         }
+        if is_over {
+            let on: HashSet<&str> = folders
+                .values()
+                .filter(|one| one.is_on)
+                .map(|one| one.path.as_str())
+                .collect();
+            found.over = over(&self.settle(|one| on.contains(one), &none, &HashSet::new()));
+        }
         self.fill(&mut folders, &all.left_links);
+        self.set_aside(&mut folders, &all);
         for (number, one) in self.repositories(&none) {
             let top = tree.top(self.repositories[number].place);
             if let Some(folder) = folders.get_mut(&top) {
@@ -320,6 +410,84 @@ impl Folders {
         }
     }
 
+    fn set_aside(&self, folders: &mut HashMap<Id, Folder>, all: &Chosen) {
+        let tree = &self.tree;
+        let mut add = |why: Aside, id: Id| {
+            if let Some(folder) = folders.get_mut(&tree.top(id)) {
+                let named = folder.aside.entry(why).or_default();
+                named.add(|| name(&tree.path(id)));
+            }
+        };
+        for one in &self.repositories {
+            for id in &one.left_modules {
+                add(Aside::Submodule, *id);
+            }
+            for id in &one.left_worktrees {
+                add(Aside::Worktree, *id);
+            }
+            // If all of it stays, that is said with it.
+            let git = one.git.filter(|_| one.obstacles.is_empty());
+            for part in git.map_or(&[][..], |git| tree.children(git)) {
+                if !is_usual_in_git(tree.name(*part)) {
+                    add(Aside::InGit, *part);
+                }
+            }
+        }
+        for link in &all.turned_links {
+            if let Some(id) = tree.find(ROOT, link) {
+                add(Aside::TurnedLink, id);
+            }
+        }
+
+        // Of each folder: whether something is in it that is no folder.
+        let mut is_empty = vec![true; tree.count()];
+        for id in tree.ids() {
+            if tree[id].kind != Kind::Folder || tree[id].has(mark::UNREADABLE | mark::TOO_DEEP) {
+                for one in tree.up(id) {
+                    if !std::mem::replace(&mut is_empty[one as usize], false) {
+                        break;
+                    }
+                }
+            }
+        }
+        // In what stays or is off as a whole, and in a `.git`, nobody has to know of it.
+        let mut is_out = vec![false; tree.count()];
+        let sent: HashSet<Id> = all.files.iter().map(|file| file.id).collect();
+        for id in tree.ids().filter(|id| tree[*id].kind == Kind::Folder) {
+            let (above, here) = (tree[id].above, id as usize);
+            is_out[here] = is_out[above as usize]
+                || tree.name(id) == ".git"
+                || matches!(self.fate(id), Fate::Stays(_))
+                || self.sorted.lines.contains_key(&id);
+            if is_out[here] {
+                continue;
+            }
+            if above != ROOT && is_git(tree, id) {
+                is_out[here] = true;
+                let mut parts = tree
+                    .all_in(id)
+                    .filter(|part| tree[*part].kind == Kind::File);
+                let needs = |part: &Id| in_git(&tree.path_in(*part, id), false).is_some();
+                let has_objects = tree
+                    .child(id, "objects")
+                    .is_some_and(|objects| !is_empty[objects as usize]);
+                let is_borrowed = tree.find(id, "objects/info/alternates").is_some();
+                if !has_objects
+                    || is_borrowed
+                    || parts.any(|part| needs(&part) && !sent.contains(&part))
+                {
+                    add(Aside::BareRepository, id);
+                }
+                continue;
+            }
+            // The folder of a submodule that was not fetched is made there.
+            if above != ROOT && is_empty[here] && !tree[id].has(mark::TRACKED) {
+                is_out[here] = true;
+                add(Aside::EmptyFolder, id);
+            }
+        }
+    }
+
     fn repositories(&self, choice: &Choice) -> Vec<(usize, Repository)> {
         let tree = &self.tree;
         let (_, obstacles) = self.with_history(|_| true, choice);
@@ -341,8 +509,20 @@ impl Folders {
                 changed[number] + known.map_or(0, |known| known.gone),
                 known.map_or(0, |known| known.stashes.count),
             );
-            let has_all = |known: &super::ask::Known| {
-                known.head.is_some() && known.ahead == Some(0) && known.stashes.count == 0
+            let ahead = known.filter(|known| !known.has_lost_remote);
+            let ahead = ahead.and_then(|known| known.ahead);
+            let unwatched = known.map_or(0, |known| known.unwatched);
+            let has_more = !one.left_modules.is_empty() || !one.left_worktrees.is_empty();
+            let pushed = match known {
+                _ if changed > 0 || stashes > 0 || ahead > Some(0) => Pushed::NotAll,
+                Some(known) if known.head.is_some() && ahead == Some(0) => {
+                    if unwatched > 0 || has_more {
+                        Pushed::Unknown
+                    } else {
+                        Pushed::All
+                    }
+                }
+                _ => Pushed::Unknown,
             };
             let shown = Repository {
                 thing: thing(tree.path(one.place)),
@@ -351,10 +531,11 @@ impl Folders {
                     .map(|of| name(&tree.path(self.repositories[of].place))),
                 is_worktree: matches!(one.belongs, Belongs::Worktree(..)),
                 branch: known.and_then(|known| Some(name(known.branch.as_ref()?))),
-                ahead: known.and_then(|known| known.ahead),
+                ahead,
                 changed,
                 stashes,
-                is_all_pushed: changed == 0 && known.is_some_and(has_all),
+                unwatched,
+                pushed,
                 obstacles,
                 history: History {
                     reasons: known.map_or_else(Vec::new, |known| {

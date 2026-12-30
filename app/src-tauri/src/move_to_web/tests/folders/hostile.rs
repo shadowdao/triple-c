@@ -256,7 +256,8 @@ fn a_list_of_short_names_without_an_end_ends_the_look() {
     let one = b"r\tf\t3\t1.0\t644\t1:1\ta\0\0";
     let mut list = Endless(std::io::Cursor::new(one.repeat(1_000)));
     let found = tree::Tree::parse(&mut list);
-    assert_eq!(found.unwrap_err(), MoveError::TooManyProjectFiles);
+    let wanted = MoveError::TooManyThings { name: "a".into() };
+    assert_eq!(found.unwrap_err(), wanted);
 }
 
 #[test]
@@ -338,9 +339,9 @@ async fn an_answer_without_an_end_is_given_up() {
         ("-ignore_readdir_race", "yes | tr -d '\\n' | gzip -1", Some(MoveError::Unexpected)),
         ("-ignore_readdir_race", "yes '' | tr '\\n' '\\0' | gzip -1", Some(MoveError::Unexpected)),
         ("-ignore_readdir_race", "cat /dev/zero | head -c 100000000000 | gzip -1", Some(MoveError::Unexpected)),
-        ("diff-tree", "{ printf '=repository\\0=part branches\\0'; yes; } | gzip -1", Some(MoveError::TooManyProjectFiles)),
-        ("diff-tree", "{ printf '=repository\\0=part config\\0'; yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | tr '\\n' '\\0'; } | gzip -1", Some(MoveError::TooManyProjectFiles)),
-        ("diff-tree", "{ printf '=repository\\0'; yes '=part history' | tr '\\n' '\\0'; } | gzip -1", Some(MoveError::TooManyProjectFiles)),
+        ("diff-tree", "{ printf '=repository\\0=part branches\\0'; yes; } | gzip -1", Some(MoveError::TooMuchOfGit { name: "shop".into() })),
+        ("diff-tree", "{ printf '=repository\\0=part config\\0'; yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | tr '\\n' '\\0'; } | gzip -1", Some(MoveError::TooMuchOfGit { name: "shop".into() })),
+        ("diff-tree", "{ printf '=repository\\0'; yes '=part history' | tr '\\n' '\\0'; } | gzip -1", Some(MoveError::TooMuchOfGit { name: "shop".into() })),
         ("diff-tree", "{ printf '=repository\\0'; yes \"$(printf '=part head|||=end 0')\" | tr '\\n|' '\\0\\0'; } | gzip -1", Some(MoveError::Unexpected)),
         ("diff-tree", "printf '=repository\\0=repository\\0' | gzip -1", Some(MoveError::Unexpected)),
         ("diff-tree", "printf '=repository\\0=part other\\0x\\0\\0=end 0\\0=all\\0' | gzip -1", Some(MoveError::Unexpected)),
@@ -355,7 +356,51 @@ async fn an_answer_without_an_end_is_given_up() {
         };
         world.instead(part, script);
         let found = look(&world.inside()).await.unwrap_err();
-        assert_eq!(found, wanted.unwrap_or(MoveError::TooManyProjectFiles), "{script}");
+        match wanted {
+            Some(wanted) => assert_eq!(found, wanted, "{script}"),
+            None => assert!(matches!(found, MoveError::TooManyThings { .. }), "{found:?}"),
+        }
+    }
+}
+
+/// All names together count, not each by itself: 6 GB are never kept, however they come.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_names_from_git_take_no_memory_without_end() {
+    const LIMITED: &str = "TRIPLE_C_TEST_HAS_A_LIMIT";
+    if std::env::var_os(LIMITED).is_none() {
+        let name =
+            "move_to_web::tests::folders::hostile::long_names_from_git_take_no_memory_without_end";
+        let done = Command::new("sh")
+            .args(["-c", "ulimit -d 1000000 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(LIMITED, "yes")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    for part in ["filtered", "tracked", "before", "config", "history"] {
+        // Below 1,000 signs each, a name of a branch may come.
+        let (count, long, front) = match part {
+            "before" => (3_000_000, 900, "1\\t1.0\\t1:1\\trefs/heads/"),
+            "tracked" => (100_000, 60_000, "H 100644 0 0\\t"),
+            _ => (100_000, 60_000, ""),
+        };
+        let world = World::new();
+        world.repository("shop");
+        world.instead("diff-tree", &format!(
+            "x=$(head -c {long} /dev/zero | tr '\\0' a); {{ printf '=repository\\0=part {part}\\0'; seq 1 {count} | sed \"s|.*|{front}&$x|\" | tr '\\n' '\\0'; }} | gzip -1"
+        ));
+        let found = look(&world.inside()).await.unwrap_err();
+        assert_eq!(
+            found,
+            MoveError::TooMuchOfGit {
+                name: "shop".into()
+            },
+            "{part}"
+        );
     }
 }
 

@@ -1,0 +1,532 @@
+//! What does not come, or only in another way: it is said, with its reason and its folder.
+
+use std::os::unix::fs::MetadataExt;
+
+use super::super::super::error::{Limit, OverLimit};
+use super::super::super::folders::choose::{over, Amount, File};
+use super::super::super::folders::config::Lost;
+use super::super::super::folders::links::Word;
+use super::super::super::folders::repositories::Obstacle;
+use super::super::super::folders::shown::{Aside, Pushed};
+use super::super::super::folders::sort::Why;
+use super::super::super::folders::{ask, tree};
+use super::random::{compare, sh};
+use super::*;
+
+fn aside(shown: &Shown, name: &str, why: Aside) -> Vec<String> {
+    let found = folder(shown, name).aside.get(&why);
+    found.map_or_else(Vec::new, |named| named.names.clone())
+}
+
+fn obstacles(shown: &Shown, place: &str) -> Vec<Obstacle> {
+    repository(shown, place).obstacles.iter().copied().collect()
+}
+
+const ONE: &str =
+    "git init -q -b main shop; cd shop; echo a >a; echo b >b; git add .; git commit -qm one\n";
+
+#[tokio::test]
+async fn a_bare_repository_arrives_as_one_and_asks_first() {
+    let world = World::new();
+    sh(&world, &format!("{ONE} git tag v1; cd ..; mkdir store; git clone -q --bare shop store/one.git; git clone -q --mirror shop store/two.git
+        git init -q --bare store/new.git; git clone -q --bare -s shop store/poor.git"));
+    let shown = world.folders().await.shown();
+    let bare = ["store/one.git/HEAD", "store/two.git/HEAD"];
+    let asked: Vec<_> = shown
+        .runs
+        .iter()
+        .map(|one| (one.word, one.thing.path.as_str()))
+        .collect();
+    for path in bare {
+        assert!(asked.contains(&(Word::BareRepository, path)), "{asked:?}");
+    }
+    let broken = aside(&shown, "store", Aside::BareRepository);
+    assert_eq!(broken, ["store/new.git", "store/poor.git"]);
+    assert!(aside(&shown, "store", Aside::EmptyFolder).is_empty());
+
+    let choice = Choice {
+        runs: shown
+            .runs
+            .iter()
+            .map(|one| one.thing.path.clone())
+            .collect(),
+        ..only(&["store"])
+    };
+    let Some(root) = world.arrives(&choice).await else {
+        return;
+    };
+    for name in ["store/one.git", "store/two.git"] {
+        compare(
+            &world,
+            &root,
+            name,
+            &[&["for-each-ref"], &["log", "--all", "--oneline"], &["fsck"]],
+        );
+    }
+}
+
+#[tokio::test]
+async fn work_that_has_no_folder_here_is_named() {
+    let world = World::new();
+    sh(
+        &world,
+        &format!(
+            "git init -q -b main lib0; (cd lib0; echo l >l; git add .; git commit -qm lib)
+        {ONE} git submodule --quiet add ../lib0 lib; git commit -qm sub
+        (cd lib; git checkout -q -b work; echo mine >mine; git add .; git commit -qm never-pushed)
+        git submodule --quiet deinit -f lib
+        git worktree add -q --detach $HOME/away"
+        ),
+    );
+    let shown = world.folders().await.shown();
+    assert_eq!(
+        aside(&shown, "shop", Aside::Submodule),
+        ["shop/.git/modules/lib"]
+    );
+    assert_eq!(
+        aside(&shown, "shop", Aside::Worktree),
+        ["shop/.git/worktrees/away"]
+    );
+    world.arrives(&only(&["shop"])).await;
+}
+
+#[tokio::test]
+async fn a_repository_in_a_folder_that_is_off_has_a_line_of_its_own() {
+    let world = World::new();
+    sh(&world, "mkdir -p py/.venv/src py/.venv/lib; echo m >py/main.py; echo x >py/.venv/lib/x.py
+        git init -q -b main py/.venv/src/lib; cd py/.venv/src/lib; echo l >l.py; git add .; git commit -qm lib; echo mine >l.py; git commit -qam mine");
+    let mut folders = world.folders().await;
+    let shown = folders.shown();
+    assert_eq!(obstacles(&shown, "py/.venv/src/lib"), [Obstacle::Off]);
+    let py = folder(&shown, "py");
+    let lines: Vec<_> = py
+        .lines
+        .iter()
+        .map(|one| (one.thing.path.as_str(), one.why))
+        .collect();
+    assert_eq!(
+        lines,
+        [("py/.venv/src/lib", Why::Remade), ("py/.venv", Why::Remade)]
+    );
+    let of_git = &repository(&shown, "py/.venv/src/lib").history.amount;
+    assert!(of_git.bytes > 500);
+    assert_eq!(
+        (py.lines[0].amount.files, py.lines[0].amount.bytes),
+        (of_git.files + 1, of_git.bytes + 5)
+    );
+    assert_eq!(
+        files_of(&ready(
+            folders.choose(&world.inside(), &only(&["py"])).await
+        )),
+        ["py/main.py"]
+    );
+
+    // What a line says is what comes with it.
+    let with = |lines: &[&str]| Choice {
+        more: strings(lines),
+        ..only(&["py"])
+    };
+    let chosen = ready(folders.choose(&world.inside(), &with(&["py/.venv"])).await);
+    assert_eq!(files_of(&chosen), ["py/.venv/lib/x.py", "py/main.py"]);
+    let choice = with(&["py/.venv/src/lib"]);
+    let chosen = ready(folders.choose(&world.inside(), &choice).await);
+    assert_eq!(chosen.repositories.len(), 1);
+    assert_eq!(chosen.files.len() as u64, of_git.files + 2);
+    world.arrives(&choice).await;
+}
+
+#[tokio::test]
+async fn input_in_the_own_settings_counts_the_same_on_both_sides() {
+    for word in ["input", "Input"] {
+        let world = World::new();
+        sh(&world, &format!("printf '[core]\\n\\tautocrlf = {word}\\n' >$HOME/.gitconfig
+            {ONE} printf 'made on windows\\r\\n' >w.txt; GIT_CONFIG_GLOBAL=$HOME/.gitconfig git add .; git commit -qm two; sleep 0.05; touch w.txt"));
+        assert_eq!(
+            repository(&world.folders().await.shown(), "shop").changed,
+            0,
+            "{word}"
+        );
+        world.arrives(&only(&["shop"])).await;
+    }
+}
+
+#[tokio::test]
+async fn it_is_only_pushed_if_that_is_sure() {
+    let far = "git remote add origin https://git.example.com/x.git; git update-ref refs/remotes/origin/main HEAD\n";
+    for (what, script, wanted, ahead) in [
+        ("all of it", "", Pushed::All, Some(0)),
+        ("a tag alone", "git checkout -q --detach; echo t >a; git commit -qam tagged; git tag v2; git checkout -q main", Pushed::NotAll, Some(1)),
+        ("a note", "git notes add -m note", Pushed::NotAll, Some(1)),
+        ("a changed file", "echo c >a", Pushed::NotAll, Some(0)),
+        ("a new file", "echo c >c", Pushed::NotAll, Some(0)),
+        ("a stash", "echo c >a; git stash -q", Pushed::NotAll, Some(0)),
+        ("a file that nobody watches", "git update-index --assume-unchanged a; echo c >a", Pushed::Unknown, Some(0)),
+        ("another one", "git update-index --skip-worktree a; echo c >a", Pushed::Unknown, Some(0)),
+        ("a worktree elsewhere", "git worktree add -q --detach $HOME/away", Pushed::Unknown, Some(0)),
+        ("a remote that is a path", "git remote set-url origin ../far", Pushed::Unknown, None),
+        ("no remote any more", "git config --remove-section remote.origin", Pushed::Unknown, None),
+        ("one of two is gone", "git update-ref refs/remotes/old/main HEAD", Pushed::Unknown, None),
+    ] {
+        let world = World::new();
+        sh(&world, &format!("{ONE}{far}{script}"));
+        let shown = world.folders().await.shown();
+        let one = repository(&shown, "shop");
+        assert_eq!((one.pushed, one.ahead), (wanted, ahead), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn an_index_in_two_files_has_its_own_reason_and_is_not_touched() {
+    let world = World::new();
+    sh(&world, &format!("{ONE} git update-index --split-index; echo z >a; git add a; touch -d '3 hours ago' .git/sharedindex.*"));
+    let git = world.workspace.join("shop/.git");
+    let shared = || {
+        let mut all = std::fs::read_dir(&git).unwrap().map(|one| one.unwrap());
+        let one = all.find(|one| {
+            one.file_name()
+                .to_string_lossy()
+                .starts_with("sharedindex.")
+        });
+        let about = one.unwrap().metadata().unwrap();
+        (about.mtime(), about.mtime_nsec())
+    };
+    let before = shared();
+    assert_eq!(
+        obstacles(&world.folders().await.shown(), "shop"),
+        [Obstacle::SplitIndex]
+    );
+    assert_eq!(shared(), before);
+
+    // The second file stays there for weeks.
+    world.git("shop", &["update-index", "--no-split-index"]);
+    shared();
+    assert!(obstacles(&world.folders().await.shown(), "shop").is_empty());
+    world.arrives(&only(&["shop"])).await;
+}
+
+#[tokio::test]
+async fn a_branch_whose_name_is_no_text_has_its_own_reason() {
+    for more in ["", "git pack-refs --all"] {
+        let world = World::new();
+        sh(
+            &world,
+            &format!("{ONE} git branch \"$(printf 'caf\\351')\"; {more}"),
+        );
+        assert_eq!(
+            obstacles(&world.folders().await.shown(), "shop"),
+            [Obstacle::RefNotText],
+            "{more}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn what_a_repository_needs_and_cannot_come_is_a_reason() {
+    let world = World::new();
+    sh(&world, &format!("{ONE} git repack -qad; truncate -s 8589934592 .git/objects/pack/pack-$(printf '%040d' 7).pack"));
+    assert_eq!(
+        obstacles(&world.folders().await.shown(), "shop"),
+        [Obstacle::TooLarge]
+    );
+    let world = World::new();
+    let deep = vec!["d".repeat(240); 4].join("/");
+    sh(&world, &format!("mkdir -p deep/{deep}; cd deep/{deep}; git init -q -b main .; echo a >a; git add .; git commit -qm one"));
+    let shown = world.folders().await.shown();
+    assert_eq!(
+        obstacles(&shown, &format!("deep/{deep}")),
+        [Obstacle::LongPath]
+    );
+}
+
+/// Nothing is closed to root, on CI for example.
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[tokio::test]
+async fn something_that_cannot_be_read_is_told_and_counted() {
+    if is_root() {
+        return;
+    }
+    let world = World::new();
+    sh(&world, &format!("{ONE} chmod 000 .git/objects/??/*"));
+    assert_eq!(
+        obstacles(&world.folders().await.shown(), "shop"),
+        [Obstacle::Unreadable]
+    );
+    let world = World::new();
+    sh(&world, &format!("{ONE} mkdir no nolist; echo a >no/a; echo b >nolist/b; git add .; git commit -qm two; chmod 000 no; chmod 311 nolist"));
+    let shown = world.folders().await.shown();
+    let names = &folder(&shown, "shop").stays[&Why::Unreadable].names;
+    assert_eq!(names, &["shop/no", "shop/nolist"]);
+    world.arrives(&only(&["shop"])).await;
+    sh(&world, "chmod 755 shop/no shop/nolist");
+}
+
+#[tokio::test]
+async fn the_rest_that_stays_is_in_one_short_list() {
+    let world = World::new();
+    sh(&world, &format!("{ONE} mkdir -p data/in data/out log ignored/x .git/annex/objects .git/svn .git/rr-cache
+        echo big >.git/annex/objects/x; echo ignored >.gitignore; echo i >ignored/i; ln -s $PWD/a turned; ln -s a usual; mkdir ../none"));
+    let shown = world.folders().await.shown();
+    assert_eq!(
+        aside(&shown, "shop", Aside::EmptyFolder),
+        ["shop/data", "shop/log"]
+    );
+    assert_eq!(
+        aside(&shown, "shop", Aside::InGit),
+        ["shop/.git/annex", "shop/.git/rr-cache", "shop/.git/svn"]
+    );
+    assert_eq!(aside(&shown, "shop", Aside::TurnedLink), ["shop/turned"]);
+    assert!(!folder(&shown, "none").is_on);
+    let world = World::new();
+    world.repository("shop");
+    assert!(folder(&world.folders().await.shown(), "shop")
+        .aside
+        .is_empty());
+}
+
+#[tokio::test]
+async fn too_much_for_one_copy_is_said_when_looking() {
+    let world = World::new();
+    sh(&world, "mkdir big small; echo 1 >small/a; cd big; for n in 1 2 3 4 5 6 7 8 9; do truncate -s 8589934591 f$n; done; truncate -s 8589934592 more");
+    let mut folders = world.folders().await;
+    let shown = folders.shown();
+    let big = folder(&shown, "big");
+    let wanted = |is_alone: bool| OverLimit {
+        what: Limit::Bytes,
+        has: 9 * 8589934591 + if is_alone { 0 } else { 2 },
+        most: 64 << 30,
+        name: "big".into(),
+    };
+    assert_eq!((&big.over, big.is_on), (&Some(wanted(true)), false));
+    assert_eq!(big.stays[&Why::TooLarge].names, ["big/more"]);
+    let small = folder(&shown, "small");
+    assert!(small.over.is_none() && small.is_on && shown.over.is_none());
+    let error = folders
+        .choose(&world.inside(), &only(&["big", "small"]))
+        .await
+        .unwrap_err();
+    assert_eq!(error, MoveError::OverLimit(wanted(false)));
+    let text = error.to_string();
+    assert!(
+        text.contains("77.3 GB") && text.contains("68.7 GB") && text.contains("big"),
+        "{text}"
+    );
+    assert!(!text.contains("conversation"));
+}
+
+/// Files that are nowhere.
+fn made_up(paths: impl Iterator<Item = String>) -> Chosen {
+    let seen = tree::Seen {
+        size: 0,
+        time: (0, 0),
+        file: (0, 0),
+    };
+    let files = paths.map(|path| File {
+        id: 0,
+        path,
+        size: 1,
+        time: 0,
+        run: false,
+        private: false,
+        seen,
+        is_rewritten: false,
+    });
+    Chosen {
+        files: files.collect(),
+        ..Chosen::default()
+    }
+}
+
+#[test]
+fn each_limit_of_a_copy_is_looked_at() {
+    let what = |chosen: &Chosen| over(chosen).map(|over| (over.what, over.has, over.name));
+    let files = |count: usize| {
+        made_up((0..count).map(|n| {
+            if n == 0 {
+                "b/x".into()
+            } else {
+                format!("a/{n}")
+            }
+        }))
+    };
+    assert_eq!(what(&files(200_000)), None);
+    assert_eq!(
+        what(&files(200_001)),
+        Some((Limit::Files, 200_001, "a".into()))
+    );
+    let mut some = files(200_000);
+    some.links.insert("a/link".into(), "1".into());
+    assert_eq!(what(&some), Some((Limit::Files, 200_001, "a".into())));
+    let nested = |count: usize| made_up((0..count).map(|n| format!("a/{n}/{n}/x")));
+    assert_eq!(what(&nested(199_999)), None);
+    assert_eq!(
+        what(&nested(200_000)),
+        Some((Limit::Folders, 400_001, "a".into()))
+    );
+    let long = "l".repeat(250);
+    let named = made_up(
+        (0..100_000)
+            .map(|n| format!("a/{n}-{long}/{long}/{long}/x").replace("/l", "/k"))
+            .take(60_000),
+    );
+    assert_eq!(what(&named).unwrap().0, Limit::Names);
+    let mut tops = made_up((0..1_001).map(|n| format!("t{n}/x")));
+    assert_eq!(what(&tops), None);
+    tops.folders = (0..1_001)
+        .map(|n| (format!("t{n}"), Amount::default()))
+        .collect();
+    assert_eq!(what(&tops), Some((Limit::Folders, 1_001, String::new())));
+}
+
+#[tokio::test]
+async fn a_history_that_was_not_looked_through_to_its_end_needs_a_yes() {
+    let first = "head -c 400000000";
+    for (from, to) in [(first, "head -c 3"), ("T=$4 L=$5", "T=$4 L=0.000000001")] {
+        let world = World::new();
+        world.repository("shop");
+        assert!(
+            !repository(&world.folders().await.shown(), "shop")
+                .history
+                .needs_yes
+        );
+        assert_eq!(ask::ASK.matches(from).count(), 1);
+        world.instead("diff-tree", &ask::ASK.replace(from, to));
+        let shown = world.folders().await.shown();
+        let history = &repository(&shown, "shop").history;
+        assert!(history.is_unsure && history.needs_yes, "{to}");
+        assert!(
+            world.chosen(&only(&["shop"])).await.repositories.is_empty(),
+            "{to}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn packed_refs_are_read_after_the_loose_ones() {
+    let world = World::new();
+    sh(
+        &world,
+        &format!("{ONE} git pack-refs --all; git branch later"),
+    );
+    let chosen = world.chosen(&only(&["shop"])).await;
+    let at = |path: &str| {
+        chosen
+            .files
+            .iter()
+            .position(|file| file.path == path)
+            .unwrap()
+    };
+    let packed = at("shop/.git/packed-refs");
+    assert!(at("shop/.git/refs/heads/later") < packed);
+    assert!(chosen.files[..packed]
+        .iter()
+        .all(|file| !file.path.contains("/objects/")));
+}
+
+#[tokio::test]
+async fn folders_that_would_need_each_other_come_without_that_history() {
+    let world = World::new();
+    sh(&world, "mkdir a b; for n in a b; do git init -q -b main $n/own; (cd $n/own; echo $n >f; git add .; git commit -qm one); done
+        (cd a/own; git worktree add -q ../../b/of-a); (cd b/own; git worktree add -q ../../a/of-b)");
+    let shown = world.folders().await.shown();
+    for place in ["a/of-b", "b/of-a"] {
+        assert_eq!(obstacles(&shown, place), [Obstacle::Circle], "{place}");
+    }
+    let chosen = world.chosen(&only(&["a", "b"])).await;
+    assert_eq!(chosen.repositories.len(), 2);
+}
+
+#[tokio::test]
+async fn a_lock_of_a_worktree_is_said_to_stay() {
+    let world = World::new();
+    sh(
+        &world,
+        &format!("{ONE} git worktree add -q --detach ../side; git worktree lock ../side"),
+    );
+    let shown = world.folders().await.shown();
+    assert!(repository(&shown, "side").lost.contains(&Lost::Locked));
+    assert!(!repository(&shown, "shop").lost.contains(&Lost::Locked));
+}
+
+#[tokio::test]
+async fn a_file_that_nobody_watches_is_no_change_on_both_sides() {
+    let world = World::new();
+    sh(&world, &format!("{ONE} git update-index --assume-unchanged a; git update-index --skip-worktree b; mv a $HOME/a; mv b $HOME/b"));
+    assert_eq!(
+        repository(&world.folders().await.shown(), "shop").changed,
+        0
+    );
+    world.arrives(&only(&["shop"])).await;
+}
+
+#[tokio::test]
+async fn a_change_between_the_list_and_the_first_question_is_seen() {
+    let world = World::new();
+    world.repository("shop");
+    let commit =
+        "git -c user.name=G -c user.email=g@example.invalid commit -q --allow-empty -m meanwhile";
+    let script = ask::ASK.replace("  part before seen\n", &format!(
+        "  (unset GIT_DIR GIT_WORK_TREE GIT_OPTIONAL_LOCKS; cd '{}/shop' && {commit}) >/dev/null 2>&1\n  part before seen\n", world.workspace.display()));
+    assert_ne!(script, ask::ASK);
+    world.instead("diff-tree", &script);
+    assert_eq!(
+        obstacles(&world.folders().await.shown(), "shop"),
+        [Obstacle::Busy]
+    );
+}
+
+/// Whoever opens a pipe waits until somebody writes into it.
+#[tokio::test]
+async fn nobody_waits_for_a_pipe() {
+    for pipe in [
+        ".git/info/exclude",
+        ".git/refs/heads/pipe",
+        ".gitattributes",
+        "dir/.gitignore",
+        ".git/worktrees/x/HEAD",
+    ] {
+        let world = World::new();
+        sh(&world, &format!("{ONE} mkdir -p dir .git/worktrees/x; test ! -e {pipe} || mv {pipe} $HOME/old; mkfifo {pipe}"));
+        let looked = tokio::time::timeout(std::time::Duration::from_secs(60), world.folders());
+        let shown = looked.await.unwrap_or_else(|_| panic!("{pipe}")).shown();
+        assert_eq!(obstacles(&shown, "shop"), [Obstacle::Unreadable], "{pipe}");
+    }
+}
+
+#[tokio::test]
+async fn all_questions_to_one_repository_have_one_time() {
+    let world = World::new();
+    world.repository("shop");
+    let slow = put(
+        &world.home,
+        "slow/git",
+        "#!/bin/sh\nPATH=${PATH#*:}\nsleep 1\nexec git \"$@\"\n",
+    );
+    let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+    std::fs::set_permissions(&slow, mode).unwrap();
+    let script = ask::ASK.replace("T=$4 L=$5", "T=3 L=3");
+    let path = slow.parent().unwrap().display().to_string();
+    world.instead("diff-tree", &format!("PATH={path}:$PATH\n{script}"));
+    let start = std::time::Instant::now();
+    let shown = world.folders().await.shown();
+    // More than twenty questions, each of a second and more.
+    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+    assert_eq!(obstacles(&shown, "shop"), [Obstacle::Git]);
+}
+
+#[tokio::test]
+async fn folders_that_are_too_deep_are_named_and_not_kept() {
+    let world = World::new();
+    // One path is longer than the system takes in one go.
+    sh(&world, "mkdir -p shop; echo a >shop/a; cd shop; for n in $(seq 12); do d=$(printf 'd/%.0s' $(seq 100)); mkdir -p $d; cd -P $d; echo x >x; done");
+    let folders = world.folders().await;
+    assert!(folders.tree.count() < 1_100, "{}", folders.tree.count());
+    let shown = folders.shown();
+    let shop = folder(&shown, "shop");
+    assert_eq!(shop.stays[&Why::Name].count, 1);
+    assert!(shop.stays[&Why::Name].names[0].starts_with("shop/d/d/"));
+    // The paths of 100 to 400 and "a" are short enough.
+    assert_eq!(shop.amount.files, 5);
+}

@@ -208,6 +208,16 @@ it cloned. The app searches them and leaves such a log out; if it is that of the
 - it is a worktree whose repository does not come, or one of a submodule
 - it is a submodule in another folder than its `.git`
 - the folders would need each other in a circle: a worktree in A of a repository in B, and one in B of one in A
+- something that it needs is over 8 GiB, has a path that is too long, or may not be read
+- the name of a branch or tag is no UTF-8
+- its index is in two files (`sharedindex.…`, `git update-index --split-index`). Such a repository could come, but git renews the
+  time of the second file whenever it only reads it, and the app changes nothing in a container. So it does not ask git there
+
+**Whatever does not come is said, with its reason and its folder.** Besides what has a line, a key or an obstacle of its own, that is: a
+submodule without a folder, whose commits are still in `.git/modules`; a worktree outside of the project or gone, whose index and
+detached commits have no name there; other things in a `.git`, such as `annex`; empty folders; and links that become
+relative ones. That a repository is with a remote as a whole, so that to clone it is quicker, is only said if all refs were compared with a
+remote that comes, and git was told of no file not to look at it.
 
 A folder without a line `repository` is placed as files, and nothing is checked in it. A move has at most 1,000 folders and
 1,000 repositories.
@@ -355,7 +365,8 @@ repository comes before its worktrees in other folders. For each folder:
 1. Each file is checked once more and moved from its number to its path in a tree beside, below
    `.triple-c-moves`. Folders are opened one from another, without following links.
 2. Links are made, after all files, so that nothing is written over one.
-3. Config and ties are written, and git looks.
+3. Config and ties are written, and git looks. **For each submodule in the index that is not there, its empty folder is made.** No
+   empty folder comes, and without this one git would call the submodule removed, and `git commit -a` would do it.
 4. The tree gets its name with one `rename`. This takes the place of nothing or of an empty folder, and fails if there is
    anything else.
 
@@ -499,6 +510,8 @@ same ones, so this is the definition, for both:
 - **A repository is every folder that has something called `HEAD`, and something called `commondir`, or both `objects` and `refs`.** It does
   not matter whether these are files, folders or links, or where they lead. Not counted is what is in a `.git` of a
   repository that comes as one. This is more than git takes for one, never less.
+- `git clone --bare` puts all refs into `packed-refs` and leaves `refs` empty, so that it does not come. **If a folder outside of a `.git` has
+  `HEAD`, `packed-refs` and `objects`, and no `refs`, the program makes `refs`**, and for `runs` it is there.
 
 | Word | |
 |---|---|

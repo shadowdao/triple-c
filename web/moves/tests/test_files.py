@@ -934,6 +934,17 @@ class RealGit(Desk):
         self.assertTrue((self.workspace / "clone/vendor/lib").is_dir())
         self.goes_back()
 
+    def test_a_bare_repository_with_packed_refs_is_one_there_too(self):
+        fill(self.desktop / "shop")
+        for kind in ("--bare", "--mirror"):
+            git(self.desktop, "clone", "-q", kind, "shop", f"store/{kind[2:]}.git")
+        self.assertEqual(list((self.desktop / "store/bare.git/refs/heads").iterdir()), [])
+        self.arrives("store")
+        self.assertEqual(self.items()["store"]["runs"], ["bare-repository"])
+        for name in ("store/bare.git", "store/mirror.git"):
+            self.assertEqual(git(self.workspace / name, "log", "--all", "--oneline"), git(self.desktop / name, "log", "--all", "--oneline"))
+        self.goes_back()
+
     def test_worktrees_inside_and_beside(self):
         shop = self.with_worktrees()
         self.arrives("shop", "fix")
@@ -2048,6 +2059,8 @@ class Workspace(Test):
         self.assertEqual(self.runs({"cfg/b": b""}, **{".claude": "cfg", "l2": ".claude"}), [])
         self.assertEqual(self.runs({"cfg/settings.json": b""}, **{".claude": "not-there/../cfg"}), [])
         self.assertEqual(self.runs({"x/HEAD": b"", "x/objects/a": b""}), [])
+        self.assertEqual(self.runs({"x/HEAD": b"", "x/objects/a": b"", "x/packed-refs": b""}), ["bare-repository"])
+        self.assertEqual(self.runs({"x/HEAD": b"", "x/packed-refs": b""}), [])
         self.assertEqual(self.runs({"x/HEAD": b"", "x/refs/a": b""}), [])
         self.assertEqual(self.runs({"other": b"{}"}, **{".mcp.json": "other"}), ["mcp"])
 

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::choose::Chosen;
 use super::names::{in_git, Stage};
 use super::repositories::Repository;
-use super::tree::{Kind, Seen, Tree};
+use super::tree::{mark, Kind, Seen, Tree};
 
 /// Whether refs, logs and index were the same all the time: when they were listed,
 /// and before and after git was asked. Then what git said and what is sent
@@ -25,7 +25,11 @@ pub fn is_settled(tree: &Tree, one: &Repository) -> bool {
         }
         for id in std::iter::once(*part).chain(tree.all_in(*part)) {
             let path = tree.path_in(id, git);
-            if tree[id].kind == Kind::File && in_git(&path, false) == Some(Stage::Names) {
+            if tree[id].kind == Kind::File
+                // The other lists do not have them, and they are a reason by themselves.
+                && !tree[id].has(mark::NO_TEXT)
+                && in_git(&path, false) == Some(Stage::Names)
+            {
                 listed.insert(path, tree[id].seen());
             }
         }

@@ -17,10 +17,11 @@ use std::io::{BufRead, BufReader, Read};
 
 use sha2::{Digest, Sha256};
 
-use super::config::{autocrlf, Setting};
+use super::config::{autocrlf, values, Remote, Setting};
 use super::names::{in_git, is_like_git, is_ref, is_sum, Stage};
 use super::repositories::Repository;
 use super::search::{named, Named};
+use super::shown;
 use super::sort::Why;
 use super::tree::{mark, next, Id, Kind, Seen, Tree};
 use crate::move_to_web::error::MoveError;
@@ -42,7 +43,13 @@ input "$3"
 W=$2
 nl='
 '
-told() { timeout --foreground -k 5 "$T" git --no-pager "$@" 2>/dev/null; }
+told() {
+  # All questions to one repository have one time together.
+  left=$((END - $(date +%s)))
+  [ "$left" -gt 0 ] || return 124
+  [ "$left" -lt "$T" ] || left=$T
+  timeout --foreground -k 5 "$left" git --no-pager "$@" 2>/dev/null
+}
 g() { told "$@" </dev/null; }
 part() {
   printf '=part %s\0' "$1"
@@ -74,20 +81,28 @@ history() {
     codes=$( {
       { T=$L g rev-list --all --reflog; echo "$?" >&5; } |
         { T=$L told diff-tree --stdin -r -c --root --no-commit-id --name-only --no-renames --no-ext-diff --no-textconv --diff-filter=A -z; echo "$?" >&5; } |
-        head -c 400000000 >&6
+        { head -c 400000000 >&6; [ -z "$(head -c 1 | tr '\0' x)" ]; echo "$?" >&5; }
     } 5>&1 )
   } 6>&1
-  [ "$codes" = "0${nl}0" ]
+  # The last one says that nothing was behind the end.
+  [ "$codes" = "0${nl}0${nl}0" ]
 }
 repository() {
   export GIT_DIR="$W/$1" GIT_WORK_TREE="$W/$2"
   cd -P "$GIT_WORK_TREE" 2>/dev/null || return
+  # Whoever opens a pipe waits for ever, and a link can lead to one.
+  for one in HEAD index config config.worktree commondir packed-refs shallow info/attributes info/exclude info/grafts; do
+    [ ! -e "$GIT_DIR/$one" ] || [ -f "$GIT_DIR/$one" ] || return
+  done
+  END=$(($(date +%s) + T))
   part before seen
   # Reading the settings runs nothing.
   part config g config -z --list --show-scope
   f=$(g config --type=bool --get core.filemode)
   i=$(g config --type=bool --get core.ignorecase)
   c=$(g config --type=bool --get core.autocrlf)
+  # That is no yes and no no.
+  case $(g config --get core.autocrlf) in [iI][nN][pP][uU][tT]) c=input ;; esac
   drivers=$(g config --name-only --get-regexp '^filter\.')
   [ "$?" -le 1 ] || return
   n=0
@@ -140,8 +155,8 @@ repository() {
   part status g status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=all
   part after seen
   [ "$3" = - ] && return
-  h=$(g rev-parse --verify --quiet 'HEAD^{commit}')
-  part ahead g rev-list --count --branches $h --not --remotes
+  # Tags, notes and all else too, and the `HEAD` of each worktree.
+  part ahead g rev-list --count --exclude=refs/stash --all --not --remotes
   part history history
 }
 export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0
@@ -164,13 +179,19 @@ export GIT_ALLOW_PROTOCOL=none GIT_SSH_COMMAND=false GIT_ASKPASS=false GIT_EDITO
 } | gzip -1
 "#;
 
-/// Seconds for one question to git, and for all names in a history.
+/// Seconds for all questions about one repository, and for all names in its history.
 const FOR_ONE: u32 = 900;
 const FOR_HISTORY: u32 = 300;
 /// Texts of one part that are kept: the branches, the settings.
 const MOST_TEXT: usize = 32 << 20;
 const MOST_NAMED: usize = 1_000;
 const MOST_THINGS: u64 = 10_000_000;
+/// Bytes of one part, whether they are kept or not. A thing can have 64 KiB.
+const MOST_PART: u64 = 1 << 30;
+/// Bytes that are kept, of all repositories together: `before`, `after`, the settings, and names.
+const MOST_KEPT: usize = 128 << 20;
+/// What a thing takes besides its own text.
+const FOR_EACH: usize = 128;
 /// Names in a history that were looked at already.
 const MOST_REMEMBERED: usize = 1_000_000;
 
@@ -259,12 +280,30 @@ pub struct Known {
     /// Files that git calls changed and that are not there, without those of a filter.
     pub gone: u64,
     pub has_bad_index: bool,
-    /// Commits that no remote is known to have.
+    /// Commits that no remote is known to have, whatever names them.
     pub ahead: Option<u64>,
+    /// There are branches of a remote that is not in the settings any more, or whose address
+    /// nobody could use there. So nobody can say what is pushed.
+    pub has_lost_remote: bool,
+    /// Files with a changed content that git was told not to look at, or that may have one.
+    pub unwatched: u64,
+    /// The name of a branch or a tag is no text.
+    pub has_odd_ref: bool,
     pub history: History,
     /// `HEAD`, the refs, the logs and the index, before and after all of this.
     pub before: BTreeMap<String, Seen>,
     pub after: BTreeMap<String, Seen>,
+}
+
+/// One and those that it belongs to.
+fn can_ask(all: &[Repository], number: usize) -> bool {
+    let mut at = Some(number);
+    std::iter::from_fn(|| {
+        let one = &all[at?];
+        at = one.of();
+        Some(one)
+    })
+    .all(|one| one.can_ask)
 }
 
 /// Asks git about each that can be asked, and marks the files in the tree.
@@ -276,7 +315,9 @@ pub async fn ask(
     let mut asked = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for (number, one) in all.iter().enumerate() {
-        let Some(git) = one.git else { continue };
+        let Some(git) = one.git.filter(|_| can_ask(&all, number)) else {
+            continue;
+        };
         let paths = [tree.path(git), tree.path(one.place)];
         if paths.iter().any(|path| path.contains('\n')) {
             continue;
@@ -300,7 +341,13 @@ pub async fn ask(
             let place = all[number].place;
             // That of a worktree is a matter of its main repository.
             let has_history = !all[number].is_worktree();
-            all[number].known = from.known(&mut tree, place, has_history)?;
+            let known = from.known(&mut tree, place, has_history);
+            all[number].known = known.map_err(|error| match error {
+                MoveError::TooManyProjectFiles => MoveError::TooMuchOfGit {
+                    name: shown::name(&tree.path(place)),
+                },
+                error => error,
+            })?;
         }
         if from.control()? != "=all" {
             return Err(MoveError::Unexpected);
@@ -315,6 +362,8 @@ struct Parts<'a> {
     record: Vec<u8>,
     /// Of all of it.
     things: u64,
+    /// Bytes that may still be kept.
+    room: usize,
     /// What comes next, if it was read already.
     waiting: Option<String>,
 }
@@ -325,6 +374,7 @@ impl<'a> Parts<'a> {
             from: BufReader::with_capacity(64 << 10, from),
             record: Vec::new(),
             things: 0,
+            room: MOST_KEPT,
             waiting: None,
         }
     }
@@ -342,11 +392,13 @@ impl<'a> Parts<'a> {
         &mut self,
         mut take: impl FnMut(&[u8]) -> Result<(), MoveError>,
     ) -> Result<bool, MoveError> {
+        let mut size = 0;
         loop {
             next(&mut self.from, &mut self.record)?;
             if !self.record.is_empty() {
                 self.things += 1;
-                if self.things > MOST_THINGS {
+                size += self.record.len() as u64;
+                if self.things > MOST_THINGS || size > MOST_PART {
                     return Err(MoveError::TooManyProjectFiles);
                 }
                 take(&self.record)?;
@@ -394,15 +446,18 @@ impl<'a> Parts<'a> {
 
     fn seen(&mut self) -> Result<BTreeMap<String, Seen>, MoveError> {
         let mut found = BTreeMap::new();
+        let mut room = self.room;
         self.each(|record| {
             if let Some((path, seen)) = seen_of(record) {
                 // Everything else may change: it does not come.
                 if in_git(&path, false) == Some(Stage::Names) {
+                    keep(&mut room, path.len())?;
                     found.insert(path, seen);
                 }
             }
             Ok(())
         })?;
+        self.room = room;
         Ok(found)
     }
 
@@ -429,6 +484,9 @@ impl<'a> Parts<'a> {
             gone: 0,
             has_bad_index: false,
             ahead: None,
+            has_lost_remote: false,
+            unwatched: 0,
+            has_odd_ref: false,
             history: History::default(),
             before: BTreeMap::new(),
             after: BTreeMap::new(),
@@ -437,7 +495,9 @@ impl<'a> Parts<'a> {
         // Names that were looked at: one can come with each commit.
         let mut names = Names::default();
         let mut is_through = !has_history;
-        let mut filtered: HashSet<String> = HashSet::new();
+        // Files of git that are not in the tree: those of a filter, and those in a folder that
+        // cannot be listed. Git may see that these are there.
+        let (mut filtered, mut hidden) = (HashSet::new(), HashSet::new());
         loop {
             let control = self.control()?;
             let Some(part) = control.strip_prefix("=part ") else {
@@ -482,14 +542,23 @@ impl<'a> Parts<'a> {
                     is_good
                 }
                 "refs" => self.refs(&mut known)?,
-                "tracked" => self.tracked(tree, place, &mut names, &mut known)?,
-                "filtered" => self.each(|record| {
-                    if set(tree, place, record, mark::FILTERED).is_none() {
-                        filtered.insert(String::from_utf8_lossy(record).into_owned());
-                    }
-                    Ok(())
-                })?,
-                "status" => self.status(tree, place, &filtered, &mut known)?,
+                "tracked" => self.tracked(tree, place, &mut names, &mut hidden, &mut known)?,
+                "filtered" => {
+                    let mut room = self.room;
+                    let is_good = self.each(|record| {
+                        if set(tree, place, record, mark::FILTERED).is_none() {
+                            keep(&mut room, record.len())?;
+                            filtered.insert(String::from_utf8_lossy(record).into_owned());
+                        }
+                        Ok(())
+                    })?;
+                    self.room = room;
+                    is_good
+                }
+                "status" => {
+                    filtered.extend(hidden.iter().cloned());
+                    self.status(tree, place, &filtered, &mut known)?
+                }
                 "ahead" => {
                     known.ahead = self.line()?.and_then(|line| line.parse().ok());
                     true
@@ -514,20 +583,19 @@ impl<'a> Parts<'a> {
     }
 
     fn config(&mut self, known: &mut Known) -> Result<bool, MoveError> {
-        let mut size = 0;
+        let mut room = self.room;
         let mut scope: Option<String> = None;
-        self.each(|record| {
-            size += record.len();
-            if size > MOST_TEXT {
-                return Err(MoveError::TooManyProjectFiles);
-            }
+        let is_good = self.each(|record| {
+            keep(&mut room, record.len())?;
             let text = String::from_utf8_lossy(record).into_owned();
             match scope.take() {
                 None => scope = Some(text),
                 Some(scope) => known.settings.extend(Setting::parse(&scope, &text)),
             }
             Ok(())
-        })
+        })?;
+        self.room = room;
+        Ok(is_good)
     }
 
     fn settings(&mut self, known: &mut Known) -> Result<bool, MoveError> {
@@ -554,7 +622,17 @@ impl<'a> Parts<'a> {
 
     fn refs(&mut self, known: &mut Known) -> Result<bool, MoveError> {
         let (text, is_good) = self.text()?;
+        known.has_odd_ref |= std::str::from_utf8(&text).is_err();
+        let remotes = values(&known.settings, "").remotes;
+        known.has_lost_remote |= remotes.is_empty();
         for name in String::from_utf8_lossy(&text).lines() {
+            if let Some(name) = name.strip_prefix("refs/remotes/") {
+                let is_of = |one: &Remote| {
+                    let rest = name.strip_prefix(one.remote.as_str());
+                    rest.is_some_and(|rest| rest.starts_with('/'))
+                };
+                known.has_lost_remote |= !remotes.iter().any(is_of);
+            }
             known.replaces |= name.starts_with("refs/replace/");
             if in_git(name, false).is_some() {
                 continue;
@@ -574,9 +652,11 @@ impl<'a> Parts<'a> {
         tree: &mut Tree,
         place: Id,
         names: &mut Names,
+        hidden: &mut HashSet<String>,
         known: &mut Known,
     ) -> Result<bool, MoveError> {
-        self.each(|record| {
+        let mut room = self.room;
+        let is_good = self.each(|record| {
             let at = record.iter().position(|byte| *byte == b'\t');
             let (about, path) = record.split_at(at.ok_or(MoveError::Unexpected)?);
             let path = &path[1..];
@@ -594,22 +674,34 @@ impl<'a> Parts<'a> {
             if tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()) {
                 marks |= mark::UNWATCHED;
             }
-            let Some(id) = tree.find(place, &String::from_utf8_lossy(path)) else {
+            let path = String::from_utf8_lossy(path);
+            let Some(id) = tree.find(place, &path) else {
+                let is_watched = marks & mark::UNWATCHED == 0;
+                if is_watched && mode != "160000" && is_hidden(tree, place, &path) {
+                    keep(&mut room, path.len())?;
+                    // One with a conflict comes three times.
+                    known.gone += u64::from(hidden.insert(path.into_owned()));
+                }
                 return Ok(());
             };
             // A submodule is a folder, and nothing else is.
             if (mode == "160000") == (tree[id].kind == Kind::Folder) {
+                known.unwatched +=
+                    u64::from(marks & mark::UNWATCHED != 0 && !tree[id].has(mark::UNWATCHED));
                 tree[id].marks |= marks;
             }
             Ok(())
-        })
+        })?;
+        self.room = room;
+        Ok(is_good)
     }
 
     fn status(
         &mut self,
         tree: &mut Tree,
         place: Id,
-        filtered: &HashSet<String>,
+        // Not to be counted here.
+        others: &HashSet<String>,
         known: &mut Known,
     ) -> Result<bool, MoveError> {
         self.each(|record| {
@@ -619,7 +711,7 @@ impl<'a> Parts<'a> {
             if record.starts_with(b"??") {
                 set(tree, place, path, mark::UNTRACKED);
             } else if set(tree, place, path, mark::CHANGED).is_none()
-                && !filtered.contains(&*String::from_utf8_lossy(path))
+                && !others.contains(&*String::from_utf8_lossy(path))
             {
                 known.gone += 1;
             }
@@ -647,6 +739,25 @@ impl Names {
     fn is_new(&mut self, name: &[u8]) -> bool {
         self.seen.len() >= MOST_REMEMBERED || self.seen.insert(self.hasher.hash_one(name))
     }
+}
+
+/// Counts what is kept, before it is.
+fn keep(room: &mut usize, size: usize) -> Result<(), MoveError> {
+    let left = room.checked_sub(size + FOR_EACH);
+    *room = left.ok_or(MoveError::TooManyProjectFiles)?;
+    Ok(())
+}
+
+/// Whether it is in a folder that nobody of ours could list to its end.
+fn is_hidden(tree: &Tree, place: Id, path: &str) -> bool {
+    let mut at = place;
+    for name in path.split('/') {
+        match tree.child(at, name) {
+            Some(id) => at = id,
+            None => break,
+        }
+    }
+    tree[at].kind == Kind::Folder && tree[at].has(mark::UNREADABLE)
 }
 
 /// Marks what is at this path of a repository. None if nothing is there.

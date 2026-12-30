@@ -60,7 +60,11 @@ async fn a_repository_comes_with_all_that_is_not_committed() {
     assert_eq!(git.branch.as_deref(), Some("main"));
     // Two on `main`, and `side` is in it. A stash is no branch.
     assert_eq!((git.ahead, git.changed, git.stashes), (Some(2), 4, 1));
-    assert!(git.obstacles.is_empty() && !git.is_all_pushed && !git.history.needs_yes);
+    assert!(
+        git.obstacles.is_empty()
+            && git.pushed == super::super::super::folders::shown::Pushed::NotAll
+            && !git.history.needs_yes
+    );
 
     let choice = Choice {
         loose: strings(&["READ ME.txt"]),

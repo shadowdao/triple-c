@@ -14,7 +14,7 @@ use super::search::look_into;
 use super::sort::{sort, to_search, Fate, Sorted, Why};
 use super::tree::{mark, Id, Kind, Seen, ROOT};
 use super::Folders;
-use crate::move_to_web::error::MoveError;
+use crate::move_to_web::error::{Limit, MoveError, OverLimit};
 use crate::move_to_web::inside::Inside;
 use crate::move_to_web::rules;
 
@@ -22,8 +22,8 @@ use crate::move_to_web::rules;
 const MOST_BYTES: u64 = 64 << 30;
 const MOST_FOLDERS: usize = 1_000;
 /// Folders in all folders, and the length of all their paths.
-const MOST_INSIDE: usize = 400_000;
-const MOST_INSIDE_TEXT: usize = 64 << 20;
+const MOST_INSIDE: u64 = 400_000;
+const MOST_INSIDE_TEXT: u64 = 64 << 20;
 
 /// What somebody has ticked. All are paths below `/workspace`, as they were shown.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +124,9 @@ impl Folders {
         if chosen.files.is_empty() && chosen.links.is_empty() {
             return Err(MoveError::NothingChosen);
         }
-        self.fits(&chosen)?;
+        if let Some(over) = over(&chosen) {
+            return Err(MoveError::OverLimit(over));
+        }
         let open: BTreeSet<_> = chosen
             .runs
             .iter()
@@ -212,6 +214,13 @@ impl Folders {
             .iter()
             .map(Repository::without_known)
             .collect();
+        for (one, _) in all
+            .iter_mut()
+            .zip(&self.sorted.is_off)
+            .filter(|(_, is_off)| **is_off)
+        {
+            one.obstacles.insert(Obstacle::Off);
+        }
         let by_place: HashMap<Id, usize> = all
             .iter()
             .enumerate()
@@ -221,7 +230,6 @@ impl Folders {
             let number = by_place[&one.place];
             let needs_yes = self.repositories[number].needs_yes();
             is_chosen(self.tree.name(self.tree.top(one.place)))
-                && !self.sorted.is_off[number]
                 && is_place(&self.tree.path(one.place))
                 && (!needs_yes || choice.history.contains(&self.tree.path(one.place)))
         });
@@ -299,8 +307,10 @@ impl Folders {
         let names: HashSet<String> = chosen.files.iter().map(|file| file.path.clone()).collect();
         let leads = loop {
             let folders = folders_of(names.iter().chain(links.keys()));
+            let packed = packed_bare(&names, &links, &folders);
             let folders = folders
                 .into_iter()
+                .chain(packed)
                 .chain(
                     self.repositories
                         .iter()
@@ -491,29 +501,82 @@ impl Folders {
         }
         (changed, new)
     }
+}
 
-    fn fits(&self, chosen: &Chosen) -> Result<(), MoveError> {
-        let bytes: u64 = chosen.files.iter().map(|file| file.size).sum();
-        let count = chosen.files.len() + chosen.links.len();
-        let folders = folders_of(
-            chosen
-                .files
-                .iter()
-                .map(|file| &file.path)
-                .chain(chosen.links.keys()),
-        );
-        let text: usize = folders.iter().map(String::len).sum();
-        if bytes > MOST_BYTES
-            || count > rules::MOST_FILES
-            || chosen.folders.len() > MOST_FOLDERS
-            // The program makes a few more in each `.git`.
-            || folders.len() + 8 * chosen.repositories.len() > MOST_INSIDE
-            || text + (64 << 10) * chosen.repositories.len().min(64) > MOST_INSIDE_TEXT
-        {
-            return Err(MoveError::TooMuch);
-        }
-        Ok(())
+/// The first limit of a copy that this is over.
+pub fn over(chosen: &Chosen) -> Option<OverLimit> {
+    let paths = chosen.files.iter().map(|file| &file.path);
+    let folders = folders_of(paths.chain(chosen.links.keys()));
+    let repositories = chosen.repositories.len();
+    let top = |path: &str| path.split('/').next().unwrap_or("").to_string();
+    // How much of it is in which folder.
+    let mut files: BTreeMap<String, u64> = BTreeMap::new();
+    let mut bytes = files.clone();
+    let (mut inside, mut text) = (files.clone(), files.clone());
+    for file in &chosen.files {
+        *files.entry(top(&file.path)).or_default() += 1;
+        *bytes.entry(top(&file.path)).or_default() += file.size;
     }
+    for link in chosen.links.keys() {
+        *files.entry(top(link)).or_default() += 1;
+    }
+    for folder in &folders {
+        *inside.entry(top(folder)).or_default() += 1;
+        *text.entry(top(folder)).or_default() += folder.len() as u64;
+    }
+    // The program makes a few more in each `.git`.
+    let more = [
+        8 * repositories as u64,
+        (64 << 10) * repositories.min(64) as u64,
+    ];
+    let looked = [
+        (Limit::Files, files, 0, rules::MOST_FILES as u64),
+        (Limit::Bytes, bytes, 0, MOST_BYTES),
+        (Limit::Folders, inside, more[0], MOST_INSIDE),
+        (Limit::Names, text, more[1], MOST_INSIDE_TEXT),
+    ];
+    for (what, all, more, most) in looked {
+        let has = all.values().sum::<u64>() + more;
+        if has > most {
+            let name = all.into_iter().max_by_key(|(_, much)| *much);
+            return Some(OverLimit {
+                what,
+                has,
+                most,
+                name: name.map_or(String::new(), |(name, _)| super::shown::name(&name)),
+            });
+        }
+    }
+    (chosen.folders.len() > MOST_FOLDERS).then(|| OverLimit {
+        what: Limit::Folders,
+        has: chosen.folders.len() as u64,
+        most: MOST_FOLDERS as u64,
+        name: String::new(),
+    })
+}
+
+/// `refs` of a bare repository that has all of them in `packed-refs`, as `git clone --bare`
+/// makes it. No empty folder comes, but git takes none for a repository without this one, so
+/// the program there makes it, by the same rule (`packed_bare` in `triple-c-files`).
+fn packed_bare(
+    names: &HashSet<String>,
+    links: &BTreeMap<String, (Id, String)>,
+    folders: &HashSet<String>,
+) -> Vec<String> {
+    let is_there = |path: &String| names.contains(path) || links.contains_key(path);
+    names
+        .iter()
+        .chain(links.keys())
+        .filter_map(|path| path.strip_suffix("/HEAD"))
+        .filter(|place| !format!("{place}/").contains("/.git/"))
+        .filter(|place| {
+            let objects = format!("{place}/objects");
+            is_there(&format!("{place}/packed-refs"))
+                && (folders.contains(&objects) || is_there(&objects))
+        })
+        .map(|place| format!("{place}/refs"))
+        .filter(|path| !is_there(path) && !folders.contains(path))
+        .collect()
 }
 
 /// All folders that these are in.
@@ -609,8 +672,18 @@ pub fn hooks(folders: &Folders, one: &Repository) -> u64 {
 /// Of a line, or of a reason: how much it is.
 pub fn amounts(folders: &Folders, sorted: &Sorted) -> HashMap<Id, Amount> {
     let mut found: HashMap<Id, Amount> = HashMap::new();
+    // With a repository its history comes, if nothing else is in the way.
+    let line_of = |number: usize| {
+        let can_come = folders.repositories[number].obstacles.is_empty();
+        sorted.line_of[number].filter(|line| can_come && sorted.lines.contains_key(line))
+    };
     for id in folders.tree.ids() {
-        if let Fate::Off(line) = sorted.fates[id as usize] {
+        let line = match sorted.fates[id as usize] {
+            Fate::Off(line) => Some(line),
+            Fate::Git(number, _) => line_of(number),
+            _ => None,
+        };
+        if let Some(line) = line {
             let amount = found.entry(line).or_default();
             if folders.tree[id].kind == Kind::Link {
                 amount.links += 1;

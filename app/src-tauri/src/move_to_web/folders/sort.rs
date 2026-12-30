@@ -83,6 +83,8 @@ pub struct Sorted {
     pub lines: HashMap<Line, Why>,
     /// By repository: git ignores its folder, or it is in one that stays.
     pub is_off: Vec<bool>,
+    /// By repository: the line that its `.git` comes with.
+    pub line_of: Vec<Option<Line>>,
 }
 
 impl Sorted {
@@ -101,6 +103,8 @@ struct Above {
     is_ticked: bool,
     /// In something ticked that can be made again: what else can be is a part of it.
     is_remade: bool,
+    /// In a repository that is in something off, or in one that has a line of its own.
+    is_inner: bool,
     /// In the `.git` of this one.
     git: Option<u32>,
     stays: Option<Why>,
@@ -125,6 +129,7 @@ pub fn sort(tree: &Tree, all: &[Repository], ticks: &HashSet<Id>) -> Sorted {
         of: vec![None; tree.count()],
         lines: HashMap::new(),
         is_off: vec![false; all.len()],
+        line_of: vec![None; all.len()],
     };
     let mut above = vec![
         Above {
@@ -132,6 +137,7 @@ pub fn sort(tree: &Tree, all: &[Repository], ticks: &HashSet<Id>) -> Sorted {
             off: None,
             is_ticked: false,
             is_remade: false,
+            is_inner: false,
             git: None,
             stays: None,
             is_known: false,
@@ -158,7 +164,7 @@ pub fn sort(tree: &Tree, all: &[Repository], ticks: &HashSet<Id>) -> Sorted {
                     && !node.has(mark::UNREADABLE | mark::NO_TEXT)
                     && node.size <= MOST_FILE
                     && !one.logs.contains(&id)
-                    && tree.path(id).len() <= MOST_INSIDE
+                    && node.length as usize <= MOST_INSIDE
             });
             found.fates[id as usize] = match (node.kind, stage) {
                 (Kind::Folder, _) => Fate::Folder,
@@ -194,6 +200,17 @@ pub fn sort(tree: &Tree, all: &[Repository], ticks: &HashSet<Id>) -> Sorted {
                 if is_ignored && here.off.is_none() && !here.is_ticked {
                     here.off = Some((id, Why::Ignored));
                 }
+                // One in `node_modules` or `.venv` can have somebody's work in it. So it is no
+                // part of the line of that, and only comes with a tick of its own.
+                let is_in_remade = matches!(here.off, Some((_, Why::Remade))) || here.is_remade;
+                if is_in_remade && !here.is_inner {
+                    here.is_ticked = ticks.contains(&id);
+                    here.is_remade = here.is_ticked;
+                    here.off = (!here.is_ticked).then_some((id, Why::Remade));
+                    here.is_inner = true;
+                }
+                here.is_inner |= here.off.is_some();
+                found.line_of[*number as usize] = here.off.map(|(line, _)| line);
                 here.repository = Some(*number);
                 found.of[id as usize] = here.repository;
                 here.is_known = all[*number as usize].known.is_some();
@@ -219,7 +236,8 @@ pub fn sort(tree: &Tree, all: &[Repository], ticks: &HashSet<Id>) -> Sorted {
             Some(why) => Fate::Stays(why),
             None => {
                 let is_ours = node.has(mark::TRACKED);
-                let is_off_whole = matches!(here.off, Some((_, Why::Ignored)));
+                // What its own index says of an inner one says nothing about the folder around it.
+                let is_off_whole = here.is_inner || matches!(here.off, Some((_, Why::Ignored)));
                 match here.off {
                     _ if here.is_ticked => Fate::Comes,
                     // What is in the index is no folder that somebody can make again.
@@ -264,10 +282,13 @@ fn why_not(tree: &Tree, id: Id) -> Option<Why> {
     if node.has(mark::UNREADABLE) {
         return Some(Why::Unreadable);
     }
+    if node.has(mark::TOO_DEEP) {
+        return Some(Why::Name);
+    }
     match node.kind {
         Kind::Folder => None,
         Kind::Other => Some(Why::Special),
-        _ if tree.path(id).len() > MOST_INSIDE => Some(Why::Name),
+        _ if node.length as usize > MOST_INSIDE => Some(Why::Name),
         // Absolute ones are looked at when it is known what comes.
         Kind::Link if is_loose_one || !is_link(&tree.path(id)) => Some(Why::Link),
         Kind::Link => {

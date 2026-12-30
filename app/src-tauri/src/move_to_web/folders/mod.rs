@@ -152,6 +152,7 @@ fn said_by_git(one: &Repository) -> Vec<Obstacle> {
         (settings.has_other_form, Obstacle::Form),
         (known.has_bad_index, Obstacle::Index),
         (!is_named, Obstacle::Branch),
+        (known.has_odd_ref, Obstacle::RefNotText),
     ]
     .into_iter()
     .filter_map(|(is_so, obstacle)| is_so.then_some(obstacle))

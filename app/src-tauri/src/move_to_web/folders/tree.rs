@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 
+use super::shown;
 use crate::move_to_web::error::MoveError;
 use crate::move_to_web::inside::{broken, Inside};
 
@@ -25,7 +26,10 @@ find --version 2>/dev/null | grep -q GNU || exit 3
 } | gzip -1
 "#;
 
-const MOST_NODES: usize = 2_000_000;
+pub const MOST_NODES: usize = 2_000_000;
+/// Folders in each other. The shortest path of this depth is longer than one that may come, so
+/// nothing below could.
+pub const MOST_DEPTH: usize = 500;
 /// All names, and where the links lead.
 const MOST_NAMES: usize = 128 << 20;
 /// `find` can go deeper than the longest path that Linux takes.
@@ -71,6 +75,8 @@ pub mod mark {
     pub const NOT_SEARCHED: u16 = 1 << 11;
     /// It begins as programs do.
     pub const IS_PROGRAM: u16 = 1 << 12;
+    /// What is in this folder is too deep to come, and was not kept.
+    pub const TOO_DEEP: u16 = 1 << 13;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +92,8 @@ pub struct Node {
     pub time: u64,
     disk: u64,
     number: u64,
+    /// Of its path below `/workspace`, in bytes.
+    pub length: u32,
 }
 
 /// Which file it was, and as it was then. Another one means that it has to be
@@ -129,6 +137,7 @@ impl Tree {
                 time: 0,
                 disk: 0,
                 number: 0,
+                length: 0,
             }],
             names: String::new(),
             links: HashMap::new(),
@@ -153,7 +162,7 @@ impl Tree {
             }
             next(&mut from, &mut target)?;
             if found.nodes.len() >= MOST_NODES || found.names.len() > MOST_NAMES {
-                return Err(MoveError::TooManyProjectFiles);
+                return Err(found.too_many());
             }
             found.take(&record, &target, &mut path, &mut inside)?;
         }
@@ -183,6 +192,18 @@ impl Tree {
         if name.is_empty() || name.len() > MOST_NAME {
             return Err(MoveError::Unexpected);
         }
+        let mut slashes = whole.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+        if let Some((end, _)) = slashes.nth(MOST_DEPTH - 1) {
+            // Somebody whose folder is the last that is kept will be told of it.
+            let last = inside
+                .iter()
+                .rfind(|(length, _)| whole.get(..*length) == Some(&whole[..end]));
+            let (_, id) = last
+                .filter(|(length, _)| *length == end)
+                .ok_or(MoveError::Unexpected)?;
+            self.nodes[*id as usize].marks |= mark::TOO_DEEP;
+            return Ok(());
+        }
         let above_id = loop {
             let (length, id) = *inside.last().ok_or(MoveError::Unexpected)?;
             path.truncate(length);
@@ -203,6 +224,13 @@ impl Tree {
             marks |= mark::NO_TEXT;
         }
         let id = self.nodes.len() as Id;
+        // As it is shown and sent: a sign that is no text is another there.
+        let before = if above_id == ROOT {
+            0
+        } else {
+            self.nodes[above_id as usize].length + 1
+        };
+        let length = before + lossy.len() as u32;
         let start = self.names.len() as u32;
         self.names.push_str(&lossy);
         let kind = match kind {
@@ -221,7 +249,7 @@ impl Tree {
             let to = String::from_utf8(target.to_vec()).unwrap_or_default();
             // It counts against the same limit as the names.
             if self.names.len() + self.links.len() * 64 + to.len() > MOST_NAMES {
-                return Err(MoveError::TooManyProjectFiles);
+                return Err(self.too_many());
             }
             self.links.insert(id, to);
         }
@@ -237,8 +265,24 @@ impl Tree {
             time: seconds.parse().unwrap_or(0).min(1 << 40),
             disk: disk.parse().map_err(|_| MoveError::Unexpected)?,
             number: inode.parse().map_err(|_| MoveError::Unexpected)?,
+            length,
         });
         Ok(())
+    }
+
+    /// With the folder that has the most of them.
+    fn too_many(&self) -> MoveError {
+        let (mut count, mut top): (HashMap<Id, usize>, Id) = (HashMap::new(), ROOT);
+        for id in self.ids() {
+            if self[id].above == ROOT {
+                top = id;
+            }
+            *count.entry(top).or_default() += 1;
+        }
+        let most = count.into_iter().max_by_key(|(id, count)| (*count, *id));
+        MoveError::TooManyThings {
+            name: most.map_or(String::new(), |(id, _)| shown::name(self.name(id))),
+        }
     }
 
     fn sort(&mut self) -> Result<(), MoveError> {

@@ -6,17 +6,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::Serialize;
 
 use super::ask::Known;
-use super::names::is_ref;
+use super::names::{in_git, is_ref, is_sum, MOST_INSIDE};
 use super::search;
 use super::tree::{mark, Id, Kind, Tree, ROOT};
 use crate::move_to_web::error::MoveError;
 use crate::move_to_web::inside::Inside;
+use crate::move_to_web::rules::MOST_FILE;
 
 /// Those behind it are folders like others, and their `.git` stays.
 pub const MOST: usize = 1_000;
 /// Of a file that only says where something is.
 const MOST_TIE: u64 = 4 << 10;
 const MOST_TIES: usize = 5 * MOST;
+/// Of an index that may be one of two files.
+const MOST_INDEX: u64 = 16 << 20;
 
 /// Why only the files of a repository can come, and not its history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -52,6 +55,18 @@ pub enum Obstacle {
     Git,
     /// Somebody is working in there right now.
     Busy,
+    /// Its index is in two files. Git renews the time of one of them each time that it reads
+    /// it, and nothing here may change something there, so git was not asked. `git update-index
+    /// --no-split-index` puts it into one.
+    SplitIndex,
+    /// The name of a branch or a tag is no text (UTF-8).
+    RefNotText,
+    /// Something that it needs is larger than one file of a copy can be, such as a pack.
+    TooLarge,
+    /// The path of something that it needs is longer than the system takes.
+    LongPath,
+    /// It is in a folder that is off, such as an ignored one, and comes if its line is ticked.
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +92,13 @@ pub struct Repository {
     pub known: Option<Known>,
     /// Logs with a password in them, which stay.
     pub logs: Vec<Id>,
+    /// Nothing that git opens is a pipe, for which it would wait.
+    pub can_ask: bool,
+    /// Repositories of submodules that have no folder here, below `modules/`. They stay, with
+    /// all that only they have.
+    pub left_modules: Vec<Id>,
+    /// Worktrees whose folder is elsewhere or gone. What is in their index stays.
+    pub left_worktrees: Vec<Id>,
 }
 
 impl Repository {
@@ -89,6 +111,9 @@ impl Repository {
             obstacles: obstacle.into_iter().collect(),
             known: None,
             logs: Vec::new(),
+            can_ask: true,
+            left_modules: Vec::new(),
+            left_worktrees: Vec::new(),
         }
     }
 
@@ -102,6 +127,9 @@ impl Repository {
             obstacles: self.obstacles.clone(),
             known: None,
             logs: Vec::new(),
+            can_ask: self.can_ask,
+            left_modules: Vec::new(),
+            left_worktrees: Vec::new(),
         }
     }
 
@@ -145,8 +173,8 @@ const UNDER_WAY: &[&str] = &[
     "sequencer",
 ];
 
-/// `.git` is a folder, and git would take it for a repository.
-fn is_git(tree: &Tree, git: Id) -> bool {
+/// Git would take this folder for a repository, or a `.git`.
+pub fn is_git(tree: &Tree, git: Id) -> bool {
     let kind = |name| tree.child(git, name).map(|id| tree[id].kind);
     let has = |name, wanted| kind(name) == Some(wanted) || kind(name) == Some(Kind::Link);
     has("HEAD", Kind::File) && has("objects", Kind::Folder) && has("refs", Kind::Folder)
@@ -277,6 +305,54 @@ pub async fn find(inside: &Inside, tree: &Tree) -> Result<Vec<Repository>, MoveE
     }
     for one in &mut found {
         one.obstacles.extend(seen_in(tree, one));
+        if one.git.is_some_and(|git| has_pipe(tree, git)) {
+            one.can_ask = false;
+            one.obstacles.insert(Obstacle::Unreadable);
+        }
+        let Some(git) = one.git.filter(|_| !one.is_worktree()) else {
+            continue;
+        };
+        let modules = tree.child(git, "modules").into_iter();
+        let modules = modules.flat_map(|id| tree.all_in(id));
+        one.left_modules = modules
+            .filter(|id| tree.name(*id) != "modules" && is_git(tree, *id) && !gits.contains_key(id))
+            // That of one in one that is there is named with that.
+            .filter(|id| tree.up(*id).find(|id| gits.contains_key(id)) == Some(git))
+            .collect();
+        let worktrees = tree.child(git, "worktrees");
+        one.left_worktrees = worktrees
+            .map_or(&[][..], |id| tree.children(id))
+            .iter()
+            .copied()
+            .filter(|id| tree[*id].kind == Kind::Folder && !gits.contains_key(id))
+            .collect();
+    }
+    // Git reads these in each folder.
+    let places: HashMap<Id, usize> = found
+        .iter()
+        .enumerate()
+        .map(|(number, one)| (one.place, number))
+        .collect();
+    let is_read = |id: &Id| {
+        tree[*id].kind == Kind::Other
+            && matches!(
+                tree.name(*id),
+                ".gitattributes" | ".gitignore" | ".gitmodules"
+            )
+    };
+    for id in tree.ids().filter(is_read) {
+        let number = tree.up(id).find_map(|above| places.get(&above).copied());
+        if let Some(number) = number {
+            found[number].can_ask = false;
+            found[number].obstacles.insert(Obstacle::Unreadable);
+        }
+    }
+    let split = split_indexes(inside, tree, &found).await?;
+    for one in &mut found {
+        if one.git.is_some_and(|git| split.contains(&git)) {
+            one.can_ask = false;
+            one.obstacles.insert(Obstacle::SplitIndex);
+        }
     }
     set_inside(tree, &mut found);
     Ok(found)
@@ -293,6 +369,69 @@ fn set_inside(tree: &Tree, all: &mut [Repository]) {
             .up(tree[one.place].above)
             .find_map(|id| places.get(&id).copied());
     }
+}
+
+/// Each `.git` whose index names a second file. One that nobody names any more can lie there
+/// for weeks, and git does not touch it.
+async fn split_indexes(
+    inside: &Inside,
+    tree: &Tree,
+    all: &[Repository],
+) -> Result<BTreeSet<Id>, MoveError> {
+    // The sum in the name of the second file, as it is in the first.
+    let mut sums: HashMap<Id, (Id, Vec<Vec<u8>>)> = HashMap::new();
+    for git in all.iter().filter_map(|one| one.git) {
+        let parts = tree.children(git).iter().map(|id| tree.name(*id));
+        let shared = parts.filter_map(|name| name.strip_prefix("sharedindex."));
+        let shared: Vec<Vec<u8>> = shared.filter(|sum| is_sum(sum)).map(raw).collect();
+        let index = tree.child(git, "index");
+        if let Some(index) = index.filter(|id| !shared.is_empty() && tree[*id].kind == Kind::File) {
+            sums.insert(index, (git, shared));
+        }
+    }
+    // One in two files is small. A large one is taken for such a one unread.
+    let is_large = |id: &Id| tree[*id].size > MOST_INDEX;
+    let mut found: BTreeSet<Id> = sums
+        .iter()
+        .filter(|(id, _)| is_large(id))
+        .map(|(_, (git, _))| *git)
+        .collect();
+    let small = sums.keys().copied().filter(|id| !is_large(id)).collect();
+    let read = search::read(inside, tree, small, MOST_INDEX, |data, _| data.to_vec()).await?;
+    for (id, data) in read {
+        let (git, shared) = &sums[&id];
+        let names = |sum: &Vec<u8>| data.windows(sum.len()).any(|part| part == &sum[..]);
+        if shared.iter().any(names) {
+            found.insert(*git);
+        }
+    }
+    Ok(found)
+}
+
+/// The bytes of a sum that was looked at.
+fn raw(sum: &str) -> Vec<u8> {
+    let digits: Vec<u32> = sum.chars().filter_map(|digit| digit.to_digit(16)).collect();
+    digits
+        .chunks_exact(2)
+        .map(|two| (two[0] * 16 + two[1]) as u8)
+        .collect()
+}
+
+/// All in a `.git` that is its own.
+fn own_of(tree: &Tree, git: Id) -> impl Iterator<Item = Id> + '_ {
+    let parts = tree.children(git).iter().copied();
+    parts
+        .filter(|id| !matches!(tree.name(*id), "modules" | "worktrees"))
+        .flat_map(|id| std::iter::once(id).chain(tree.all_in(id)))
+}
+
+/// A pipe, a socket or a device. That of git's own watcher is only for those who ask it. For
+/// the logs of all, git also reads those of the worktrees.
+fn has_pipe(tree: &Tree, git: Id) -> bool {
+    let worktrees = tree.child(git, "worktrees").into_iter();
+    own_of(tree, git)
+        .chain(worktrees.flat_map(|id| tree.all_in(id)))
+        .any(|id| tree[id].kind == Kind::Other && tree.name(id) != "fsmonitor--daemon.ipc")
 }
 
 async fn read_ties(
@@ -318,6 +457,31 @@ fn seen_in(tree: &Tree, one: &Repository) -> Vec<Obstacle> {
     };
     if UNDER_WAY.iter().any(|name| tree.child(git, name).is_some()) {
         found.push(Obstacle::UnderWay);
+    }
+    for id in own_of(tree, git).filter(|id| tree[*id].kind == Kind::File) {
+        let path = tree.path_in(id, git);
+        if in_git(&path, one.is_worktree()).is_none() {
+            continue;
+        }
+        if tree[id].has(mark::UNREADABLE) {
+            found.push(Obstacle::Unreadable);
+        }
+        // Without its log a repository is whole.
+        if path.starts_with("logs/") || path == "info/exclude" {
+            continue;
+        }
+        if tree[id].has(mark::NO_TEXT) {
+            found.push(Obstacle::RefNotText);
+        }
+        if tree[id].size > MOST_FILE {
+            found.push(Obstacle::TooLarge);
+        }
+        if tree[id].length as usize > MOST_INSIDE {
+            found.push(Obstacle::LongPath);
+        }
+    }
+    if own_of(tree, git).any(|id| tree[id].has(mark::TOO_DEEP)) {
+        found.push(Obstacle::LongPath);
     }
     if one.is_worktree() {
         let of_index = ["HEAD", "index", "logs"]

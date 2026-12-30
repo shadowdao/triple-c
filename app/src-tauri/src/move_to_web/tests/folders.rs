@@ -16,8 +16,10 @@ mod changing;
 mod hostile;
 mod keys;
 mod large;
+mod left;
 mod live;
 mod program;
+mod random;
 mod repositories;
 mod rules;
 

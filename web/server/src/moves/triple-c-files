@@ -848,6 +848,7 @@ class Project:
         for one in self.repositories.values():
             wanted.append(one.place)
             wanted += [one.git] if one.kind == "worktree" else [one.git + more for more in EMPTY]
+        wanted += packed_bare(files, self.links)
         for path in wanted:
             top = top_of(path)
             if top not in self.folders:
@@ -967,6 +968,21 @@ class Project:
                 if above == name:
                     found[one.git + "/gitdir"] = f"{base(one.top)}{one.place[len(one.top) :]}/.git\n"
         return found
+
+
+def packed_bare(files, links):
+    """`refs` of each bare repository that has all of them in `packed-refs`, as `git clone --bare`
+    makes it. Without this folder, which came empty and so did not come, git takes it for nothing.
+    The app looks at what can run something by the same rule."""
+    names = {*files, *links}
+    objects = {above for path in names for above, found, _ in [path.rpartition("/objects/")] if found}
+    for path in names:
+        above, _, last = path.rpartition("/")
+        if last != "HEAD" or not above or "/.git/" in path or f"{above}/packed-refs" not in names:
+            continue
+        if above in objects or f"{above}/objects" in names:
+            if f"{above}/refs" not in names:
+                yield f"{above}/refs"
 
 
 # Git does not take a folder for a repository without these.
