@@ -259,6 +259,9 @@ fn a_list_of_short_names_without_an_end_ends_the_look() {
     let mut list = Endless(std::io::Cursor::new(one.repeat(1_000)));
     let found = tree::Tree::parse(&mut list, &Budget::default());
     let wanted = MoveError::TooManyThings { name: "a".into() };
+    // Whoever has as many files of his own has nothing that could be made again.
+    let help = "Move it out of them if it does not have to come.";
+    assert!(wanted.to_string().contains(help));
     assert_eq!(found.unwrap_err(), wanted);
 }
 

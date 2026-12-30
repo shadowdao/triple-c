@@ -134,7 +134,7 @@ impl std::fmt::Display for MoveError {
                 return write!(
                     f,
                     "This project has more files and folders than can be looked through, or very long names, so its \
-                     folders cannot be copied. The most are in {name}. {LESS}"
+                     folders cannot be copied. The most are in {name}. Move it out of them if it does not have to come. {LESS}"
                 )
             }
             MoveError::TooMuchOfGit { name } => {
