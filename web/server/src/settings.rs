@@ -120,6 +120,20 @@ pub enum WebPorts {
     Allowed,
 }
 
+/// What the service does with the files of systems for whoever owns them. No lock: a
+/// terminal can do all of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Files {
+    Off,
+    /// Names can be seen, but nothing that is in a file.
+    Upload,
+    /// Nothing can be changed.
+    Download,
+    #[default]
+    Allowed,
+}
+
 /// The name of a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,6 +156,7 @@ pub enum Key {
     SpellCheck,
     SharedMemory,
     WebPorts,
+    Files,
 }
 
 /// What is set at one level. `None` leaves it to the next wider one.
@@ -170,6 +185,8 @@ pub struct Values {
     pub shared_memory: Option<SharedMemory>,
     /// The same, for addresses that are open.
     pub web_ports: Option<WebPorts>,
+    /// The same, at each request.
+    pub files: Option<Files>,
 }
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, ApiError> {
@@ -362,6 +379,7 @@ fn key_name(key: Key) -> &'static str {
         Key::SpellCheck => "spell_check",
         Key::SharedMemory => "shared_memory",
         Key::WebPorts => "web_ports",
+        Key::Files => "files",
     }
 }
 
@@ -412,6 +430,7 @@ pub struct Effective {
     pub spell_check: Applied<Option<bool>>,
     pub shared_memory: Applied<Option<SharedMemory>>,
     pub web_ports: Applied<Option<WebPorts>>,
+    pub files: Applied<Option<Files>>,
 }
 
 /// Decides what applies, and nothing else does: pages show this, and terminals
@@ -503,6 +522,7 @@ pub fn decide(
             &v.shared_memory
         }),
         web_ports: pick(&levels, is_enforced(Key::WebPorts), |v| &v.web_ports),
+        files: pick(&levels, is_enforced(Key::Files), |v| &v.files),
     }
 }
 

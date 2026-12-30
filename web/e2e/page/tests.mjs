@@ -339,7 +339,7 @@ const linesOfTitle = (page) =>
   });
 
 // Settings for Claude Code. `set` gives those that are, and all others are not.
-const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "spell_check", "shared_memory", "web_ports"];
+const SETTINGS = ["permission_mode", "instructions", "tui", "effort", "auto_scroll", "focus_view", "thinking_summaries", "recap", "prompt_caching_1h", "git_name", "git_email", "time_zone", "agent_messages", "notification_names", "spell_check", "shared_memory", "web_ports", "files"];
 const allSettings = (set) => Object.fromEntries(SETTINGS.map((name) => [name, set[name] ?? null]));
 const ruled = (value, mode = "enforced") => ({ value, mode });
 const setForAll = async ({ way, api }, set, max_permission_mode = null) => {
@@ -8699,8 +8699,8 @@ const TESTS = {
     await modeRule.selectOption("Default");
     await says(most, "People choose freely up to Accept edits.");
 
-    // Somebody else changes it meanwhile.
-    await api("PUT", "/api/settings", { settings: allSettings({ effort: ruled("low") }), max_permission_mode: null, version });
+    // Somebody else changes it meanwhile, also what has no field here.
+    await api("PUT", "/api/settings", { settings: allSettings({ effort: ruled("low"), files: ruled("download") }), max_permission_mode: null, version });
     await effort.selectOption("Medium");
     await save.click();
     await sees(page, "Nothing was saved: this was changed meanwhile");
@@ -8714,7 +8714,9 @@ const TESTS = {
     check(await rule.isDisabled(), "a rule for nothing");
     await save.click();
     await saysSaved(page);
-    check((await api("GET", "/api/settings")).settings.effort === null, "it is still set");
+    const saved = (await api("GET", "/api/settings")).settings;
+    check(saved.effort === null, "it is still set");
+    check(JSON.stringify(inOrder(saved.files)) === JSON.stringify(inOrder(ruled("download"))), "what has no field was lost");
     await isWithin(page, "the form for everybody");
 
     // Refresh shows another's change, but not over what is being typed.

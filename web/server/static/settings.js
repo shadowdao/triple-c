@@ -121,6 +121,22 @@ const SETTINGS = new Map([
       ],
     },
   ],
+  // In none of GROUPS as long as no page shows files.
+  [
+    "files",
+    {
+      title: "Files",
+      about:
+        "What the owner of a system can do with its files on the pages here. It is no lock: whoever has a terminal can still send files out and in. A change counts at once.",
+      nobody: "So everything is allowed.",
+      values: [
+        ["off", "Off"],
+        ["upload", "Upload, and see names only"],
+        ["download", "View and download only"],
+        ["allowed", "Allowed"],
+      ],
+    },
+  ],
 ]);
 const MOST_OF = "Most that is allowed";
 const ONLY_LATER = "A change applies to terminals that are opened after it.";
@@ -994,7 +1010,8 @@ function addSharedSettings(place, first, mine, load, changeFor) {
       const mode = values.find(([name]) => name === "permission_mode")[1];
       const most = addMost(groups.get("What Claude may do"), found.max_permission_mode, mode);
       return () => ({
-        settings: Object.fromEntries(values.map(([name, value]) => [name, value()])),
+        // With those that have no field here, as they are.
+        settings: { ...found.settings, ...Object.fromEntries(values.map(([name, value]) => [name, value()])) },
         max_permission_mode: most(),
       });
     };
