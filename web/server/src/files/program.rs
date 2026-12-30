@@ -347,6 +347,8 @@ fn read_begun(said: &[u8], of: &Upload) -> Result<Begun, Refused> {
 
 /// Adds a piece to it. The last one gives the file its name.
 pub(super) async fn add(agent: &AgentClient, of: &Upload, piece: Piece) -> Result<Begun, Refused> {
+    let end = piece.start + piece.data.len() as u64;
+    let after = piece.after.hex();
     let numbers = [of.size, piece.start, piece.data.len() as u64].map(|one| one.to_string());
     let sums = [piece.before, piece.after].map(|sum| sum.hex());
     let (folder, name, key) = (of.folder.hex(), of.name.hex(), of.key.hex());
@@ -369,7 +371,11 @@ pub(super) async fn add(agent: &AgentClient, of: &Upload, piece: Piece) -> Resul
     let added = timeout(LONGEST_ADD, added).await;
     let (line, _) = added.unwrap_or(Err(AgentError::TimedOut.into()))?;
     read_head(&line, Problem::NotWritten)?;
-    read_begun(&line, of)
+    let begun = read_begun(&line, of)?;
+    match begun.done == Some(true) && !(end == of.size && begun.is_whole(of, &after)) {
+        true => Err(AgentError::Broken.into()),
+        false => Ok(begun),
+    }
 }
 
 /// The program as it sends a file. It sends as many bytes as [`Sending::grant`] was called

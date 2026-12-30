@@ -164,6 +164,99 @@ async fn prune_removes_only_rows_older_than_365_days() {
     common::drop_test_db(pool).await;
 }
 
+fn upload(actor: Uuid, system: Uuid, bytes: u64) -> Entry {
+    Entry {
+        actor: Actor {
+            id: Some(actor),
+            label: "Ada".into(),
+            address: Some("192.0.2.7".parse().unwrap()),
+            token_of: None,
+        },
+        action: "upload_file",
+        target: Some(Target {
+            kind: "system",
+            id: Some(system),
+            label: "box".into(),
+        }),
+        result: Outcome::Ok,
+        detail: json!({ "files": 1, "bytes": bytes, "how": "by hand" }),
+    }
+}
+
+async fn add_up(pool: &PgPool, entry: Entry) {
+    let mut tx = pool.begin().await.unwrap();
+    activity::add_up(&mut tx, entry).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The details in the log, the oldest first.
+async fn details(pool: &PgPool) -> Vec<serde_json::Value> {
+    let rows = activity::list(pool, None, 200).await.unwrap();
+    rows.into_iter().rev().map(|row| row.detail).collect()
+}
+
+#[tokio::test]
+async fn what_a_person_does_many_times_a_minute_is_one_entry() {
+    let pool = common::test_db().await;
+    let [ada, box_id] = [Uuid::new_v4(), Uuid::new_v4()];
+    let all = (1..=40).map(|bytes| add_up(&pool, upload(ada, box_id, bytes)));
+    futures_util::future::join_all(all).await;
+    let sum = json!({ "files": 40, "bytes": 820, "how": "by hand" });
+    assert_eq!(details(&pool).await, [sum]);
+
+    // Each of these is something else.
+    let other = upload(ada, box_id, 1);
+    let others = [
+        upload(Uuid::new_v4(), box_id, 1),
+        upload(ada, Uuid::new_v4(), 1),
+        Entry {
+            action: "download_file",
+            ..upload(ada, box_id, 1)
+        },
+        Entry {
+            result: Outcome::Failed,
+            ..upload(ada, box_id, 1)
+        },
+        Entry {
+            actor: Actor {
+                address: Some("198.51.100.7".parse().unwrap()),
+                ..other.actor.clone()
+            },
+            ..upload(ada, box_id, 1)
+        },
+    ];
+    for (number, entry) in others.into_iter().enumerate() {
+        add_up(&pool, entry).await;
+        assert_eq!(details(&pool).await.len(), number + 2);
+    }
+
+    // A minute later there is a new one.
+    sqlx::query("UPDATE activity SET at = at - interval '61 seconds'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    add_up(&pool, other).await;
+    let last = json!({ "files": 1, "bytes": 1, "how": "by hand" });
+    assert_eq!(details(&pool).await[6..], [last]);
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn a_new_address_for_each_time_does_not_fill_the_log() {
+    let pool = common::test_db().await;
+    let [ada, box_id] = [Uuid::new_v4(), Uuid::new_v4()];
+    for number in 1..=20 {
+        let mut entry = upload(ada, box_id, 1);
+        entry.actor.address = Some([192, 0, 2, number].into());
+        add_up(&pool, entry).await;
+    }
+    let details = details(&pool).await;
+    assert_eq!(details.len(), 4);
+    let files = details.iter().map(|one| one["files"].as_u64().unwrap());
+    assert_eq!(files.sum::<u64>(), 20);
+    common::drop_test_db(pool).await;
+}
+
 /// The constraint a statement broke, or `None` if it was accepted.
 async fn broken_constraint(pool: &PgPool, sql: &'static str, ids: &[Uuid]) -> Option<String> {
     let mut query = sqlx::query(sql);

@@ -29,7 +29,8 @@ change at once, and only after the bytes are on the disk. Whatever ends this pro
 piece goes on from there. The sum of nothing is NOTHING, and that of more is the SHA-256 of the
 sum before it and the next BLOCK bytes. A piece is only added to what it was cut off from, so
 what gets the name is what was sent, also if somebody goes on with another file. What waits for
-longer than a day is removed by the next upload.
+longer than a day is removed by the next upload. So is a file that was taken out of its place, if
+the program ended before it could look whether that was the right one.
 
 What must hold, whatever is there and whatever changes meanwhile:
 - A path is opened once, by the kernel. Where that leads is then asked of the kernel, and all
@@ -461,17 +462,23 @@ class Waiting:
 
 
 def waiting_in(folder, before):
-    form = re.compile(re.escape(before) + rb"([0-9a-f]{32})-(?:([0-9]{1,10})-([0-9a-f]{64})|old)")
+    """All that are ours. Somebody else can give the same names where all can write."""
+    form = rb"([0-9a-f]{32})-(?:([0-9]{1,10})-([0-9a-f]{64})|new|old-[0-9a-f]{16})"
+    form = re.compile(re.escape(before) + form)
     for name in map(os.fsencode, os.listdir(folder)):
         if about := form.fullmatch(name):
-            yield name, about
+            with contextlib.suppress(FileNotFoundError):
+                if os.stat(name, dir_fd=folder, follow_symlinks=False).st_uid == os.geteuid():
+                    yield name, about
 
 
 def clear(folder, before):
     """Removes what somebody has given up."""
     for name, _ in waiting_in(folder, before):
         about = os.stat(name, dir_fd=folder, follow_symlinks=False)
-        if stat.S_ISREG(about.st_mode) and time.time() - about.st_mtime > KEPT:
+        # Since it got this name, however old its content is: it can be a file of the user's
+        # that was just taken out of its place.
+        if stat.S_ISREG(about.st_mode) and time.time() - about.st_ctime > KEPT:
             os.unlink(name, dir_fd=folder)
 
 
@@ -517,8 +524,11 @@ def begun(folder, name, key, size):
         raise Stop("usage")
     waiting = Waiting(folder, key, size)
     may_write(waiting.target)
-    has_room(waiting.folder, size - waiting.received)
-    return {**waiting.says(), "there": there(waiting.target, name)}
+    found = there(waiting.target, name)
+    # One of this size may be this very file, whose last answer was lost. It needs no room.
+    if found is None or found.get("size") != size:
+        has_room(waiting.folder, size - waiting.received)
+    return {**waiting.says(), "there": found}
 
 
 def add(folder, name, key, size, start, length, before, after, version):
@@ -564,14 +574,19 @@ def added(waiting, name, size, start, data, before, after, version):
     descriptor = written(waiting, data, after)
     if not is_last:
         return {**waiting.says(), "done": False}
-    is_replaced = finish(waiting, descriptor, name, version)
+    try:
+        is_replaced = finish(waiting, descriptor, name, version)
+    except (Stop, OSError):
+        # It waits on, and is written again.
+        os.fchmod(descriptor, 0o600)
+        raise
     return {"received": size, "chain": after.hex(), "done": True, "replaced": is_replaced}
 
 
 def create(waiting):
     """An empty one. The second name shows, before anything is sent, that this disk can give one
     without the danger of replacing something."""
-    first = waiting.before + waiting.id + b"-old"
+    first = waiting.before + waiting.id + b"-new"
     with contextlib.suppress(FileNotFoundError):
         os.unlink(first, dir_fd=waiting.folder)
     how = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
@@ -588,6 +603,11 @@ def create(waiting):
 def written(waiting, data, after):
     """The waiting file, open, with this at its end."""
     how = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    found = os.open(waiting.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=waiting.folder)
+    if stat.S_ISREG(os.fstat(found).st_mode):
+        # What was ended in the middle can have those of the file that it was to replace.
+        os.chmod(b"/proc/self/fd/%d" % found, 0o600)
+    os.close(found)
     descriptor = os.open(waiting.name, how, dir_fd=waiting.folder)
     start = waiting.received
     if os.fstat(descriptor).st_size < start:
@@ -625,6 +645,18 @@ def is_there(folder, name, size, chain):
     return found == chain and state_of(descriptor) == state
 
 
+def is_safe(folder, descriptor):
+    """The new name of a file outlasts a power cut from here on."""
+    try:
+        opened = os.open(b"/proc/self/fd/%d" % folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except PermissionError:
+        # A folder that nobody may look into. Most disks do the same for this.
+        opened = descriptor
+    # The name is given. That a disk cannot promise it is no reason to say that it is not.
+    with contextlib.suppress(OSError):
+        os.fsync(opened)
+
+
 def finish(waiting, descriptor, name, version):
     """Gives it its name. Whether it took the place of the file with this version."""
     old = None
@@ -633,14 +665,18 @@ def finish(waiting, descriptor, name, version):
             old = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=waiting.target)
     if old is None:
         os.fchmod(descriptor, 0o644)
+        os.fsync(descriptor)
         renamed(waiting.folder, waiting.name, waiting.target, name, RENAME_NOREPLACE)
+        is_safe(waiting.target, descriptor)
         return False
     was = os.fstat(old)
     if not stat.S_ISREG(was.st_mode) or version_of(was) != version:
         raise Stop("changed")
     os.fchmod(descriptor, stat.S_IMODE(was.st_mode) & 0o777)
-    # Not by the name of what waits: if this is ended in the middle, the old one has it.
-    kept, between = waiting.name, waiting.before + waiting.id + b"-old"
+    os.fsync(descriptor)
+    # Not by the name of what waits: if this is ended in the middle, the old one has it, and it
+    # may be one that nobody has seen. So it stays for a day, and no other gets its name.
+    kept, between = waiting.name, waiting.before + waiting.id + b"-old-%016x" % time.time_ns()
     os.rename(kept, between, src_dir_fd=waiting.folder, dst_dir_fd=waiting.folder)
     try:
         renamed(waiting.folder, between, waiting.target, name, RENAME_EXCHANGE)
@@ -654,14 +690,16 @@ def finish(waiting, descriptor, name, version):
         renamed(waiting.folder, between, waiting.target, name, RENAME_EXCHANGE)
         os.rename(between, kept, src_dir_fd=waiting.folder, dst_dir_fd=waiting.folder)
         raise Stop("changed")
+    is_safe(waiting.target, descriptor)
     os.unlink(between, dir_fd=waiting.folder)
     return True
 
 
 def give_up(folder, key, size):
     waiting = Waiting(folder, key, size)
-    for name, _ in waiting.names():
-        os.unlink(name, dir_fd=waiting.folder)
+    for name, about in waiting.names():
+        if about[2]:
+            os.unlink(name, dir_fd=waiting.folder)
     waiting.leave()
     return {}
 
