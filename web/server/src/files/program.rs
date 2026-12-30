@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use super::names::{from_hex, marked};
+use super::upload::{is_version, Begun, Piece, Upload};
 use super::{Problem, RawName, RawPath, Refused};
 use crate::agent::{AgentClient, AgentError, ExecSpec, Output, Piped};
 use crate::hub::TerminalRoom;
@@ -28,6 +29,12 @@ const LONGEST: Duration = Duration::from_secs(20);
 
 /// The same for sending a file, which ends by itself long before if nobody listens.
 const LASTS: &str = "86400";
+/// The same for a piece of an upload, which waits for the disk, and for one that works in the
+/// same folder. Proxies end what is silent for a minute.
+const ADDS: &str = "40";
+const LONGEST_ADD: Duration = Duration::from_secs(45);
+/// How much of a piece is one message.
+const GIVEN: usize = 16 * 1024;
 /// The longest version of a file.
 pub(super) const MOST_VERSION: usize = 80;
 
@@ -64,6 +71,8 @@ enum Word {
     CannotHere,
     NoFile,
     Changed,
+    Busy,
+    Damaged,
     Failed,
 }
 
@@ -119,6 +128,9 @@ pub struct Listing {
 struct Head {
     ok: bool,
     error: Option<Word>,
+    /// Of the disk, in bytes.
+    needed: Option<u64>,
+    free: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -238,10 +250,18 @@ fn read_head(said: &[u8], denied: Problem) -> Result<(), Refused> {
         Head {
             ok: true,
             error: None,
+            ..
         } => Ok(()),
+        Head {
+            error: Some(Word::NoRoom),
+            needed: Some(needed),
+            free: Some(free),
+            ok: false,
+        } => Err(Refused::NoRoom { needed, free }),
         Head {
             ok: false,
             error: Some(word),
+            ..
         } => Err(problem(word, denied)),
         _ => Err(AgentError::Broken.into()),
     }
@@ -264,6 +284,8 @@ fn problem(word: Word, denied: Problem) -> Refused {
         Word::CannotHere => Problem::CannotHere,
         Word::NoFile => Problem::NoFile,
         Word::Changed => Problem::Changed,
+        Word::Busy => Problem::Busy,
+        Word::Damaged => Problem::Damaged,
         Word::Failed => Problem::Failed,
     })
 }
@@ -298,10 +320,7 @@ pub struct State {
 impl State {
     /// `None` if it is not from the program.
     pub(super) fn checked(self) -> Option<State> {
-        let is_plain = |byte: u8| byte.is_ascii_hexdigit() || byte == b'-';
-        let version = &self.version;
-        let is_good = (1..=MOST_VERSION).contains(&version.len()) && version.bytes().all(is_plain);
-        is_good.then_some(self)
+        is_version(&self.version).then_some(self)
     }
 }
 
@@ -310,6 +329,47 @@ pub(super) async fn look(agent: &AgentClient, file: &RawPath) -> Result<State, R
     let state: Option<State> = serde_json::from_slice(&said).ok();
     let state = state.and_then(State::checked);
     state.ok_or(AgentError::Broken.into())
+}
+
+/// How much of an upload is there, and what has its name.
+pub(super) async fn begun(agent: &AgentClient, of: &Upload) -> Result<Begun, Refused> {
+    let (folder, name, key) = (of.folder.hex(), of.name.hex(), of.key.hex());
+    let arguments = ["begun", &folder, &name, &key, &of.size.to_string()];
+    let said = ask(agent, &arguments, ANSWER, Problem::NotWritten).await?;
+    read_begun(&said, of)
+}
+
+fn read_begun(said: &[u8], of: &Upload) -> Result<Begun, Refused> {
+    let begun: Option<Begun> = serde_json::from_slice(said).ok();
+    let begun = begun.and_then(|begun| begun.checked(of));
+    begun.ok_or(AgentError::Broken.into())
+}
+
+/// Adds a piece to it. The last one gives the file its name.
+pub(super) async fn add(agent: &AgentClient, of: &Upload, piece: Piece) -> Result<Begun, Refused> {
+    let numbers = [of.size, piece.start, piece.data.len() as u64].map(|one| one.to_string());
+    let sums = [piece.before, piece.after].map(|sum| sum.hex());
+    let (folder, name, key) = (of.folder.hex(), of.name.hex(), of.key.hex());
+    let mut arguments = vec!["add", &folder, &name, &key];
+    arguments.extend(numbers.iter().chain(&sums).map(String::as_str));
+    arguments.push(piece.version.as_deref().unwrap_or("none"));
+    let spec = spec(ADDS, &arguments);
+    let added = async {
+        let mut program = agent.pipe_in(agent.terminal_room()?, &spec).await?;
+        let mut data = piece.data;
+        while !data.is_empty() {
+            let next = data.split_to(GIVEN.min(data.len()));
+            if program.send(next).await.is_err() {
+                // It has ended. It may have said why.
+                break;
+            }
+        }
+        first_line(&mut program).await
+    };
+    let added = timeout(LONGEST_ADD, added).await;
+    let (line, _) = added.unwrap_or(Err(AgentError::TimedOut.into()))?;
+    read_head(&line, Problem::NotWritten)?;
+    read_begun(&line, of)
 }
 
 /// The program as it sends a file. It sends as many bytes as [`Sending::grant`] was called

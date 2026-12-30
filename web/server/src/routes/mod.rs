@@ -87,6 +87,9 @@ pub const JSON_BODY: usize = 64 * 1024;
 /// The body limit of a route about files: the longest path and two names, of which each odd
 /// byte takes three. Their bodies stay until the system has answered.
 pub const FILES_BODY: usize = 16 * 1024;
+/// The same with a piece of an upload behind it.
+pub const UPLOAD_BODY: usize = FILES_BODY + crate::files::MOST_PIECE;
+const _: () = assert!(UPLOAD_BODY <= crate::memory::MOST_OF_BODIES_PER_USER);
 
 /// The body limit of a route that reads a secret. The store takes values of 64
 /// KiB, of which JSON can make six times that: a control character becomes
@@ -1482,6 +1485,36 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/files/download",
                 Access::SignedIn,
                 post(files::prepare),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: FILES_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/uploads",
+                Access::SignedIn,
+                post(files::begin_upload),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: UPLOAD_BODY,
+            ..route(
+                Method::PUT,
+                "/api/systems/{id}/files/uploads",
+                Access::SignedIn,
+                put(files::add_piece),
+            )
+        },
+        Route {
+            object: true,
+            body_limit: FILES_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/uploads/give-up",
+                Access::SignedIn,
+                post(files::give_up_upload),
             )
         },
         Route {

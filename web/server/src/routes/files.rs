@@ -2,6 +2,9 @@
 //!
 //! A download is two requests: one looks at the file and answers with a link or with what is
 //! wrong, which a page can show, and the browser itself then gets the link.
+//!
+//! An upload is a request for each piece, with all that has to be known: a line of JSON, and
+//! behind it the bytes. So no path is in an address, and a small file needs just one.
 
 use std::time::Instant;
 
@@ -11,6 +14,7 @@ use axum::extract::{Extension, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use bytes::Bytes;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,13 +22,14 @@ use tokio::time::{sleep_until, timeout_at};
 
 use super::extract::{parameters, ApiJson, Id};
 use super::limit::Browsing;
-use super::terminals::record;
+use super::terminals::{record, see_through};
 use crate::activity::{self, Entry, Outcome, Target};
 use crate::agent::AgentClient;
 use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
 use crate::files::{
-    self, Download, Giver, Link, Listing, NewName, Part, Problem, RawName, RawPath, Use,
+    self, Begun, Download, Giver, Link, Listing, NewName, Part, Piece, Problem, RawName, RawPath,
+    Sum, Upload, Use,
 };
 use crate::serve::Place;
 use crate::settings;
@@ -90,6 +95,125 @@ pub async fn make_folder(
     let agent = admit(&state, &user, SystemId(id), Use::Change).await?;
     files::make_folder(&agent, &RawPath::parse(&folder)?, &NewName::parse(&name)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What is said of an upload each time.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct About {
+    folder: String,
+    /// As somebody has typed it, or chosen it on their computer.
+    name: String,
+    /// What the file is called there, which is not always the same: then it goes on also if it
+    /// is to have another name here.
+    source: String,
+    size: u64,
+    /// When it was changed there, in milliseconds.
+    changed: i64,
+}
+
+impl About {
+    fn upload(self) -> Result<Upload, ApiError> {
+        let to = (RawPath::parse(&self.folder)?, NewName::parse(&self.name)?);
+        Upload::new(to, (&self.source, self.size, self.changed))
+    }
+}
+
+/// With whether the person types in a terminal: then a page sends less at once.
+fn answer(state: &AppState, user: &CurrentUser, begun: &Begun) -> Json<Value> {
+    let mut answer = json!(begun);
+    answer["typing"] = state.hub.is_typing(user.id).into();
+    Json(answer)
+}
+
+/// How much of an upload is there, and what has its name already. It changes nothing.
+pub async fn begin_upload(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(about): ApiJson<About>,
+) -> Result<Json<Value>, ApiError> {
+    let agent = admit(&state, &user, SystemId(id), Use::Change).await?;
+    let begun = files::begun(&agent, &about.upload()?).await?;
+    Ok(answer(&state, &user, &begun))
+}
+
+pub async fn give_up_upload(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(about): ApiJson<About>,
+) -> Result<StatusCode, ApiError> {
+    let agent = admit(&state, &user, SystemId(id), Use::Change).await?;
+    files::give_up(&agent, &about.upload()?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The first line of a piece.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Head {
+    upload: About,
+    /// Where it belongs in the file.
+    from: u64,
+    /// The sums of all before it, and with it: see [`Sum`].
+    before: String,
+    after: String,
+    /// The version of the file that may be replaced.
+    replaces: Option<String>,
+}
+
+fn piece_of(mut body: Bytes) -> Result<(Upload, Piece), ApiError> {
+    let invalid = |message: &str| ApiError::Invalid(message.into());
+    let end = body
+        .iter()
+        .take(super::FILES_BODY)
+        .position(|byte| *byte == b'\n');
+    let end = end.ok_or_else(|| invalid("a piece begins with a line of JSON"))?;
+    let head = body.split_to(end + 1);
+    // Not what is wrong with it: that would have a name in it.
+    let head: Head = serde_json::from_slice(&head)
+        .map_err(|_| invalid("the first line is not what a piece begins with"))?;
+    let upload = head.upload.upload()?;
+    let sums = [Sum::parse(&head.before)?, Sum::parse(&head.after)?];
+    let piece = Piece::new(&upload, head.from, sums, head.replaces, body)?;
+    Ok((upload, piece))
+}
+
+/// A piece of an upload. Whether the browser waits or not, it is passed on to its end. The last
+/// one gives the file its name.
+pub async fn add_piece(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let system = SystemId(id);
+    state.activity_limit.upload(user.id, Instant::now())?;
+    // Before it is asked whether they may: that has to hold when it is done.
+    let place = state.uploads.place(user.id).await.map_err(ApiError::File)?;
+    let agent = admitted(&state, &user, system, Use::Change).await?;
+    let (upload, piece) = piece_of(body)?;
+    let target = systems::find(&state.pool, &user, system).await?.target();
+    let open = state.sockets.token();
+    see_through(async move {
+        let begun = files::add(&agent, &upload, piece).await?;
+        if begun.done == Some(true) && !begun.again {
+            let entry = Entry {
+                actor: user.clone().into(),
+                action: "upload_file",
+                target: Some(target),
+                result: Outcome::Ok,
+                detail: json!({
+                    "files": 1, "bytes": begun.received, "replaced": begun.replaced
+                }),
+            };
+            record(&state, entry).await?;
+        }
+        drop((place, open));
+        Ok(answer(&state, &user, &begun))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -321,6 +445,16 @@ async fn admit(
 ) -> Result<AgentClient, ApiError> {
     // Before the database is asked anything: it is the same for everybody.
     state.activity_limit.browse(user.id, Instant::now())?;
+    admitted(state, user, system, wanted).await
+}
+
+/// The same for what was counted.
+async fn admitted(
+    state: &AppState,
+    user: &CurrentUser,
+    system: SystemId,
+    wanted: Use,
+) -> Result<AgentClient, ApiError> {
     let context = "cannot let somebody use the files of a system";
     let mut tx = state.pool.begin().await.context(context)?;
     let user = authorize_change(&mut tx, user, Access::SignedIn, None).await?;

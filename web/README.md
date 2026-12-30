@@ -2511,8 +2511,8 @@ and `is_broken` if the one that is there did not start.
 ### Files of a system
 
 No page shows this yet: so far the service only answers for it, and only to the owner of a system who is signed
-in. They can look into every folder that the user `claude` can read there, download what they can read, and make folders and change names in
-`/workspace`, `/home/claude` and `/tmp`. Nothing that is there is replaced, and links that lead out of these
+in. They can look into every folder that the user `claude` can read there, download what they can read, and upload files, make folders and change names in
+`/workspace`, `/home/claude` and `/tmp`. Nothing that is there is replaced, but for a file by an upload that says which one, and links that lead out of these
 three places are not followed for a change. Admins cannot see the files of others, and API tokens reach none.
 
 [The setting](#settings-for-claude-code) `files` says what of it is possible: `off`, nothing; `upload`, names but
@@ -2551,6 +2551,41 @@ comes can be mixed from old and new.
 - The activity log has each as `download_file`, with the bytes that were sent and no name.
 - A proxy in front of the service must not end a request that takes long, and should pass on what it gets at once;
   nginx is told so by a header.
+- A browser has to take about 5 KB a second, or the download ends. So does a backup that makes hard links to the file, or
+  a `chown -R` over it: for the service that is a file that changes.
+
+**Uploads.** A page cuts a file into pieces of 512 KiB at most and sends each with `PUT /api/systems/ID/files/uploads`: a line of
+JSON, and behind it the bytes. The last one gives the file its name, so **nobody ever sees a part of a file under its
+name**, whatever goes away in the middle. Before it, all waits in `.triple-c-uploads` in the same one of the three places,
+or beside its folder as `.triple-c-upload-...` if that is on another disk.
+
+- **After a cut it goes on where it was**, also once the page was closed: `POST` to the same address with the `upload` alone says
+  how much is `received`. Whoever chooses the same file for the same folder within a day goes on; it can have another name there.
+  What waits for longer than a day is removed by the next upload into that system, and `POST .../uploads/give-up` does it
+  at once.
+- **A file that has the name already stays.** `POST` says under `there` what it is, with its size, its time and a `version`. Only a piece that
+  gives this version under `replaces` takes its place, and only if it is still the same file then. Folders and links are
+  never replaced.
+- A file can have 4 GB; for larger ones there are `scp` and `rsync`. 256 MB of the disk stay free, so an upload that does not
+  fit is refused before its first byte, with what is `needed` and what is `free`. If others fill the disk meanwhile, what has come is kept, and it goes on
+  once there is room.
+- A person can have one piece on its way, and all together 6, and send 2400 a minute. Slow lines are no problem as long as a piece
+  comes within 30 seconds, for which the smallest of 32 KiB needs about 1 KB a second.
+- Each answer says under `typing` whether the person types in a terminal. A page then sends only 32 KiB at once: with
+  that keys stay quick, also over a narrow line.
+- The activity log has each whole file as `upload_file`, with its size and whether it took the place of another, and no name.
+- A proxy in front of the service has to let bodies of 528 KiB pass. nginx does by itself.
+
+A piece begins with this line, and then come its bytes:
+
+```json
+{"upload": {"folder": "/workspace", "name": "a.txt", "source": "a.txt", "size": 40000, "changed": 1790000000123}, "from": 32768, "before": "...", "after": "...", "replaces": null}
+```
+
+`source`, `size` and `changed` (in milliseconds) say which file of a computer it is, and `name` how it is to be called in the system. A piece begins at a multiple of 32768 and
+has a multiple of that, but for the last. `before` and `after` are the sum of all in front of it, and with it: 64 zeros for nothing, and then for each 32768 bytes the
+SHA-256 of the sum so far (its 32 bytes) and these. An answer has `received` and its `sum`: if a page has another sum up to there, its file is another
+one, and it gives up what is there. A piece that does not fit to what is there changes nothing, and the answer says how much that is.
 
 ## Rebuild a system
 

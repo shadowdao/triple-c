@@ -18,6 +18,7 @@ use triple_c_web::dictation::MOST_BYTES;
 use triple_c_web::memory::MOVE_PIECE;
 use triple_c_web::routes::{
     router, table, FILES_BODY, JSON_BODY, NO_BODY, PICTURE_BODY, SECRET_BODY, SET_UP_BODY,
+    UPLOAD_BODY,
 };
 use triple_c_web::terminals::TerminalId;
 use uuid::Uuid;
@@ -30,7 +31,7 @@ use common::moves::App;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 86] = [
+const WITH_A_BODY: [(Method, &str); 89] = [
     (Method::PUT, "/api/move/plan"),
     (Method::POST, "/api/move/bundles/{bundle}"),
     (Method::PUT, "/api/move/bundles/{bundle}/{offset}"),
@@ -117,6 +118,9 @@ const WITH_A_BODY: [(Method, &str); 86] = [
     (Method::POST, "/api/systems/{id}/files/rename"),
     (Method::POST, "/api/systems/{id}/files/folders"),
     (Method::POST, "/api/systems/{id}/files/download"),
+    (Method::POST, "/api/systems/{id}/files/uploads"),
+    (Method::PUT, "/api/systems/{id}/files/uploads"),
+    (Method::POST, "/api/systems/{id}/files/uploads/give-up"),
     (Method::POST, "/api/systems/{id}/snapshots"),
     (Method::PUT, "/api/update-window"),
     (Method::PUT, "/api/admin/update-windows/everybody"),
@@ -144,6 +148,7 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
             true if ["/api/systems", "/api/systems/{id}/setup"].contains(&route.path) => {
                 SET_UP_BODY
             }
+            true if route.path.ends_with("/uploads") && route.method == Method::PUT => UPLOAD_BODY,
             true if route.path.contains("/files/") => FILES_BODY,
             true if route.path.ends_with("/settings") => SET_UP_BODY,
             true if route.path.ends_with("/message") => SET_UP_BODY,

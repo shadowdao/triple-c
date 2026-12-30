@@ -428,7 +428,9 @@ impl Fake {
             ["timeout", "-k", "1", "10", "/usr/bin/python3", "-I", "-c", script, _, folder, ..]
                 if script.contains("BROWSE") =>
             {
+                // And of an upload of which nothing is there.
                 let empty = json!({ "ok": true, "path": folder, "rows": [], "next": null,
+                    "received": 0, "chain": "0".repeat(64),
                     "are_all": true, "version": "0", "can_change": true, "size": 1 });
                 return (empty.to_string(), 0);
             }
