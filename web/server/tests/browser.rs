@@ -1354,6 +1354,16 @@ macro_rules! with_files {
 with_files! {
     folders_are_looked_through
     the_keyboard_is_enough
+    a_list_that_is_being_left_takes_no_clicks
+    what_is_done_stays_in_its_folder
+    back_goes_up_the_folders_that_were_opened
+    signing_out_elsewhere_leaves_no_names_behind
+    an_upload_that_is_cancelled_too_late_says_so
+    a_picture_that_would_need_too_much_is_not_unpacked
+    signing_out_leaves_no_names_behind
+    a_terminal_has_a_name_on_a_narrow_phone
+    a_phone_on_its_side_shows_the_list
+    what_goes_wrong_says_what_to_do
     a_double_click_opens_one_folder
     a_large_folder_comes_in_parts
     a_file_is_shown_without_being_run

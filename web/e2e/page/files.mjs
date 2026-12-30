@@ -255,6 +255,465 @@ const TESTS = {
     check(statSync(at("workspace/plans <b>")).isDirectory(), "there is no folder");
   },
 
+  async a_list_that_is_being_left_takes_no_clicks(world) {
+    const { page } = await begin(world, () => {
+      mkdirSync(at("workspace/shop"));
+      put("workspace/shop/notes.txt", "theirs");
+      put("workspace/notes.txt", "mine");
+    });
+    let release = null;
+    world.way.meddle = ({ path, body }) => (path.endsWith("/list") && body.includes("shop") ? new Promise((done) => (release = done)) : undefined);
+    const isLeft = () => page.locator(".entries.is-left").count();
+    await press(page, "shop");
+    await until("it is asked for", () => release !== null);
+    check((await isLeft()) === 1, "it does not look so");
+    await entry(page, "notes.txt").click();
+    await page.getByRole("button", { name: "More for notes.txt", exact: true }).click();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("F2");
+    check((await dialog(page).count()) === 0, "something was opened");
+    release();
+    await isIn(page, "shop");
+    check((await isLeft()) === 0, "it still looks so");
+    await menu(page, "notes.txt");
+    await dialog(page).getByRole("button", { name: "Close", exact: true }).click();
+
+    // Refresh asks for the folder that is coming, and Back gives it up.
+    await button(page, "Go to /workspace").click();
+    await isIn(page, "workspace");
+    release = null;
+    await press(page, "shop");
+    await until("it is asked for again", () => release !== null);
+    const first = release;
+    release = null;
+    await button(page, "Refresh").click();
+    await until("the same is asked for", () => release !== null);
+    await page.goBack();
+    await until("it is given up", async () => (await isLeft()) === 0);
+    first();
+    release();
+    await press(page, "notes.txt");
+    await button(dialog(page), "Rename").waitFor();
+    check((await crumb(page)) === "workspace", "the folder was changed all the same");
+  },
+
+  // The page behind a menu or a question may show another folder with the same names meanwhile.
+  async what_is_done_stays_in_its_folder(world) {
+    const { page } = await begin(world, () => {
+      mkdirSync(at("workspace/shop"));
+      for (const name of ["a.txt", "b.txt", "c.txt", "d.txt"]) {
+        put(`workspace/${name}`, `mine ${name}`);
+        put(`workspace/shop/${name}`, `theirs ${name}`);
+      }
+    });
+    const list = (body) => JSON.parse(body).path;
+    let isSlow = false;
+    world.way.meddle = ({ path, body }) => (isSlow && path.endsWith("/list") && list(body) === "/workspace/shop" ? 300 : undefined);
+    const home = async () => {
+      await page.evaluate(() => document.querySelector(".crumb:nth-child(1), .crumb") && [...document.querySelectorAll(".crumb")][1].click());
+      await isIn(page, "workspace");
+    };
+    // As if it had been on its way before.
+    const goOnBehind = async () => {
+      isSlow = true;
+      await page.evaluate(() => [...document.querySelectorAll(".entry")].find((one) => one.textContent === "shop").click());
+      await isIn(page, "shop");
+      isSlow = false;
+    };
+
+    await menu(page, "a.txt");
+    await goOnBehind();
+    await button(dialog(page), "Rename").click();
+    await dialog(page).getByLabel("New name").fill("a2.txt");
+    await button(dialog(page), "Rename").click();
+    await closed(page);
+    check(existsSync(at("workspace/a2.txt")) && existsSync(at("workspace/shop/a.txt")), "another file was renamed");
+    await sees(page, "This was done in /workspace.");
+    check((await crumb(page)) === "shop", "the page went away");
+
+    await home();
+    await menu(page, "b.txt");
+    await goOnBehind();
+    await button(dialog(page), "View").click();
+    await sees(page, "mine b.txt");
+    await button(dialog(page), "More for b.txt").click();
+    const coming = page.waitForEvent("download");
+    await button(dialog(page), "Download").click();
+    check(readFileSync(await (await coming).path(), "utf8") === "mine b.txt", "another file was downloaded");
+    await closed(page);
+
+    await home();
+    await menu(page, "b.txt");
+    await button(dialog(page), "View").click();
+    await page.locator(".viewer").waitFor();
+    await goOnBehind();
+    await button(dialog(page), "More for b.txt").click();
+    await button(dialog(page), "Rename").click();
+    await dialog(page).getByLabel("New name").fill("b2.txt");
+    await button(dialog(page), "Rename").click();
+    await closed(page);
+    check(existsSync(at("workspace/b2.txt")) && existsSync(at("workspace/shop/b.txt")), "another file was renamed after More");
+
+    await home();
+    await button(page, "New folder").click();
+    await dialog(page).waitFor();
+    await goOnBehind();
+    await dialog(page).getByLabel("Name").fill("plans");
+    await button(dialog(page), "Create").click();
+    await closed(page);
+    check(existsSync(at("workspace/plans")) && !existsSync(at("workspace/shop/plans")), "the folder is elsewhere");
+
+    await home();
+    const chooser = page.waitForEvent("filechooser");
+    await button(page, "Upload files").click();
+    await chooser;
+    await goOnBehind();
+    await (await chooser).setFiles([file("c.txt", Buffer.from("new")), file("e.txt", Buffer.from("new"))]);
+    await until("the other one is there", () => existsSync(at("workspace/e.txt")));
+    check(!existsSync(at("workspace/shop/e.txt")), "it was uploaded elsewhere");
+    await answer(page, "c.txt", "Replace");
+    await until("it is replaced", () => read("workspace/c.txt").toString() === "new");
+    check(read("workspace/shop/c.txt").toString() === "theirs c.txt", "another file was replaced");
+
+    // Uploads that are done do not bring back the folder that somebody is leaving.
+    await home();
+    let release = null;
+    world.way.meddle = ({ path, body }) => (path.endsWith("/list") && list(body) === "/workspace/shop" ? new Promise((done) => (release = done)) : undefined);
+    await press(page, "shop");
+    await until("it is asked for", () => release !== null);
+    await drop(page, [{ name: "f.txt" }]);
+    await until("it is uploaded", () => existsSync(at("workspace/f.txt")));
+    await sees(page, "3 files uploaded");
+    release();
+    await isIn(page, "shop");
+  },
+
+  async back_goes_up_the_folders_that_were_opened(world) {
+    const { id } = await begin(world, () => {
+      mkdirSync(at("workspace/shop/src"), { recursive: true });
+      put("workspace/shop/a.txt");
+      put("workspace/shop/src/main.rs");
+    });
+    // From the list of systems, as on a phone.
+    const page = await world.open("");
+    await title(page, "Systems");
+    await page.evaluate((part) => (location.hash = part), `#files=${id}`);
+    await isIn(page, "workspace");
+    const address = page.url();
+    await press(page, "shop");
+    await isIn(page, "shop");
+    await press(page, "src");
+    await isIn(page, "src");
+    await button(page, "Refresh").click();
+    await canClick(page);
+    check(page.url() === address, "the address is another one");
+    check(!JSON.stringify(await page.evaluate(() => history.state)).includes("src"), "a name is in the history");
+    await page.reload();
+    await isIn(page, "src");
+    await page.goBack();
+    await isIn(page, "shop");
+    await hasFocus(page, "src");
+    await page.goForward();
+    await isIn(page, "src");
+    await page.goBack();
+    await isIn(page, "shop");
+
+    // What is open over the page goes first.
+    await menu(page, "a.txt");
+    await page.goBack();
+    await closed(page);
+    check((await crumb(page)) === "shop", "the folder went with the menu");
+    await menu(page, "a.txt");
+    await button(dialog(page), "Rename").click();
+    await page.goBack();
+    await closed(page);
+    check((await crumb(page)) === "shop", "the folder went with the question");
+    await page.goBack();
+    await isIn(page, "workspace");
+    await menu(page, "shop");
+    await page.goBack();
+    await closed(page);
+    await title(page, "Files of box");
+    check(page.url() === address && (await crumb(page)) === "workspace", "the page was left with a menu open");
+
+    // The way up does not ask, though something is uploaded. Leaving does.
+    await press(page, "shop");
+    await isIn(page, "shop");
+    world.way.meddle = (asked) => (isPiece(asked) ? "hang" : undefined);
+    await drop(page, [{ name: "up.txt" }]);
+    await upload(page, "up.txt").waitFor();
+    await page.goBack();
+    await isIn(page, "workspace");
+    check((await dialog(page).count()) === 0, "it asks");
+    await page.evaluate(() => (location.hash = "#settings"));
+    await sees(page, "Leave while files are uploaded?");
+    await button(dialog(page), "Cancel").click();
+    await closed(page);
+    check(page.url() === address, "it has left");
+    await press(page, "shop");
+    await isIn(page, "shop");
+    await page.goBack();
+    await isIn(page, "workspace");
+    check(id.length > 0 && !world.way.asked.some(({ path }) => path.includes("shop")), "a name of a folder is in an address");
+  },
+
+  async signing_out_elsewhere_leaves_no_names_behind(world) {
+    const { id, page } = await begin(world, () => mkdirSync(at("workspace/secret-plans")));
+    await press(page, "secret-plans");
+    await isIn(page, "secret-plans");
+    const kept = (one) => one.evaluate(() => JSON.stringify({ ...sessionStorage }));
+    // This one goes on to another part of the service, where nothing knows of files.
+    const third = await page.context().newPage();
+    await third.goto(page.url());
+    await press(third, "secret-plans");
+    await isIn(third, "secret-plans");
+    await third.goto(`${world.way.origin}/admin`);
+    check((await kept(third)).includes("secret-plans"), "nothing was remembered");
+
+    let count = 0;
+    world.way.meddle = (asked) => {
+      if (!isPiece(asked)) return undefined;
+      count += 1;
+      return { status: 503, body: { error: "the service is busy with other files", code: "busy" } };
+    };
+    await drop(page, [{ name: "salaries.txt" }]);
+    await until("it is remembered", async () => (await kept(page)).includes("salaries"));
+    const other = await page.context().newPage();
+    await other.goto(`${world.way.origin}/terminal`);
+    await other.locator("#account summary").click();
+    await button(other, "Sign out").click();
+    await other.waitForURL((url) => url.pathname === "/");
+    // The upload has noticed that nobody is signed in, and notes nothing any more.
+    world.way.meddle = () => undefined;
+    await says(page, "salaries.txt", "It goes on once you have signed in again.");
+    for (const one of [page, third, other]) {
+      const after = await kept(one);
+      check(!/salaries|secret-plans/.test(after), `there is still ${after}`);
+    }
+    check(count > 0 && id.length > 0, "nothing was on its way");
+  },
+
+  async an_upload_that_is_cancelled_too_late_says_so(world) {
+    const { page } = await begin(world, () => put("workspace/b.txt", "old"));
+    let release = null;
+    // The file is there, and its answer comes later or never.
+    let count = 0;
+    world.way.meddle = (asked) => {
+      if (!isPiece(asked)) return undefined;
+      count += 1;
+      // The one that asks what became of it is held back.
+      return count === 1 ? () => new Promise(() => {}) : new Promise((done) => (release = done));
+    };
+    await drop(page, [{ name: "a.txt", text: "a" }]);
+    await until("it is there", () => existsSync(at("workspace/a.txt")));
+    await button(page, "Cancel: a.txt").click();
+    await says(page, "a.txt", "It is being cancelled. Its last part was on its way already");
+    await until("it is asked", () => release !== null);
+    release();
+    await says(page, "a.txt", "It was uploaded already, before it could be cancelled.");
+    check(await upload(page, "a.txt").isVisible(), "nobody sees it");
+    await shoot(page, "too-late");
+    await button(page, "Close the uploads").click();
+
+    // In place of another one.
+    world.way.meddle = () => undefined;
+    await drop(page, [{ name: "b.txt", text: "new" }]);
+    await says(page, "b.txt", "It is there already");
+    count = 0;
+    world.way.meddle = (asked) => (isPiece(asked) && (count += 1) === 1 ? () => new Promise(() => {}) : undefined);
+    await answer(page, "b.txt", "Replace");
+    await until("it is replaced", () => read("workspace/b.txt").toString() === "new");
+    await button(page, "Cancel: b.txt").click();
+    await says(page, "b.txt", "It was uploaded already, before it could be cancelled.");
+    await button(page, "Close the uploads").click();
+
+    // One that is not there after all goes.
+    count = 0;
+    world.way.meddle = (asked) => (isPiece(asked) && (count += 1) === 1 ? "hang" : undefined);
+    await drop(page, [{ name: "c.txt", text: "c" }]);
+    await until("it is on its way", () => count === 1);
+    await button(page, "Cancel: c.txt").click();
+    await until("it is gone", async () => (await page.locator(".upload").count()) === 0);
+    check(!existsSync(at("workspace/c.txt")), "it is there");
+  },
+
+  async a_picture_that_would_need_too_much_is_not_unpacked(world) {
+    const head = (width, height) => {
+      const bytes = Buffer.alloc(33);
+      Buffer.from("89504e470d0a1a0a0000000d49484452", "hex").copy(bytes);
+      bytes.writeUInt32BE(width, 16);
+      bytes.writeUInt32BE(height, 20);
+      return bytes;
+    };
+    const { page } = await begin(world, () => put("workspace/large.png", head(23_000, 23_000)));
+    await page.evaluate(() => {
+      globalThis.unpacked = 0;
+      const own = createImageBitmap;
+      globalThis.createImageBitmap = (...all) => ((unpacked += 1), own(...all));
+    });
+    const asked = await menu(page, "large.png");
+    await button(asked, "View").click();
+    await sees(page, "It cannot be shown: it has 23,000 by 23,000 pixels. At most 50 million are shown here, since a phone may have no memory for more. Download it instead.");
+    check((await page.evaluate(() => unpacked)) === 0, "it was unpacked");
+    await until("only the download is offered", async () => !(await asked.getByRole("button", { name: "View" }).isVisible()));
+    await hasFocus(page, "Download");
+    await shoot(page, "too-many-pixels");
+
+    // What the browser itself makes, of each kind, and a GIF whose first picture is larger than it says.
+    const found = await page.evaluate(async () => {
+      const canvas = new OffscreenCanvas(300, 200);
+      const context = canvas.getContext("2d");
+      const sides = {};
+      const look = async (name, fill, options) => {
+        context.clearRect(0, 0, 300, 200);
+        context.fillStyle = fill;
+        context.fillRect(0, 0, 200, 200);
+        const blob = await canvas.convertToBlob(options);
+        if (blob.type !== options.type) throw new Error(`no ${options.type}`);
+        sides[name] = sidesOf(new DataView(await blob.arrayBuffer()));
+      };
+      await look("png", "red", { type: "image/png" });
+      await look("jpeg", "red", { type: "image/jpeg", quality: 0.5 });
+      await look("webp", "red", { type: "image/webp", quality: 0.5 });
+      await look("clear webp", "#f008", { type: "image/webp", quality: 0.5 });
+      await look("lossless webp", "red", { type: "image/webp", quality: 1 });
+      const two = (number) => [number & 255, number >> 8];
+      const gif = [71, 73, 70, 56, 57, 97, ...two(10), ...two(10), 0x80, 0, 0, 0, 0, 0, 1, 1, 1, 0x21, 0xf9, 4, 0, 0, 0, 0, 0, 0x2c, ...two(0), ...two(0), ...two(300), ...two(200), 0];
+      sides.gif = sidesOf(new DataView(new Uint8Array(gif).buffer));
+      const opaque = new OffscreenCanvas(300, 200);
+      opaque.getContext("2d", { alpha: false }).fillRect(0, 0, 300, 200);
+      sides["plain webp"] = sidesOf(new DataView(await (await opaque.convertToBlob({ type: "image/webp", quality: 0.5 })).arrayBuffer()));
+      sides.short = sidesOf(new DataView(new Uint8Array([0xff, 0xd8, 0xff]).buffer));
+      return sides;
+    });
+    const { short, ...kinds } = found;
+    check(short === null, "one that ends too soon has sides");
+    for (const [kind, sides] of Object.entries(kinds)) check(String(sides) === "300,200", `${kind}: ${sides}`);
+  },
+
+  async signing_out_leaves_no_names_behind(world) {
+    const { page } = await begin(world, () => mkdirSync(at("workspace/secret-plans")));
+    await press(page, "secret-plans");
+    await isIn(page, "secret-plans");
+    world.way.meddle = (asked) => (isPiece(asked) ? "hang" : undefined);
+    await drop(page, [{ name: "salaries.txt" }, { name: "b.txt" }]);
+    const kept = () => page.evaluate(() => JSON.stringify({ ...sessionStorage }));
+    await until("they are remembered", async () => /salaries.*b\.txt/.test(await kept()) && (await kept()).includes("secret-plans"));
+    await page.locator("#account summary").click();
+    await button(page, "Sign out").click();
+    await button(dialog(page), "Leave").click();
+    await page.waitForURL((url) => url.pathname === "/");
+    const after = await kept();
+    check(!/salaries|secret-plans/.test(after), `there is still ${after}`);
+  },
+
+  async a_terminal_has_a_name_on_a_narrow_phone(world) {
+    const { id } = await begin(world);
+    const terminal = await world.api("POST", `/api/systems/${id}/terminals`, { name: "shop-server", kind: "bash" });
+    const phone = await world.context.browser().newContext(devices["Pixel 7"]);
+    const page = await phone.newPage();
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.goto(`${world.way.origin}/terminal#terminal=${id}/${terminal.id}`);
+    await attach(page);
+    const name = await page.locator("#title").evaluate((one) => [one.textContent, one.getBoundingClientRect().width]);
+    check(name[0].length > 0 && name[1] >= 40, `the name has ${name}`);
+    const status = await page.locator("#status").boundingBox();
+    check(status.width <= 12, `"Attached." takes ${status.width}`);
+    if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/files-terminal-360.png` });
+    await phone.close();
+  },
+
+  async a_phone_on_its_side_shows_the_list(world) {
+    const { id } = await begin(world, () => {
+      for (let one = 10; one < 40; one += 1) put(`workspace/f${one}`);
+    });
+    const phone = await world.context.browser().newContext({ ...devices["Pixel 7"], viewport: { width: 740, height: 360 } });
+    const page = await phone.newPage();
+    await page.goto(`${world.way.origin}/terminal`);
+    const link = page.getByRole("link", { name: "Files of box" });
+    await link.waitFor();
+    check((await link.getAttribute("target")) !== "", "there is no tab of its own on a wide screen");
+    await page.setViewportSize({ width: 360, height: 740 });
+    await until("it opens here", async () => (await link.getAttribute("target")) === "");
+    await page.setViewportSize({ width: 740, height: 360 });
+    await until("it opens in a tab again", async () => (await link.getAttribute("target")) !== "");
+    await page.goto(`${world.way.origin}/terminal#files=${id}`);
+    await page.reload();
+    await entry(page, "f10").waitFor();
+    // Those that can be seen as a whole.
+    const seen = () =>
+      page.evaluate(() => {
+        const panel = document.querySelector(".uploads");
+        const end = panel.hidden ? innerHeight : panel.getBoundingClientRect().top;
+        return [...document.querySelectorAll(".entry")].filter((one) => one.getBoundingClientRect().bottom <= end).length;
+      });
+    const shot = (name) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/files-side-${name}.png` });
+    await shot("list");
+    check((await seen()) >= 3, `${await seen()} entries are seen`);
+    world.way.meddle = (asked) => (isPiece(asked) ? "hang" : undefined);
+    await drop(page, [{ name: "a.txt" }, { name: "b.txt" }]);
+    await upload(page, "a.txt").waitFor();
+    await shot("uploads");
+    check((await seen()) >= 1, `${await seen()} entries are seen beside the uploads`);
+    // With the keyboard open there is about this much.
+    await menu(page, "f10");
+    await dialog(page).getByRole("button", { name: "Rename", exact: true }).tap();
+    await dialog(page).getByLabel("New name").waitFor();
+    await page.setViewportSize({ width: 740, height: 190 });
+    await shot("rename");
+    const end = await button(dialog(page), "Rename").evaluate((one) => one.getBoundingClientRect().bottom);
+    check(end <= 190, `the button ends at ${end}`);
+    await phone.close();
+  },
+
+  async what_goes_wrong_says_what_to_do(world) {
+    const { page } = await begin(world, () => {
+      put("workspace/a.txt");
+      mkdirSync(at("workspace/shop"));
+    });
+    const fails = (what, status, body = {}) => (world.way.meddle = ({ path }) => (path.endsWith(`/files/${what}`) ? { status, body } : undefined));
+    fails("list", 502);
+    await button(page, "Refresh").click();
+    await sees(page, "The service answered 502. Press Refresh in a moment.");
+    fails("list", 500, { error: "the system could not do this; try again in a moment", code: "failed" });
+    await button(page, "Refresh").click();
+    await sees(page, "The system could not do this; try again in a moment.");
+    world.way.meddle = () => undefined;
+    fails("download", 502);
+    await menu(page, "a.txt");
+    await button(dialog(page), "View").click();
+    await sees(page, "It cannot be shown: the service answered 502. Try again in a moment.");
+    fails("rename", 503);
+    await button(dialog(page), "Rename").click();
+    const named = async (name, text) => {
+      await dialog(page).getByLabel("New name").fill(name);
+      await button(dialog(page), "Rename").click();
+      await sees(page, text);
+    };
+    await named("b.txt", "It was not renamed: the service answered 503. Try again in a moment.");
+    world.way.meddle = () => undefined;
+    await named("a/b", "It was not renamed: a name cannot have a slash (/) in it.");
+    await named("..", "It was not renamed: a name cannot be only one or two dots.");
+    await named("a​b", "It was not renamed: this name has a character in it that nobody sees, and that is not allowed; type the name anew.");
+    await dialog(page).getByRole("button", { name: "Cancel", exact: true }).click();
+    await closed(page);
+    check(/1 byte$/.test(await page.locator(".entries tr", { hasText: "a.txt" }).locator(".of-size").textContent()), "a small file has another size");
+
+    // Whoever only hears the page is told that an upload waits, and that it goes on.
+    await page.evaluate(() => {
+      globalThis.heard = [];
+      new MutationObserver(() => heard.push(document.querySelector(".uploads > .unheard").textContent)).observe(document.querySelector(".uploads > .unheard"), { childList: true });
+    });
+    let count = 0;
+    world.way.meddle = (asked) => (isPiece(asked) && (count += 1) === 2 ? { status: 503, body: { error: "the service is busy with other files", code: "all_running" } } : undefined);
+    await choose(page, file("up.bin", randomBytes(900 * KIB)));
+    await until("it is there", () => existsSync(at("workspace/up.bin")));
+    await until("all of it was said", async () => {
+      const heard = await page.evaluate(() => heard.join(" "));
+      return /up\.bin: The service is busy with other files\. It goes on by itself\..*up\.bin goes on\./.test(heard);
+    });
+  },
+
   async a_double_click_opens_one_folder(world) {
     const { page } = await begin(world, () => {
       mkdirSync(at("workspace/a/b/c"), { recursive: true });
@@ -282,6 +741,7 @@ const TESTS = {
     const all = Array.from({ length: 1100 }, (_, one) => `f${String(one).padStart(4, "0")}`);
     const { page } = await begin(world, () => {
       for (const one of all) put(`workspace/${one}`, "");
+      for (let one = 100; one < 700; one += 1) mkdirSync(at(`home/claude/d${one}`));
     });
     const has = (count) => until(`${count} are shown`, async () => (await page.locator(".entry").count()) === count);
     await has(500);
@@ -295,13 +755,30 @@ const TESTS = {
     await has(1101);
     check((await names(page))[1] === "f0000a", "the parts do not belong together");
     check(!(await page.getByRole("button", { name: "Show more" }).isVisible()), "there is more");
+    // The way back leads to the same place in it.
+    await button(page, "Go to /home/claude").click();
+    await has(500);
+    await button(page, "Show more").click();
+    await has(600);
+    await press(page, "d650");
+    await isIn(page, "d650");
+    await page.goBack();
+    await has(600);
+    await hasFocus(page, "d650");
+    await press(page, "d650");
+    await isIn(page, "d650");
+    await page.locator(".crumb", { hasText: "claude" }).click();
+    await has(600);
+    await hasFocus(page, "d650");
   },
 
   async a_file_is_shown_without_being_run(world) {
     const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==", "base64");
     const { page } = await begin(world, () => {
       put("workspace/page.html", '<script>document.title = "run"</script>\n<img src=x onerror="document.title=1">');
-      put("workspace/turned.txt", "a\u202eb\u0007c\n");
+      put("workspace/turned.txt", "a\u202eb\u0007c\u200bd\u{e0041}\n\u2764\ufe0f \u0645\u06cc\u200c\u062e\n");
+      put("workspace/harmless", "x");
+      symlinkSync("deep/.env", at("workspace/notes"));
       put("workspace/dot.png", picture);
       put("workspace/none.png", "no picture");
       put("workspace/data.bin", Buffer.from([0, 1, 2]));
@@ -327,7 +804,7 @@ const TESTS = {
     await close();
     check((await focused(page)) === "\u22ef", "the focus is lost");
     await view("turned.txt");
-    await until("what nobody sees is marked", async () => (await content.textContent()) === "a\ufffdb\ufffdc\n");
+    await until("what nobody sees is marked", async () => (await content.textContent()) === "a\ufffdb\ufffdc\ufffdd\ufffd\n\u2764\ufe0f \u0645\u06cc\u200c\u062e\n");
     await close();
     await view("dot.png");
     await until("it is drawn", async () => (await content.locator("canvas").getAttribute("aria-label")) === "dot.png, 2 by 2 pixels");
@@ -346,8 +823,12 @@ const TESTS = {
     check(!(await large.getByRole("button", { name: "View" }).isVisible()), "it offers to show it");
     await close();
 
-    // One question before what may be a secret.
+    // One question before what may be a secret, also behind a link with another name.
     const before = asks(world.way, "download");
+    await view("notes");
+    await sees(page, "Its name looks as if there were a key or a password in it.");
+    check(asks(world.way, "download") === before, "it was got without a question");
+    await close();
     const secret = await view(".env");
     await sees(page, "Its name looks as if there were a key or a password in it.");
     check(asks(world.way, "download") === before, "it was got without a question");
@@ -469,6 +950,7 @@ const TESTS = {
     // What is wrong with a choice is seen too, and can be closed.
     await drop(page, Array.from({ length: 201 }, (_, one) => ({ name: `f${one}` })));
     await sees(page, "These are 201 files.");
+    check((await page.locator(".uploads h2").textContent()) === "Uploads", "it is one line, though something is wrong");
     await button(page, "Close the uploads").click();
     await until("it is gone", async () => !(await panel.isVisible()));
     check((await focused(page)) === "title", "the focus is lost");
@@ -715,7 +1197,8 @@ const TESTS = {
     page.on("dialog", (one) => one.accept());
     await page.reload();
     await says(page, "a.bin", "and then the page was closed. Choose the same file again");
-    check((await page.locator(".upload").count()) === 1, "one of which nothing had come is there too");
+    await says(page, "b.bin", "It was not finished when the page was closed. Choose the same file again.");
+    await sees(page, "2 files are missing, since the page was closed. Choose them again.");
     await shoot(page, "after-reload");
     world.way.meddle = () => undefined;
     const before = pieces(world.way).length;
@@ -731,7 +1214,18 @@ const TESTS = {
     await until("it has come", () => existsSync(at("workspace/a.bin")));
     check(read("workspace/a.bin").equals(content), "it is another file");
     check(pieces(world.way)[before].from === 256 * KIB, "it began anew");
-    await sees(page, "1 file uploaded");
+    await sees(page, "1 file is missing, since the page was closed. Choose it again.");
+    // All that are missing at once, from whatever folder is shown.
+    await button(page, "Go to /home/claude").click();
+    await isIn(page, "claude");
+    const all = page.waitForEvent("filechooser");
+    await button(page, "Choose them again").click();
+    await (await all).setFiles([file("b.bin", content), file("strange.bin", content)]);
+    await sees(page, "Not among the missing files: strange.bin.");
+    await until("the other has come", () => existsSync(at("workspace/b.bin")));
+    await until("nothing is missing", async () => !(await page.locator(".lost").isVisible()));
+    await button(page, "Go to /workspace").click();
+    await isIn(page, "workspace");
 
     // One of the same name and size with something else in it begins anew.
     count = 0;
@@ -740,6 +1234,7 @@ const TESTS = {
     await until("a piece is there", () => count === 2);
     await page.reload();
     await says(page, "c.bin", "Choose the same file again");
+    check((await page.locator(".upload").count()) === 1, "a finished one is missing");
     world.way.meddle = () => undefined;
     const other = randomBytes(content.length);
     const chooser = page.waitForEvent("filechooser");
@@ -1001,9 +1496,18 @@ const TESTS = {
     await answer(page, "small.txt", "Skip");
     await says(page, "small.txt", "Left out.");
 
-    // Back leads to the terminal, whatever folders were looked at.
+    // The line with size and time belongs to the row too.
+    const size = await page.locator(".entries tr", { hasText: "IMG_2026.jpg" }).locator(".of-size").boundingBox();
+    await canClick(page);
+    await page.touchscreen.tap(size.x + size.width / 2, size.y + size.height / 2);
+    await dialog(page).getByRole("button", { name: "Close", exact: true }).tap();
+    await closed(page);
+
+    // Back leads to the folder before, and then to the terminal.
     await press(page, "shop");
     await isIn(page, "shop");
+    await page.goBack();
+    await isIn(page, "workspace");
     await page.goBack();
     await attach(page);
     check(await page.locator("#terminal").isVisible(), "it does not lead to the terminal");

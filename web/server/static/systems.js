@@ -732,10 +732,11 @@ let left = null;
 // The address may be that of what was to come. It goes with what is shown, but only once
 // that stays: it would be one more step on the way back.
 function stayHere() {
-  if (left?.listing === listing) history.pushState(null, "", left.url);
+  if (left?.listing === listing) history.pushState(stepOfFiles(), "", left.url);
   left = null;
 }
 window.addEventListener("hashchange", ({ oldURL, newURL }) => {
+  if (hasStayedInFiles(newURL)) return;
   let isHere = false;
   const go = () => {
     if (isHere) history.pushState(null, "", newURL);

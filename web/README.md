@@ -2593,7 +2593,9 @@ What the page does with this:
 - Before the last piece it reads all that it has sent of the file once more, and compares the sums: **a file that changed meanwhile is given up**, and never
   put together from old and new.
 - If the answer to the last piece is lost, it asks again with a piece of no bytes behind the end, which is `done` only if just this file is there.
-- After a reload it knows which files were not whole (`sessionStorage`, only in this tab, until somebody signs out). The browser has to be given the file again.
+- After a reload it knows which files were not whole or had not begun (`sessionStorage`, only in this tab, until somebody signs out here or in another tab). The browser has to be given the files again.
+- If somebody cancels while the last piece is on its way, it asks in the same way whether the file is there.
+- Each folder that is opened is a step in the browser's history, which has only a number: names of folders are in no address and no log.
 
 A piece begins with this line, and then come its bytes:
 

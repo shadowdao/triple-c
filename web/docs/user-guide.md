@@ -300,9 +300,10 @@ Press **Files** at a system, or beside a terminal (on a phone it is the sign of 
 
 - **Open a folder** with a click. A click on a file, or **...** beside anything, shows what you can do with it: view, download, or give it another name.
 - With the keyboard: the arrow keys go through the list, Enter opens, and F2 changes the name.
+- **Back**, the browser's or the phone's, leads to the folder before, and from the first one out of the files. If a menu or a question is open, it closes that first.
 - The list does not change by itself. Press **Refresh** to see what has come since.
-- Texts of up to 1 MB and pictures of up to 5 MB can be looked at here. Download the others.
-- If a name looks as if there were a password or a key in the file, you are asked once before it is shown or downloaded.
+- Texts of up to 1 MB and pictures of up to 5 MB and 50 million pixels can be looked at here. Download the others.
+- If a name, or the one that a link leads to, looks as if there were a password or a key in the file, you are asked once before it is shown or downloaded.
 - You can upload, make folders and change names in `/workspace`, in your home folder and in `/tmp`. Elsewhere you can only look.
 - Deleting is not possible here. Use a terminal for that.
 - On a very narrow screen there may be no room for **Files** beside a terminal. It is always at the system.
@@ -313,7 +314,10 @@ Press **Files** at a system, or beside a terminal (on a phone it is the sign of 
 Press **Upload files**, or drop files on the page. On a phone you can choose from your pictures and files.
 
 - **Keep the page open until all is there.** On a phone keep the screen on too: the page asks for that by itself, but not every phone allows it.
-- If your network is away, it goes on by itself. If the page was closed, choose the same file again within a day, and it goes on where it was.
+- If your network is away, it goes on by itself. If the page was closed, it says which files are missing, also those that had not begun. Press **Choose them again** and choose the same
+  files, all at once if you like. Within a day each goes on where it was.
+- On a phone the files are shown in place of the terminal, so **going back to the terminal ends an upload**. You are asked before. On a computer they have a tab of their own.
+- If you press **Cancel** when a file has just arrived, the page says that it was uploaded already. The file is there then.
 - **If a file is there already, you are asked**, with the size and the time of both: *Replace*, *Keep both* or *Skip*. Nothing is replaced without that.
 - What takes the place of a file is a new file: a program that has the old one open, such as one that writes a log, goes on writing into the old one, and
   those lines are lost.

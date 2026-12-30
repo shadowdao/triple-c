@@ -2504,18 +2504,18 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
     display: none;
   }
 
-  /* With this button there is no room for "Attached". Its sign has a shape for each. */
-  main:has(#write:not([hidden])) .bar {
+  /* There is no room for "Attached" beside the name. Its sign has a shape for each. */
+  main:has(#terminal:not([hidden])) .bar {
     padding-right: 2.5rem;
   }
 
-  main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) {
+  main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) {
     right: var(--space-1);
     gap: 0;
     padding-left: var(--space-2);
   }
 
-  main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) #status {
+  main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) #status {
     overflow: hidden;
     width: 0.625rem;
     white-space: nowrap;
@@ -2911,6 +2911,12 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   margin: 0 auto;
 }
 
+/* Another folder is on its way, and this one takes no clicks any more. Not of one that is quick. */
+.entries.is-left {
+  opacity: 0.5;
+  transition: opacity 0.1s 0.3s;
+}
+
 /* It stays in sight while somebody looks through the folders. */
 .uploads {
   position: sticky;
@@ -2958,6 +2964,10 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
 
 .uploads-head .actions {
   margin-left: auto;
+}
+
+.uploads .lost:not([hidden]) {
+  justify-content: space-between;
 }
 
 .upload-rows:not([hidden]) {
@@ -3080,6 +3090,21 @@ main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
     grid-column: 1;
   }
 
+  /* All of a row can be pressed, also below the name. */
+  .entries tbody tr {
+    position: relative;
+  }
+
+  .entry::after {
+    position: absolute;
+    inset: 0;
+    content: "";
+  }
+
+  .more-of {
+    position: relative;
+  }
+
   .viewer .content {
     max-height: calc(100dvh - 12rem);
   }
@@ -3103,6 +3128,75 @@ main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
     background: currentcolor;
     clip-path: polygon(0 0, 40% 0, 52% 18%, 100% 18%, 100% 100%, 0 100%);
     content: "";
+  }
+}
+
+/* A phone on its side: something of the list is seen, also while files are uploaded. */
+@media (max-height: 30rem) {
+  main:has(.files) {
+    padding-block: var(--space-2);
+  }
+
+  main:has(.files) .bar h1 {
+    font-size: var(--text-large);
+  }
+
+  .files {
+    margin-top: var(--space-1);
+  }
+
+  .folder {
+    gap: var(--space-1);
+  }
+
+  .files .actions,
+  .files .places {
+    gap: var(--space-1);
+  }
+
+  .files .entries thead {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+
+  .uploads {
+    bottom: calc(-1 * var(--space-2));
+    gap: var(--space-2);
+    max-height: 35dvh;
+    margin-top: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .upload {
+    padding-top: var(--space-2);
+  }
+
+  /* The buttons stay above the keyboard. */
+  .naming {
+    padding: var(--space-2) var(--space-4);
+  }
+
+  .naming form {
+    gap: var(--space-1);
+  }
+
+  .naming h2 {
+    font-size: var(--text-body);
+  }
+}
+
+/* The path and the buttons are in one line there. */
+@media (min-width: 40.01rem) and (max-height: 30rem) {
+  .folder {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+
+  .folder > :not(nav, .actions) {
+    grid-column: 1 / -1;
   }
 }
 

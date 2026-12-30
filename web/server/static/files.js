@@ -1,7 +1,8 @@
 "use strict";
 
 // The files of a system (#files=ID): what is in a folder, and what can be done with it. The
-// folder is not in the address, which others can see; only this tab keeps it. What is shown is
+// folder is not in the address, which others can see; only this tab keeps it. Each that is opened
+// is a step in the browser's history, which has no more than its number. What is shown is
 // asked for when somebody opens a folder, presses Refresh or has changed something here, and
 // never by itself.
 // As in the other scripts, all that comes from the service is put into the page as text only. The
@@ -16,6 +17,9 @@ const PLACES = [
 // The largest that are shown here, and not only downloaded.
 const MOST_TEXT = 1024 * 1024;
 const MOST_PICTURE = 5 * 1024 * 1024;
+// A small file can have a picture that takes gigabytes once it is unpacked. This many take
+// 200 MB, and a phone may have no memory for more.
+const MOST_PIXELS = 50_000_000;
 const PICTURES = /\.(png|jpe?g|gif|webp)$/i;
 // The longest side of a picture as it is drawn, in pixels.
 const LONGEST_DRAWN = 4096;
@@ -26,12 +30,18 @@ const LOOKS_SECRET =
 // After a list was drawn, the second half of a double click opens nothing in it.
 const DRAWN = 500;
 let filesDrawnAt = -Infinity;
+// So many folders are known for the way back.
+const MOST_STEPS = 200;
+// What nobody sees or what turns the text around it, as `src/files/names.rs` has it: it could
+// make a text look like another one. Some languages and emojis need the first three.
+const ODD = /(?![\u200c\u200d\ufe0f\t\n])[\p{Cc}\p{Bidi_Control}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800\ufff9-\ufffb]/gu;
+const marked = (text) => text.replace(ODD, "\ufffd");
 
 const KIND_NAMES = new Map([
   ["folder", "folder"],
   ["file", "file"],
   ["link", "link"],
-  ["other", "no ordinary file"],
+  ["other", "a device or the like"],
   ["unknown", "not known what it is"],
 ]);
 
@@ -44,9 +54,57 @@ const partOfFiles = (id) => `files=${encodeURIComponent(id)}`;
 // somebody works in the terminal.
 function leadToFiles(link, { id, name }) {
   link.href = `/terminal#${partOfFiles(id)}`;
-  link.target = hasTabs() ? `triple-c-${partOfFiles(id)}` : "";
   link.ariaLabel = `Files of ${name}`;
+  chooseTab(link);
+}
+function chooseTab(link) {
+  link.target = hasTabs() ? `triple-c-${link.hash.slice(1)}` : "";
   link.ariaDescription = inTab();
+}
+// A phone that is turned.
+isNarrow.addEventListener("change", () => {
+  for (const link of document.querySelectorAll('a[href^="/terminal#files="]')) chooseTab(link);
+});
+
+// What this tab knows of the folders of a system: the last one, and which step each was.
+function foldersOf(id) {
+  try {
+    const { last, steps } = JSON.parse(sessionStorage.getItem(folderKey(id)));
+    return { last, steps: [...steps] };
+  } catch {
+    return { last: null, steps: [] };
+  }
+}
+
+// What is shown of files, and its step in the browser's history.
+let filesHere = null;
+const areFilesHere = () => filesHere?.listing === listing;
+// For the history, if somebody stays after all.
+const stepOfFiles = () => (areFilesHere() ? { step: filesHere.step } : null);
+// Whether the address was left, and is back already, since only a question was closed.
+function hasStayedInFiles(url) {
+  if (!areFilesHere() || filesHere.staysFrom !== url) return false;
+  filesHere.staysFrom = null;
+  return true;
+}
+window.addEventListener("popstate", () => {
+  // It may be being left: `systems.js` asks then.
+  if (areFilesHere() && left?.listing !== listing) filesHere.goBack();
+});
+
+// Small ones as they are.
+const sizeOf = (bytes) => (bytes < 1000 ? `${bytes} ${bytes === 1 ? "byte" : "bytes"}` : amount(bytes));
+
+// What to do about a failure that is over in a while, whoever is to blame. If something was only
+// read, it is no matter whether that was done.
+async function plainly(asked, isRead = false) {
+  try {
+    return await asked;
+  } catch (error) {
+    if (isRead) error.isUnknown = false;
+    if (!error.code && !error.isUnknown && (error.status === 0 || error.status >= 500)) error.message += ". Try again in a moment";
+    throw error;
+  }
 }
 
 async function showFiles(part) {
@@ -95,7 +153,7 @@ function openOver(title, className = "", comeBack = () => element("title").focus
 // the focus to what has the name.
 function askForName({ title, label, value, action, doing, failed, run, goTo }) {
   let given = value;
-  const { dialog, form } = openOver(title, "", () => goTo(given));
+  const { dialog, form } = openOver(title, "naming", () => goTo(given));
   const input = addField(form, label, "input");
   input.autocomplete = "off";
   input.autocapitalize = "none";
@@ -133,6 +191,11 @@ function addFiles(place, first, base) {
   // What is shown: the folder, with all of its entries that have come.
   let listed = null;
   let loads = 0;
+  // The folder that is being asked for.
+  let target = null;
+  const isOpening = () => listed !== null && target !== null && target !== listed.path;
+  // How much of each folder was shown.
+  const counts = new Map();
 
   const section = added(place, "section", "", "files");
   const away = added(section, "div", "", "away");
@@ -151,14 +214,19 @@ function addFiles(place, first, base) {
   const crumbs = added(nav, "ol", "", "crumbs");
   crumbs.role = "list";
   const bar = added(whole, "div", "", "actions");
-  const upload = addedButton(bar, "Upload files", "primary", () => input.click());
+  const upload = addedButton(bar, "Upload files", "primary", () => {
+    // Another folder may be shown by the time that files are chosen.
+    chosenFor = listed;
+    input.click();
+  });
+  let chosenFor = null;
   const input = added(bar, "input", "");
   input.type = "file";
   input.multiple = true;
   input.hidden = true;
   input.ariaLabel = "Files to upload";
   const make = addedButton(bar, "New folder", "", () => {
-    const into = listed.path;
+    const into = listed;
     askForName({
       title: "New folder",
       label: "Name",
@@ -166,11 +234,11 @@ function addFiles(place, first, base) {
       action: "Create",
       doing: "Creating",
       failed: "The folder was not created",
-      run: (name) => changed(change("POST", `${files}/folders`, { folder: into, name }), into),
+      run: (name) => changed(plainly(change("POST", `${files}/folders`, { folder: into.path, name })), into),
       goTo: focusOn,
     });
   });
-  const refresh = addedButton(bar, "Refresh", "", () => load(listed?.path ?? wanted, { least: listed?.entries.length }));
+  const refresh = addedButton(bar, "Refresh", "", () => load(target ?? listed?.path ?? wanted, { least: isOpening() ? 0 : listed?.entries.length }));
   const places = added(bar, "span", "", "places");
   for (const [text, path] of PLACES) addedButton(places, text, "", () => load(path, { focus: "" })).ariaLabel = `Go to ${path}`;
   const limits = added(whole, "p", "", "hint");
@@ -196,20 +264,72 @@ function addFiles(place, first, base) {
   // Until it is known what can be done.
   upload.hidden = make.hidden = table.hidden = more.hidden = true;
   const uploads = addUploads(place, { id, files }, (into) => {
-    if (listed && into === listed.path) load(into, { least: listed.entries.length });
+    if (listed && into === listed.path && !isOpening()) load(into, { least: listed.entries.length });
   });
-  const canUpload = () => Boolean(listed?.can_change && listed.allowed !== "download");
+  const canChange = (folder) => Boolean(folder?.can_change && folder.allowed !== "download");
+  const canUpload = () => canChange(listed);
 
   // The folder
 
   const askList = (path, from = 0) => change("POST", `${files}/list`, { path, from });
-  let wanted = sessionStorage.getItem(folderKey(id)) ?? FIRST_FOLDER;
+  const known = foldersOf(id);
+  const folderOf = (step) => known.steps.find(([number]) => number === step)?.[1];
+  let wanted = folderOf(history.state?.step) ?? known.last ?? FIRST_FOLDER;
+  const here = { listing, url: location.href, step: history.state?.step, staysFrom: null, goBack: null };
+  filesHere = here;
+
+  const noteFolder = (path) => {
+    known.last = path;
+    if (folderOf(here.step) !== path) {
+      here.step = Math.max(0, ...known.steps.map(([number]) => number)) + 1;
+      known.steps.push([here.step, path]);
+      known.steps.splice(0, known.steps.length - MOST_STEPS);
+      // Not while somebody is asked about leaving: that is another address.
+      if (location.href === here.url) {
+        if (listed) history.pushState(stepOfFiles(), "");
+        else history.replaceState(stepOfFiles(), "");
+      }
+    }
+    sessionStorage.setItem(folderKey(id), JSON.stringify(known));
+  };
+  here.goBack = () => {
+    const question = [...document.querySelectorAll("dialog[open]")].at(-1);
+    const isAway = location.href !== here.url;
+    if (question || isOpening()) {
+      if (question) question.close();
+      else stopOpening();
+      if (isAway) here.staysFrom = location.href;
+      history.pushState(stepOfFiles(), "", here.url);
+      return;
+    }
+    if (isAway) return;
+    here.step = history.state?.step;
+    const path = folderOf(here.step) ?? FIRST_FOLDER;
+    if (listed && path === listed.path) return;
+    const above = path === "/" ? "/" : `${path}/`;
+    const from = listed?.path.startsWith(above) ? listed.path.slice(above.length).split("/")[0] : "";
+    load(path, { focus: from, least: counts.get(path) });
+  };
+  const stopOpening = () => {
+    loads += 1;
+    patience.stop();
+    wanted = listed.path;
+    endLoad();
+  };
+  const endLoad = () => {
+    target = null;
+    table.classList.remove("is-left");
+    whole.ariaBusy = null;
+    setText(said, "");
+  };
 
   // Shows a folder, with at least so many of its entries if it has them. `focus` is the name of
   // what gets the focus then, or "" for the first. Returns the code of what went wrong, if any.
   const load = async (path, { least = 0, focus = null, isQuiet = false } = {}) => {
     loads += 1;
     const number = loads;
+    target = path;
+    table.classList.toggle("is-left", isOpening());
     problem.textContent = "";
     setText(said, "Loading.");
     whole.ariaBusy = "true";
@@ -234,20 +354,20 @@ function addFiles(place, first, base) {
       return null;
     }
     if (hasWaited) patience.stop();
-    whole.ariaBusy = null;
-    setText(said, "");
+    endLoad();
     if (found) {
       const had = section.contains(document.activeElement) ? nameOf(document.activeElement) : null;
+      noteFolder(found.path);
       listed = found;
       wanted = found.path;
-      sessionStorage.setItem(folderKey(id), wanted);
       draw(focus ?? had);
       return null;
     }
     // Nobody is signed in.
     if (!failure) return null;
     if (failure.code === "not_connected" || failure.code === "shut") lookAgain();
-    if (!isQuiet) problem.textContent = sentence(failure.message);
+    const isPassing = !failure.code && (failure.status === 0 || failure.status >= 500);
+    if (!isQuiet) problem.textContent = `${sentence(failure.message)}${isPassing ? " Press Refresh in a moment." : ""}`;
     // Of one that is gone, there is still a way from here.
     if (!listed) drawCrumbs(path, null);
     return failure.code ?? "failed";
@@ -255,9 +375,10 @@ function addFiles(place, first, base) {
   const patience = addPatience(() => load(wanted), () => listing === mine);
 
   const goOn = async () => {
+    if (isOpening()) return;
     const [was, number] = [listed, loads];
     await once(more, "Loading", problem, "The rest cannot be shown", async () => {
-      const next = await askList(was.path, was.next);
+      const next = await plainly(askList(was.path, was.next), true);
       if (!next || listing !== mine || listed !== was || number !== loads) return next;
       if (next.version !== was.version) {
         await load(was.path, { least: was.next + 1 });
@@ -272,17 +393,22 @@ function addFiles(place, first, base) {
     });
   };
 
-  // Shows it again once something was changed in it. Returns what the service said.
-  const changed = async (change, folder) => {
+  // Shows a folder again once something was changed in it, if it is still the one that is shown.
+  // Returns what the service said.
+  const changed = async (change, { path, shown }) => {
+    const showAgain = async () => {
+      if (listed?.path === path && !isOpening()) await load(path, { least: listed.entries.length });
+      else setText(said, `This was done in ${shown}.`);
+    };
     let answer = null;
     try {
       answer = await change;
     } catch (error) {
       // It may have been done all the same.
-      if (error.isUnknown) load(folder, { least: listed?.entries.length });
+      if (error.isUnknown && listed?.path === path && !isOpening()) showAgain();
       throw error;
     }
-    if (answer && listing === mine) await load(folder, { least: listed?.entries.length });
+    if (answer && listing === mine) await showAgain();
     return answer;
   };
 
@@ -293,9 +419,9 @@ function addFiles(place, first, base) {
     const parts = path === "/" ? [""] : path.split("/");
     parts.forEach((part, at) => {
       const item = added(crumbs, "li", "");
-      const target = parts.slice(0, at + 1).join("/") || "/";
+      const to = parts.slice(0, at + 1).join("/") || "/";
       const from = parts[at + 1];
-      const button = addedButton(item, "", "crumb", () => load(target, { focus: from ?? "" }));
+      const button = addedButton(item, "", "crumb", () => load(to, { focus: from ?? "", least: counts.get(to) }));
       added(button, "bdi", at === 0 ? "Top folder" : names[at]);
       if (at === parts.length - 1) button.ariaCurrent = "page";
     });
@@ -339,6 +465,7 @@ function addFiles(place, first, base) {
     return `${names}${isOurs ? "You may not write in this folder." : "Here nothing can be changed: only in /workspace, /home/claude and /tmp."}`;
   };
   const drawEnd = () => {
+    counts.set(listed.path, listed.entries.length);
     more.hidden = listed.next === null;
     table.hidden = listed.entries.length === 0;
     const texts = [];
@@ -348,9 +475,14 @@ function addFiles(place, first, base) {
     setText(rest, texts.join(" "));
   };
 
-  const addEntry = (entry) => {
+  // What each row is. An entry knows the folder it is in, and all that is done to it later is
+  // done there, whatever is shown by then.
+  const entries = new WeakMap();
+  const addEntry = (found) => {
+    const entry = { ...found, from: listed, path: inFolder(listed.path, found.name) };
     const { kind, name, shown, size, changed: at, to } = entry;
     const row = added(body, "tr", "");
+    entries.set(row, entry);
     row.role = "row";
     row.dataset.name = name;
     row.dataset.shown = shown;
@@ -361,7 +493,7 @@ function addFiles(place, first, base) {
     };
     const what = kind === "link" ? `link to ${to || "somewhere"}` : KIND_NAMES.get(kind);
     const press = (does) => (event) => {
-      if (event.detail > 0 && performance.now() - filesDrawnAt < DRAWN) return;
+      if (isOpening() || (event.detail > 0 && performance.now() - filesDrawnAt < DRAWN)) return;
       goTo(row, event.currentTarget !== open);
       does(entry);
     };
@@ -372,7 +504,7 @@ function addFiles(place, first, base) {
     added(words, "bdi", shown);
     if (kind === "link") added(words, "span", `leads to ${to || "somewhere"}`, "leads");
     open.ariaLabel = kind === "file" ? shown : `${shown}, ${what}`;
-    cell(size === null || kind !== "file" ? "" : amount(size), "of-size");
+    cell(size === null || kind !== "file" ? "" : sizeOf(size), "of-size");
     cell(at ? moment(at) : "", "of-time");
     const button = addedButton(cell("", "of-more"), "\u22ef", "more-of", press(showEntry));
     button.ariaLabel = `More for ${shown}`;
@@ -403,7 +535,7 @@ function addFiles(place, first, base) {
         return go(body.rows[body.rows.length - 1]);
       case "F2":
         event.preventDefault();
-        if (canUpload()) askForNew(listed.entries.find(({ name }) => name === row.dataset.name));
+        if (canUpload() && !isOpening()) askForNew(entries.get(row));
     }
   });
 
@@ -413,7 +545,7 @@ function addFiles(place, first, base) {
     const kind = entry.kind === "link" ? (entry.leads_to ?? "unknown") : entry.kind;
     if (kind !== "folder" && kind !== "unknown") return showEntry(entry);
     // Only trying tells what it is.
-    const why = await load(inFolder(listed.path, entry.name), { focus: "", isQuiet: kind === "unknown" });
+    const why = await load(entry.path, { focus: "", isQuiet: kind === "unknown" });
     if (kind !== "unknown" || !why) return;
     if (why === "no_folder") return showEntry(entry);
     problem.textContent =
@@ -423,7 +555,6 @@ function addFiles(place, first, base) {
   };
 
   const askForNew = (entry) => {
-    const folder = listed.path;
     askForName({
       title: `Rename ${entry.shown}`,
       label: "New name",
@@ -431,26 +562,27 @@ function addFiles(place, first, base) {
       action: "Rename",
       doing: "Renaming",
       failed: "It was not renamed",
-      run: (name) => changed(change("POST", `${files}/rename`, { folder, name: entry.name, new: name }), folder),
+      run: (name) => changed(plainly(change("POST", `${files}/rename`, { folder: entry.from.path, name: entry.name, new: name })), entry.from),
       goTo: focusOn,
     });
   };
 
   // What can be done with one of them.
   const showEntry = (entry) => {
-    const { kind, shown, size, changed: at, to } = entry;
-    const path = inFolder(listed.path, entry.name);
+    const { kind, shown, size, changed: at, to, path, from } = entry;
     const { dialog, form } = openOver(shown, "entry-menu", () => focusOn(entry.name));
     const leads = entry.leads_to ?? "unknown";
     const isFile = ["file", "unknown"].includes(kind === "link" ? leads : kind);
     const about = [
       kind === "link" ? `A link to ${to || "somewhere"}.` : "",
-      kind === "other" ? "This is no ordinary file, so nothing can be shown of it." : "",
-      kind === "file" && size !== null ? `${amount(size)}.` : "",
+      kind === "other" ? "This is a device or the like, not a file, so nothing can be shown of it." : "",
+      kind === "file" && size !== null ? `${sizeOf(size)}.` : "",
       at ? `Changed ${moment(at)}.` : "",
     ];
     added(form, "p", about.filter(Boolean).join(" "), "seen");
-    const isAllowed = listed.allowed === "allowed" || listed.allowed === "download";
+    // A link can have a harmless name.
+    const looksSecret = [shown, to?.split("/").at(-1) ?? ""].some((one) => SECRETS.test(one));
+    const isAllowed = from.allowed === "allowed" || from.allowed === "download";
     const isPicture = PICTURES.test(shown);
     const most = isPicture ? MOST_PICTURE : MOST_TEXT;
     const isShowable = kind !== "file" || size === null || size <= most;
@@ -463,7 +595,7 @@ function addFiles(place, first, base) {
     // One question before the first of the two.
     const isMeant = (button) => {
       if (isTooSoon(button, askedAt)) return false;
-      if (!SECRETS.test(shown) || warning.textContent) return true;
+      if (!looksSecret || warning.textContent) return true;
       warning.textContent = LOOKS_SECRET;
       for (const one of [view, get]) one.textContent = `${one.textContent} all the same`;
       askedAt = performance.now();
@@ -473,18 +605,27 @@ function addFiles(place, first, base) {
       if (!isMeant(view)) return;
       let shows = null;
       const run = async () => {
-        const found = await change("POST", `${files}/download`, { path });
-        if (found) shows = await contentOf(found, isPicture, most);
+        const found = await plainly(change("POST", `${files}/download`, { path }), true);
+        if (found) shows = await contentOf(found, isPicture, most).catch((error) => {
+          isTooLarge = Boolean(error.isTooLarge);
+          throw error;
+        });
         return found;
       };
-      if (!(await once(view, "Loading", trouble, "It cannot be shown", run)) || !dialog.open) return;
+      let isTooLarge = false;
+      if (!(await once(view, "Loading", trouble, "It cannot be shown", run)) || !dialog.open) {
+        if (!isTooLarge) return;
+        view.hidden = true;
+        if (document.activeElement === document.body || document.activeElement === view) get.focus();
+        return;
+      }
       dialog.close();
       showContent(shown, shows, () => showEntry(entry));
     });
     const get = addedButton(actions, "Download", isShowable ? "" : "primary", async () => {
       if (!isMeant(get)) return;
       let found = null;
-      const run = async () => (found = await change("POST", `${files}/download`, { path }));
+      const run = async () => (found = await plainly(change("POST", `${files}/download`, { path }), true));
       if (!(await once(get, "Preparing", trouble, "It cannot be downloaded", run)) || !dialog.open) return;
       dialog.close();
       const link = added(document.body, "a", "");
@@ -504,7 +645,7 @@ function addFiles(place, first, base) {
       dialog.close();
       askForNew(entry);
     });
-    rename.hidden = !canUpload();
+    rename.hidden = !canChange(from);
     addedButton(actions, "Close", "", () => dialog.close());
     dialog.showModal();
     [...actions.children].find((one) => !one.hidden).focus();
@@ -513,11 +654,11 @@ function addFiles(place, first, base) {
   // Files from here
 
   const isWithFiles = ({ dataTransfer }) => [...(dataTransfer?.types ?? [])].includes("Files");
-  const take = (some) => {
-    if (some.length > 0) uploads.add([...some], listed);
+  const take = (some, into) => {
+    if (some.length > 0) uploads.add([...some], into);
   };
   input.addEventListener("change", () => {
-    take(input.files);
+    take(input.files, chosenFor ?? listed);
     // So that the same one can be chosen again.
     input.value = "";
   });
@@ -542,7 +683,7 @@ function addFiles(place, first, base) {
       const isFolder = (item) => item.webkitGetAsEntry?.()?.isDirectory;
       const some = items.filter((item) => !isFolder(item)).map((item) => item.getAsFile());
       problem.textContent = items.some(isFolder) ? "A folder cannot be uploaded as it is. Pack it into one file first, such as a zip." : "";
-      take(some.filter(Boolean));
+      take(some.filter(Boolean), listed);
     },
   };
   for (const [kind, act] of Object.entries(drops)) {
@@ -581,6 +722,54 @@ function addFiles(place, first, base) {
   return update;
 }
 
+// The width and the height that a picture says it has, before anything of it is unpacked. Null if
+// it is none of the kinds that are shown here.
+function sidesOf(view) {
+  const text = (at, length) => String.fromCharCode(...new Uint8Array(view.buffer, at, length));
+  try {
+    if (text(1, 3) === "PNG") return [view.getUint32(16), view.getUint32(20)];
+    if (text(0, 3) === "GIF") return sidesOfGif(view);
+    if (text(0, 4) === "RIFF" && text(8, 4) === "WEBP") return sidesOfWebp(view, text(12, 4));
+    if (view.getUint16(0) === 0xffd8) return sidesOfJpeg(view);
+  } catch (error) {
+    // It ends too soon.
+    if (!(error instanceof RangeError)) throw error;
+  }
+  return null;
+}
+// Its first picture may be larger than the whole says.
+function sidesOfGif(view) {
+  const colours = (flags) => (flags & 0x80 ? 3 * 2 ** ((flags & 7) + 1) : 0);
+  const sides = [view.getUint16(6, true), view.getUint16(8, true)];
+  let at = 13 + colours(view.getUint8(10));
+  while (view.getUint8(at) === 0x21) {
+    at += 2;
+    while (view.getUint8(at) > 0) at += 1 + view.getUint8(at);
+    at += 1;
+  }
+  if (view.getUint8(at) !== 0x2c) return null;
+  return sides.map((side, one) => Math.max(side, view.getUint16(at + 1 + 2 * one, true) + view.getUint16(at + 5 + 2 * one, true)));
+}
+function sidesOfWebp(view, kind) {
+  const three = (at) => view.getUint16(at, true) + (view.getUint8(at + 2) << 16);
+  if (kind === "VP8X") return [three(24) + 1, three(27) + 1];
+  if (kind === "VP8 ") return [view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff];
+  if (kind !== "VP8L") return null;
+  const bits = view.getUint32(21, true);
+  return [(bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1];
+}
+function sidesOfJpeg(view) {
+  for (let at = 2; ; ) {
+    if (view.getUint8(at) !== 0xff) return null;
+    const kind = view.getUint8(at + 1);
+    // One that only fills, and those without a length.
+    if (kind === 0xff) at += 1;
+    else if (kind === 0x01 || (kind >= 0xd0 && kind <= 0xd7)) at += 2;
+    else if (kind >= 0xc0 && kind <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(kind)) return [view.getUint16(at + 7), view.getUint16(at + 5)];
+    else at += 2 + view.getUint16(at + 2);
+  }
+}
+
 // What is in a file, for people: a text, or a picture that is drawn.
 async function contentOf({ url, size }, isPicture, most) {
   if (size > most) throw new Error(`it is too large, since at most ${amount(most)} are shown here`);
@@ -592,15 +781,21 @@ async function contentOf({ url, size }, isPicture, most) {
     throw new Error(answer?.error ?? "it did not arrive as a whole");
   }
   if (isPicture) {
+    const [width, height] = sidesOf(new DataView(await blob.arrayBuffer())) ?? [0, 0];
+    if (width * height > MOST_PIXELS) {
+      const sides = `${width.toLocaleString("en")} by ${height.toLocaleString("en")}`;
+      const why = `it has ${sides} pixels. At most ${MOST_PIXELS / 1e6} million are shown here, since a phone may have no memory for more. Download it instead`;
+      throw Object.assign(new Error(why), { isTooLarge: true });
+    }
+    if (width * height === 0) throw new Error("it is no picture that this browser knows");
     const picture = await createImageBitmap(blob).catch(() => null);
     if (!picture) throw new Error("it is no picture that this browser knows");
     return { picture };
   }
   const bytes = new Uint8Array(await blob.arrayBuffer());
   if (bytes.includes(0)) throw new Error("it is no text. Download it instead");
-  // What nobody sees could make a text look like another one.
   const text = new TextDecoder().decode(bytes);
-  return { text: text.replace(/\r\n/g, "\n").replace(/(?![\t\n])\p{Cc}|\p{Bidi_Control}/gu, "\ufffd") };
+  return { text: marked(text.replace(/\r\n/g, "\n")) };
 }
 
 function showContent(name, { text, picture }, goBack) {

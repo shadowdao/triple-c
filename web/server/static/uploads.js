@@ -21,6 +21,8 @@ const MOST_FILES = 200;
 const MOST_NAMES = 100;
 // So often in a row something may go wrong that is no matter of time.
 const MOST_FAULTS = 5;
+// So often it is asked what became of one that was cancelled at its end.
+const MOST_ASKED = 5;
 const FIRST_REST = 1000;
 const LONGEST_REST = 30 * 1000;
 // How much is read at once of a file that goes on, to see whether it is the same.
@@ -30,7 +32,7 @@ const KEPT = 24 * 3600 * 1000;
 const EMPTY_SUM = "0".repeat(64);
 // What is over in a while, whoever is to blame. The page goes on by itself then.
 const PASSING = new Set(["busy", "other_upload", "all_running", "not_connected", "starting", "absent", "shut"]);
-const UNDER_WAY_HERE = new Set(["waits", "works", "asks", "paused"]);
+const UNDER_WAY_HERE = new Set(["waits", "works", "asks", "paused", "cancelling"]);
 
 const LEAVE_UPLOADS = {
   title: "Leave while files are uploaded?",
@@ -72,12 +74,10 @@ function unfinishedUploads(id) {
   }
 }
 
-// Whoever signs out leaves no names behind.
-window.addEventListener("signedout", () => {
-  for (const key of Object.keys(sessionStorage)) {
-    if (key.startsWith("uploads:") || key.startsWith("files:")) sessionStorage.removeItem(key);
-  }
-});
+// Whoever signs out leaves no names behind: `shell.js` removes them. They are kept again once
+// somebody is signed in.
+let areUploadsNoted = true;
+window.addEventListener("forget", () => (areUploadsNoted = false));
 
 // Adds the place for them, which is seen once there are some. `isThere` is told of each folder
 // into which files have come.
@@ -102,6 +102,27 @@ function addUploads(place, { id, files }, isThere) {
   const sums = added(head, "p", "", "seen");
   const keep = added(head, "p", "Keep this page open.", "why");
   const buttons = added(head, "div", "", "actions");
+  // Those that were not finished when the page was closed.
+  const lost = added(section, "div", "", "actions lost");
+  const lostText = added(lost, "p", "", "why");
+  const lostInput = added(lost, "input", "");
+  lostInput.type = "file";
+  lostInput.multiple = true;
+  lostInput.hidden = true;
+  lostInput.ariaLabel = "The files that are missing";
+  addedButton(lost, "Choose them again", "primary", () => lostInput.click());
+  lostInput.addEventListener("change", () => {
+    const some = [...lostInput.files];
+    lostInput.value = "";
+    problem.textContent = "";
+    const others = some.filter((file) => {
+      const item = items.find((one) => isLostOne(one, file));
+      if (item) takeUp(item, file);
+      return !item;
+    });
+    if (others.length > 0) problem.textContent = `Not among the missing files: ${others.map(({ name }) => name).join(", ")}.`;
+    showAll();
+  });
   const problem = addProblem(section);
   const list = added(section, "ul", "", "upload-rows");
   list.role = "list";
@@ -136,6 +157,7 @@ function addUploads(place, { id, files }, isThere) {
   const isUnderWay = () => items.some(({ state }) => UNDER_WAY_HERE.has(state));
   const aboutOf = ({ folder, name, source, size, changed }) => ({ folder, name, source, size, changed });
   const isOver = ({ state }) => state === "done" || state === "skipped";
+  const isLostOne = ({ state, source, size }, file) => state === "lost" && source === file.name && size === file.size;
   const isBegun = ({ at, hasSent }) => at > 0 || hasSent;
 
   // What is seen
@@ -151,13 +173,12 @@ function addUploads(place, { id, files }, isThere) {
     section.hidden = items.length === 0 && !problem.textContent;
     for (const item of items) item.show();
     const done = items.filter(({ state }) => state === "done").length;
-    const isFinished = items.every(isOver) && !problem.textContent;
+    const isFinished = items.every((item) => isOver(item) && !item.isLate) && !problem.textContent;
     if (!isFinished) isShown = false;
     const isShort = isFinished && !isShown;
     if (isShort && !list.hidden) {
       // A click that was meant for what was here is none for the folder behind it.
       filesDrawnAt = performance.now();
-      if (list.contains(document.activeElement)) title.focus();
     }
     list.hidden = isShort;
     section.classList.toggle("is-short", isShort);
@@ -176,7 +197,13 @@ function addUploads(place, { id, files }, isThere) {
     keep.hidden = !isUnderWay();
     cancelAll.hidden = items.filter((item) => !isOver(item)).length < 2;
     drop.hidden = !closes && !items.some(isOver);
-    const kept = items.filter((item) => !isOver(item) && isBegun(item));
+    const missing = items.filter(({ state }) => state === "lost").length;
+    lost.hidden = missing === 0;
+    const areMissing = missing === 1 ? "1 file is" : `${missing} files are`;
+    setText(lostText, missing > 0 ? `${areMissing} missing, since the page was closed. Choose ${missing === 1 ? "it" : "them"} again.` : "");
+    if (!areUploadsNoted) return;
+    // Also those that had not begun, or they would be missing without a word.
+    const kept = items.filter((item) => !isOver(item) && !item.isTooLarge);
     const notes = kept.map((item) => ({ ...aboutOf(item), folderShown: item.folderShown, received: item.at, at: item.since }));
     try {
       if (notes.length > 0) sessionStorage.setItem(notesKey(id), JSON.stringify(notes));
@@ -199,7 +226,7 @@ function addUploads(place, { id, files }, isThere) {
     if (quarter > 0) said.textContent = `${item.name}: ${25 * quarter} %.`;
   };
 
-  const wordsOf = ({ state, why, at, size, changed, there, isChecking }) => {
+  const wordsOf = ({ state, why, at, size, changed, there, isChecking, isLate }) => {
     const much = `${amount(at)} of ${amount(size)}`;
     switch (state) {
       case "waits":
@@ -212,9 +239,12 @@ function addUploads(place, { id, files }, isThere) {
       case "paused":
         return `${much}. Paused.`;
       case "lost":
+        if (at === 0) return `${amount(size)}. It was not finished when the page was closed. Choose the same file again.`;
         return `${much} had come, and then the page was closed. Choose the same file again, and it goes on from there.`;
       case "done":
-        return `${amount(size)}. Uploaded.`;
+        return isLate ? `${amount(size)}. It was uploaded already, before it could be cancelled.` : `${amount(size)}. Uploaded.`;
+      case "cancelling":
+        return `It is being cancelled. Its last part was on its way already, so it is asked what became of it.`;
       case "skipped":
         return "Left out.";
       default:
@@ -282,7 +312,7 @@ function addUploads(place, { id, files }, isThere) {
       if (about.dataset.name !== name) {
         about.dataset.name = name;
         about.replaceChildren();
-        added(about, "bdi", name);
+        added(about, "bdi", marked(name));
         added(about, "span", ` into ${item.folderShown}`, "leads");
       }
       setText(words, wordsOf(item));
@@ -317,6 +347,16 @@ function addUploads(place, { id, files }, isThere) {
 
   const cancel = async (item) => {
     const was = item.running;
+    // Once the last part is sent, the file may be there, also in place of another one. So it is
+    // asked, as after an answer that was lost.
+    if (item.isEnding || item.unsure) {
+      item.tries = 0;
+      setState(item, "cancelling");
+      item.sending?.abort();
+      work();
+      await item.running;
+      if (item.state !== "cancelling") return;
+    }
     setState(item, "cancelled");
     item.sending?.abort();
     forget(item);
@@ -379,9 +419,9 @@ function addUploads(place, { id, files }, isThere) {
     const folders = new Set();
     stayAwake();
     for (;;) {
-      const item = isHere() && items.find(({ state }) => state === "waits");
+      const item = isHere() && items.find(({ state, unsure }) => state === "waits" || (state === "cancelling" && unsure));
       if (!item) break;
-      setState(item, "works");
+      if (item.state === "waits") setState(item, "works");
       item.running = send(item);
       await item.running;
       if (item.state === "done") folders.add(item.folder);
@@ -409,7 +449,8 @@ function addUploads(place, { id, files }, isThere) {
     }
   };
 
-  const isGoing = (item) => isHere() && item.state === "works";
+  // One that is being cancelled only until it is known whether it is there.
+  const isGoing = (item) => isHere() && (item.state === "works" || (item.state === "cancelling" && Boolean(item.unsure)));
 
   const pieceNow = () => (isTyping ? PIECES[0] : PIECES[level]);
 
@@ -433,6 +474,7 @@ function addUploads(place, { id, files }, isThere) {
   const answered = (answer) => {
     if (!answer) throw SIGNED_OUT;
     isTyping = answer.typing;
+    areUploadsNoted = true;
     return answer;
   };
 
@@ -525,7 +567,7 @@ function addUploads(place, { id, files }, isThere) {
     const signal = AbortSignal.any([item.sending.signal, AbortSignal.timeout(LONGEST_CHANGE)]);
     const headers = { "content-type": "application/octet-stream" };
     const began = performance.now();
-    item.hasSent = true;
+    [item.hasSent, item.isEnding] = [true, isLast];
     let answer = null;
     try {
       answer = answered(await ask(`${files}/uploads`, { method: "PUT", headers, body: new Blob([`${line}\n`, bytes]), signal }));
@@ -536,6 +578,8 @@ function addUploads(place, { id, files }, isThere) {
       // Not one that only had to wait.
       else if (!mayPass(error) && code !== "signed_out") item.unsure = null;
       throw error;
+    } finally {
+      item.isEnding = false;
     }
     item.unsure = null;
     const took = performance.now() - began;
@@ -544,6 +588,10 @@ function addUploads(place, { id, files }, isThere) {
     if (answer.done) {
       item.at = item.size;
       // Also if it was to pause.
+      if (item.state === "cancelling") {
+        item.isLate = true;
+        said.textContent = `${item.name} was uploaded already, before it could be cancelled.`;
+      }
       if (item.state !== "cancelled") setState(item, "done");
       return;
     }
@@ -554,11 +602,13 @@ function addUploads(place, { id, files }, isThere) {
       return;
     }
     [item.at, item.sum, item.tries] = [to, after, 0];
+    const hasWaited = item.state === "works" && Boolean(item.why);
     if (item.state === "works") item.why = "";
     if (to < item.size) item.faults = 0;
     // Whole, and without its name.
     else throw Object.assign(new Error("the system does not give this file its name"), { code: "damaged" });
     sayProgress(item);
+    if (hasWaited) said.textContent = `${item.name} goes on.`;
     showAll();
   };
 
@@ -579,6 +629,12 @@ function addUploads(place, { id, files }, isThere) {
 
   const afterFault = async (item, error) => {
     const { code } = error;
+    if (item.state === "cancelling" && item.tries >= MOST_ASKED) {
+      item.unsure = null;
+      const why = "It is not known whether it was uploaded before you cancelled it. Press Refresh and look.";
+      said.textContent = `${item.name}: ${why}`;
+      return setState(item, "failed", why);
+    }
     if (code === "signed_out") {
       item.why = "It goes on once you have signed in again.";
       showAll();
@@ -591,7 +647,11 @@ function addUploads(place, { id, files }, isThere) {
     if (mayPass(error)) {
       const wait = error.wait ? error.wait * 1000 : Math.min(LONGEST_REST, FIRST_REST * 2 ** item.tries) * (0.75 + Math.random() / 2);
       item.tries += 1;
-      item.why = `${sentence(error.message)} It goes on by itself.`;
+      if (item.state === "works") {
+        const isNews = !item.why;
+        item.why = `${sentence(error.message)} It goes on by itself.`;
+        if (isNews) said.textContent = `${item.name}: ${item.why}`;
+      }
       item.isKnown = false;
       showAll();
       await rest(item, wait);
@@ -650,6 +710,7 @@ function addUploads(place, { id, files }, isThere) {
 
   // Files that somebody has chosen for the folder that is shown.
   const add = (some, { path, shown }) => {
+    areUploadsNoted = true;
     problem.textContent = "";
     if (!globalThis.crypto?.subtle) {
       problem.textContent = "Files can only be uploaded over HTTPS. Ask an administrator.";
@@ -661,7 +722,7 @@ function addUploads(place, { id, files }, isThere) {
     }
     const batch = { choice: null };
     for (const file of some) {
-      const lost = items.find((one) => one.state === "lost" && one.folder === path && one.source === file.name && one.size === file.size);
+      const lost = items.find((one) => isLostOne(one, file) && one.folder === path);
       if (lost) {
         takeUp(lost, file);
         continue;
@@ -670,7 +731,7 @@ function addUploads(place, { id, files }, isThere) {
       const item = addItem({ ...about, file, batch, at: 0, since: Date.now(), isNew: true });
       if (file.size > MOST_UPLOAD) {
         setState(item, "failed", `It has ${amount(file.size)}. At most ${amount(MOST_UPLOAD)} can be uploaded here. For more, use scp or rsync in a terminal.`);
-        item.file = null;
+        [item.file, item.isTooLarge] = [null, true];
       }
     }
     showAll();
