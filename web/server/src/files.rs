@@ -38,6 +38,7 @@ pub enum Problem {
     CannotHere,
     /// The system has no Python that is new enough.
     TooOld,
+    NotConnected,
     /// The system could not do it, and does not say more.
     Failed,
 }
@@ -57,6 +58,7 @@ impl Problem {
             Problem::NoRoom => "no_room",
             Problem::CannotHere => "cannot_here",
             Problem::TooOld => "too_old",
+            Problem::NotConnected => "not_connected",
             Problem::Failed => "failed",
         }
     }
@@ -72,7 +74,9 @@ impl Problem {
             | Problem::CannotHere => StatusCode::CONFLICT,
             Problem::TooLong => StatusCode::BAD_REQUEST,
             Problem::NoRoom => StatusCode::INSUFFICIENT_STORAGE,
-            Problem::TooOld | Problem::Failed => StatusCode::SERVICE_UNAVAILABLE,
+            Problem::TooOld | Problem::NotConnected | Problem::Failed => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
@@ -96,6 +100,7 @@ impl Problem {
                  in a terminal"
             }
             Problem::TooOld => "the workspace of this system is too old for this; rebuild it",
+            Problem::NotConnected => AgentError::NotConnected.message(),
             Problem::Failed => "the system could not do this",
         }
     }
@@ -126,6 +131,7 @@ impl From<Refused> for ApiError {
     fn from(refused: Refused) -> ApiError {
         match refused {
             Refused::Problem(problem) => ApiError::File(problem),
+            Refused::Agent(AgentError::NotConnected) => ApiError::File(Problem::NotConnected),
             Refused::Agent(error) => error.into(),
         }
     }
@@ -137,10 +143,15 @@ fn of_change(refused: Refused) -> ApiError {
         Refused::Agent(AgentError::TimedOut) => {
             ApiError::TooSlow("the system did not answer in time, so look whether it was done")
         }
-        Refused::Agent(AgentError::Broken) => {
+        // Before anything was asked of the system.
+        Refused::Problem(_)
+        | Refused::Agent(
+            AgentError::Starting | AgentError::Absent | AgentError::Busy | AgentError::Full,
+        ) => refused.into(),
+        // Also if its door was closed or the connection ended: that may have been just after.
+        Refused::Agent(_) => {
             ApiError::Unknown("the system did not answer as expected, so look whether it was done")
         }
-        other => other.into(),
     }
 }
 
@@ -201,6 +212,7 @@ pub fn why_not(applied: &Applied<Option<Files>>, wanted: Use) -> Option<&'static
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::updates::door::Shut;
 
     #[test]
     fn each_value_of_the_setting_allows_what_it_says() {
@@ -237,7 +249,13 @@ mod tests {
             (AgentError::TimedOut, "Unavailable", "TooSlow"),
             (AgentError::Broken, "Unavailable", "Unknown"),
             (AgentError::Busy, "Busy", "Busy"),
-            (AgentError::NotConnected, "Unavailable", "Unavailable"),
+            (AgentError::Full, "Full", "Full"),
+            (AgentError::Starting, "Starting", "Starting"),
+            (AgentError::Absent, "Absent", "Absent"),
+            (AgentError::NotConnected, "File(NotConnected)", "Unknown"),
+            (AgentError::TooMuchOutput, "Unavailable", "Unknown"),
+            (AgentError::Refused(500), "Unavailable", "Unknown"),
+            (AgentError::Shut(Shut::Update), "Shut", "Unknown"),
         ] {
             let name = |error: ApiError| format!("{error:?}");
             assert!(name(Refused::Agent(error).into()).starts_with(asked));

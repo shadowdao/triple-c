@@ -2517,6 +2517,9 @@ In the activity log is once in 10 minutes that somebody used the files of a syst
 name. A person can ask 120 times a minute. The system needs Python 3.9, which the workspace has; if it is older,
 the answer says that the system has to be rebuilt.
 
+Something in a folder that does not answer, such as a network disk that is gone, is shown by its name alone. At
+most two questions about files run at once in a system, so that terminals can always start.
+
 ## Rebuild a system
 
 A rebuild gives a system a new machine with the same files: for a new workspace image, a new

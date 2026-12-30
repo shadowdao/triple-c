@@ -15,7 +15,7 @@ use crate::activity::{self, Entry, Outcome};
 use crate::agent::AgentClient;
 use crate::auth::{authorize_change, Access, CurrentUser};
 use crate::error::ApiError;
-use crate::files::{self, Listing, NewName, RawName, RawPath, Use};
+use crate::files::{self, Listing, NewName, Problem, RawName, RawPath, Use};
 use crate::settings;
 use crate::systems::{self, SystemId};
 use crate::AppState;
@@ -89,16 +89,21 @@ async fn admit(
     system: SystemId,
     wanted: Use,
 ) -> Result<AgentClient, ApiError> {
+    // Before the database is asked anything: it is the same for everybody.
+    state.activity_limit.browse(user.id, Instant::now())?;
     let context = "cannot let somebody use the files of a system";
     let mut tx = state.pool.begin().await.context(context)?;
     let user = authorize_change(&mut tx, user, Access::SignedIn, None).await?;
     let system = systems::find(&mut *tx, &user, system).await?;
-    state.activity_limit.browse(user.id, Instant::now())?;
     let levels = settings::find(&mut *tx, Some(user.id), Some(system.id)).await?;
     if let Some(why) = files::why_not(&levels.effective().files, wanted) {
         return Err(ApiError::Refused(why.into()));
     }
-    let agent = state.hub.agent(system.id)?;
+    let agent = state.hub.agent(system.id).map_err(|error| match error {
+        // With its code: a page offers to start the system.
+        ApiError::Unavailable(_) => ApiError::File(Problem::NotConnected),
+        other => other,
+    })?;
     let browsing = Browsing::new(&user, system.id);
     let is_first = state.activity_limit.is_first_look(browsing, Instant::now());
     if is_first {

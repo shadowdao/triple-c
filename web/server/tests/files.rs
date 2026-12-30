@@ -3,11 +3,13 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Method, StatusCode};
 use futures_util::future::join_all;
 use serde_json::{json, Value};
+use triple_c_web::agent::ExecSpec;
 use triple_c_web::systems::SystemId;
 use triple_c_web::updates::door::{Leaf, Shut};
 use uuid::Uuid;
@@ -554,12 +556,112 @@ async fn a_system_that_is_away_or_being_updated_says_so() {
         world.list("workspace").await,
         world.make("workspace", "newer").await,
     ] {
-        let away = json!({ "error": "the system is not connected" });
+        let away = json!({ "error": "the system is not connected", "code": "not_connected" });
         assert_eq!(
             (reply.status, reply.json()),
             (StatusCode::SERVICE_UNAVAILABLE, away)
         );
     }
     assert!(!world.tree.path("workspace/newer").exists());
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_told_that_a_change_was_not_done_if_it_may_have_been() {
+    let mut world = World::new().await;
+    let hub = world.setup.state.hub.clone();
+    let system = world.system;
+    for how in ["too much", "shut", "gone"] {
+        world.tree.knobs().holds = true;
+        let new = world.tree.path("workspace").join(how);
+        let machine = (how == "gone").then(|| world.machine.take());
+        let ends = async {
+            until(|| new.exists()).await;
+            match how {
+                "shut" => hub.move_door(system, Leaf::Closed(Shut::Update)),
+                "gone" => drop(machine),
+                _ => {
+                    world.tree.knobs().is_too_much = true;
+                    world.tree.knobs().holds = false;
+                }
+            }
+        };
+        let (reply, ()) = tokio::join!(world.make("workspace", how), ends);
+        assert_eq!(reply.status, StatusCode::BAD_GATEWAY, "{how}");
+        assert!(reply.text().contains("look whether it was done"), "{how}");
+        world.tree.knobs().is_too_much = false;
+        world.tree.knobs().holds = false;
+        hub.move_door(system, Leaf::Open);
+    }
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn questions_about_files_that_hang_leave_room_for_others() {
+    let world = World::new().await;
+    world.tree.knobs().holds = true;
+    let lists = join_all((0..6).map(|_| world.list("workspace")));
+    let others = async {
+        until(|| world.asked() == 2).await;
+        let command = ExecSpec {
+            cmd: vec!["true".into()],
+            user: "claude".into(),
+            working_dir: None,
+            env: Vec::new(),
+        };
+        let agent = world.setup.state.hub.agent(world.system).unwrap();
+        for _ in 0..3 {
+            let run = tokio::time::timeout(Duration::from_secs(5), agent.exec(&command, 100));
+            assert_eq!(run.await.expect("no room").unwrap().exit_code, 0);
+        }
+        assert_eq!(world.asked(), 2);
+        world.tree.knobs().holds = false;
+    };
+    let (lists, ()) = tokio::join!(lists, others);
+    assert!(lists.iter().all(|reply| reply.status == StatusCode::OK));
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_asks_too_often_does_not_reach_the_database() {
+    let world = World::new().await;
+    world.says("", 124);
+    for _ in 0..12 {
+        join_all((0..10).map(|_| world.list("workspace"))).await;
+    }
+    // Whoever changes something of hers has to wait for this.
+    let mut tx = world.setup.pool.begin().await.unwrap();
+    let lock = sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE").bind(world.setup.ann);
+    lock.execute(&mut *tx).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), world.list("workspace")).await;
+    let reply = reply.expect("it waits for the database");
+    assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+    tx.rollback().await.unwrap();
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_longest_path_and_names_fit() {
+    let world = World::new().await;
+    let odd = |bytes| "%FF".repeat(bytes);
+    // 4,095 bytes.
+    let folder = format!("{}/{}", format!("/{}", odd(254)).repeat(16), odd(14));
+    let body = json!({ "folder": folder, "name": odd(255), "new": "\u{e9}".repeat(127) });
+    // It is not there, which only the system can say.
+    refused(&world.ask(&world.ann, "rename", body).await, 409, "gone");
+    assert_eq!(world.asked(), 1);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_a_time_that_no_calendar_has_is_listed() {
+    let world = World::new().await;
+    let far = 100_000_000_000_000_i64;
+    let said = json!({ "ok": true, "path": "2f", "next": null, "are_all": true, "can_change": false,
+        "rows": [{ "kind": "folder", "name": "a", "at": far }], "version": format!("{far}000000000") });
+    world.says(&said.to_string(), 0);
+    let listed = world.list("workspace").await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    assert_eq!(listed.json()["entries"][0]["changed"], Value::Null);
     world.finish().await;
 }

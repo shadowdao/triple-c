@@ -162,7 +162,8 @@ impl SaidList {
         let goes_on = |next| from < next && next <= MOST_ENTRIES;
         let is_number = |text: &str| {
             let digits = text.strip_prefix('-').unwrap_or(text);
-            (1..=20).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+            // Nanoseconds: a clock of 64 bits in seconds gives 28 digits.
+            (1..=32).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
         };
         if self.rows.len() > MOST_ROWS
             || !self.next.is_none_or(goes_on)
@@ -204,7 +205,11 @@ async fn ask(
     limit: usize,
     denied: Problem,
 ) -> Result<Vec<u8>, Refused> {
-    let done = timeout(LONGEST, agent.exec(&spec(arguments), limit)).await;
+    let run = async {
+        let _turn = agent.turn_for_files().await;
+        agent.exec(&spec(arguments), limit).await
+    };
+    let done = timeout(LONGEST, run).await;
     let done = done.unwrap_or(Err(AgentError::TimedOut))?;
     match done.exit_code {
         0..=1 => {}
@@ -312,7 +317,7 @@ mod tests {
             ("next", json!(-1)),
             ("version", json!("")),
             ("version", json!("1x")),
-            ("version", json!("1".repeat(21))),
+            ("version", json!("1".repeat(33))),
             ("rows", row(json!({ "kind": "file", "name": ".." }))),
             ("rows", row(json!({ "kind": "file", "name": "a/b" }))),
             (

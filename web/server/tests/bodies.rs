@@ -17,7 +17,7 @@ use triple_c_web::auth::{terminal, Access};
 use triple_c_web::dictation::MOST_BYTES;
 use triple_c_web::memory::MOVE_PIECE;
 use triple_c_web::routes::{
-    router, table, JSON_BODY, NO_BODY, PICTURE_BODY, SECRET_BODY, SET_UP_BODY,
+    router, table, FILES_BODY, JSON_BODY, NO_BODY, PICTURE_BODY, SECRET_BODY, SET_UP_BODY,
 };
 use triple_c_web::terminals::TerminalId;
 use uuid::Uuid;
@@ -143,6 +143,7 @@ fn only_the_routes_that_take_a_body_have_room_for_one() {
             true if ["/api/systems", "/api/systems/{id}/setup"].contains(&route.path) => {
                 SET_UP_BODY
             }
+            true if route.path.contains("/files/") => FILES_BODY,
             true if route.path.ends_with("/settings") => SET_UP_BODY,
             true if route.path.ends_with("/message") => SET_UP_BODY,
             true if route.path.ends_with("/pictures") => PICTURE_BODY,

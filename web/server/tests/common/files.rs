@@ -5,13 +5,17 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::time::sleep;
 
 use super::machine::{serving, Agent};
 
@@ -23,6 +27,10 @@ pub struct Knobs {
     pub says: Option<(String, i64)>,
     /// Whether the program never comes to its end by itself.
     pub hangs: bool,
+    /// Whether it keeps its answers, once all is done.
+    pub holds: bool,
+    /// Whether it says instead of an answer that there was too much output.
+    pub is_too_much: bool,
     /// What was asked.
     pub asked: Vec<Vec<String>>,
 }
@@ -88,7 +96,10 @@ impl Tree {
     }
 }
 
-async fn exec(State(tree): State<Tree>, Json(spec): Json<Value>) -> Json<Value> {
+async fn exec(State(tree): State<Tree>, Json(spec): Json<Value>) -> Response {
+    if spec["cmd"] == json!(["true"]) {
+        return Json(json!({ "chunks": [], "exit_code": 0 })).into_response();
+    }
     let mut command = tree.command(&spec);
     let words: Vec<String> = serde_json::from_value(spec["cmd"].clone()).unwrap();
     tree.knobs().asked.push(words[8..].to_vec());
@@ -100,8 +111,14 @@ async fn exec(State(tree): State<Tree>, Json(spec): Json<Value>) -> Json<Value> 
             (done.stdout, done.status.code().unwrap().into())
         }
     };
+    while tree.knobs().holds {
+        sleep(Duration::from_millis(10)).await;
+    }
+    if tree.knobs().is_too_much {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
     let limit = spec["limit"].as_u64().unwrap();
     assert!(out.len() as u64 <= limit, "more than was asked for");
     let out = STANDARD.encode(out);
-    Json(json!({ "chunks": [{ "s": "out", "d": out }], "exit_code": code }))
+    Json(json!({ "chunks": [{ "s": "out", "d": out }], "exit_code": code })).into_response()
 }
