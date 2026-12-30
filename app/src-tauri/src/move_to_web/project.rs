@@ -25,6 +25,7 @@ use super::error::{Limit, MoveError, OverLimit};
 use super::folders::again::{compare, packed_refs, Was};
 use super::folders::choose::{Choice, Chosen, File, MOST_BYTES};
 use super::folders::later::{Held, Judge, Later, Limits, Told};
+use super::folders::repositories::Obstacle;
 use super::folders::{self, Folders};
 use super::inside::{self, broken, Inside};
 use super::pack::{self, hex, Entry};
@@ -153,7 +154,7 @@ struct Sent {
     /// How many lines it had that are no files.
     lines: u64,
     held: BTreeMap<String, Held>,
-    busy: BTreeSet<String>,
+    busy: BTreeMap<String, Obstacle>,
     looks: u32,
     exposed: BTreeMap<String, StayedWhy>,
 }
@@ -166,7 +167,7 @@ struct State {
     /// Files and lines, and bytes, of what was announced.
     used: (u64, u64),
     held: BTreeMap<String, Held>,
-    busy: BTreeSet<String>,
+    busy: BTreeMap<String, Obstacle>,
     looks: u32,
     /// Where a key was found after it had been sent. That is said until the end, also if
     /// the key is gone again by then.
@@ -401,8 +402,12 @@ async fn step(
         ..Sent::default()
     };
     let is_last = is_only && sent.held.is_empty() && {
-        let restless = came.others.iter().flatten().cloned();
-        let restless: BTreeSet<String> = restless.collect();
+        let mut restless: BTreeMap<String, Obstacle> = BTreeMap::new();
+        for (of, why) in came.others.iter().flatten() {
+            // That it cannot be read is no matter of time.
+            let known = restless.entry(of.clone()).or_insert(*why);
+            *known = (*known).min(*why);
+        }
         if came.others.is_empty() {
             true
         } else if state.looks < LOOKS {
@@ -527,8 +532,9 @@ struct Came {
     entries: Vec<Entry>,
     /// Of each entry.
     was: Vec<Was>,
-    /// Files that were not as the look had them: of which repository, if git needs it.
-    others: Vec<Option<String>>,
+    /// Files that were not as the look had them: of which repository, if git needs it, and what
+    /// is the matter with it.
+    others: Vec<Option<(String, Obstacle)>>,
     unsent: Vec<String>,
     held: BTreeMap<String, Held>,
 }
@@ -572,7 +578,7 @@ async fn read(
                 came.take(wanted, head, content)
             })?;
             for one in waiting.into_values() {
-                came.others.push(one.of);
+                came.others.push(one.of.map(|of| (of, Obstacle::Busy)));
                 came.unsent.push(one.file.path);
             }
             Ok((came, members))
@@ -618,7 +624,8 @@ impl Came {
             if !self.unsent.contains(&one.file.path) {
                 self.unsent.push(one.file.path.clone());
             }
-            self.others.push(one.of.clone());
+            let of = one.of.clone();
+            self.others.push(of.map(|of| (of, Obstacle::Unreadable)));
         }
     }
 
@@ -631,7 +638,7 @@ impl Came {
         let Wanted { file, judge, of } = wanted;
         let is_same = (head.size, head.time) == (file.size, file.time);
         if !is_same {
-            self.others.push(of);
+            self.others.push(of.map(|of| (of, Obstacle::Busy)));
         }
         // Older than what was there: something else has its name now, perhaps over a link.
         let is_older = !is_same && head.time < file.time;

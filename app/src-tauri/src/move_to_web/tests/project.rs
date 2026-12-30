@@ -878,6 +878,55 @@ async fn a_large_file_without_room_is_left_out_and_the_rest_goes_on() {
     }
 }
 
+/// Such as if git has made a large pack anew.
+#[tokio::test]
+async fn a_history_without_room_is_left_out_and_that_is_said() {
+    let world = project();
+    let name = "ab".repeat(32);
+    let pack = &format!("shop/.git/lfs/objects/ab/ab/{name}");
+    world.work(pack, "");
+    large(&world, pack, 300);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    for _ in 0..4 {
+        if !sent.next(&world, &mut copying).await {
+            break;
+        }
+        touch(&world, pack);
+        world.work("shed/a.txt", format!("after {}\n", sent.0.len()));
+    }
+    sent.rest(&world, &mut copying).await;
+    assert!(copying.look_again().unwrap());
+    sent.rest(&world, &mut copying).await;
+    let why = Some(StayedWhy::History(Obstacle::NoRoom));
+    assert_eq!(why_of(&copying, "shop"), why);
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        assert!(is_there(&root, "shop/a.txt") && !is_there(&root, "shop/.git"));
+    }
+}
+
+/// Nobody is at work in it, so "try again when they are done" would never help.
+#[tokio::test]
+async fn a_history_of_which_the_disk_cannot_read_a_part_says_so() {
+    let world = project();
+    world.git("shop", &["repack", "-q", "-a", "-d"]);
+    let packs = std::fs::read_dir(world.workspace.join("shop/.git/objects/pack")).unwrap();
+    let mut packs = packs.map(|one| one.unwrap().file_name().into_string().unwrap());
+    let pack = packs.find(|name| name.ends_with(".pack")).unwrap();
+    let pack = format!("shop/.git/objects/pack/{pack}");
+    // Git takes the right to write from it, and `half_read` needs that.
+    set_rights(&world, &pack, 0o644);
+    world.before_tar(&half_read(&pack, 0, READ_ERROR), false);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    let why = Some(StayedWhy::History(Obstacle::Unreadable));
+    assert_eq!(why_of(&copying, "shop"), why);
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        assert!(is_there(&root, "shop/a.txt") && !is_there(&root, "shop/.git"));
+    }
+}
+
 // ── a yes and a no, until the end ────────────────────────────────────────────
 
 impl World {

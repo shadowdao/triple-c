@@ -44,8 +44,8 @@ pub struct Held {
 #[derive(Debug, Default)]
 pub struct Limits<'a> {
     pub held: Option<&'a BTreeMap<String, Held>>,
-    /// Repositories that never rest: their files come alone.
-    pub busy: Option<&'a BTreeSet<String>>,
+    /// Repositories of which not all could be read as it is, and why: their files come alone.
+    pub busy: Option<&'a BTreeMap<String, Obstacle>>,
     /// Of one file.
     pub most: u64,
     /// How many bytes may still go, and what is in the system.
@@ -98,9 +98,8 @@ impl Folders {
         let mut left = Vec::new();
         for number in 0..self.repositories.len() {
             let place = self.tree.path(self.repositories[number].place);
-            if limits.busy.is_some_and(|busy| busy.contains(&place)) {
-                self.repositories[number].obstacles.insert(Obstacle::Busy);
-            }
+            let why = limits.busy.and_then(|busy| busy.get(&place));
+            self.repositories[number].obstacles.extend(why);
         }
         let mut choice = choice.clone();
         let mut others = Vec::new();
@@ -149,7 +148,7 @@ impl Folders {
                 match self.fate(id) {
                     // Without it git would find nothing there.
                     Fate::Git(number, _) => {
-                        self.repositories[number].obstacles.insert(Obstacle::Busy);
+                        self.repositories[number].obstacles.insert(Obstacle::NoRoom);
                     }
                     _ => left.push(stayed(&self.tree.path(id), StayedWhy::NoRoom)),
                 }

@@ -50,7 +50,7 @@ pub enum Obstacle {
     Branch,
     /// There is an address with a password in the log of the stashes.
     StashLog,
-    /// Something in its `.git` may not be read.
+    /// Something in its `.git` may not be read, or the disk gives an error.
     Unreadable,
     /// Git is not there, or cannot read it, or needed too long.
     Git,
@@ -66,6 +66,8 @@ pub enum Obstacle {
     TooLarge,
     /// The path of something that it needs is longer than the system takes.
     LongPath,
+    /// Something in its `.git` was changed or is new, and what was announced has no room for it.
+    NoRoom,
     /// It is in a folder that is off, such as an ignored one, and comes if its line is ticked.
     Off,
 }

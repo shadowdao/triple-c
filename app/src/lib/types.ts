@@ -1808,6 +1808,7 @@ export type WebCopyObstacle =
   | "unreadable"
   | "git"
   | "busy"
+  | "no-room"
   | "split-index"
   | "ref-not-text"
   | "too-large"
