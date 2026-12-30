@@ -17,6 +17,7 @@ use triple_c_web::{reconcile, reports};
 
 use super::cloud::{self, Cloud};
 use super::creation::Site;
+use super::files::Tree;
 use super::jobs::Worker;
 use super::ports::{runs, talk, BASE};
 use super::provider::Provider;
@@ -38,6 +39,18 @@ async fn in_browser_with(site: &Site, script: &str, arguments: &[&str], more: &[
     let more = [&[platform], more].concat();
     let script = (script, arguments);
     in_browser_of(&site.setup, &site.admin, site.worker(), script, &more).await;
+}
+
+/// Does what is called `name` in `files.mjs`, on systems that have real folders and the real
+/// program. The script has their root as `ROOT`, and does there what somebody in the system would.
+pub async fn with_files(name: &str) {
+    let look = Duration::from_millis(20);
+    let site = Site::with(|_| {}, |timing| timing.look = look).await;
+    let tree = Tree::whole();
+    let root = tree.path("").display().to_string();
+    site.setup.fake.tmux().tree = Some(tree);
+    in_browser_with(&site, "e2e/page/files.mjs", &[name], &[("ROOT", root)]).await;
+    site.finish().await;
 }
 
 /// The same with an AWS that is not real.

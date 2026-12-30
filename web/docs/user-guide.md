@@ -11,6 +11,7 @@ appear only if whoever runs the service has set them up. In the examples the ser
 - [The first quarter of an hour](#the-first-quarter-of-an-hour)
 - [Terminals](#terminals)
 - [Settings](#settings)
+- [Files of a system](#files-of-a-system)
 - [Programs with a web page, the editor and sign-ins](#programs-with-a-web-page-the-editor-and-sign-ins)
 - [Stop, update, rebuild, delete: what is kept](#stop-update-rebuild-delete-what-is-kept)
 - [Copy a project from the desktop app](#copy-a-project-from-the-desktop-app)
@@ -292,6 +293,51 @@ token. Make the token on your Git server, with access only to the repositories t
 The private half stays with the service and your systems, and nobody can look it up on the page. To use a key that you
 have already, choose **Use one that I have**. [More about SSH keys](../README.md#ssh-keys)
 
+## Files of a system
+
+Press **Files** at a system, or beside a terminal (on a phone it is the sign of a folder). It opens your folder `/workspace`. **Workspace** and
+**Home** lead to the two places where your files are kept, and the names above the list lead back up, as far as the top folder of the whole system. Nobody else sees your files here.
+
+- **Open a folder** with a click. A click on a file, or **...** beside anything, shows what you can do with it: view, download, or give it another name.
+- With the keyboard: the arrow keys go through the list, Enter opens, and F2 changes the name.
+- **Back**, the browser's or the phone's, leads to the folder before, and from the first one out of the files. If a menu or a question is open, it closes that first.
+- The list does not change by itself. Press **Refresh** to see what has come since.
+- Texts of up to 1 MB and pictures of up to 5 MB and 50 million pixels can be looked at here. Download the others.
+- If a name, or the one that a link leads to, looks as if there were a password or a key in the file, you are asked once before it is shown or downloaded.
+- You can upload, make folders and change names in `/workspace`, in your home folder and in `/tmp`. Elsewhere you can only look.
+- Deleting is not possible here. Use a terminal for that.
+- On a very narrow screen there may be no room for **Files** beside a terminal. It is always at the system.
+- The system has to run. If it is off, the page says so, and has the button to start it.
+
+### Upload
+
+Press **Upload files**, or drop files on the page. On a phone you can choose from your pictures and files.
+
+- **Keep the page open until all is there.** On a phone keep the screen on too: the page asks for that by itself, but not every phone allows it.
+- If your network is away, it goes on by itself. If the page was closed, it says which files are missing, also those that had not begun. Press **Choose them again** and choose the same
+  files, all at once if you like. Within a day each goes on where it was.
+- On a phone the files are shown in place of the terminal, so **going back to the terminal ends an upload**. You are asked before. On a computer they have a tab of their own.
+- If you press **Cancel** when a file has just arrived, the page says that it was uploaded already. The file is there then.
+- **If a file is there already, you are asked**, with the size and the time of both: *Replace*, *Keep both* or *Skip*. Nothing is replaced without that.
+- What takes the place of a file is a new file: a program that has the old one open, such as one that writes a log, goes on writing into the old one, and
+  those lines are lost.
+- **Do not change a file while it is uploaded.** If you do, nothing of it is kept, and you are asked to choose it again.
+- While you type in a terminal, an upload is slower on purpose, so that your keys stay quick.
+- Once all is done, one line at the bottom says how many files were uploaded. **Show** has the whole list, and **Close** puts it away.
+- Up to 200 files at once, and up to 4 GB each. A folder cannot be uploaded: pack it into one file, or use `scp` or `rsync`.
+- While a file is on its way, a folder `.triple-c-uploads` can be there. It goes by itself. Leave it as it is.
+
+### Download
+
+- A file can have 16 GB, and you can have 2 downloads at once.
+- **A file that changes while it is downloaded breaks off**, such as a log or a database that is in use. Make a copy in a terminal first, and download that. A
+  backup or a `chown -R` over the file ends the download too.
+- A download needs a connection of about 5 KB a second, and ends if your browser pauses it for more than a minute. Press *Resume* in the
+  list of downloads of your browser: it goes on where it was, if the file is still the same and you are signed in.
+- For systems at AWS what you download is traffic that somebody pays for.
+
+[More about the files of a system](../README.md#files-of-a-system)
+
 ## Programs with a web page, the editor and sign-ins
 
 ### Programs with a web page
@@ -534,6 +580,9 @@ updates. The emergency ends by itself once all are done, or with **End the emerg
 | "It is not known whether this was sent" | The connection was lost in between | Look in the terminal before you send it again |
 | "The browser did not let this page copy." | A setting of your browser | Press Ctrl+Shift+C |
 | "There is no answer to read yet" | Claude has not finished an answer in this terminal | Wait for one. If it stays, open a new terminal |
+| "Files are turned off in the settings of this system." | You or an admin have set that | Look under **Settings** at the system, or ask an admin. In a terminal your files are there all the same |
+| "This file was changed on your device while it was uploaded" | Something wrote to it meanwhile | Choose it again once it does not change any more |
+| "The system has … free, and this needs …" | The disk of the system is full | Delete something in a terminal, then press **Try again** |
 | "This browser does not let the page use the microphone" | You, or your browser, have forbidden it | Allow it in the settings of the browser for this page |
 | "There is no such port. Its address was removed, or it is not yours." | The address is old, or belongs to somebody else | Open **Ports** at your system |
 | A page of yours is not under **Ports** | The program does not listen, or runs in a Docker container | Press **Look again**. For Docker see [above](#programs-with-a-web-page) |
