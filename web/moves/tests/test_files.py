@@ -958,6 +958,26 @@ class RealGit(Desk):
         self.assertTrue((self.workspace / "clone/vendor/lib").is_dir())
         self.goes_back()
 
+    def test_a_submodule_with_an_odd_name_or_one_that_is_taken_gets_no_folder(self):
+        fill(self.desktop / "shop")
+        shop, one = self.desktop / "shop", git(self.desktop / "shop", "rev-parse", "HEAD").strip()
+        (shop / "real").mkdir()
+        (shop / "real/x").write_text("x")
+        (shop / "file").write_text("a file")
+        (shop / "to").symlink_to("real")
+        for name in ("file", "file/in", "to", "to/in", "free/in", "a\nb", "x" * 300, ".triple-c/in"):
+            # Each of them by itself, or git would take the others out for it.
+            git(shop, "read-tree", "HEAD")
+            git(shop, "update-index", "--add", "--cacheinfo", f"160000,{one},{name}")
+            with self.subTest(name):
+                self.arrives("shop")
+                there = self.workspace / "shop"
+                self.assertEqual((there / "file").read_text(), "a file")
+                self.assertEqual(sorted(path.name for path in (there / "real").iterdir()), ["x"])
+                self.assertEqual((there / "free/in").is_dir(), name == "free/in")
+                self.assertFalse((there / "a\nb").exists())
+            self.anew()
+
     def test_a_bare_repository_with_packed_refs_is_one_there_too(self):
         fill(self.desktop / "shop")
         for kind in ("--bare", "--mirror"):
