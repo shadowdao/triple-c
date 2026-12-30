@@ -15,7 +15,7 @@ use crate::move_to_web::inside::{broken, Inside};
 /// Two records for each thing, each ended by a NUL: whether it can be read (`r`),
 /// kind, size, time, mode, disk and number there, path; and where a link leads.
 /// A folder comes before what is in it. The last one says how `find` ended.
-const LIST: &str = r#"
+pub const LIST: &str = r#"
 find --version 2>/dev/null | grep -q GNU || exit 3
 {
   if cd -P "$2" 2>/dev/null; then
@@ -157,6 +157,7 @@ impl Tree {
         // The folders that we are in: the length of their path, and which they are.
         let mut path: Vec<u8> = Vec::new();
         let mut inside: Vec<(usize, Id)> = vec![(0, ROOT)];
+        let mut odd_names: HashMap<Id, Vec<u8>> = HashMap::new();
         loop {
             next(&mut from, &mut record)?;
             if let Some(code) = record.strip_prefix(b"end\t") {
@@ -173,9 +174,15 @@ impl Tree {
             if !has_room || found.nodes.len() >= MOST_NODES || found.names.len() > MOST_NAMES {
                 return Err(found.too_many());
             }
+            let before = found.nodes.len() as Id;
             found.take(&record, &target, &mut path, &mut inside)?;
+            let id = found.nodes.len() as Id - 1;
+            if id == before && found[id].has(mark::NO_TEXT) {
+                let path = record.splitn(7, |byte| *byte == b'\t').last();
+                odd_names.insert(id, path.unwrap_or_default().to_vec());
+            }
         }
-        found.sort()?;
+        found.sort(odd_names)?;
         Ok(found)
     }
 
@@ -288,17 +295,22 @@ impl Tree {
             }
             *count.entry(top).or_default() += 1;
         }
-        let most = count.into_iter().max_by_key(|(id, count)| (*count, *id));
+        let most = count
+            .into_iter()
+            .max_by_key(|(id, count)| (*count, std::cmp::Reverse(self.name(*id))));
         MoveError::TooManyThings {
             name: most.map_or(String::new(), |(id, _)| shown::name(self.name(id))),
         }
     }
 
-    fn sort(&mut self) -> Result<(), MoveError> {
+    /// Numbers everything anew: a folder before what is in it, and what is in one folder by its
+    /// name. A disk lists it in an order of its own, and nothing that is said or cut off later
+    /// may depend on that. `names` are those that are no text, as they are.
+    fn sort(&mut self, names: HashMap<Id, Vec<u8>>) -> Result<(), MoveError> {
         let mut order: Vec<Id> = (1..self.nodes.len() as Id).collect();
         order.sort_unstable_by(|one, other| {
-            let (one, other) = (*one, *other);
-            (self[one].above, self.name(one)).cmp(&(self[other].above, self.name(other)))
+            let key = |id: Id| (self[id].above, self.name(id), names.get(&id));
+            key(*one).cmp(&key(*other))
         });
         for two in order.windows(2) {
             let is_same =
@@ -308,18 +320,51 @@ impl Tree {
                 return Err(MoveError::Unexpected);
             }
         }
+        (self.order, self.first) = (order, self.count_children());
+
+        let mut new = vec![ROOT; self.nodes.len()];
+        let (mut next, mut rest) = (ROOT, vec![ROOT]);
+        while let Some(id) = rest.pop() {
+            new[id as usize] = next;
+            next += 1;
+            rest.extend(self.children(id).iter().rev());
+        }
+        for node in &mut self.nodes {
+            node.above = new[node.above as usize];
+        }
+        let links = std::mem::take(&mut self.links).into_iter();
+        self.links = links.map(|(id, to)| (new[id as usize], to)).collect();
+        // In its place: there may be millions.
+        for at in 0..new.len() {
+            while new[at] as usize != at {
+                let to = new[at] as usize;
+                self.nodes.swap(at, to);
+                new.swap(at, to);
+            }
+        }
+        self.first = self.count_children();
+        let mut free = self.first.clone();
+        for id in self.ids() {
+            let place = &mut free[self.nodes[id as usize].above as usize];
+            self.order[*place as usize] = id;
+            *place += 1;
+        }
+        Ok(())
+    }
+
+    /// Where the children of each begin in `order`.
+    fn count_children(&self) -> Vec<u32> {
         let mut first = vec![0; self.nodes.len() + 1];
-        for id in &order {
-            first[self[*id].above as usize + 1] += 1;
+        for id in self.ids() {
+            first[self[id].above as usize + 1] += 1;
         }
         for at in 1..first.len() {
             first[at] += first[at - 1];
         }
-        (self.order, self.first) = (order, first);
-        Ok(())
+        first
     }
 
-    /// All but `/workspace` itself, a folder before what is in it.
+    /// All but `/workspace` itself, a folder before what is in it, and by their names.
     pub fn ids(&self) -> std::ops::Range<Id> {
         1..self.nodes.len() as Id
     }
@@ -386,12 +431,12 @@ impl Tree {
         self.up(id).last().unwrap_or(ROOT)
     }
 
-    /// Everything in a folder, in no order.
+    /// Everything in a folder, in the same order as [`Tree::ids`].
     pub fn all_in(&self, folder: Id) -> impl Iterator<Item = Id> + '_ {
         let mut rest = vec![folder];
         std::iter::from_fn(move || {
             let id = rest.pop()?;
-            rest.extend_from_slice(self.children(id));
+            rest.extend(self.children(id).iter().rev());
             Some(id)
         })
         .skip(1)

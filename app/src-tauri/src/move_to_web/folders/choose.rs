@@ -505,7 +505,9 @@ impl Folders {
         let tree = &self.tree;
         let place = |number: usize| tree.path(self.repositories[number].place);
         let (changed, new) = self.numbers(chosen, comes);
-        for (number, one) in self.repositories.iter().enumerate() {
+        let mut all: Vec<_> = self.repositories.iter().enumerate().collect();
+        all.sort_by_key(|(_, one)| one.place);
+        for (number, one) in all {
             let Some(known) = one.known.as_ref().filter(|_| comes[number]) else {
                 continue;
             };

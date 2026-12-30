@@ -360,7 +360,10 @@ impl Folders {
         }
         self.fill(&mut folders, &all.left_links);
         self.set_aside(&mut folders, &all, &sent);
-        for (number, one) in self.repositories() {
+        let mut repositories = self.repositories();
+        // Also if the outer one is a submodule, which is found last.
+        repositories.sort_by_key(|(number, _)| self.repositories[*number].place);
+        for (number, one) in repositories {
             let top = tree.top(self.repositories[number].place);
             if let Some(folder) = folders.get_mut(&top) {
                 folder.repositories.push(one);
