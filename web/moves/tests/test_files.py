@@ -2660,6 +2660,39 @@ class Kept(Desk):
         self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 0)
         self.assertEqual(self.there(), {})
 
+    def test_the_rest_is_not_lost_if_the_next_take_back_ends_at_its_very_start(self):
+        self.copy(*self.folders(shop={"a": b"a", "b": b"b", "c": b"c"}))
+        real, ends = self.kit.os.remove, []
+
+        def cut(path, **more):
+            real(path, **more)
+            if "/gone/" in str(path):
+                raise Cut
+
+        self.kit.os.remove = cut
+        with self.assertRaises(Cut):
+            self.call("take-back", MOVE)
+        self.fresh()
+        self.works("cancel", MOVE)
+        # It has noted what can go back, but not yet that it is at it.
+        for _ in range(2):
+            become = self.kit.Move.become
+
+            def ended(move, state, **more):
+                if state == "taking-back":
+                    ends.append(state)
+                    raise Cut
+                return become(move, state, **more)
+
+            self.kit.Move.become = ended
+            with self.assertRaises(Cut):
+                self.call("take-back", MOVE)
+            self.fresh()
+        self.assertEqual(len(ends), 2)
+        self.assertEqual(self.works("state", MOVE)["state"], "taken-back")
+        self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 0)
+        self.assertEqual(self.there(), {})
+
     def test_what_lies_in_two_places_is_never_said_to_be_gone(self):
         """One file could not go back into its folder when it was given up."""
         self.copy(*self.folders(shop={"a": b"a", "b": b"b", "c": b"c"}))

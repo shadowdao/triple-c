@@ -591,8 +591,10 @@ class Files:
             again = [name for name, item in log.found.items() if is_placed(item) and item["step"] not in ("removed", "gone")]
             for name in again:
                 item = log.found[name]
-                # Some of it was removed by ourselves, and all that is left is in one place.
-                is_part = "left" in item and "rest" not in item
+                # Some of it was removed by ourselves, and all that is left is in one place. If we were
+                # ended right after this note, the next one finds only the mark.
+                was_part = item["step"] == "ended" and bool(item.get("is_part"))
+                is_part = "rest" not in item and ("left" in item or was_part)
                 log.note(name, {**without(item, "back", "back_why", "left", "rest"), "step": "ended", "is_part": is_part})
         return bool(again) or Files.hides(move.name)
 
