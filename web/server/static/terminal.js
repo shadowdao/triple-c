@@ -449,6 +449,7 @@ function leave() {
   element("soon").hidden = true;
   element("finish").hidden = true;
   element("files").hidden = true;
+  globalThis.dropBeside?.();
   box.hidden = true;
 }
 
@@ -635,6 +636,8 @@ function sayTerminal({ name, kind, backend, system }) {
   element("place").textContent = `${what}${system.name}`;
   setTitle(name ?? "Unnamed");
   leadToFiles(element("files"), system);
+  // Or what `files.js` says there would be gone.
+  if (element("files-beside").hidden) element("files-beside").ariaLabel = `Files of ${system.name}`;
 }
 
 // `find` gives what is not known yet, once the system is there.
@@ -648,7 +651,7 @@ function openTerminal(terminal, find = null) {
   element("list").textContent = "All systems";
   element("new").hidden = true;
   element("finish").hidden = false;
-  element("files").hidden = false;
+  element("files").hidden = element("files-beside").hidden = false;
   element("systems").replaceChildren();
   box.hidden = false;
   say("Attaching.", "busy");

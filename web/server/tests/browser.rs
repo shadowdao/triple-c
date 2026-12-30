@@ -1396,6 +1396,8 @@ with_files! {
     a_system_that_is_off_is_started_from_there
     only_what_the_settings_allow_is_offered
     the_files_of_a_system_are_found
+    files_are_beside_a_terminal
+    files_beside_a_terminal_say_what_is_wrong
     a_phone_has_all_of_it
 }
 

@@ -3020,19 +3020,20 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   color: var(--success);
 }
 
-main:has(#terminal:not([hidden])) #files {
+main:has(#terminal:not([hidden])) :is(#files, #files-beside) {
   flex: none;
   order: 3;
   min-height: 2rem;
   margin-left: auto;
 }
 
-main:has(#terminal:not([hidden])) :is(#aloud, #write):not([hidden]) ~ #files,
-main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
+main:has(#terminal:not([hidden])) :is(#aloud, #write):not([hidden]) ~ :is(#files, #files-beside),
+main:has(#terminal:not([hidden])) #files-beside:not([hidden]) + #finish {
   margin-left: 0;
 }
 
-@media (max-width: 40rem) {
+/* On a phone, and beside a terminal. */
+@container files (max-width: 40rem) {
   /* Size and time are below the name. */
   .entries thead {
     position: absolute;
@@ -3083,11 +3084,6 @@ main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
     padding-left: var(--space-3);
   }
 
-  .uploads {
-    bottom: calc(-1 * var(--space-6));
-    padding: var(--space-3);
-  }
-
   .upload {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -3110,6 +3106,13 @@ main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
 
   .more-of {
     position: relative;
+  }
+}
+
+@media (max-width: 40rem) {
+  .uploads {
+    bottom: calc(-1 * var(--space-6));
+    padding: var(--space-3);
   }
 
   .viewer .content {
@@ -3136,6 +3139,95 @@ main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
     clip-path: polygon(0 0, 40% 0, 52% 18%, 100% 18%, 100% 100%, 0 100%);
     content: "";
   }
+}
+
+.files,
+.uploads {
+  container: files / inline-size;
+}
+
+/* Files beside a terminal. Where there is no room for that, their page is opened. */
+#files-beside {
+  display: none;
+}
+
+#beside:not([hidden]) {
+  position: absolute;
+  z-index: 5;
+  top: var(--bar-height);
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  padding: 0 var(--space-4) var(--space-4);
+  overflow-y: auto;
+  border-top: 2px solid var(--border-color);
+  background: var(--bg-primary);
+}
+
+@media (min-width: 64rem) {
+  main:has(#terminal:not([hidden])) #files {
+    display: none;
+  }
+
+  #files-beside:not([hidden]) {
+    display: inline-flex;
+  }
+
+  #beside:not([hidden]) {
+    width: var(--beside);
+    border-left: 1px solid var(--border-color);
+  }
+
+  main:has(#beside:not([hidden])) {
+    --beside: clamp(24rem, 34vw, 36rem);
+  }
+
+  main:has(#beside:not([hidden])) > :not(.bar, #notice, #over, #beside) {
+    margin-right: var(--beside);
+  }
+}
+
+.beside-head {
+  position: sticky;
+  z-index: 6;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 calc(-1 * var(--space-4));
+  padding: var(--space-2) var(--space-4);
+  background: var(--bg-primary);
+}
+
+.beside-head h2 {
+  margin-right: auto;
+  font-size: var(--text-body);
+}
+
+.beside-head h2:focus {
+  outline: none;
+}
+
+#beside .files {
+  margin-top: var(--space-2);
+}
+
+#beside .uploads {
+  bottom: calc(-1 * var(--space-4));
+}
+
+/* It has one button more there. */
+#beside .is-short .uploads-head,
+#beside .uploads-head .actions {
+  flex-wrap: wrap;
+}
+
+#beside .uploads-head .actions {
+  margin-left: 0;
+}
+
+#files-beside .news:not(:empty) {
+  margin-left: 0.35em;
 }
 
 /* A phone on its side: something of the list is seen, also while files are uploaded. */

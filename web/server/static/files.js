@@ -45,6 +45,22 @@ const KIND_NAMES = new Map([
   ["unknown", "not known what it is"],
 ]);
 
+// As somebody types it for a shell or for Claude, or null if it has something in it that nobody
+// sees: a line's end in it would be Enter.
+function typedPath(written) {
+  let path = null;
+  try {
+    path = decodeURIComponent(written);
+  } catch {
+    // It is no text.
+    return null;
+  }
+  if (/\p{Cc}/u.test(path) || marked(path) !== path) return null;
+  return /^[\p{L}\p{N}_./+:@,=-]+$/u.test(path) ? path : `'${path.replaceAll("'", "'\\''")}'`;
+}
+// As the API writes one that has nothing else to be written in another way.
+const writtenName = (name) => name.replaceAll("%", "%25");
+
 const folderKey = (id) => `files:${id}`;
 const inFolder = (path, name) => `${path === "/" ? "" : path}/${name}`;
 const isUsable = (system) => stateOf(system) === "running" && system.connected;
@@ -130,6 +146,80 @@ async function showFiles(part) {
   }
 }
 
+// Beside a terminal
+
+// The terminal beside which files are shown, or were before it was closed: uploads go on then.
+let besideOf = null;
+// For what is left.
+function dropBeside() {
+  besideOf = null;
+  element("files-beside").hidden = true;
+  element("files-beside").querySelector(".news").textContent = "";
+  closeBeside();
+  element("beside").replaceChildren();
+}
+function closeBeside() {
+  element("beside").hidden = true;
+  element("files-beside").ariaExpanded = "false";
+}
+function openBeside() {
+  const place = element("beside");
+  place.hidden = false;
+  element("files-beside").ariaExpanded = "true";
+  if (besideOf !== shown) fillBeside(place, shown);
+  element("beside-title").focus();
+}
+async function fillBeside(place, terminal) {
+  besideOf = terminal;
+  // Until another terminal is opened, or something else.
+  const mine = {};
+  listing = mine;
+  const { system } = terminal;
+  const path = `/api/systems/${encodeURIComponent(system.id)}`;
+  place.replaceChildren();
+  const head = added(place, "div", "", "beside-head");
+  const title = added(head, "h2", "Files");
+  title.id = "beside-title";
+  title.tabIndex = -1;
+  const own = added(head, "a", "In a tab of its own", "button");
+  own.href = `/terminal#${partOfFiles(system.id)}`;
+  own.target = `triple-c-${partOfFiles(system.id)}`;
+  const close = addedButton(head, "Close", "", () => {
+    closeBeside();
+    terminal.term.focus();
+  });
+  close.ariaLabel = "Close the files";
+  const problem = addProblem(place);
+  const beside = {
+    putPaths: (paths) => {
+      if (!isOpen(terminal.socket)) return void (problem.textContent = "The terminal is not connected. Try again once it is.");
+      problem.textContent = "";
+      // As one that is pasted: a program can tell it from keys, and there is no Enter.
+      terminal.term.paste(`${paths.join(" ")} `);
+      terminal.term.focus();
+    },
+    note: (word) => {
+      const button = element("files-beside");
+      setText(button.querySelector(".news"), word && `(${word})`);
+      button.ariaLabel = `Files of ${system.name}${word && `, ${word}`}`;
+    },
+  };
+  const load = async () => {
+    const found = await lookAtSystem(path);
+    if (listing !== mine || !found) return found;
+    again.remove();
+    const update = addFiles(place, found, path, beside);
+    // What goes wrong is said by the terminal already.
+    follow(mine, () => lookAtSystem(path).catch(() => null), update, isUnderWay);
+    following.isSoon = isUnderWay(found);
+    planLook();
+    return found;
+  };
+  const again = addedButton(place, "Try again", "", () => once(again, "Loading", problem, "The files cannot be shown", load));
+  again.click();
+}
+element("files-beside").addEventListener("click", () => (element("beside").hidden ? openBeside() : closeBeside()));
+
 // A question or a menu over the page. The focus goes back to where it was, or `comeBack` sees to
 // it if that is gone.
 function openOver(title, className = "", comeBack = () => element("title").focus()) {
@@ -182,8 +272,9 @@ function askForName({ title, label, value, action, doing, failed, run, goTo }) {
   input.setSelectionRange(0, dot > 0 ? dot : value.length);
 }
 
-// Returns what shows the state of the system as it is later.
-function addFiles(place, first, base) {
+// Returns what shows the state of the system as it is later. `beside` is for those beside a
+// terminal: they are no part of the browser's history.
+function addFiles(place, first, base, beside = null) {
   const mine = listing;
   const { id } = first;
   const files = `${base}/files`;
@@ -263,7 +354,7 @@ function addFiles(place, first, base) {
   const rest = added(whole, "p", "", "none");
   // Until it is known what can be done.
   upload.hidden = make.hidden = table.hidden = more.hidden = true;
-  const uploads = addUploads(place, { id, files }, (into) => {
+  const uploads = addUploads(place, { id, files, ...beside }, (into) => {
     if (listed && into === listed.path && !isOpening()) load(into, { least: listed.entries.length });
   });
   const canChange = (folder) => Boolean(folder?.can_change && folder.allowed !== "download");
@@ -274,13 +365,13 @@ function addFiles(place, first, base) {
   const askList = (path, from = 0) => change("POST", `${files}/list`, { path, from });
   const known = foldersOf(id);
   const folderOf = (step) => known.steps.find(([number]) => number === step)?.[1];
-  let wanted = folderOf(history.state?.step) ?? known.last ?? FIRST_FOLDER;
+  let wanted = (beside ? null : folderOf(history.state?.step)) ?? known.last ?? FIRST_FOLDER;
   const here = { listing, url: location.href, step: history.state?.step, staysFrom: null, goBack: null };
-  filesHere = here;
+  if (!beside) filesHere = here;
 
   const noteFolder = (path) => {
     known.last = path;
-    if (folderOf(here.step) !== path) {
+    if (!beside && folderOf(here.step) !== path) {
       here.step = Math.max(0, ...known.steps.map(([number]) => number)) + 1;
       known.steps.push([here.step, path]);
       known.steps.splice(0, known.steps.length - MOST_STEPS);
@@ -702,6 +793,13 @@ function addFiles(place, first, base) {
       added(form, "p", `It is too large to be shown here, where at most ${amount(most)} are.`, "hint");
     }
     form.append(trouble, actions);
+    const typed = beside ? typedPath(path) : null;
+    if (typed) {
+      addedButton(actions, "Put the path into the terminal", "", () => {
+        dialog.close();
+        beside.putPaths([typed]);
+      });
+    }
     const rename = addedButton(actions, "Rename", "", () => {
       dialog.close();
       askForNew(entry);
@@ -723,12 +821,16 @@ function addFiles(place, first, base) {
     // So that the same one can be chosen again.
     input.value = "";
   });
-  // On all of the page, or the browser would show a file that misses the place for it.
+  // On all of the page, or the browser would show a file that misses the place for it. Beside a
+  // terminal only the list takes them, and a message to Claude those that are pictures.
+  const isMine = ({ target }) => !beside || place.contains(target);
   const drops = {
     dragover: (event) => {
       if (!isWithFiles(event)) return;
+      if (!isMine(event)) section.classList.remove("is-over");
+      if (event.defaultPrevented) return;
       event.preventDefault();
-      const isFree = canUpload() && !document.querySelector("dialog[open]");
+      const isFree = isMine(event) && canUpload() && !document.querySelector("dialog[open]");
       event.dataTransfer.dropEffect = isFree ? "copy" : "none";
       section.classList.toggle("is-over", isFree);
     },
@@ -736,10 +838,10 @@ function addFiles(place, first, base) {
       if (!relatedTarget) section.classList.remove("is-over");
     },
     drop: (event) => {
-      if (!isWithFiles(event)) return;
-      event.preventDefault();
       section.classList.remove("is-over");
-      if (!canUpload() || document.querySelector("dialog[open]")) return;
+      if (!isWithFiles(event) || event.defaultPrevented) return;
+      event.preventDefault();
+      if (!isMine(event) || !canUpload() || document.querySelector("dialog[open]")) return;
       const items = [...event.dataTransfer.items].filter(({ kind }) => kind === "file");
       const isFolder = (item) => item.webkitGetAsEntry?.()?.isDirectory;
       const some = items.filter((item) => !isFolder(item)).map((item) => item.getAsFile());
