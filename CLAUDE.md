@@ -1183,6 +1183,31 @@ never a "move".
   `Dockerfile`, a compose file, the colours of a design), never "all but", and only as a small UTF-8 text in which `doubt.rs`, the stricter search, finds
   no value either. Change a
   rule only with tests in both directions, and try it with many real skills. A skill whose set of files is another one than at the choice stays as a whole.
+- **`folders/` looks through `/workspace` for the files of a project** (format 2, `docs/superpowers/specs/2026-12-29-web-move-format-2.md`).
+  Nothing calls it yet. `Folders::look`, `shown()` for a page, `choose()` for what somebody has ticked.
+  - **Git must not run what a repository names** (`ask.rs`): our settings go over the repository's through `GIT_CONFIG_COUNT`, a
+    canary says whether they hold, and every new question to git goes through `g`, or `told` if it reads from a pipe. The traps are in
+    `tests/folders/hostile.rs`: add one for each new setting of git that can name a program.
+  - **No file with a word of keys in its name is ticked from the start.** A tracked program like `secrets.rs` (`Named::AboutKeys`) in which neither
+    `secrets::in_text` nor `doubt::has_fixed_value` finds anything is only *doubtful*: listed apart, for one tick for all. The
+    search is a help and no promise, and the page has to say so.
+  - **What stays is said** (`shown.rs`: a line, a key, an `Obstacle`, `stays`, or `Aside`), with its folder. Where git was not asked, a number is
+    `None` and never 0. `tests/folders/random.rs` compares repositories by git itself.
+  - **A history needs a yes unless `history::weigh` proves it clean.** It is the only place that decides that, for `shown()` and `choose()` alike. Each
+    point (names in all commits, the index, grafts and `shallow`, refs to something that is no commit, all worktrees, every tracked file looked at) counts as open
+    until something says that it is settled. A new way to know less is a new `Open` there and a line in the tables of `tests/folders/history.rs`. In
+    older versions only names are looked at, and the page has to say so.
+  - The look changes nothing in the container, not even a time: a repository with a split index is not asked.
+  - **Nothing that is said, asked first or cut off may depend on the order in which a disk lists a folder.** `Tree` numbers everything anew by name, a
+    folder before what is in it; `tests/folders/order.rs` looks at the same workspace in other orders. (A tmpfs lists in another order than most disks.)
+  - **Everything that a look holds comes from one `Budget`** (`budget.rs`), for all repositories together, and is taken before it is kept. What is only
+    held for a while is lent (`Lent`).
+  - **Each call of git has a session of its own** (`ALONE` in `ask.rs`), which ends with its time and with the app, with all that git has started: a child
+    that is left keeps the output open. GNU and BusyBox `timeout` differ in this; the live test is in `tests/folders/live.rs`. All questions about one repository
+    share one time, and all repositories another.
+  - Skills, agents and commands in a `.claude` of the project need the yes of `brings.rs` (`links::in_claude`; `in_claude` in `triple-c-files`).
+  - `names.rs` and `links.rs` have the same rules as `web/server/src/moves/triple-c-files`. Change both:
+    `tests/folders/program.rs` asks both the same, and `World::arrives` has the real program place what was chosen.
 - **Whatever is kept of an answer has a limit in bytes, not only in number**, and every wait has an end on this side:
   the container can lie about both. What is over a limit is an error or a number that is shown, never cut in silence.
   The same for what goes to the page: `Inventory.unlisted` says how much is not in its lists.
