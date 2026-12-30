@@ -305,6 +305,7 @@ Press **Files** at a system, or beside a terminal (on a phone it is the sign of 
 - If a name looks as if there were a password or a key in the file, you are asked once before it is shown or downloaded.
 - You can upload, make folders and change names in `/workspace`, in your home folder and in `/tmp`. Elsewhere you can only look.
 - Deleting is not possible here. Use a terminal for that.
+- On a very narrow screen there may be no room for **Files** beside a terminal. It is always at the system.
 - The system has to run. If it is off, the page says so, and has the button to start it.
 
 ### Upload

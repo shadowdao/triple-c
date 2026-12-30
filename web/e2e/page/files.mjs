@@ -879,6 +879,7 @@ const TESTS = {
     const out = await page.evaluate(() => [...document.querySelectorAll(".bar > *")].filter((one) => one.checkVisibility() && one.getBoundingClientRect().right > innerWidth).map((one) => one.id));
     check(out.length === 0, `not on the screen: ${out}`);
     check((await page.evaluate(() => document.documentElement.scrollWidth)) <= 360, "the bar is too wide");
+    check(await page.locator("#files").isVisible(), "its files are not offered");
     await shot("terminal-full");
     await page.setViewportSize({ width, height });
     await page.getByRole("link", { name: "Files of box" }).tap();

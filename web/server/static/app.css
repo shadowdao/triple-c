@@ -3093,6 +3093,13 @@ main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
   }
 }
 
+/* There is no room for five. The files are at the system too. */
+@media (max-width: 22rem) {
+  main:has(#terminal:not([hidden])):has(#aloud:not([hidden])):has(#write:not([hidden])) #files {
+    display: none;
+  }
+}
+
 /* Where one works with a finger. */
 @media (pointer: coarse) {
   .files :is(.actions, .places) button,
