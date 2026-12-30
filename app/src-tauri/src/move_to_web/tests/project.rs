@@ -347,6 +347,70 @@ async fn what_lies_behind_a_link_in_the_place_of_a_folder_does_not_come() {
     }
 }
 
+/// Each look finds it, and each time it is away when it is read.
+#[tokio::test]
+async fn a_file_that_can_never_be_read_is_named_and_no_old_one_stays_there() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    let (a, away) = (world.workspace.join("shed/a.txt"), world.home.join("away"));
+    world.work("shed/a.txt", "another one\n");
+    let hide = format!(
+        "if mv '{0}' '{1}'; then trap \"mv '{1}' '{0}'\" EXIT; fi 2>/dev/null",
+        a.display(),
+        away.display()
+    );
+    world.before_tar(&hide, false);
+    sent.rest(&world, &mut copying).await;
+    assert_eq!(why_of(&copying, "shed/a.txt"), Some(StayedWhy::Gone));
+    assert_eq!(copying.missing().files, 1);
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        assert!(!is_there(&root, "shed/a.txt"));
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_grows_too_large_while_it_is_read_does_not_come() {
+    let world = project();
+    let a = world.workspace.join("shed/a.txt");
+    world.before_tar(
+        &format!("sleep 1.1; truncate -s 300M '{}'", a.display()),
+        true,
+    );
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    for number in 1..=sent.0.len() {
+        let files = sent.files(number);
+        assert!(!files.contains(&"shed/a.txt".to_string()), "{number}");
+    }
+    assert_eq!(why_of(&copying, "shed/a.txt"), Some(StayedWhy::Grown));
+}
+
+/// `tar` fills up a file that becomes shorter while it reads it, and says so.
+#[tokio::test]
+async fn a_file_that_was_filled_up_with_zeros_is_read_again() {
+    let world = project();
+    let (a, old) = (world.workspace.join("shed/a.txt"), world.home.join("old"));
+    let shrinks = format!(
+        "mv '{0}' '{1}'; printf '\\0\\0' >'{0}'; touch -r '{1}' '{0}'; \
+         trap \"mv '{1}' '{0}'; echo 'tar: ./shed/a.txt: File shrank by 2 bytes; padding with zeros' >&2\" EXIT",
+        a.display(),
+        old.display()
+    );
+    world.before_tar(&shrinks, true);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    assert!(world.home.join("was-there").exists() && !old.exists());
+    let files = unpacked(&sent.0[0], 1);
+    let a = files
+        .iter()
+        .find(|file| file.path == "workspace/shed/a.txt");
+    assert_eq!(a.unwrap().data, b"a\n");
+}
+
 // ── what must not come without a yes ─────────────────────────────────────────
 
 #[tokio::test]
@@ -424,6 +488,43 @@ async fn a_folder_that_is_gone_is_named_and_the_rest_comes() {
 }
 
 // ── git at work ──────────────────────────────────────────────────────────────
+
+/// Its objects are in other files then, and those that were asked for are gone.
+#[tokio::test]
+async fn a_repository_that_is_packed_while_it_is_read_comes_whole() {
+    let world = project();
+    let shop = world.workspace.join("shop");
+    let pack = format!("git -C '{}' gc -q --prune=now 2>/dev/null", shop.display());
+    world.before_tar(&pack, true);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    assert!(sent.0.len() > 1);
+    assert_eq!(copying.missing().files, 0);
+    sent.arrives_well(&told(&copying));
+}
+
+/// With one of these the system would let the whole history go.
+#[tokio::test]
+async fn packed_refs_come_without_those_that_have_no_place() {
+    let world = project();
+    let head = world.git("shop", &["rev-parse", "HEAD"]);
+    let replaces = format!("refs/replace/{}", head.trim());
+    world.git("shop", &["update-ref", &replaces, "HEAD~1"]);
+    world.git("shop", &["pack-refs", "--all"]);
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    let files = unpacked(&sent.0[0], 1);
+    let refs = files
+        .iter()
+        .find(|file| file.path == "workspace/shop/.git/packed-refs");
+    let refs = String::from_utf8(refs.unwrap().data.clone()).unwrap();
+    assert!(
+        refs.contains("refs/heads/side") && !refs.contains("refs/replace"),
+        "{refs}"
+    );
+}
 
 #[tokio::test]
 async fn a_repository_that_is_packed_meanwhile_comes_whole() {
@@ -532,6 +633,21 @@ async fn a_history_without_a_yes_does_not_come_later_by_itself() {
 }
 
 // ── a break ──────────────────────────────────────────────────────────────────
+
+/// Then nobody knows what is in the system.
+#[tokio::test]
+async fn without_the_list_of_what_was_sent_nothing_goes_on() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    let mut sent = Sent::default();
+    assert!(sent.next(&world, &mut copying).await);
+    drop(copying);
+    let list = world.store.join(PROJECT).join("files-1.json");
+    std::fs::rename(list, world.home.join("list")).unwrap();
+    let mut copying = Copying::open(&world.store, PROJECT).unwrap().unwrap();
+    let next = copying.bundle(&world.inside(), 2).await;
+    assert!(matches!(next, Err(MoveError::WrongBundle)), "{next:?}");
+}
 
 /// The app is closed after each bundle, and once more while it makes one.
 #[tokio::test]

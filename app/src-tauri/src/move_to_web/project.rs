@@ -369,9 +369,16 @@ async fn step(
         .collect();
     if is_last {
         // What the system has of these is an old one, and nobody can say that it is right.
-        let there = came.unsent.drain(..);
-        let there = there.filter(|path| state.files.contains_key(path));
-        sent.gone.extend(there);
+        for path in came.unsent.drain(..) {
+            // It is there, or was a moment ago, and was never read as it is.
+            round.left.push(Stayed {
+                path: Chosen::in_list(&path),
+                why: StayedWhy::Gone,
+            });
+            if state.files.contains_key(&path) {
+                sent.gone.insert(path);
+            }
+        }
     }
     let mut lines: Vec<Value> = sent
         .gone
