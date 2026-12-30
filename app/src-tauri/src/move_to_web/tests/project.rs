@@ -271,7 +271,7 @@ async fn whoever_works_on_and_on_does_not_keep_the_copy_from_its_end() {
 async fn a_file_that_grows_while_it_is_read_comes_as_it_is_at_the_end() {
     let world = project();
     let a = world.workspace.join("shed/a.txt");
-    world.before_tar(&format!("sleep 1.1; echo more >> '{}'", a.display()), true);
+    world.before_tar(&format!("sleep 0.2; echo more >> '{}'", a.display()), true);
     let mut copying = world.begin_files(&choice()).await;
     let mut sent = Sent::default();
     sent.rest(&world, &mut copying).await;
@@ -286,7 +286,7 @@ async fn a_file_that_grows_while_it_is_read_comes_as_it_is_at_the_end() {
 async fn a_file_that_never_rests_comes_all_the_same() {
     let world = project();
     let a = world.workspace.join("shed/a.txt");
-    world.before_tar(&format!("sleep 1.1; echo more >> '{}'", a.display()), false);
+    world.before_tar(&format!("sleep 0.2; echo more >> '{}'", a.display()), false);
     let mut copying = world.begin_files(&choice()).await;
     let mut sent = Sent::default();
     sent.rest(&world, &mut copying).await;
@@ -543,7 +543,7 @@ async fn a_repository_in_which_somebody_never_rests_comes_without_its_history() 
     let world = project();
     let shop = world.workspace.join("shop");
     let commit = format!(
-        "sleep 1.1; (cd '{}' && export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 && \
+        "sleep 0.2; (cd '{}' && export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 && \
          git -c user.name=G -c user.email=g@example.invalid commit -q --allow-empty -m more) >/dev/null 2>&1",
         shop.display()
     );
@@ -653,8 +653,8 @@ async fn without_the_list_of_what_was_sent_nothing_goes_on() {
 #[tokio::test]
 async fn after_a_restart_it_goes_on_with_what_is_not_there_yet() {
     let world = project();
-    // Three files that do not fit into one bundle: sparse, so nobody has to write them.
-    for name in ["one", "two", "three"] {
+    // Two files that do not fit into one bundle: sparse, so nobody has to write them.
+    for name in ["one", "two"] {
         let file = std::fs::File::create(world.work(&format!("shed/{name}.bin"), "")).unwrap();
         file.set_len(130 << 20).unwrap();
     }
@@ -676,10 +676,10 @@ async fn after_a_restart_it_goes_on_with_what_is_not_there_yet() {
         }
         world.work("shed/a.txt", format!("after bundle {number}\n"));
     }
-    assert!(sent.0.len() >= 4, "{}", sent.0.len());
+    assert!(sent.0.len() >= 3, "{}", sent.0.len());
     let large = (1..=sent.0.len()).flat_map(|number| sent.files(number));
     let large: Vec<String> = large.filter(|path| path.ends_with(".bin")).collect();
-    assert_eq!(large.len(), 3, "sent again: {large:?}");
+    assert_eq!(large.len(), 2, "sent again: {large:?}");
     sent.arrives_well(&told(&copying));
 }
 

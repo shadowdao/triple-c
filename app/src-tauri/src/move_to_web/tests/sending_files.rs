@@ -266,30 +266,65 @@ async fn where_two_are_no_faster_one_goes_after_another() {
 
 // ── breaks ───────────────────────────────────────────────────────────────────
 
-/// The line breaks at each piece once: before it came, or before its answer.
-#[tokio::test]
-async fn after_a_break_at_any_piece_it_arrives_whole() {
-    for (is_done, status) in [(false, 502), (true, 502), (false, 429)] {
-        for at in 0..10 {
-            let service = Service::start().await;
-            service.takes_files();
-            over_a_long_line(&service);
-            {
-                let mut inner = service.inner();
-                (inner.takes, inner.late) = (Duration::from_millis(60), Duration::from_millis(20));
-                inner.breaks = Some((at, status, is_done));
-            }
-            let timing = Timing {
-                measure: 512 << 10,
-                ..FAST
-            };
-            let app = App::timed(world_with(11 << 10), timing);
-            app.begun_with(&service, &choice()).await;
-            app.done().await;
-            assert!(service.inner().breaks.is_none(), "piece {at} never came");
-            arrives(&service);
-        }
+/// The line breaks at each of these pieces once: before it came, or before its answer.
+async fn it_breaks_at(pieces: std::ops::Range<usize>, is_done: bool, status: u16) {
+    // Half of the time is waiting.
+    let all = pieces.map(|at| it_breaks_at_one(at, is_done, status));
+    futures_util::future::join_all(all).await;
+}
+
+async fn it_breaks_at_one(at: usize, is_done: bool, status: u16) {
+    let service = Service::start().await;
+    service.takes_files();
+    over_a_long_line(&service);
+    {
+        let mut inner = service.inner();
+        (inner.takes, inner.late) = (Duration::from_millis(60), Duration::from_millis(20));
+        inner.breaks = Some((at, status, is_done));
     }
+    let timing = Timing {
+        measure: 512 << 10,
+        ..FAST
+    };
+    let world = project();
+    let noise = |_| uuid::Uuid::new_v4().into_bytes();
+    let noise: Vec<u8> = (0..(11 << 20) / 32).flat_map(noise).collect();
+    world.work("shed/one.bin", noise);
+    let app = App::timed(world, timing);
+    app.begun_with(&service, &choice()).await;
+    app.done().await;
+    assert!(service.inner().breaks.is_none(), "piece {at} never came");
+    arrives(&service);
+}
+
+#[tokio::test]
+async fn after_a_break_before_one_of_the_first_pieces_it_arrives_whole() {
+    it_breaks_at(0..5, false, 502).await;
+}
+
+#[tokio::test]
+async fn after_a_break_before_a_later_piece_it_arrives_whole() {
+    it_breaks_at(5..10, false, 502).await;
+}
+
+#[tokio::test]
+async fn after_a_break_before_the_answer_to_one_of_the_first_pieces_it_arrives_whole() {
+    it_breaks_at(0..5, true, 502).await;
+}
+
+#[tokio::test]
+async fn after_a_break_before_the_answer_to_a_later_piece_it_arrives_whole() {
+    it_breaks_at(5..10, true, 502).await;
+}
+
+#[tokio::test]
+async fn if_one_of_the_first_pieces_has_to_wait_it_arrives_whole() {
+    it_breaks_at(0..5, false, 429).await;
+}
+
+#[tokio::test]
+async fn if_a_later_piece_has_to_wait_it_arrives_whole() {
+    it_breaks_at(5..10, false, 429).await;
 }
 
 #[tokio::test]
