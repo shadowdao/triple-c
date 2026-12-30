@@ -180,7 +180,9 @@ impl RawPath {
 
     pub(super) fn checked(bytes: Vec<u8>) -> Result<RawPath, ApiError> {
         if !bytes.starts_with(b"/") || bytes.contains(&0) {
-            return invalid("a path must begin with / and have no NUL in it");
+            return invalid(
+                "a path must begin with / and have no character in it that is not allowed",
+            );
         }
         if bytes.len() > MOST_PATH {
             return Err(ApiError::File(super::Problem::TooLong));
@@ -191,9 +193,17 @@ impl RawPath {
 
 impl RawName {
     pub(super) fn checked(bytes: Vec<u8>) -> Result<RawName, ApiError> {
-        let is_other = matches!(&bytes[..], b"" | b"." | b"..");
-        if is_other || bytes.contains(&b'/') || bytes.contains(&0) {
-            return invalid("a name must not be empty, . or .., and have no / and no NUL in it");
+        if bytes.is_empty() {
+            return invalid("a name must not be empty");
+        }
+        if matches!(&bytes[..], b"." | b"..") {
+            return invalid("a name cannot be only one or two dots");
+        }
+        if bytes.contains(&b'/') {
+            return invalid("a name cannot have a slash (/) in it");
+        }
+        if bytes.contains(&0) {
+            return invalid("this name has a character in it that is not allowed");
         }
         if bytes.len() > MOST_NAME {
             return Err(ApiError::File(super::Problem::TooLong));
@@ -210,7 +220,7 @@ impl NewName {
     pub fn parse(name: &str) -> Result<NewName, ApiError> {
         if name.contains(is_odd) {
             return invalid(
-                "a new name must have no control characters, nor others that nobody sees",
+                "this name has a character in it that nobody sees, and that is not allowed; type the name anew",
             );
         }
         if !name.contains(|c: char| !c.is_whitespace() && !is_unseen(c)) {

@@ -241,9 +241,11 @@ function sendDrafts() {
 document.addEventListener("visibilitychange", () => document.hidden && sendDrafts());
 
 function askToLeave(go) {
+  // Something else than a form can say itself what is lost.
+  const own = drafts.find((isTyped) => isTyped.leaving && isTyped())?.leaving;
   confirmFirst({
-    title: "Leave without saving?",
-    texts: ["What you have entered on this page is not saved, and is lost if you leave."],
+    title: own?.title ?? "Leave without saving?",
+    texts: own?.texts ?? ["What you have entered on this page is not saved, and is lost if you leave."],
     action: "Leave",
     doing: "Leaving",
     run: () => {

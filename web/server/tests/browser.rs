@@ -19,7 +19,7 @@ use uuid::Uuid;
 mod common;
 
 use common::aws::{self, Aws};
-use common::browser::{at_ports, in_browser, in_browser_at_aws, programs};
+use common::browser::{at_ports, in_browser, in_browser_at_aws, programs, with_files};
 use common::cloud::Cloud;
 use common::creation::{Site, NO_IMAGE};
 use common::ec2::{self, FakeEc2, ACCOUNT, LONG, REGION};
@@ -1326,6 +1326,73 @@ at_ports! {
     an_editor_opens_after_signing_in_again
     an_admin_says_who_may_use_the_editor
     an_editor_of_a_closed_system_says_why
+}
+
+macro_rules! with_files {
+    ($($name:ident)*) => {
+        $(
+            #[tokio::test(flavor = "multi_thread")]
+            #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+            async fn $name() {
+                with_files(stringify!($name)).await;
+            }
+        )*
+
+        /// Or one that somebody adds to the script alone would never run.
+        #[test]
+        fn all_tests_with_files_are_started() {
+            let script = include_str!("../../e2e/page/files.mjs");
+            let (_, tests) = script.split_once("const TESTS = {").unwrap();
+            let names = tests.lines().filter_map(|line| line.strip_prefix("  async "));
+            let there: Vec<_> = names.map(|line| line.split('(').next().unwrap()).collect();
+            assert_eq!(there, [$(stringify!($name)),*]);
+        }
+    };
+}
+
+// With real folders, and the program that works on them: see `e2e/page/files.mjs`.
+with_files! {
+    folders_are_looked_through
+    the_keyboard_is_enough
+    a_list_that_is_being_left_takes_no_clicks
+    what_is_done_stays_in_its_folder
+    back_goes_up_the_folders_that_were_opened
+    signing_out_elsewhere_leaves_no_names_behind
+    an_answer_after_signing_out_elsewhere_brings_no_names_back
+    an_answer_while_signing_out_brings_no_names_back
+    a_page_from_the_memory_of_the_browser_shows_no_names_after_signing_out
+    signing_out_works_with_a_full_storage
+    files_and_signing_out_work_without_storage
+    signing_out_works_without_any_storage
+    a_tab_that_was_away_forgets_names_when_it_comes_back
+    an_upload_that_is_cancelled_too_late_says_so
+    a_picture_that_would_need_too_much_is_not_unpacked
+    signing_out_leaves_no_names_behind
+    a_terminal_has_a_name_on_a_narrow_phone
+    a_phone_on_its_side_shows_the_list
+    what_goes_wrong_says_what_to_do
+    a_double_click_opens_one_folder
+    a_large_folder_comes_in_parts
+    a_file_is_shown_without_being_run
+    a_file_is_downloaded
+    files_are_uploaded_in_pieces
+    uploads_that_are_finished_are_one_line
+    the_path_is_short_and_says_what_is_at_the_top
+    pieces_are_small_while_somebody_types
+    pieces_are_small_on_a_slow_line
+    a_file_that_is_there_is_asked_about
+    the_same_answer_goes_for_the_others
+    an_upload_goes_on_after_a_cut
+    a_file_whose_last_answer_was_lost_is_there
+    a_file_that_changes_on_the_device_is_not_mixed
+    an_upload_goes_on_after_a_reload
+    an_upload_waits_and_is_cancelled
+    leaving_ends_uploads_only_if_somebody_wants_that
+    what_cannot_be_uploaded_says_why
+    a_system_that_is_off_is_started_from_there
+    only_what_the_settings_allow_is_offered
+    the_files_of_a_system_are_found
+    a_phone_has_all_of_it
 }
 
 #[tokio::test(flavor = "multi_thread")]
