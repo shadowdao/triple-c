@@ -646,11 +646,8 @@ const TESTS = {
       const refuse = () => {
         throw new Error("it is switched off");
       };
-      Object.defineProperty(globalThis, "localStorage", { get: refuse });
-      Storage.prototype.setItem = refuse;
+      for (const name of ["localStorage", "sessionStorage"]) Object.defineProperty(globalThis, name, { get: refuse });
     });
-    const stopped = [];
-    page.on("pageerror", ({ stack }) => stopped.push(stack));
     await page.goto(`${world.way.origin}/terminal#files=${id}`);
     await press(page, "secret-plans");
     await isIn(page, "secret-plans");
@@ -660,10 +657,9 @@ const TESTS = {
     await button(page, "Sign out").click();
     await page.waitForURL((url) => url.pathname === "/");
     await until("the other tab has heard it", async () => !(await other.evaluate(() => JSON.stringify({ ...sessionStorage }))).includes("secret-plans"));
-    // Reading aloud does not work there, and says so in the console.
-    const others = stopped.filter((stack) => !/\/aloud\.js/.test(stack));
-    check(others.length === 0, others.join("\n"));
-    world.problems.splice(0, world.problems.length, ...world.problems.filter((one) => one !== "error in the page: it is switched off"));
+    await page.goto(`${world.way.origin}/terminal`);
+    await page.locator("#sign-in").click();
+    await page.waitForURL((url) => url.pathname !== "/terminal");
   },
 
   // Where not even reading works.

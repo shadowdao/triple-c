@@ -238,6 +238,7 @@ in_a_browser! {
     signing_out_or_leaving_the_page_is_a_stop
     what_comes_while_a_voice_is_tried_is_said_after_it
     without_locks_the_tab_in_front_speaks
+    a_browser_that_keeps_nothing_is_not_switched_on
     one_device_speaks
     stop_is_at_once
     stopped_before_there_are_voices_it_stays_silent

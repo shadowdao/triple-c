@@ -16533,6 +16533,25 @@ const TESTS = {
     await isAt(page, "Reading aloud");
   },
 
+  async a_browser_that_keeps_nothing_is_not_switched_on(world) {
+    const { way, open, context } = world;
+    await withVoices(context);
+    await context.addInitScript(() => {
+      const refuse = () => {
+        throw new Error("it is switched off");
+      };
+      Object.defineProperty(globalThis, "localStorage", { get: refuse });
+    });
+    const page = await open("#aloud");
+    const part = partOf(page, "Announcements");
+    await reads(part, "They are off.");
+    const asked = count(way, "PUT", "/api/me/voice/speaker");
+    await button(page, "Switch on for this device").click();
+    await reads(part, "This browser does not let this page keep anything, so this device cannot be switched on.");
+    await reads(part, "They are off.");
+    check(count(way, "PUT", "/api/me/voice/speaker") === asked, "the service was told that it speaks here");
+  },
+
   async one_device_speaks(world) {
     const { way, api } = world;
     const page = await readsAloud(world);

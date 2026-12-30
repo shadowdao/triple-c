@@ -121,16 +121,19 @@ const mayGetSound = () => Boolean(voiceOfService() ?? (ownVoices().length === 0 
 // nobody asks it: to find none takes a while.
 const ifVoiceless = async (byDevice) =>
   ownVoice && (byDevice || voiceOfService()?.service !== ownVoice.service) && (await voicesOfDevice()).length === 0 ? { no_voices: true } : {};
-const isOn = () => localStorage.getItem(IS_ON) !== null;
+const isOn = () => ifItCan(() => localStorage.getItem(IS_ON)) !== null;
 const speaksHere = () => giveUpSpeaking !== null;
 // Browsers let a page make a sound only after somebody has done something on it.
 const maySpeak = () => navigator.userActivation?.hasBeenActive ?? true;
 
+// Where the browser lets a page keep nothing, it is another one after each loading.
+let deviceHere = null;
 function ownDevice() {
-  const id = localStorage.getItem(DEVICE) ?? crypto.randomUUID();
-  localStorage.setItem(DEVICE, id);
-  return id;
+  deviceHere = ifItCan(() => localStorage.getItem(DEVICE)) ?? deviceHere ?? crypto.randomUUID();
+  ifItCan(() => localStorage.setItem(DEVICE, deviceHere));
+  return deviceHere;
 }
+const isKeptHere = () => ownDevice() === ifItCan(() => localStorage.getItem(DEVICE));
 
 // Says something of its own over the page, which must not move. What only those need who
 // see nothing is not shown.
@@ -640,7 +643,7 @@ function takeChoices(found) {
 // Announcements: which tab says them
 
 function turnOffHere() {
-  localStorage.removeItem(IS_ON);
+  ifItCan(() => localStorage.removeItem(IS_ON));
   aloudTabs.postMessage({ type: "changed" });
   stopListening();
 }
@@ -962,6 +965,8 @@ function addAnnouncing(place, isElsewhere) {
     if (isTooSoon(button)) return;
     unlock();
     const wasOn = isOn();
+    // All tabs of this device have to find it.
+    if (!wasOn && !isKeptHere()) return void (problem.textContent = "This browser does not let this page keep anything, so this device cannot be switched on.");
     const run = () => change("PUT", `${VOICE_OF_ME}/speaker`, { device: ownDevice(), speaks: !wasOn });
     if (!(await once(button, "Saving", problem, "Nothing was changed", run))) return;
     if (wasOn) turnOffHere();

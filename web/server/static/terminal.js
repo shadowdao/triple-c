@@ -972,8 +972,8 @@ function openEmptyTab(name) {
 // reason: it works all the same. In the tab's own storage it outlasts reloading. It is
 // only noted once it is shown.
 const memorySaid = (system, why) => `memory-said:${system}:${why}`;
-const isNewsOfMemory = (system, why) => !sessionStorage.getItem(memorySaid(system, why));
-const noteMemorySaid = (system, why) => sessionStorage.setItem(memorySaid(system, why), "yes");
+const isNewsOfMemory = (system, why) => !ifItCan(() => sessionStorage.getItem(memorySaid(system, why)));
+const noteMemorySaid = (system, why) => ifItCan(() => sessionStorage.setItem(memorySaid(system, why), "yes"));
 // What is still to be said where terminals of a system are created, once somebody
 // comes back from the one that is shown here.
 const toSay = new Map();
