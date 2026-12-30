@@ -22,13 +22,16 @@ below `/workspace`, such as `shop` or `shop/vendor/lib`.
 |---|---|
 | `format` | 2 |
 | `from`, `project`, `memory` | as in format 1 |
-| `files`, `bytes` | the most that will come in all bundles, of everything. A link counts as a file. What is sent twice counts twice, so leave some room for the second look |
-| `workspace_files`, `workspace_bytes` | how much of that belongs to `/workspace` |
+| `files`, `bytes` | the most that will come in all bundles, of everything. **Every line of a list but the first counts as a file**: links, repositories and `gone` too. What is sent twice counts twice, and so do the lines at the end if they are said again; leave some room for the second look |
+| `workspace_files`, `workspace_bytes` | how much of that belongs to `/workspace`. All lines that are no files belong there |
 | `largest` | the most bytes that one bundle will have, packed |
 
 **Room.** For `/workspace`: `workspace_bytes` and 10 % more, `largest`, 4 KiB for each file, and 256 MiB that stay free. For
 the home folder: the same for the rest, without `largest`. If both are on one disk, the two are added, with the 256 MiB
-only once. `no-room` has `at`: `home` or `workspace`.
+only once. `no-room` has `at`: `home` or `workspace`. Before it places, the program asks once more for 4 KiB for each folder
+and link; the move is still `sending` then, and can go on.
+
+**`too-much`** is the answer to a bundle that goes over one of the four numbers, as soon as its first line says so.
 
 ## A bundle
 
@@ -98,6 +101,7 @@ What is not there may be named too.
 | `head` | the current commit, 40 or 64 digits, or null if there is none yet |
 | `branch` | the current branch without `refs/heads/`, or null |
 | `branches`, `stashes` | how many it has |
+| `branches_sha256`, `stashes_sha256` | which ones, as a sum. See "The check" |
 | `changed`, `new` | how many files git will say are changed, and new. See "The check" |
 
 The three settings of a `worktree` and its `objects` are those of the repository it belongs to; they are not used.
@@ -143,6 +147,23 @@ turn the text around it (`U+202E`): show such characters escaped.**
   the same behind a `\`.
 - A link is not in a `.git`, no part of it or of `to` is a form of `.git`, and it is not called `.gitmodules` or a form of that.
 - Nothing is there twice, or as a file here and a folder there. Links count as files.
+- **No loose file is called `HEAD` or `commondir`**, in any case of letters: with others that somebody has there, it would make
+  `/workspace` a repository, and git would read its config in every folder below.
+- All folders together, those inside of folders too, are at most 400,000, and their paths 64 MiB.
+
+### Links
+
+**All links come but those that are refused**: a link that leads out of its folder at any point of its way, also over another
+one and also if it comes back. A link that leads to nothing or in a circle does come. Often it leads into a folder that git
+ignores, such as `latest -> build/out`; without it git would call it removed. It leads to nothing in the system too, until somebody
+makes what it names.
+
+For the app this means:
+
+- A link that is refused is left out by the app and named. If git tracks it, it counts in `changed`.
+- An absolute link that stays inside of its folder is turned into a relative one. For git its content is then another one: if
+  git tracks it, it counts in `changed`, once, and it is named.
+- `links` of the folder counts what is sent, and each is a line that counts in `files` and `workspace_files` of the plan.
 
 ### In `.git`
 
@@ -164,7 +185,9 @@ What belongs to a submodule lies in `.git/modules/NAME/` of the repository `of`,
 `.git/worktrees/NAME/`, one below the other as git does it. So for `shop/vendor/lib` a path is
 `workspace/shop/.git/modules/vendor/lib/HEAD`.
 
-The program does not look into these files. **`logs` can hold an address with a password**, which an older git wrote there when
+**`refs/replace/…` does not come.** Git would show other content for a commit that has the right number. The app names it.
+
+The program does not look into these files, only git does. **`logs` can hold an address with a password**, which an older git wrote there when
 it cloned. The app searches them and leaves such a log out; if it is that of the stashes, the history stays too.
 
 **Everything else stays**, also what git makes again by itself: `commit-graph`, `multi-pack-index`, bitmaps, `.rev`, `.keep`,
@@ -186,15 +209,49 @@ A folder without a line `repository` is placed as files, and nothing is checked 
 `logallrefupdates`, `filemode`, `ignorecase`, `autocrlf`, `objectformat`, `worktree` of a submodule, remotes, what branches
 follow, and submodules. It writes the ties too: `.git` of a submodule or worktree, `commondir` and `gitdir`.
 
-**Addresses** have 1 to 1,000 printable ASCII characters, without spaces, quotes, `\`, `?`, `#`, and `%` with `00`, `0a` or `0d`. They are
+`filemode`, `ignorecase` and `autocrlf` are **the values that are in effect**, as `git config --get` says them in the repository
+with the person's own settings, not only those of its config: with `autocrlf` in `~/.gitconfig` alone, every file with such
+line ends would else be changed in the system. The numbers of "The check" are asked with these values too: `-c core.autocrlf=…`.
+
+**What is lost of a config has to be named by the app, before sending**, if it is there:
+
+| In the config | What it means in the system |
+|---|---|
+| `user.name`, `user.email`, `user.signingkey` | commits get the author of the system |
+| `core.symlinks`, `core.eol`, `core.precomposeunicode` | git goes by what is usual in Linux |
+| `core.sparseCheckout`, and `info/sparse-checkout` | the files are the same, but git no longer knows that the others are left out on purpose: the next checkout can bring them |
+| `extensions.worktreeConfig`, and `config.worktree` | settings of one worktree alone are gone |
+| `locked` of a worktree | `git worktree prune` may remove it if its folder is gone |
+| hooks, `filter`, `alias`, `include`, `credential`, `url.….insteadOf` and anything else | not there |
+
+**Addresses** have 1 to 1,000 printable ASCII characters, without spaces, quotes, `` ` ``, `<`, `>`, `\`, `?`, `#`, and `%` with `00`, `0a` or `0d`. They are
 
 - `https://HOST/…` or `http://HOST/…`, or `git://HOST/…`, without a user or a password
-- `ssh://USER@HOST/…` or `USER@HOST:PATH`, where a user may stand but no password. The path does not begin with `-`
+- `ssh://USER@HOST/…` or `USER@HOST:PATH`, where a user may stand but no password. The path does not begin with `-`. That
+  of `HOST:PATH` does not begin with `:` or `//` either, and has no `@`
 
 `HOST` begins with a letter, a digit or `[`, and may have a port. All else stays, named: paths on the computer, and `ext::` and
-its like, which are programs. The user of `ssh` is needed (`git@…`) and is no secret; that of `https` is often a token.
+its like, which are programs. **One address that is not so is enough for the whole bundle to be refused**, so the app checks
+each of them by these rules and leaves out and names what does not fit. The user of `ssh` is needed (`git@…`) and is no secret; that of `https` is often a token.
 
 A rule in `fetch` is `refs/…` or `refs/…:refs/…`, with or without `+` before it, whose parts are as above or `*`.
+
+## The order of reading
+
+A repository changes while it is read: somebody commits, or git packs its objects anew. What is sent must fit together all the
+same. For each repository the app does this:
+
+1. **`HEAD`, `packed-refs`, `refs`, `logs` and `index` first, then the objects**, and the other files last. Git writes
+   an object before anything names it. So whatever the refs and the index name is there when the objects are read.
+2. At the end it **looks again** at everything that it sent, by size, time and number of the file, and at what is new. In
+   this second look the order is the same. What is different comes again in a further bundle; what is not there any more is `gone`.
+3. **A repack** (a pack that was read is gone) means that the repository begins anew from step 1: a new pack comes whole, the
+   old one is `gone`.
+4. **The numbers for the line `repository` are asked in the second look**, after the refs and the index were read for the last
+   time, and then those are looked at once more. If they are another time different, steps 2 to 4 are done again, at most three
+   times. After that the app says that somebody is working in there, and offers the files alone.
+
+If a repository is torn all the same, the check finds it: the folder goes beside, named.
 
 ## The check
 
@@ -203,7 +260,7 @@ and says what they will be in the system:
 
 ```sh
 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null \
-    status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=all
+    -c core.untrackedCache=false status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=all
 ```
 
 with the environment `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1`.
@@ -214,11 +271,42 @@ with the environment `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR
   are files with an attribute `filter` (`git check-attr filter`), such as those of LFS: the system has no such program, and
   git would call all of them changed.
 - `head`: `git rev-parse --verify HEAD^{commit}`. `branch`: `git symbolic-ref --short HEAD`.
-- `branches`: lines of `git for-each-ref refs/heads`. `stashes`: lines of `git stash list`.
+- `branches`: lines of `git for-each-ref '--format=%(objectname) %(refname)' refs/heads`. `stashes`: lines of
+  `git stash list --format=%H`. Without `refs/stash` that is nothing, 0 lines.
+- `branches_sha256`, `stashes_sha256`: the SHA-256, as 64 small digits, **of exactly what these two calls print**, with the end of each
+  line. For no lines it is that of nothing (`e3b0c442…b855`). So the end page may say "the same branches and stashes", and not only
+  "as many".
 - `git fsck --connectivity-only` has to be good, for `own` and `module`.
 
-If something differs, or git is missing or does not come to an end within half an hour, the folder is placed all the same,
-but as `NAME-desktop`, and `differs` says what it is.
+If something differs, the folder is placed all the same, but as `NAME-desktop`, and `differs` says what it is.
+
+**What it does not say:** that every object has the content that its number stands for. `fsck --connectivity-only` looks whether
+everything is there, not whether it is right, and `head` is no proof of content. The files themselves were compared byte by
+byte with what was sent. Do not write "the history was checked"; "the history is complete" is true.
+
+### When the history does not come
+
+Before any of this, and before a folder gets its name, git reads out **the index of every repository whose `.git` is in the
+folder**, also of worktrees that lie in other folders. Git looks at a name when it adds it to an index, and not when it reads the
+file: an entry `.git/hooks/post-checkout` would be written, and run, by the next `git checkout -- .`, and one that begins with
+`../` outside of the folder. Refused are paths that are absolute, or have an empty part, `.`, `..`, or a form of `.git`; a link that
+is called like `.gitmodules`; and entries that are no file, link or submodule. (The trees of commits need no such look: git refuses
+such paths itself when it checks them out, merges, or puts them into an index. That was tried with each of these commands.)
+
+If there is one, or git cannot read an index, or there is no git, **the files of the folder come without any `.git`**, also without that
+of its submodules, as `NAME-desktop` with `why` `differs`. `history` says so: `{"repository", "why"}`, the first repository for
+which it is so and one of these words. The worktrees of its repositories in other folders come in the same way.
+
+| `why` in `history` | |
+|---|---|
+| `index` | there is a path in it that git would never have written there |
+| `git` | there is no git, or it cannot read the index |
+| `memory`, `time` | git needed more than there is for it |
+| `no-repository` | it is a worktree, and the history of its repository did not come |
+
+**Memory and time.** Each git may take 2 GiB of memory. All that git is asked in one call of `place` or `take-back` has 30
+minutes together. If that is over, the folders that are left come as files, or with `time` in `differs` if their index was
+read already. Nothing is ever called good that git did not look at.
 
 ## What the program does
 
@@ -232,11 +320,15 @@ repository comes before its worktrees in other folders. For each folder:
 
 1. Each file is checked once more and moved from its number to its path in a tree beside, below
    `.triple-c-moves`. Folders are opened one from another, without following links.
-2. Links are made. **One that leads out of its folder at any point of its way, also over another link, was refused
-   before.** One that leads to nothing, or in a circle, is not made, and counted in `links_left`.
+2. Links are made, after all files, so that nothing is written over one.
 3. Config and ties are written, and git looks.
 4. The tree gets its name with one `rename`. This takes the place of nothing or of an empty folder, and fails if there is
    anything else.
+
+At the end of every call the ties between worktrees and repositories are compared with what is on the disk, for all folders: a
+worktree can have got another name after its repository had its place, and a program that was killed in between has not told it. A
+tie that is wrong and still as the program wrote it is written anew. If somebody else changed it, it stays, and `differs` has
+`tie`.
 
 So there is never a part of a folder. Files have the mode 644, or 755 if they can be run, 600 or 700 if they are `private`;
 folders have 755. Files keep their time, but not one in the future.
@@ -244,14 +336,51 @@ folders have 755. Files keep their time, but not one in the future.
 **If the name is taken**, the folder goes beside as `NAME-desktop`, then `NAME-desktop-2` and so on up to 99. Nobody is
 asked then: the app has asked before sending. A loose file whose name is taken stays out: `same` or `kept`.
 
-**`take-back`** removes a folder only if everything in it is as it was placed. Any file or folder that was added, changed or
-removed keeps all of it, also what git adds by itself, such as `FETCH_HEAD`. Only `index` may be another file, because
-`git status` writes it anew, but git has to read the same in it. **Folders that are tied by a worktree go
-together or stay together.** A folder is moved away with one `rename`, looked at again, and then removed; if somebody has changed it at
-that very moment, it goes back.
+**`/workspace` never becomes a repository.** If somebody has a `HEAD` there, then no name that git would read beside it is given:
+`objects`, `refs`, `config`, `config.worktree`, `hooks`, `info`, `modules`, `worktrees`, `packed-refs`, `shallow`, `index` and `logs`. A
+folder that is called so goes beside, and `look` says so before; a loose file is `kept` with `why` `repository`.
 
-**Older programs.** A program that knows format 1 only leaves such a move alone, but can cancel it, or do that after seven
-silent days. It answers `other-format` otherwise.
+**How long, and what is progress.** `place` can be called again after any end. What has its place is not done again; a folder that
+was cut off is checked from its beginning. `steps` in the answer to `state` grows with everything that is done, while `place` or
+`take-back` is still at work too. **A call without progress is one after which `steps` is as before**, and only those count for "not
+more than three times" of format 1. One folder can take as long as git needs for it, at most the 30 minutes, without a new step.
+
+### Taking back
+
+**`take-back` may refuse, but it never loses anything.** For each folder, together with those that are tied to it by a worktree
+(**they go together or stay together**):
+
+1. Whoever has moved or removed it, keeps it so: `gone`. It is not counted, as removed or as stayed.
+2. Is a process at work in it, with its current folder, an open file, or a file in its memory? Then it stays: `in-use`. The program sees only
+   the processes that it may ask, those of its own user.
+3. Is everything as it was placed? Any file or folder that was added, changed or removed keeps all of it, also another right
+   (any of the mode), and what git adds by itself, such as `FETCH_HEAD`: `changed`. Only `index` may be another
+   file, because `git status` writes it anew, but git has to read the same in it.
+4. Does another repository in `/workspace` or in the home folder read in it: `objects/info/alternates` (`git clone -s`), or a `.git` or `objects`
+   that leads there? Then it stays: `borrowed`. This look has one minute; if that is not enough, or git
+   cannot say what is in an index, it stays too: `unsure`. A repository elsewhere, such as on another disk, is not found.
+5. It is moved away with one `rename`, and 2 and 3 are looked at again. If somebody came at that moment, it goes back.
+6. Then it is removed **one thing after another, and only what the program placed and what is still that at this moment**:
+   each one is taken out of its place first, compared, and only then removed. A folder is only removed when it is empty. **What is
+   left goes back to a visible place** in `/workspace`: `back` is `stayed`, `back_why` `left`, `left` says how many files, and `to` has the name if it
+   is another one.
+
+Loose files are looked at in the same way, without 4.
+
+The words of `back_why`: `in-use`, `changed`, `borrowed`, `unsure`, `left`, and `given-up` after a `cancel`.
+
+**Called again** in the state `taken-back`, it looks again at everything that stayed. So "close the terminal and try again" works.
+
+**If it fails**, the state stays `taking-back`, and no other move can begin, of either format. The folder that it was at may lie in
+`/workspace/.triple-c-moves/MOVE/back/`, which nobody clears by himself. Call it again, at most three times without progress. Then call **`cancel`,
+which ends it in every case**: everything that was moved away gets a visible place, nothing more is looked at or removed, and the
+state is `taken-back`. If even that is impossible, for instance because `/workspace` cannot be written, the move
+ends all the same, and `to` is where it lies, below `.triple-c-moves`, with `why` `in-the-way`; `rest` is the same for single files that could not go back into their folder. Tell people the path; it is
+theirs, and stays there. With `given-up` a part of the folder may be removed already: then `left` says how many files are still there. In format 1 `cancel` is `wrong-state` here, as before.
+
+**Older programs.** A program that knows format 1 only leaves such a move alone, but can cancel it while it is `sending`, or do that
+after seven silent days. It answers `other-format` otherwise. To a plan of format 2 it says `usage` if a key is one that it does
+not know, as it looks at the keys first; so ask `formats` in `state`, and do not try.
 
 ## Calling the program
 
@@ -276,7 +405,7 @@ says how it is now; `place` looks again.
 ### What is in an answer
 
 `state` has `formats` `[1, 2]`, and `workspace_free`: bytes. Every answer about a move of format 2 has `workspace_free` too, and
-those with `counts` also count the kinds `folder` and `file`.
+those with `counts` also count the kinds `folder` and `file`. From `placing` on they have `steps`, see "How long, and what is progress".
 
 Items come as in format 1, first those of `~/.claude`. Those of the project have
 
@@ -287,16 +416,26 @@ Items come as in format 1, first those of `~/.claude`. Those of the project have
 | `status` | `placed`, `same`, `kept`, `failed`; a folder is never `same` or `kept` |
 | `files`, `bytes` | of a folder without links |
 | `to` | the name that it got, if it is another one |
-| `why` | with `to`: `taken`, or `differs`. With `kept`: `other`. With `failed`: `damaged`, `in-the-way` (no name was free), `no-repository` (that of its worktree failed), or the name of an error of the system |
-| `links`, `links_left` | how many were made, and how many not |
+| `why` | with `to`: `taken`, or `differs`. With `kept`: `other`, or `repository`. With `failed`: `damaged`, `in-the-way` (no name was free), `no-repository` (that of its worktree failed), `lost` (it waited in `.triple-c-moves`, and somebody cleared that away), `unknown` (our record of it is damaged; it may have its place already), or the name of an error of the system |
+| `links` | how many were made |
 | `repositories` | how many are in it |
 | `git` | of the repository that is the folder itself, if there is one: what git found, `head`, `branch`, `branches`, `stashes`, `changed`, `new` |
 | `filtered` | how many changed files were not counted because of a `filter`. If there are any, say that LFS is not installed |
-| `differs` | of at most 5 repositories: `{"repository", "what"}`, with the words `head`, `branch`, `branches`, `stashes`, `changed`, `new`, `fsck`, or `git`: it could not look |
+| `differs` | of at most 5 repositories: `{"repository", "what"}`, with the words `head`, `branch`, `branches`, `stashes`, `changed`, `new`, `fsck`, `tie`, or why it could not look: `git`, `memory`, `time` |
+| `differs_more` | in how many more repositories something differs, if there are any. They are not named, but have to be said |
+| `history` | the files came, but no `.git`, and why. See "When the history does not come" |
 | `runs` | what can run something by itself, see below |
-| `back` | after `take-back`: `removed` or `stayed` |
+| `back`, `back_why`, `left`, `rest` | after `take-back`: `removed`, `stayed` or `gone`, see "Taking back" |
 
-**`runs`** has these words. The app shows the files by name and gets a yes for them **before anything is sent**:
+**`runs`** has these words. The app shows the files by name and gets a yes for them **before anything is sent**. It has to find the
+same ones, so this is the definition, for both:
+
+- What counts is the folder **as it will be, with links followed**. `PATH` is there if a file or link has it. If a link leads to a
+  folder, at once or over others, then `settings.json`, `settings.local.json` and `tasks.json` of that folder are there under
+  the name of the link too: with `.claude -> cfg` and `cfg/settings.json` there is a `.claude/settings.json`.
+- **A repository is every folder that has something called `HEAD`, and something called `commondir`, or both `objects` and `refs`.** It does
+  not matter whether these are files, folders or links, or where they lead. Not counted is what is in a `.git` of a
+  repository that comes as one. This is more than git takes for one, never less.
 
 | Word | |
 |---|---|
@@ -304,7 +443,7 @@ Items come as in format 1, first those of `~/.claude`. Those of the project have
 | `mcp` | `.mcp.json` |
 | `vscode-tasks` | `.vscode/tasks.json` |
 | `envrc` | `.envrc` |
-| `bare-repository` | a folder with `HEAD`, `objects` and `refs` that is not a `.git`. Git takes it for a repository if it is called in there, with all that its config says |
+| `bare-repository` | a repository as said above. Git takes it for a repository if it is called in there, with all that its config says |
 
 As with `brings`, nothing there does not mean harmless: a `Makefile` or a `package.json` can run anything when it is used.
 
