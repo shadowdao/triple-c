@@ -1448,7 +1448,7 @@ const TESTS = {
     mkdirSync(at("workspace/shop"));
     put(`workspace/${long}`, "hello");
     put("workspace/small.txt", "hello");
-    const terminal = await world.api("POST", `/api/systems/${id}/terminals`, { name: "work", kind: "bash" });
+    const terminal = await world.api("POST", `/api/systems/${id}/terminals`, { name: "shop-server", kind: "bash" });
     const phone = await world.context.browser().newContext({ ...devices["Pixel 7"], acceptDownloads: true });
     phone.setDefaultTimeout(LONGEST);
     const page = await phone.newPage();
@@ -1487,6 +1487,9 @@ const TESTS = {
     check(out.length === 0, `not on the screen: ${out}`);
     check((await page.evaluate(() => document.documentElement.scrollWidth)) <= 360, "the bar is too wide");
     check(await page.locator("#files").isVisible(), "its files are not offered");
+    const wide = await page.locator("#title").evaluate((one) => one.getBoundingClientRect().width);
+    check(wide >= 40, `the name has ${wide} beside all buttons`);
+    check(await page.getByRole("button", { name: "All systems", exact: true }).isVisible(), "the way back has no name");
     await shot("terminal-full");
     await page.setViewportSize({ width, height });
     await page.getByRole("link", { name: "Files of box" }).tap();

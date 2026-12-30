@@ -3200,6 +3200,27 @@ main:has(#terminal:not([hidden])) #files:not([hidden]) + #finish {
   }
 }
 
+/* With all buttons there would be no room for the name. The way back is a sign then, and its
+   words are still there for those who hear them. */
+@media (max-width: 26rem) {
+  main:has(#terminal:not([hidden])):has(#aloud:not([hidden])):has(#write:not([hidden])) #list {
+    gap: 0;
+    min-width: 2.25rem;
+    padding-inline: var(--space-2);
+    font-size: 0;
+  }
+
+  main:has(#terminal:not([hidden])):has(#aloud:not([hidden])):has(#write:not([hidden])) #list::before {
+    width: 0.625rem;
+    height: 0.625rem;
+    margin-left: 0.25rem;
+    border: solid currentcolor;
+    border-width: 0 0 2px 2px;
+    content: "";
+    transform: rotate(45deg);
+  }
+}
+
 /* There is no room for five. The files are at the system too. */
 @media (max-width: 22rem) {
   main:has(#terminal:not([hidden])):has(#aloud:not([hidden])):has(#write:not([hidden])) #files {
