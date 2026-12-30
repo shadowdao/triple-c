@@ -4,6 +4,8 @@
 
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { emitKeypressEvents } from "node:readline";
+import { PassThrough } from "node:stream";
 
 import { devices } from "playwright-core";
 
@@ -1093,12 +1095,13 @@ const inTerminal = async ({ open, api, create }, name = "work") => {
 // So far a finger goes, in px, until Chromium is sure to tell the page that it moves.
 const BEGINS = 20;
 // The same terminal on a phone, whose main pointer is a finger. `touch` says where fingers are.
-const onPhone = async ({ context, way, problems }, at, [width, height] = [390, 844]) => {
+const onPhone = async ({ context, way, problems }, at, [width, height] = [390, 844], before = async () => {}) => {
   const phone = await context.browser().newContext({ ...devices["Pixel 7"], viewport: { width, height } });
   phone.setDefaultTimeout(LONGEST);
   const page = await phone.newPage();
   page.on("pageerror", (error) => problems.push(`error in the page: ${error.message}`));
   page.on("console", (message) => /Content Security Policy/.test(message.text()) && problems.push(message.text()));
+  await before(page);
   await page.goto(`${way.origin}/terminal${at}`);
   await isAttached(page);
   // Moves that the browser could have taken for its own, and those that it took.
@@ -1139,6 +1142,34 @@ const isUntouched = async (page, what) => {
   check(JSON.stringify(now) === '{"focus":"BODY","selected":"","moved":"0,0,0"}', `${what}: ${JSON.stringify(now)}`);
 };
 const lineOf = (page) => page.evaluate(() => document.querySelector(".xterm-screen").clientHeight / shown.term.rows);
+// In place of what is in the terminals: a program that asks one question after the other, as Claude Code
+// does at its first start. It reads keys as programs do, from bytes.
+const MENUS = [["Theme", "Auto", "Dark", "Light"], ["Sign in with", "Subscription", "Console", "Platform"], ["Trust this folder?", "No, exit", "Yes"]];
+const asksInMenus = (page, chosen) =>
+  page.routeWebSocket(/\/attach\?/, (socket) => {
+    const keys = new PassThrough();
+    emitKeypressEvents(keys);
+    let at = 0;
+    const draw = () => {
+      const [question, ...answers] = MENUS[chosen.length] ?? ["All is answered."];
+      const lines = [question, ...answers.map((one, number) => `${number === at ? ">" : " "} ${one}`)];
+      socket.send(Buffer.from(`\x1b[?1h\x1b[H\x1b[2J${lines.join("\r\n")}`));
+    };
+    keys.on("keypress", (_, { name }) => {
+      const menu = MENUS[chosen.length];
+      if (!menu) return;
+      const most = menu.length - 2;
+      if (name === "down") at = Math.min(at + 1, most);
+      if (name === "up") at = Math.max(at - 1, 0);
+      if (name === "return") {
+        chosen.push(menu[at + 1]);
+        at = 0;
+      }
+      draw();
+    });
+    socket.onMessage((message) => typeof message !== "string" && keys.write(message));
+    draw();
+  });
 const touchKeys = (page) => page.getByRole("group", { name: "Keys for the terminal" });
 const TOUCH_KEYS = [
   ["Arrow up", "\x1b[A"], ["Arrow down", "\x1b[B"], ["Arrow left", "\x1b[D"], ["Arrow right", "\x1b[C"],
@@ -14666,6 +14697,32 @@ const TESTS = {
       check(/^(\x1bOB){3,}$/.test(held), `held: ${JSON.stringify(held)}`);
       check((await hold("Enter")).length <= 1, "Enter repeats");
       await sends("Arrow down", "\x1bOB");
+      // Nor does it go on where it cannot be seen, or when the finger has left it.
+      const endsWith = async (what, happens) => {
+        const { x, y, width, height } = await key("Arrow down").boundingBox();
+        const middle = [x + width / 2, y + height / 2];
+        const had = (await typed()).length;
+        await touch("touchStart", middle);
+        await until("it repeats", async () => (await typed()).length > had);
+        await happens(middle);
+        await pause(200);
+        const then = (await typed()).length;
+        await pause(600);
+        check((await typed()).length === then, `it goes on ${what}`);
+        await touch("touchEnd");
+      };
+      await endsWith("under a dialog", () =>
+        page.evaluate(() => {
+          const dialog = document.createElement("dialog");
+          dialog.id = "over-all";
+          document.body.append(dialog);
+          dialog.showModal();
+        }),
+      );
+      await page.evaluate(() => document.getElementById("over-all").remove());
+      await endsWith("without the finger", async ([x, y]) => {
+        for (let up = 10; up <= 100; up += 10) await touch("touchMove", [x, y - up]);
+      });
 
       // One row, which a finger moves without pressing any.
       const rows = await touchKeys(page).evaluate((row) => new Set([...row.children].map((one) => one.offsetTop)).size);
@@ -14678,6 +14735,116 @@ const TESTS = {
       check((await typed()).length === had, "a key was pressed");
       await page.context().close();
     }
+  },
+
+  async a_menu_is_worked_with_the_keys_on_a_phone(world) {
+    const { part } = await withClaude(world);
+    const chosen = [];
+    const { page } = await onPhone(world, part, [320, 700], (page) => asksInMenus(page, chosen));
+    const press = (name) => touchKeys(page).getByRole("button", { name, exact: true }).tap();
+    const shows = (line) =>
+      until(`it shows ${line}`, () =>
+        page.evaluate((line) => {
+          const { active } = shown.term.buffer;
+          return Array.from({ length: 5 }, (_, at) => active.getLine(at).translateToString(true)).includes(line);
+        }, line),
+      );
+    await shows("> Auto");
+    const hadFocus = await hasTerminalFocus(page);
+    await press("Arrow down");
+    await shows("> Dark");
+    await press("Arrow down");
+    await shows("> Light");
+    await press("Arrow up");
+    await shows("> Dark");
+    await press("Enter");
+    await shows("> Subscription");
+    await press("Enter");
+    await shows("> No, exit");
+    await press("Arrow down");
+    await shows("> Yes");
+    await press("Enter");
+    await shows("All is answered.");
+    check(chosen.join() === "Dark,Subscription,Yes", `chosen: ${chosen}`);
+    check((await hasTerminalFocus(page)) === hadFocus, "the focus moved");
+    await page.context().close();
+  },
+
+  async a_word_from_a_phone_is_sent_once_and_only_to_its_terminal(world) {
+    const { api } = world;
+    const { id, at } = await inTerminal(world);
+    const { id: second } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "other" });
+    const { page, session } = await onPhone(world, at);
+    const press = (name) => touchKeys(page).getByRole("button", { name, exact: true }).tap();
+    const writes = (text, more = {}) =>
+      session.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length, ...more });
+    const ends = (text) => session.send("Input.insertText", { text });
+
+    // A keyboard takes up a word that was sent. What comes with a key is what xterm.js sends without one.
+    let typed = await notesWhatIsTyped(page);
+    for (const [word, more] of [["echos", "s"], ["ech", ""], ["exho", ""], ["exhos", "s"]]) {
+      const found = [];
+      for (const hasKey of [true, false]) {
+        await page.evaluate(() => (shown.term.focus(), (shown.term.textarea.value = "")));
+        const had = (await typed()).length;
+        await writes("echo");
+        await ends("echo");
+        await until("the word is sent", async () => (await typed()).length === had + 4);
+        await writes(word, { replacementStart: 0, replacementEnd: 4 });
+        check((await page.evaluate(() => shown.term.textarea.value)) === word, "it was not taken up");
+        if (!hasKey) await ends(word);
+        await press("Enter");
+        await until("Enter is sent", async () => (await typed()).endsWith("\r") && (await typed()).length > had + 4);
+        await pause(100);
+        found.push((await typed()).slice(had));
+      }
+      check(found.every((one) => one === `echo${more}\r`), `${word}: ${JSON.stringify(found)}`);
+      // And the next line does not begin with it.
+      check((await page.evaluate(() => shown.term.textarea.value)) === "", "the word is still in the field");
+    }
+
+    // The terminal is left with a word that is not finished.
+    await writes("made up");
+    const first = await page.evaluateHandle(() => shown);
+    await page.evaluate((hash) => (location.hash = hash), `#terminal=${id}/${second}`);
+    await until("the other is shown", () => page.evaluate((first) => shown && shown !== first, first));
+    await isAttached(page);
+    typed = await notesWhatIsTyped(page);
+    await page.evaluate(() => shown.term.focus());
+    await ends("ls");
+    await press("Enter");
+    await until("Enter is sent", async () => (await typed()).includes("\r"));
+    await pause(300);
+    check((await typed()).endsWith("ls\r") && !/made|ls.*ls/s.test(await typed()), `the other terminal got ${JSON.stringify(await typed())}`);
+    await page.context().close();
+  },
+
+  async a_swipe_ends_with_what_somebody_does_next(world) {
+    const { at } = await inTerminal(world);
+    const { page, swipe } = await onPhone(world, at);
+    const typed = await notesWhatIsTyped(page);
+    await showsAll(page, "\x1b[?1000h\x1b[?1006h");
+    await until("the mouse is taken", () => page.evaluate(() => shown.term.modes.mouseTrackingMode === "vt200"));
+    const ways = {
+      "a key of the row": () => touchKeys(page).getByRole("button", { name: "Ctrl+C", exact: true }).tap(),
+      // As a screen reader does it.
+      "a click alone": () => page.evaluate(() => document.querySelector("[data-key=interrupt]").click()),
+      "a key": () => page.keyboard.press("a"),
+      "a word": () => page.keyboard.insertText("word"),
+      "what is pasted": () => gives(page, "paste", ".xterm-helper-textarea", [], "text"),
+      "the connection": () => page.evaluate(() => shown.socket.close()),
+    };
+    for (const [what, happens] of Object.entries(ways)) {
+      await page.evaluate(() => shown.term.focus());
+      // So that it surely goes on until then, however slow this computer is.
+      await page.evaluate(() => (Math.exp = () => 1));
+      const had = (await typed()).length;
+      await swipe([150, 300], [150, 500], 0);
+      await until("it runs on", async () => (await typed()).length > had && (await page.evaluate(() => running !== 0)));
+      await happens();
+      await until(`it ends with ${what}`, () => page.evaluate(() => running === 0), 5_000);
+    }
+    await page.context().close();
   },
 
   async a_terminal_on_a_phone_keeps_enough_lines(world) {
@@ -14720,24 +14887,38 @@ const TESTS = {
       // Where there is no room for both, the button leads to the box.
       if (low < 200) {
         check((await page.locator("#writing").evaluate((one) => one.clientHeight)) === 0, "both are there");
+        const isSaid = (is) => until(`the button says ${is}`, async () => (await page.locator("#write").getAttribute("aria-expanded")) === is);
+        await isSaid("false");
         await writeButton(page).tap();
         await hasFocus(page, "message");
         await isWhole(low, "with the box again");
         check((await page.locator("#writing").evaluate((one) => one.clientHeight)) > 0, "the box is not seen");
+        await isSaid("true");
       }
       await size(high);
       await page.evaluate(() => writing.show(false));
 
       // As Safari does it: the page stays as high as it is, and the keyboard lies over it.
-      const covers = (height) =>
-        page.evaluate((height) => {
-          Object.defineProperty(visualViewport, "height", { value: height, configurable: true });
-          visualViewport.dispatchEvent(new Event("resize"));
-        }, height);
+      const covers = (height, scale = 1) =>
+        page.evaluate(
+          ([height, scale]) => {
+            Object.defineProperty(visualViewport, "height", { value: height / scale, configurable: true });
+            Object.defineProperty(visualViewport, "scale", { value: scale, configurable: true });
+            visualViewport.dispatchEvent(new Event("resize"));
+          },
+          [height, scale],
+        );
       await covers(low);
       check(await isWhole(low, "under Safari's keyboard"), "the keys are below the keyboard");
+      const isHigh = (what, wanted) => until(what, () => page.evaluate((wanted) => document.body.offsetHeight === wanted, wanted), 10_000);
+      // Also if the keyboard goes while the page is made larger.
+      await covers(low, 2);
+      await pause(200);
+      await isHigh("it stays as high when it is made larger", low);
+      await covers(high, 2);
+      await isHigh("it is as high as before, and larger", high);
       await covers(high);
-      await until("it is as high as before", () => page.evaluate((high) => document.body.offsetHeight === high, high));
+      await isHigh("it is as high as before", high);
       await page.context().close();
     }
   },

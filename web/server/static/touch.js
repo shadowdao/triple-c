@@ -15,6 +15,7 @@ const LEAST_SPEED = 0.3;
 const MOST_SPEED = 3;
 // After so many ms it runs on at about a third of the speed.
 const RUNS_ON = 325;
+const LONGEST_FRAME = 250;
 // Those in which a program does not hear of the wheel.
 const NO_WHEEL = ["none", "x10"];
 
@@ -57,8 +58,10 @@ function runOn(one) {
   let before = now;
   const step = (time) => {
     running = 0;
-    if (shown !== one.mine || Math.abs(speed) < LEAST_SPEED / 5) return;
     const passed = Math.max(0, time - before);
+    // Nor on a connection that is lost, nor all at once when somebody comes back to the page.
+    if (shown !== one.mine || !isOpen(one.mine.socket) || passed > LONGEST_FRAME) return;
+    if (Math.abs(speed) < LEAST_SPEED / 5) return;
     before = time;
     y += speed * passed;
     speed *= Math.exp(-passed / RUNS_ON);
@@ -67,6 +70,13 @@ function runOn(one) {
   };
   if (Math.abs(speed) >= LEAST_SPEED) running = requestAnimationFrame(step);
 }
+
+// Whatever somebody does next ends it, or what is typed could get turns of the wheel after it, for
+// which a shell has no use. A finger in the terminal does it below.
+for (const kind of ["keydown", "beforeinput", "compositionstart", "compositionupdate", "paste"]) {
+  window.addEventListener(kind, stopRunning, { capture: true, passive: true });
+}
+window.addEventListener("pointerdown", ({ target }) => box.contains(target) || stopRunning(), { capture: true, passive: true });
 
 box.addEventListener("pointerdown", ({ pointerType }) => (isPen = pointerType === "pen"), { capture: true, passive: true });
 box.addEventListener(
@@ -129,31 +139,41 @@ const SENDS = {
   "page-down": "\x1b[6~",
 };
 
-// The word that somebody writes with the keyboard of the device, as long as that may change it. The
-// program does not have it yet.
-let word = "";
-for (const kind of ["compositionstart", "compositionupdate", "compositionend"]) {
-  box.addEventListener(kind, ({ type, data }) => (word = type === "compositionend" ? "" : data), true);
-}
+// The word that somebody writes with the keyboard of the device, as long as that may change it: in
+// which terminal, and how long the text in its field was before. The program does not have it yet.
+let writes = null;
+box.addEventListener("compositionstart", ({ target }) => (writes = { mine: shown, from: target.value.length }), true);
+box.addEventListener("compositionend", () => (writes = null), true);
 
 // So that the word comes before the key that is pressed after it. A browser ends it when the field
 // loses the focus, and xterm.js then forgets it. The keyboard stays, since the focus is back at once.
-function finishWord({ term }) {
-  if (!word) return;
-  const written = word;
+// A keyboard also takes up a word again that was sent before. So this sends what xterm.js would at
+// the end: what the field has beyond its length before. Letters that were changed or taken away
+// before that stay in the program as they were.
+function finishWord(mine) {
+  const one = writes;
+  writes = null;
+  // Another terminal was opened meanwhile, and the word is not for that.
+  if (one?.mine !== mine) return;
+  const { term } = mine;
+  const written = term.textarea.value.slice(one.from);
   term.blur();
   term.focus();
-  term.input(written);
+  if (written) term.input(written);
 }
 
 const keyRow = element("touch-keys");
 let repeating = 0;
 let hasRepeated = false;
+let held = null;
 
 function pressKey(name) {
   if (!shown) return;
   const { term } = shown;
+  stopRunning();
   finishWord(shown);
+  // As xterm.js does it for these keys, or the keyboard could take up a word of the line before.
+  if (name === "enter" || name === "interrupt") term.textarea.value = "";
   // As the program has asked for them.
   const arrow = ARROWS[name] && `\x1b${term.modes.applicationCursorKeysMode ? "O" : "["}${ARROWS[name]}`;
   term.input(arrow ?? SENDS[name]);
@@ -167,17 +187,22 @@ function letGo() {
 keyRow.addEventListener("pointerdown", (event) => {
   letGo();
   hasRepeated = false;
-  const name = event.target.closest("button")?.dataset.key;
+  held = event.target.closest("button");
+  const name = held?.dataset.key;
   if (!ARROWS[name] || !event.isPrimary || event.button !== 0) return;
   const mine = shown;
   const again = () => {
-    if (shown !== mine || document.hidden) return;
+    if (shown !== mine || document.hidden || document.querySelector(":modal")) return;
     if (!hasRepeated) noteUse(event, "keydown");
     hasRepeated = true;
     pressKey(name);
     repeating = setTimeout(again, REPEATS);
   };
   repeating = setTimeout(again, HELD);
+});
+// A finger that has left the key still belongs to it.
+keyRow.addEventListener("pointermove", ({ clientX, clientY }) => {
+  if (repeating && !held.contains(document.elementFromPoint(clientX, clientY))) letGo();
 });
 // The second also if the finger moves the row.
 for (const kind of ["pointerup", "pointercancel"]) window.addEventListener(kind, letGo);
@@ -207,13 +232,13 @@ function fitPage() {
   const { height, scale, offsetTop } = visualViewport;
   const { style, dataset } = document.body;
   const isForFinger = hasFinger.matches && !box.hidden;
-  // Whoever has made the page larger sees a part of it, and that is no keyboard.
-  if (isForFinger && scale > 1.01) return;
-  const wanted = isForFinger ? `${height}px` : "";
+  // Whoever has made the page larger sees a part of it, and `height` is that of the part.
+  const whole = Math.round(height * scale);
+  const wanted = isForFinger ? `${whole}px` : "";
   if (style.height !== wanted) style.height = wanted;
   // The browser has moved the page to show where one types.
-  if (isForFinger && (offsetTop > 0 || scrollY > 0)) window.scrollTo(0, 0);
-  const room = !isForFinger || height > LITTLE_ROOM ? "" : height > LEAST_ROOM ? "little" : "least";
+  if (isForFinger && scale < 1.01 && (offsetTop > 0 || scrollY > 0)) window.scrollTo(0, 0);
+  const room = !isForFinger || whole > LITTLE_ROOM ? "" : whole > LEAST_ROOM ? "little" : "least";
   if ((dataset.room ?? "") !== room) dataset.room = room;
   writing?.fit();
 }
@@ -221,7 +246,9 @@ function fitPage() {
 const fitSoon = () => requestAnimationFrame(fitPage);
 for (const kind of ["resize", "scroll"]) visualViewport.addEventListener(kind, fitSoon);
 hasFinger.addEventListener("change", fitSoon);
-// The box is seen only then where there is no room for more.
-element("writing").addEventListener("focusin", () => writing?.fit());
+// Where there is no room for both, the box is seen only while it has the focus.
+for (const kind of ["focusin", "focusout"]) {
+  for (const place of [box, element("writing")]) place.addEventListener(kind, () => hasFinger.matches && fitSoon());
+}
 // It is shown, or hidden.
 new ResizeObserver(fitSoon).observe(box);

@@ -212,6 +212,9 @@ in_a_browser! {
     a_finger_scrolls_a_terminal_as_the_wheel_does
     the_keys_under_a_terminal_send_what_a_keyboard_would
     a_terminal_on_a_phone_keeps_enough_lines
+    a_menu_is_worked_with_the_keys_on_a_phone
+    a_word_from_a_phone_is_sent_once_and_only_to_its_terminal
+    a_swipe_ends_with_what_somebody_does_next
     what_is_copied_in_a_terminal_is_in_the_clipboard
     enter_makes_a_line_and_only_ctrl_enter_sends
     the_box_empties_only_when_a_message_was_sent_or_put

@@ -135,6 +135,8 @@ On a Mac, take Cmd instead of Ctrl to copy, to paste and to send.
 
 - **Scroll** with one finger, up or down in the terminal. In a shell that shows the lines that have scrolled away, and in Claude its
   conversation. In a program such as `less` a finger does nothing useful, and neither does the wheel of a mouse: use **Page up** and **Page down** there.
+  When the page was loaded again, the lines from before are gone. A phone also does that by itself to a page that was
+  in the background for a while.
 - **Zoom** with two fingers.
 - **The row under the terminal** has the keys that a phone lacks: the arrows, Enter, Esc, Tab, Shift+Tab, Ctrl+C, Page up and
   Page down. Move the row sideways for those that do not fit. Hold an arrow to repeat it.
