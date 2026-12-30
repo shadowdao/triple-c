@@ -24,6 +24,7 @@ on:
       - "container/triple-c-tmux.conf"
       # web/moves tests the program against it.
       - "docs/superpowers/specs/2026-12-28-web-move-format.md"
+      - "docs/superpowers/specs/2026-12-29-web-move-format-2.md"
       - ".gitea/workflows/web.yml"
       # web/release tests what these two do with our releases.
       - ".gitea/workflows/cleanup-releases.yml"

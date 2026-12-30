@@ -1,0 +1,2342 @@
+"""The files of the project: the second part of `triple-c-move`, which runs this among its own
+names before it begins. What comes in is described in
+docs/superpowers/specs/2026-12-29-web-move-format-2.md.
+
+What must hold besides, whatever is sent, killed or cut off:
+- A folder in /workspace gets its name in one step, as a whole, or not at all. What is there
+  is never changed.
+- Nothing in a `.git` comes but what is in a short list, and that runs nothing. The config is
+  written here, from values that were checked.
+- No link leads out of its folder.
+- A folder is only removed again if everything in it is as it was placed, and then only what
+  is known, one by one. Whatever else turns up goes back to where people see it.
+"""
+
+# It has no names of its own to import from: they are those of the first part.
+# ruff: noqa: F821
+import gzip
+import itertools
+import resource
+import select
+import signal
+import subprocess
+
+WORKSPACE = "/workspace"
+# Below /workspace, as a folder can only get its name in one step within one mount.
+OUTSIDE = ".triple-c-moves"
+IN_WORKSPACE = "workspace/"
+
+MOST_NAME = 255
+MOST_TOP = 200
+MOST_REPOSITORIES = 1_000
+MOST_FOLDERS = 1_000
+MOST_HOPS = 40
+# How many parts of paths are looked at for all links together.
+MOST_STEPS = 20_000_000
+MOST_BESIDE = 99
+# A folder for what our damaged record does not name any more.
+LEFT_OVER = "left-over"
+MOST_SHOWN = 5
+# All folders together, not only what lies in the last one.
+MOST_INSIDE = 400_000
+MOST_INSIDE_TEXT = 64 << 20
+# For all that git is asked in one call of the program, and for one git.
+GIT_SECONDS = 1_800
+GIT_MEMORY = 2 << 30
+WALK_SECONDS = 60
+MOST_LENDERS = 100_000
+
+HEX = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+IN_GIT = re.compile(
+    rf"HEAD|index|sharedindex\.{HEX}|logs/HEAD|packed-refs|shallow|info/exclude|(?:logs/)?refs/.+"
+    rf"|objects/[0-9a-f]{{2}}/(?:[0-9a-f]{{38}}|[0-9a-f]{{62}})|objects/pack/pack-{HEX}\.(?:pack|idx)"
+    r"|lfs/objects/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{64}",
+    re.S,
+)
+IN_WORKTREE = re.compile(rf"HEAD|index|sharedindex\.{HEX}|logs/HEAD")
+INDEX = re.compile(rf"index|sharedindex\.{HEX}")
+# What some system takes for the same name: git refuses these too, and we a few more.
+LIKE_GIT = re.compile(r"(?:\.git|git~[0-9]+)[ .]*(?::.*)?", re.I | re.S)
+LIKE_MODULES = re.compile(r"(?:\.gitmodules|gitmod~[0-9]+|gi7eba~[0-9]+)[ .]*(?::.*)?", re.I | re.S)
+HOST = r"(?:[A-Za-z0-9][A-Za-z0-9._-]*|\[[0-9A-Fa-f:.]+\])"
+USER = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
+ADDRESS = re.compile(
+    rf"(?:https?|git)://{HOST}(?::[0-9]{{1,5}})?(?:/.*)?|ssh://(?:{USER}@)?{HOST}(?::[0-9]{{1,5}})?/(?!-).*"
+    # One letter is a disk of Windows, and an `@` in the path had a password before it.
+    rf"|(?:{USER}@|(?!.:)){HOST}:(?!-|//|:)[^@]+"
+)
+NOT_IN_ADDRESS = re.compile(r"[^!-~]|[\"'\\?#`<>]|%(?:00|0a|0d)", re.I)
+RUNS = (
+    ("claude-settings", re.compile(r"(?:.*/)?\.claude/settings(?:\.local)?\.json", re.S)),
+    ("mcp", re.compile(r"(?:.*/)?\.mcp\.json", re.S)),
+    ("vscode-tasks", re.compile(r"(?:.*/)?\.vscode/tasks\.json", re.S)),
+    ("envrc", re.compile(r"(?:.*/)?\.envrc", re.S)),
+)
+# What they are called in a folder that can also be reached over a link.
+IN_SETTINGS = ("settings.json", "settings.local.json", "tasks.json")
+# With one of these git takes /workspace itself for a repository. Nothing else has to be there.
+NOT_LOOSE = ("head", "commondir")
+# What it reads there, if somebody has a HEAD there already.
+OF_REPOSITORY = (
+    "objects", "refs", "config", "config.worktree", "hooks", "info", "modules", "worktrees", "packed-refs", "shallow", "index", "logs",
+)  # fmt: skip
+
+Mine = collections.namedtuple("Mine", "path size time run private sha256 staged")
+
+
+# What may come
+
+
+def is_part_of_path(part):
+    return (
+        0 < len(part.encode("utf-8", "replace")) <= MOST_NAME
+        and part not in (".", "..")
+        and not any(unicodedata.category(one) in ("Cc", "Cs", "Zl", "Zp") for one in part)
+    )
+
+
+def is_like(pattern, part):
+    """Also behind a `\\`, where another system would see the end of a folder."""
+    plain = "".join(one for one in part if unicodedata.category(one) != "Cf")
+    return any(pattern.fullmatch(one) for one in plain.split("\\"))
+
+
+def is_like_git(part):
+    return is_like(LIKE_GIT, part)
+
+
+def is_top(name):
+    """The name of something in /workspace itself."""
+    return (
+        is_part_of_path(name)
+        and "/" not in name
+        and len(name.encode()) <= MOST_TOP
+        and not is_like_git(name)
+        and not name.lower().startswith(".triple-c")
+        and name != "lost+found"
+    )
+
+
+def is_in_git(rest):
+    """Whether it can be something of a `.git`, for whatever submodules and worktrees there are.
+    Whether there are such is seen when everything is here."""
+    parts = rest.split("/")
+    # From which part on, and whether what follows is of a worktree.
+    todo, seen = [(0, False)], set()
+    while todo:
+        at = todo.pop()
+        if at in seen or at[0] >= len(parts):
+            continue
+        seen.add(at)
+        start, is_worktree = at
+        if fits_git("/".join(parts[start:]), is_worktree):
+            return True
+        if parts[start] == "worktrees" and is_ref("/".join(parts[start + 1 : start + 2])):
+            todo.append((start + 2, True))
+        if parts[start] == "modules":
+            for end in range(start + 1, len(parts)):
+                if not is_ref(parts[end]):
+                    break
+                todo.append((end + 1, False))
+    return False
+
+
+def fits_git(rest, is_worktree):
+    if not (IN_WORKTREE if is_worktree else IN_GIT).fullmatch(rest):
+        return False
+    _, found, name = rest.partition("refs/")
+    # These say that another object is to be shown in the place of one.
+    if found and name.startswith("replace/"):
+        return False
+    return not found or not rest.startswith(("refs/", "logs/refs/")) or is_ref(name)
+
+
+def is_ref(name):
+    """The name of a branch, a tag, a remote, a submodule or a worktree."""
+    return isinstance(name, str) and len(name) <= MOST_PATH and all(map(is_part_of_ref, name.split("/")))
+
+
+def is_part_of_ref(part):
+    return (
+        is_name(part)
+        and part[-1] != "."
+        and not part.endswith(".lock")
+        and ".." not in part
+        and "@{" not in part
+        and not any(one in " ~^:?*[" for one in part)
+    )
+
+
+def is_place(path):
+    """A path in a folder of the project, and not in a `.git`."""
+    if not isinstance(path, str) or len(path.encode("utf-8", "replace")) > MOST_PATH - len(IN_WORKSPACE):
+        return False
+    parts = path.split("/")
+    return is_top(parts[0]) and all(is_part_of_path(part) and not is_like_git(part) for part in parts)
+
+
+def is_path(path):
+    """The same, or something that may come of a `.git`."""
+    if not isinstance(path, str):
+        return False
+    before, found, rest = path.partition("/.git/")
+    if not found:
+        return is_place(path)
+    return is_place(before) and len(path.encode()) <= MOST_PATH - len(IN_WORKSPACE) and is_in_git(rest)
+
+
+def is_link(path):
+    return is_place(path) and "/" in path and not is_like(LIKE_MODULES, path.split("/")[-1])
+
+
+def is_target(text):
+    if not isinstance(text, str) or not 0 < len(text.encode("utf-8", "replace")) <= MOST_PATH or text[0] == "/":
+        return False
+    return all(part in ("", ".", "..") or (is_part_of_path(part) and not is_like_git(part)) for part in text.split("/"))
+
+
+def is_address(text):
+    return isinstance(text, str) and len(text) <= 1_000 and not NOT_IN_ADDRESS.search(text) and bool(ADDRESS.fullmatch(text))
+
+
+def is_rule(text):
+    """`+refs/heads/*:refs/remotes/origin/*`"""
+    if not isinstance(text, str) or len(text) > 1_000:
+        return False
+    sides = text[text.startswith("+") :].split(":")
+    return len(sides) <= 2 and all(
+        side.startswith("refs/") and side.count("*") <= 1 and is_ref(re.sub(r"(?<=/)\*(?=/|\Z)", "x", side)) for side in sides
+    )
+
+
+def or_none(fits_in):
+    return lambda value: value is None or fits_in(value)
+
+
+def is_bool(value):
+    return isinstance(value, bool)
+
+
+class Files:
+    """What `triple-c-move` asks of another format."""
+
+    PLAN = {
+        "format": is_number(2, 2),
+        "from": PLAN["from"],
+        "project": PLAN["project"],
+        "files": is_number(1, MOST_FILES),
+        "bytes": is_number(0, MOST_BYTES),
+        "workspace_files": is_number(0, MOST_FILES),
+        "workspace_bytes": is_number(0, MOST_BYTES),
+        "largest": is_number(0, MOST_BYTES),
+        "memory": PLAN["memory"],
+    }
+    HEAD = {
+        "format": is_number(2, 2),
+        "move": HEAD["move"],
+        "bundle": HEAD["bundle"],
+        "files": is_number(0, MOST_BUNDLE_FILES),
+        "bytes": HEAD["bytes"],
+        "more": is_number(0, 2 * MOST_FILES),
+    }
+    FILE = {**FILE, "private": is_bool}
+    MORE = {
+        "folder": {
+            "folder": lambda value: isinstance(value, str) and is_top(value),
+            "files": is_number(0, MOST_FILES),
+            "bytes": is_number(0, MOST_BYTES),
+            "links": is_number(0, MOST_FILES),
+        },
+        "link": {"link": is_link, "to": is_target},
+        "gone": {"gone": is_path},
+        "repository": {
+            "repository": is_place,
+            "kind": lambda value: value in ("own", "module", "worktree"),
+            "of": or_none(is_place),
+            "name": or_none(is_ref),
+            "objects": lambda value: value in ("sha1", "sha256"),
+            "filemode": is_bool,
+            "ignorecase": is_bool,
+            "autocrlf": lambda value: value in (None, "true", "false", "input"),
+            "head": or_none(is_text(re.compile(HEX))),
+            "branch": or_none(is_ref),
+            **{what: is_number(0, 1 << 30) for what in ("branches", "stashes", "changed", "new")},
+            **{what: is_text(SHA256) for what in ("branches_sha256", "stashes_sha256")},
+        },
+        "remote": {
+            "remote": is_ref,
+            "of": is_place,
+            "url": is_address,
+            "push": or_none(is_address),
+            "fetch": lambda value: isinstance(value, list) and len(value) <= 8 and all(map(is_rule, value)),
+        },
+        "follows": {
+            "follows": is_ref,
+            "of": is_place,
+            "remote": lambda value: value == "." or is_ref(value),
+            "merge": lambda value: is_ref(value) and value.startswith("refs/"),
+            "rebase": or_none(is_bool),
+        },
+        "module": {"module": is_ref, "of": is_place, "url": is_address},
+    }
+
+    # The state. It has a sum, so that a damaged one is never followed: another word in it could block
+    # all later moves.
+
+    @staticmethod
+    def sealed(state):
+        state = without(state, "sum")
+        return {**state, "sum": zlib.crc32(json.dumps(state).encode())}
+
+    @staticmethod
+    def is_damaged(state):
+        # An older program cancels without a sum, and then nothing is left that it could be wrong about.
+        if not state or state["state"] == "cancelled" or (state["plan"].get("format") != 2 and "sum" not in state):
+            return False
+        return Files.sealed(state) != state
+
+    @staticmethod
+    def hides(name):
+        """Whether something that was in /workspace is in our own folder."""
+        return any(names_in(f"{outside()}/{name}/{one}") for one in ("back", "gone"))
+
+    @staticmethod
+    def rescue():
+        """Of a move whose state is damaged or gone, what was moved away goes back to where people
+        see it. It must not keep anybody from beginning another one."""
+        for name in filter(ID.fullmatch, names_in(outside())):
+            move = Move(name)
+            if move.state or os.path.islink(move.path) or not Files.hides(name):
+                continue
+            with contextlib.suppress(Exception):
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(move.path, 0o700)
+                move.state = {
+                    "plan": {"format": 2}, "files": 1, "bytes": 0, "memory": "beside", "project": "copy",
+                    "bundles": 1, "at": int(time.time()), "is_half": True,
+                }  # fmt: skip
+                removed, stayed = Files.give_up(move)
+                move.become("taken-back", back={"removed": removed, "stayed": stayed})
+
+    # Beginning, and one bundle after another
+
+    @staticmethod
+    def pieces(move):
+        return outside(move) + "/pieces"
+
+    @staticmethod
+    def is_ours(move):
+        inside = [f"{outside(move)}/{name}" for name in ("pieces", "bundles", "trees", "back", "gone")]
+        for path in (outside(), outside(move), *inside):
+            if os.path.islink(path):
+                stop("failed", why="our own folder is a link")
+
+    @staticmethod
+    def room(plan):
+        if plan["workspace_files"] > plan["files"] or plan["workspace_bytes"] > plan["bytes"]:
+            stop("usage", why="the plan is not as it has to be")
+        there = plan["workspace_bytes"], plan["workspace_files"]
+        here = plan["bytes"] - there[0], plan["files"] - there[1]
+        needed_there, needed_here = (size + size // 10 + files * BLOCK + LEAST_FREE for size, files in (there, here))
+        needed_there += plan["largest"]
+        if os.stat(WORKSPACE).st_dev == os.stat(CLAUDE).st_dev:
+            fits(needed_there + needed_here - LEAST_FREE, plan["files"], WORKSPACE, at="workspace")
+        else:
+            fits(needed_there, there[1], WORKSPACE, at="workspace")
+            fits(needed_here, here[1], CLAUDE, at="home")
+
+    @staticmethod
+    def open(move):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(outside(), 0o700)
+        if any(map(os.path.islink, (outside(), outside(move)))):
+            stop("failed", why="our own folder is a link")
+        drop_waiting(outside(move))
+        for path in (outside(move), outside(move) + "/bundles"):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(path, 0o700)
+
+    @staticmethod
+    def begin_part(move, bundle):
+        for name in ("part", str(bundle)):
+            drop(f"{outside(move)}/bundles/{name}")
+        os.mkdir(outside(move) + "/bundles/part", 0o700)
+
+    @staticmethod
+    def drop_part(move):
+        drop(outside(move) + "/bundles/part")
+
+    @staticmethod
+    def end_part(move, bundle):
+        """Before the part at home gets its number, which says that the bundle is here."""
+        os.rename(outside(move) + "/bundles/part", f"{outside(move)}/bundles/{bundle}")
+        sync_directory(outside(move) + "/bundles")
+
+    @staticmethod
+    def fits(entries):
+        for path, at, those in (
+            (WORKSPACE, "workspace", [entry for entry in entries if isinstance(entry, Mine)]),
+            (CLAUDE, "home", [entry for entry in entries if not isinstance(entry, Mine)]),
+        ):
+            fits(sum(entry.size for entry in those) + len(those) * BLOCK + LEAST_FREE, len(those), path, at=at)
+
+    @staticmethod
+    def reader(move):
+        """Reads the list of the next bundle, as long as there are no more lines than the plan
+        says. What each bundle has for /workspace is noted beside its list."""
+        noted = [load(f"{move.bundles}/{number}/lines") or [0, 0, 0] for number in range(1, len(move.unpacked()) + 1)]
+        before = [sum(those) for those in zip(*noted)] or [0, 0, 0]
+        plan = move.state["plan"]
+
+        def read_next(read, size, name, bundle, staged):
+            found = Files.read_list(read, size, name, bundle, staged, plan["files"] - before[0])
+            head, entries, _ = found
+            mine = [entry.size for entry in entries if isinstance(entry, Mine)]
+            here = [head["files"] + head["more"], len(mine) + head["more"], sum(mine)]
+            for what, number in (("workspace_files", 1), ("workspace_bytes", 2)):
+                if before[number] + here[number] > plan[what]:
+                    stop("too-much", why=f"there are more {what} than were announced")
+            save(staged + "/lines", here)
+            return found
+
+        return read_next
+
+    @staticmethod
+    def read_list(read, size, name, bundle, staged, most=None):
+        """The head, the files, and what else is said, by its kind."""
+        if size > MOST_LIST:
+            refuse("the list is too long")
+        all_lines = lines(read, size)
+        head = record(next(all_lines, b""), Files.HEAD)
+        if not head:
+            refuse("the list does not begin as it has to")
+        if (head["move"], head["bundle"]) != (name, bundle):
+            refuse("the list is of another bundle")
+        if most is not None and head["files"] + head["more"] > most:
+            stop("too-much", why="there are more files than were announced")
+        there = f"{outside()}/{name}/bundles/{os.path.basename(staged)}"
+        found, paths = [], set()
+        for number in range(head["files"]):
+            entry = record(next(all_lines, b""), Files.FILE)
+            if not entry:
+                refuse("a line of the list is not as it has to be")
+            path = entry["path"]
+            if path in paths:
+                refuse("a file is there twice")
+            paths.add(path)
+            if path.startswith(IN_WORKSPACE):
+                if not is_path(path[len(IN_WORKSPACE) :]):
+                    refuse("the name of a file is not one that may be copied")
+                if path[len(IN_WORKSPACE) :].lower() in NOT_LOOSE:
+                    refuse("with this file /workspace itself could become a repository")
+                if entry["run"] and "/.git/" in path:
+                    refuse("a file in .git cannot be run")
+                found.append(Mine(staged=f"{there}/{number}", **{**entry, "path": path[len(IN_WORKSPACE) :]}))
+                continue
+            kind, _ = where(path)
+            if (entry["run"] and kind != "skill") or entry.pop("private"):
+                refuse("only a file of a skill can be run")
+            found.append(Entry(staged=f"{staged}/{number}", **entry))
+        if sum(entry.size for entry in found) != head["bytes"]:
+            refuse("the list is not what its head says")
+        others = {kind: [] for kind in Files.MORE}
+        for _ in range(head["more"]):
+            line = next(all_lines, b"")
+            kind, said = one_more(line)
+            others[kind].append(said)
+        if next(all_lines, None) is not None:
+            refuse("the list is not what its head says")
+        return head, found, others
+
+    @staticmethod
+    def at_home(move, read, size, bundle, staged):
+        return [entry for entry in Files.read_list(read, size, move.name, bundle, staged)[1] if not isinstance(entry, Mine)]
+
+    # What is said of it
+
+    @staticmethod
+    def answer(move=None):
+        try:
+            found = {"workspace_free": free(WORKSPACE)}
+        except OSError:
+            found = {"workspace_free": 0}
+        if move and move.state["state"] != "sending":
+            found["steps"] = sum(lines_in(f"{move.path}/{name}") for name in ("log", "folders"))
+        return found
+
+    @staticmethod
+    def items(move):
+        hidden = ("step", "ino", "ties", "indexes", "tied", "sha256", "number", "mode", "sums", "is_left", "is_rest")
+        return [
+            (name, {key: value for key, value in item.items() if key not in hidden})
+            for name, item in Record(move).found.items()
+            if item["step"] in ENDED
+        ]  # fmt: skip
+
+    # Placing
+
+    @staticmethod
+    def gather(move, bundles):
+        """Looks at everything before anything is placed."""
+        project = Project(move, bundles)
+        inside = sum(map(len, project.folders_of.values())) + len(project.links)
+        fits(inside * BLOCK + LEAST_FREE, inside, WORKSPACE, at="workspace")
+        # Saved with the next state: if our record is lost, it is known of how much.
+        move.state["workspace_things"] = len(project.loose) + len(project.order)
+
+    @staticmethod
+    def place(move, counts):
+        """The files and bytes that got a place."""
+        mask = os.umask(0o022)
+        Clock.start()
+        try:
+            project = Project(move, move.state["bundles"])
+            with Record(move) as log:
+                for entry in project.loose:
+                    if not log.is_done(entry.path):
+                        place_loose(log, entry)
+                for name in project.order:
+                    if not log.is_done(name):
+                        place_folder(log, project, name)
+                settle_ties(log, project)
+                files = size = 0
+                for item in log.found.values():
+                    of_kind = counts.setdefault(item["kind"], {})
+                    of_kind[item["status"]] = of_kind.get(item["status"], 0) + 1
+                    if item["status"] == "placed":
+                        files += item["files"]
+                        size += item["bytes"]
+                return files, size
+        finally:
+            os.umask(mask)
+
+    # The end
+
+    @staticmethod
+    def make_room(move):
+        if not os.path.islink(outside()):
+            drop_waiting(outside(move))
+
+    @staticmethod
+    def tidy(move, keep):
+        Files.make_room(move)
+        with contextlib.suppress(OSError):
+            os.rmdir(outside())
+        if move.state["state"] == "cancelled":
+            return keep
+        return (*keep, "folders", *(name for name in names_in(move.path) if name.startswith("folder-")))
+
+    @staticmethod
+    def clean_up(now):
+        """What is left in /workspace of a move that nobody knows here any more."""
+        for name in names_in(outside()):
+            path = f"{outside()}/{name}"
+            if ID.fullmatch(name) and not Move(name).state and now - os.lstat(path).st_mtime > DAY:
+                drop_waiting(path)
+        with contextlib.suppress(OSError):
+            os.rmdir(outside())
+
+    @staticmethod
+    def take_back(move):
+        """How many files were removed, how many things stayed, and of how many nobody knows."""
+        # Else we would end if somebody opened a file that we just look at.
+        signal.signal(signal.SIGIO, signal.SIG_IGN)
+        Clock.start()
+        Lease.is_given = None
+        mask = os.umask(0o022)
+        try:
+            with Record(move) as log:
+                unplaced, is_half = 0, move.state.get("is_half")
+                # Also if it was placed to its end: the last line of our record can be lost.
+                settle_all(log)
+                if is_half:
+                    # Those that had not got their turn are only in our own folder. If a list is damaged,
+                    # nobody can tell.
+                    with contextlib.suppress(Exception):
+                        project = Project(move, move.state["bundles"])
+                        unplaced = project.unplaced(log)
+                        settle_ties(log, project)
+                removed, stayed = take_folders_back(log)
+                things = move.state.get("workspace_things", 0) - unplaced
+                # Saved when all is done: later the lists are gone.
+                move.state["workspace_things"] = things
+                known = sum(not item.get("is_rest") and (is_half or item["step"] in ENDED) for item in log.found.values())
+                show_rest(log)
+                return removed, stayed + rests_of(log), max(0, things - known)
+        finally:
+            os.umask(mask)
+
+    @staticmethod
+    def can_go_back(move):
+        """Whether something stayed that could be looked at again."""
+        with Record(move) as log:
+            again = [name for name, item in log.found.items() if is_placed(item) and item["step"] not in ("removed", "gone")]
+            for name in again:
+                log.note(name, {**without(log.found[name], "back", "back_why", "left", "rest"), "step": "ended"})
+        return bool(again)
+
+    @staticmethod
+    def give_up(move):
+        """Whatever was moved away goes back to where people see it. Nothing more is looked at. This
+        is the last way out, so nothing that goes wrong with one thing may end it: not a full disk,
+        and not a damaged record."""
+        with Record(move, may_fail=True) as log:
+            with contextlib.suppress(Exception):
+                settle_all(log)
+            removed = stayed = 0
+            for name, item in list(log.found.items()):
+                if not is_placed(item):
+                    continue
+                if item["step"] in ("ended", "removing"):
+                    try:
+                        Files.let_go(log, name, item)
+                    except Exception:
+                        note_back(log, name, "stayed", back_why="given-up", rest=outside(move)[len(WORKSPACE) + 1 :])
+                removed += log.found[name].get("removed", 0)
+                stayed += log.found[name]["step"] == "stayed"
+            show_rest(log)
+            return removed, stayed + rests_of(log)
+
+    @staticmethod
+    def let_go(log, name, item):
+        more = {}
+        if not os.path.islink(outside()):
+            back = loose_back if item["kind"] == "file" else slots_back
+            with contextlib.suppress(OSError):
+                back(log, name)
+            if slots_of(log, name):
+                # It cannot be put back, so it has to be said where it is.
+                more["rest"] = f"{outside(log.move)}/gone"[len(WORKSPACE) + 1 :]
+            if item["kind"] == "folder":
+                bring_back(log, name, is_last=True)
+        if os.path.lexists(place_of(log, name)) or more:
+            if item["step"] == "removing":
+                more.update(what_is_left(log, name))
+            note_back(log, name, "stayed", back_why="given-up", **more)
+        elif item["step"] == "removing":
+            note_back(log, name, "removed", removed=item["files"])
+        else:
+            note_back(log, name, "gone")
+
+
+def drop_waiting(path):
+    """All that waits in our own folder, but nothing that was taken back out of /workspace and is
+    still here: it could be somebody's work."""
+    clear(path, ("back", "gone"))
+    for one in (path + "/back", path + "/gone", path):
+        with contextlib.suppress(OSError):
+            os.rmdir(one)
+
+
+def one_more(line):
+    try:
+        keys = list(json.loads(line))
+    except (ValueError, RecursionError, TypeError):
+        keys = []
+    for kind, shape in Files.MORE.items():
+        if set(keys) == shape.keys():
+            said = record(line, shape)
+            if said:
+                return kind, said
+    return refuse("a line of the list is not as it has to be")
+
+
+def outside(move=None):
+    path = f"{WORKSPACE}/{OUTSIDE}"
+    return f"{path}/{move.name}" if move else path
+
+
+def look(names):
+    try:
+        names = json.loads(names)
+    except (ValueError, RecursionError):
+        names = None
+    if not isinstance(names, list) or not 0 < len(names) <= 200 or not all(isinstance(one, str) and is_top(one) for one in names):
+        stop("usage")
+    return {"places": [next((n for n in range(MOST_BESIDE + 1) if is_free(beside(one, n))), None) for one in names], **Files.answer()}
+
+
+def beside(name, number):
+    return name if not number else f"{name}-desktop" + (f"-{number}" if number > 1 else "")
+
+
+def completes(name):
+    """Whether git would read it as a part of /workspace, which somebody made a repository."""
+    return name in OF_REPOSITORY and os.path.lexists(WORKSPACE + "/HEAD")
+
+
+def is_free(name):
+    """Nothing is there, or an empty folder."""
+    path = f"{WORKSPACE}/{name}"
+    if completes(name):
+        return False
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode) and not os.listdir(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+# All of it, compared
+
+
+class Repository:
+    def __init__(self, said):
+        self.said = said
+        self.place, self.kind, self.of = said["repository"], said["kind"], said["of"]
+        self.top = top_of(self.place)
+        self.git = None
+        self.remotes, self.follows, self.modules = [], [], []
+
+
+class Project:
+    """What a move brings into /workspace. Whatever does not fit together is refused here, when
+    nothing has been placed yet."""
+
+    def __init__(self, move, bundles):
+        self.move = move
+        files, others = {}, None
+        for bundle in range(1, bundles + 1):
+            staged = f"{move.bundles}/{bundle}"
+            with open(staged + "/list", "rb") as file:
+                size = os.fstat(file.fileno()).st_size
+                _, entries, others = Files.read_list(file.read, size, move.name, bundle, staged)
+            for one in others["gone"]:
+                files.pop(one["gone"], None)
+            files.update((entry.path, entry) for entry in entries if isinstance(entry, Mine))
+        self.links = {}
+        for one in others["link"]:
+            if self.links.setdefault(one["link"], one["to"]) is not one["to"]:
+                refuse("a link is there twice")
+        self.loose = [entry for path, entry in files.items() if "/" not in path]
+        self.files = {}
+        for path, entry in files.items():
+            if "/" in path:
+                self.files.setdefault(top_of(path), {})[path] = entry
+        self.folders = {one["folder"]: one for one in others["folder"]}
+        if len(self.folders) > MOST_FOLDERS:
+            refuse("there are too many folders")
+        if len(self.folders) != len(others["folder"]):
+            refuse("a folder is there twice")
+        self.find_repositories(others)
+        self.look_at_paths(files)
+        self.count()
+        self.leads = self.follow_links()
+        self.links_of = {name: {} for name in self.folders}
+        for path, to in self.links.items():
+            self.links_of[top_of(path)][path] = to
+        self.order = self.in_order()
+
+    def find_repositories(self, others):
+        self.repositories = {}
+        for one in map(Repository, others["repository"]):
+            if one.place in self.repositories or len(self.repositories) >= MOST_REPOSITORIES:
+                refuse("a repository is there twice, or there are too many")
+            if one.top not in self.folders or (one.kind == "own") != (one.of is None) or (one.of is None) != (one.said["name"] is None):
+                refuse("a repository is not as it has to be")
+            if (one.said["head"] and len(one.said["head"])) not in (None, 40 if one.said["objects"] == "sha1" else 64):
+                refuse("a repository is not as it has to be")
+            self.repositories[one.place] = one
+        for one in self.repositories.values():
+            self.find_git(one, 0)
+        self.gits = {one.git: one for one in self.repositories.values()}
+        if len(self.gits) != len(self.repositories):
+            refuse("two repositories have one .git")
+        for git in self.gits:
+            # `modules/a` and `modules/a/b` would lie in each other.
+            above = git
+            while "/" in above:
+                above = above.rpartition("/")[0]
+                if above in self.gits and not git[len(above) + 1 :].startswith(("modules/", "worktrees/")):
+                    refuse("two repositories lie in each other")
+        for kind in ("remote", "follows", "module"):
+            seen = set()
+            for one in others[kind]:
+                of = self.repositories.get(one["of"])
+                if not of or of.kind == "worktree" or (one["of"], one[kind]) in seen:
+                    refuse("something of a repository is there twice, or without it")
+                seen.add((one["of"], one[kind]))
+                {"remote": of.remotes, "follows": of.follows, "module": of.modules}[kind].append(one)
+
+    def find_git(self, one, depth):
+        if one.git:
+            return one.git
+        if one.kind == "own":
+            one.git = one.place + "/.git"
+            return one.git
+        above = self.repositories.get(one.of)
+        if not above or depth > MOST_HOPS:
+            refuse("a repository belongs to none that is there")
+        name, git = one.said["name"], self.find_git(above, depth + 1)
+        if one.kind == "worktree":
+            if above.kind != "own" or "/" in name:
+                refuse("a worktree is not as it has to be")
+            one.git = f"{git}/worktrees/{name}"
+        else:
+            if not one.place.startswith(above.place + "/") or top_of(git) != one.top:
+                refuse("a submodule is not where it belongs")
+            one.git = f"{git}/modules/{name}"
+        if len(one.git.encode()) > MOST_PATH:
+            refuse("a repository is not as it has to be")
+        return one.git
+
+    def look_at_paths(self, files):
+        for path in files:
+            before, found, rest = path.partition("/.git/")
+            if not found:
+                continue
+            git = f"{before}/.git"
+            # The one that is the furthest inside.
+            parts = rest.split("/")
+            owner = next(
+                (n for n in range(len(parts) - 1, -1, -1) if "/".join([git, *parts[:n]]) in self.gits), None
+            )  # fmt: skip
+            if owner is None:
+                refuse("something of a .git is there without its repository")
+            one = self.gits["/".join([git, *parts[:owner]])]
+            if not fits_git("/".join(parts[owner:]), one.kind == "worktree"):
+                refuse("something is in a .git that may not be copied")
+        for one in self.repositories.values():
+            if one.git + "/HEAD" not in files:
+                refuse("a repository has no HEAD")
+        self.made = {name: {} for name in self.folders}
+        for one in self.repositories.values():
+            if one.kind == "worktree":
+                self.made[top_of(one.git)][one.git + "/commondir"] = "../..\n"
+            else:
+                self.made[one.top][one.git + "/config"] = config_of(one)
+        taken = {*files, *self.links, *(path for made in self.made.values() for path in made)}
+        for one in self.repositories.values():
+            if one.kind != "own":
+                taken.add(one.place + "/.git")
+        self.folders_of = {name: {name} for name in self.folders}
+        if len(taken) != len(files) + len(self.links) + sum(map(len, self.made.values())) + sum(
+            one.kind != "own" for one in self.repositories.values()
+        ):  # fmt: skip
+            refuse("a file is there twice")
+        count = text = 0
+        wanted = [os.path.dirname(path) for path in taken if "/" in path]
+        for one in self.repositories.values():
+            wanted.append(one.place)
+            wanted += [one.git] if one.kind == "worktree" else [one.git + more for more in EMPTY]
+        for path in wanted:
+            top = top_of(path)
+            if top not in self.folders:
+                refuse("a file is in no folder that was announced")
+            while path and path not in self.folders_of[top]:
+                self.folders_of[top].add(path)
+                count, text = count + 1, text + len(path)
+                # A few long paths can say more folders than there is room for.
+                if count > MOST_INSIDE or text > MOST_INSIDE_TEXT:
+                    refuse("there are too many folders")
+                path = os.path.dirname(path)
+        if any(path in taken for paths in self.folders_of.values() for path in paths):
+            refuse("a file has the name of a folder")
+
+    def count(self):
+        links = collections.Counter(top_of(path) for path in self.links)
+        for name, said in self.folders.items():
+            files = self.files.get(name, {}).values()
+            if (said["files"], said["bytes"], said["links"]) != (len(files), sum(entry.size for entry in files), links[name]):
+                refuse("a folder is not what was said of it")
+
+    def follow_links(self):
+        """Where each one leads: to a path without links in it, or None if nothing is there. One
+        that leaves its folder, even for a moment, is refused: beside, or in another system, that
+        would be another place. So nobody gets out over one that leads to nothing yet. The kernel
+        follows 40 of them and no more; what comes after those is still looked at, as programs
+        that work out a path themselves go on."""
+        leads, steps = {}, 0
+        files = {path for files in self.files.values() for path in files}
+        folders = set().union(*self.folders_of.values())
+        for link, to in self.links.items():
+            at, todo, hops, is_there = link.split("/")[:-1], to.split("/")[::-1], 1, True
+            while todo:
+                steps += 1
+                if steps > MOST_STEPS:
+                    refuse("the links take too long to follow")
+                part = todo.pop()
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    if len(at) == 1:
+                        refuse("a link leads out of its folder")
+                    at.pop()
+                    continue
+                path = "/".join([*at, part])
+                if path in self.links:
+                    hops += 1
+                    if hops <= MOST_HOPS:
+                        todo += self.links[path].split("/")[::-1]
+                        continue
+                at.append(part)
+                is_there = is_there and (path in folders or (path in files and not todo))
+            leads[link] = "/".join(at) if is_there else None
+        return leads
+
+    def parts(self, name, is_plain=False):
+        """The folders, files, links and what we write ourselves of one folder. If it is plain,
+        without its repositories."""
+        found = self.folders_of[name], self.files.get(name, {}), self.links_of[name], self.made[name]
+        if not is_plain:
+            return found
+        gits = {one.place + "/.git" for one in self.repositories.values() if one.top == name}
+
+        def comes(path):
+            before, found, _ = (path + "/").partition("/.git/")
+            return not found or before + "/.git" not in gits
+
+        folders, files, links, _ = found
+        return set(filter(comes, folders)), {path: files[path] for path in filter(comes, files)}, links, {}
+
+    def tops_above(self, name):
+        """The folders that have the repositories of the worktrees in this one."""
+        return {top_of(one.git) for one in self.repositories.values() if one.top == name} - {name}
+
+    def in_order(self):
+        """A repository before its worktrees in other folders."""
+        needs = {name: set() for name in self.folders}
+        for one in self.repositories.values():
+            above = top_of(one.git)
+            if above != one.top:
+                needs[one.top].add(above)
+        found = []
+        while needs:
+            done = set(found)
+            ready = [name for name, those in needs.items() if those <= done]
+            if not ready:
+                refuse("the folders need each other in a circle")
+            found += ready
+            for name in ready:
+                del needs[name]
+        self.tied = {name: {name} for name in found}
+        for one in self.repositories.values():
+            both = self.tied[one.top] | self.tied[top_of(one.git)]
+            for name in both:
+                self.tied[name] = both
+        return found
+
+    def unplaced(self, log):
+        """How many are still here as a whole, or in a tree of ours."""
+        found = sum(entry.path not in log.found and os.lstat(entry.staged).st_nlink == 1 for entry in self.loose)
+        for number, name in enumerate(self.folders):
+            if name not in log.found:
+                staged = [entry.staged for entry in self.files.get(name, {}).values()]
+                found += os.path.lexists(tree_of(self.move, number)) or all(map(os.path.lexists, staged))
+        return found
+
+    def ties(self, name, base):
+        """The files that say where a repository or a worktree is, by the path of each folder."""
+        found = {}
+        for one in self.repositories.values():
+            above = top_of(one.git)
+            if one.kind == "module" and one.top == name:
+                found[one.place + "/.git"] = f"gitdir: {os.path.relpath('/' + one.git, '/' + one.place)}\n"
+            if one.kind == "worktree":
+                if one.top == name:
+                    found[one.place + "/.git"] = f"gitdir: {base(above)}{one.git[len(above) :]}\n"
+                if above == name:
+                    found[one.git + "/gitdir"] = f"{base(one.top)}{one.place[len(one.top) :]}/.git\n"
+        return found
+
+
+# Git does not take a folder for a repository without these.
+EMPTY = ("/refs/heads", "/refs/tags", "/objects/info", "/objects/pack")
+
+
+def quoted(text):
+    # Neither has a control character: that was looked at.
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def config_of(one):
+    said, yes = one.said, {True: "true", False: "false"}
+    is_new = said["objects"] == "sha256"
+    found = ["[core]", f"\trepositoryformatversion = {int(is_new)}", f"\tfilemode = {yes[said['filemode']]}", "\tbare = false"]
+    found.append("\tlogallrefupdates = true")
+    if said["ignorecase"]:
+        found.append("\tignorecase = true")
+    if said["autocrlf"]:
+        found.append(f"\tautocrlf = {said['autocrlf']}")
+    if one.kind == "module":
+        found.append(f"\tworktree = {quoted(os.path.relpath('/' + one.place, '/' + one.git))}")
+    if is_new:
+        found += ["[extensions]", "\tobjectformat = sha256"]
+    for remote in one.remotes:
+        found += [f"[remote {quoted(remote['remote'])}]", f"\turl = {quoted(remote['url'])}"]
+        if remote["push"]:
+            found.append(f"\tpushurl = {quoted(remote['push'])}")
+        found += [f"\tfetch = {quoted(rule)}" for rule in remote["fetch"]]
+    for branch in one.follows:
+        found += [f"[branch {quoted(branch['follows'])}]", f"\tremote = {quoted(branch['remote'])}", f"\tmerge = {quoted(branch['merge'])}"]
+        if branch["rebase"] is not None:
+            found.append(f"\trebase = {yes[branch['rebase']]}")
+    for module in one.modules:
+        found += [f"[submodule {quoted(module['module'])}]", "\tactive = true", f"\turl = {quoted(module['url'])}"]
+    return "\n".join(found) + "\n"
+
+
+# What became of each folder and loose file
+
+ENDED = ("ended", "removing", "removed", "stayed", "gone")
+# `plain`: it was decided that the folder comes without its repositories.
+STEPS = ("moving", "plain", *ENDED)
+THING = {
+    "step": lambda value: value in STEPS,
+    "kind": lambda value: value in ("folder", "file"),
+    "status": lambda value: value in ("placed", "same", "kept", "failed"),
+    "files": is_number(0, MOST_FILES),
+    "bytes": is_number(0, MOST_BYTES),
+}
+
+
+def is_placed(item):
+    return item["status"] == "placed" and item["step"] in ENDED
+
+
+def without(item, *keys):
+    return {key: value for key, value in item.items() if key not in keys}
+
+
+def lines_in(path):
+    try:
+        with open(path, "rb") as file:
+            return sum(1 for _ in file)
+    except OSError:
+        return 0
+
+
+class Record:
+    """One line for each step, of which the last one counts. It is on the disk before we go on:
+    there are few of them, and only it tells what is ours. Each has a sum of its own, since one
+    with another number in it would be worse than none. What git said of a repository is in it
+    too, by `(question, place)`."""
+
+    def __init__(self, move, may_fail=False):
+        self.move, self.found, self.asked, self.size, self.descriptor = move, {}, {}, 0, None
+        self.is_damaged, self.may_fail, self.lenders, self.used = False, may_fail, None, None
+        try:
+            with contextlib.suppress(FileNotFoundError), open(move.path + "/folders", "rb") as file:
+                for line in file:
+                    if not line.endswith(b"\n"):
+                        # The last one, cut off. It goes, so that the next is a line of its own.
+                        break
+                    self.size += len(line)
+                    # What comes after a damaged one still counts.
+                    self.is_damaged = not self.read(line) or self.is_damaged
+        except OSError:
+            if not may_fail:
+                raise
+            self.is_damaged = True
+
+    def read(self, line):
+        try:
+            name, item, digits = json.loads(line)
+        except (ValueError, TypeError, RecursionError):
+            return False
+        if digits != sum_of_line(name, item):
+            return False
+        if isinstance(name, list):
+            self.asked[tuple(name)] = item
+        elif has_all(item, THING):
+            self.found[name] = item
+        else:
+            return False
+        return True
+
+    def __enter__(self):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            self.descriptor = os.open(self.move.path + "/folders", flags, 0o600)
+            os.ftruncate(self.descriptor, self.size)
+            sync_directory(self.move.path)
+        except OSError:
+            if not self.may_fail:
+                raise
+        return self
+
+    def __exit__(self, *_):
+        if self.descriptor is not None:
+            os.close(self.descriptor)
+
+    def note(self, name, item):
+        self.found[name] = item
+        self.write(name, item)
+
+    def remember(self, key, said):
+        self.asked[key] = said
+        self.write(key, said)
+
+    def write(self, name, item):
+        if self.descriptor is None:
+            return
+        try:
+            write_all(self.descriptor, json.dumps([name, item, sum_of_line(name, item)]).encode() + b"\n")
+            os.fsync(self.descriptor)
+        except OSError:
+            if not self.may_fail:
+                raise
+
+    def is_done(self, name):
+        item = self.found.get(name)
+        if item and item["step"] == "moving":
+            return settle(self, name, item)
+        return bool(item) and item["step"] != "plain"
+
+
+def sum_of_line(name, item):
+    return zlib.crc32(json.dumps([name, item]).encode())
+
+
+def settle(log, name, item):
+    """Whether something that was about to get its name is at its end. The place is looked at too:
+    our own folder can be gone because somebody has cleared it away."""
+    path = place_of(log, name)
+    try:
+        is_there = os.lstat(path).st_ino == item["ino"]
+    except OSError:
+        is_there = False
+    if is_there:
+        log.note(name, {**item, "step": "ended"})
+    elif item["kind"] == "folder" and not os.path.lexists(tree_of(log.move, item["number"])):
+        log.note(name, {**without(item, "to", "ties"), "step": "ended", "status": "failed", "why": "lost"})
+        return True
+    return is_there
+
+
+def settle_all(log):
+    for name, item in list(log.found.items()):
+        if item["step"] == "moving":
+            settle(log, name, item)
+
+
+def tree_of(move, number):
+    return f"{outside(move)}/trees/{number}"
+
+
+def put(move, descriptor, name, text):
+    """A small file of our own making, as a whole."""
+    new = outside(move) + "/made"
+    remove(new)
+    with contextlib.closing(Copy(new, 0o644)) as file:
+        os.fchmod(file.descriptor, 0o644)
+        file.write(text.encode())
+        os.fsync(file.descriptor)
+    os.rename(new, name, dst_dir_fd=descriptor)
+
+
+def place_loose(log, entry):
+    item = {"kind": "file", "files": 1, "bytes": entry.size, "sha256": entry.sha256, "mode": mode_of(entry)}
+    runs = runs_of([entry.path])
+    if runs:
+        item["runs"] = runs
+    if completes(entry.path):
+        log.note(entry.path, {**item, "step": "ended", "status": "kept", "why": "repository"})
+        return
+    # `folder` and `compare` know only the other place. This one is not in any folder.
+    try:
+        if not is_whole(entry):
+            log.note(entry.path, {**item, "step": "ended", "status": "failed", "why": "damaged"})
+            return
+        finish(entry)
+        item["ino"] = os.lstat(entry.staged).st_ino
+        log.note(entry.path, {**item, "step": "moving", "status": "placed"})
+        os.link(entry.staged, f"{WORKSPACE}/{entry.path}", follow_symlinks=False)
+        sync_directory(WORKSPACE)
+        said = {"status": "placed"}
+    except FileExistsError:
+        is_same = is_as(f"{WORKSPACE}/{entry.path}", entry.size, entry.sha256)
+        said = {"status": "same"} if is_same else {"status": "kept", "why": "other"}
+    except OSError as error:
+        said = why_not(error)
+    log.note(entry.path, {**item, "step": "ended", **said})
+
+
+def why_not(error):
+    if error.errno in (*FULL, errno.EIO, errno.EROFS):
+        raise error
+    return {"status": "failed", "why": errno.errorcode.get(error.errno, "?")}
+
+
+def is_as(path, size, sha256):
+    """Whether there is a file with this content, which is no link."""
+    try:
+        file = os.open(path, READ)
+    except OSError:
+        return False
+    try:
+        there = os.fstat(file)
+        return stat.S_ISREG(there.st_mode) and there.st_size == size and sum_of(file, size) == sha256
+    finally:
+        os.close(file)
+
+
+def mode_of(entry):
+    return (0o600 if entry.private else 0o644) | (0o700 if entry.private else 0o755) * entry.run
+
+
+def finish(entry):
+    """Its rights and its time. It is still under its number."""
+    os.chmod(entry.staged, mode_of(entry))
+    at = min(entry.time, time.time())
+    os.utime(entry.staged, (at, at))
+
+
+def runs_of(files, links=(), folders=(), leads=None):
+    """What can run something by itself, in the folder as it will be: what a link leads to is
+    there under the name of the link too."""
+    paths = {*files, *links}
+    for link in links:
+        lead = leads[link]
+        if lead in folders:
+            paths.update(f"{link}/{last}" for last in IN_SETTINGS if f"{lead}/{last}" in paths)
+    found = {word for path in paths for word, pattern in RUNS if pattern.fullmatch(path)}
+    # Whatever kind of thing they are. A folder behind a link is looked at under its own name.
+    names = paths.union(folders)
+    for path in paths:
+        above, _, last = path.rpartition("/")
+        if last == "HEAD" and above and "/.git/" not in path:
+            has_all_of_it = f"{above}/objects" in names and f"{above}/refs" in names
+            if has_all_of_it or f"{above}/commondir" in names:
+                found.add("bare-repository")
+    return sorted(found)
+
+
+def place_folder(log, project, name):
+    move, said = log.move, project.folders[name]
+    number = list(project.folders).index(name)
+    item = {"kind": "folder", "number": number, "files": said["files"], "bytes": said["bytes"]}
+    lost = log.found.get(name, {}).get("history")
+    try:
+        above = [log.found[other] for other in project.tops_above(name)]
+        if any(other["status"] != "placed" for other in above):
+            log.note(name, {**item, "step": "ended", "status": "failed", "why": "no-repository"})
+            return
+        if not lost and any("history" in other for other in above):
+            lost = {"repository": name, "why": "no-repository"}
+        if not build(move, project, name, number, lost):
+            why = "unknown" if log.is_damaged else "damaged"
+            log.note(name, {**item, "step": "ended", "status": "failed", "why": why})
+            return
+        if not lost:
+            lost = history_lost(log, project, name, number)
+            if lost:
+                # Noted first: from here on files of the repositories are missing in the tree.
+                log.note(name, {**item, "step": "plain", "status": "placed", "history": lost})
+                build(move, project, name, number, lost)
+        folders, files, links, _ = project.parts(name, lost)
+        item["links"] = len(links)
+        runs = runs_of(files, links, folders, project.leads)
+        if runs:
+            item["runs"] = runs
+        if lost:
+            item.update(files=len(files), bytes=sum(entry.size for entry in files.values()), history=lost)
+            item.update(repositories=0, indexes={}, tied=[name])
+        else:
+            check(log, project, name, number, item)
+            # Those of repositories that are placed already have their paths in here.
+            item["tied"] = sorted(project.tied[name])
+        save_manifest(move, project, name, number, lost)
+        os.sync()
+        give_name(log, project, name, number, item)
+    except OSError as error:
+        log.note(name, {**item, "step": "ended", **why_not(error)})
+
+
+def build(move, project, name, number, is_plain):
+    """Makes the folder beside its place. False if a file is not as it came."""
+    tree = tree_of(move, number)
+    for path in (outside(move) + "/trees", tree):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o755)
+    os.chmod(tree, 0o755)
+    if is_plain:
+        for one in project.repositories.values():
+            if one.top == name:
+                drop(f"{tree}{one.place[len(name) :]}/.git")
+    folders, files, links, made = project.parts(name, is_plain)
+    inside = {}
+    for path in folders:
+        inside[path] = [], [], []
+    for path, entry in files.items():
+        inside[os.path.dirname(path)][0].append(entry)
+    for path, to in links.items():
+        inside[os.path.dirname(path)][1].append((path, to))
+    for path, text in made.items():
+        inside[os.path.dirname(path)][2].append((path, text))
+    for path in sorted(inside):
+        with folder(path[len(name) + 1 :], lambda _: None, tree, 0o755) as descriptor:
+            entries, _, texts = inside[path]
+            for entry in entries:
+                last = os.path.basename(entry.path)
+                try:
+                    is_good = is_whole(entry)
+                except FileNotFoundError:
+                    # It was moved before we were killed, and had been looked at.
+                    try:
+                        there = os.stat(last, dir_fd=descriptor, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return False
+                    if not stat.S_ISREG(there.st_mode) or there.st_size != entry.size:
+                        return False
+                    continue
+                if not is_good:
+                    return False
+                finish(entry)
+                os.rename(entry.staged, last, dst_dir_fd=descriptor)
+            for made_path, text in texts:
+                put(move, descriptor, os.path.basename(made_path), text)
+    # Only now, when nothing is written any more.
+    for path in sorted(inside):
+        for link, to in inside[path][1]:
+            with folder(path[len(name) + 1 :], None, tree) as descriptor, contextlib.suppress(FileExistsError):
+                os.symlink(to, os.path.basename(link), dir_fd=descriptor)
+    return True
+
+
+def write_ties(move, name, tree, ties):
+    for path, text in ties.items():
+        above, last = os.path.split(path[len(name) + 1 :])
+        with folder(above, None, tree) as descriptor:
+            put(move, descriptor, last, text)
+
+
+def give_name(log, project, name, number, item):
+    move, tree = log.move, tree_of(log.move, number)
+    is_other = bool(item.get("differs") or item.get("history"))
+    item["ino"] = os.lstat(tree).st_ino
+    for beside_number in range(is_other, MOST_BESIDE + 1):
+        to = beside(name, beside_number)
+        if not is_free(to):
+            continue
+        names = {**names_of(log), name: to}
+        ties = {} if "history" in item else project.ties(name, lambda top: f"{WORKSPACE}/{names.get(top, top)}")
+        write_ties(move, name, tree, ties)
+        item["ties"] = ties
+        if to != name:
+            item.update(to=to, why="differs" if is_other else "taken")
+        os.sync()
+        log.note(name, {**item, "step": "moving", "status": "placed"})
+        try:
+            os.rename(tree, f"{WORKSPACE}/{to}")
+        except OSError as error:
+            # Somebody was quicker.
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR, errno.EBUSY, errno.EISDIR):
+                continue
+            raise
+        sync_directory(WORKSPACE)
+        log.note(name, {**item, "step": "ended", "status": "placed"})
+        return
+    log.note(name, {**without(item, "to", "why", "ties"), "step": "ended", "status": "failed", "why": "in-the-way"})
+
+
+def names_of(log):
+    return {name: item.get("to", name) for name, item in log.found.items() if item["kind"] == "folder"}
+
+
+def settle_ties(log, project):
+    """A repository that got its place first does not know yet that a worktree of it went beside.
+    So all ties are compared with the disk at the end, in each call: whoever is killed before has
+    not told anybody. One that is wrong and not ours stays, and is named."""
+    names = names_of(log)
+    for name, item in list(log.found.items()):
+        if item["kind"] != "folder" or not is_placed(item) or not item.get("ties"):
+            continue
+        root, noted, wrong = f"{WORKSPACE}/{names[name]}", dict(item["ties"]), set()
+        for path, text in project.ties(name, lambda top: f"{WORKSPACE}/{names.get(top, top)}").items():
+            if read_tie(root, path) == noted[path] != text:
+                with contextlib.suppress(Blocked, FileNotFoundError):
+                    write_ties(log.move, name, root, {path: text})
+            if read_tie(root, path) == text:
+                noted[path] = text
+            else:
+                wrong.add(next(one.place for one in project.repositories.values() if path in (one.place + "/.git", one.git + "/gitdir")))
+        before = item.get("differs", [])
+        if wrong and not any("tie" in one["what"] for one in before):
+            ties = [{"repository": place, "what": ["tie"]} for place in sorted(wrong)]
+            item = {**item, **said_of_all([*ties, *before], item.get("differs_more", 0))}
+        if noted != item["ties"] or item is not log.found[name]:
+            log.note(name, {**item, "ties": noted})
+
+
+def read_tie(root, path):
+    above, last = os.path.split(path.partition("/")[2])
+    try:
+        with folder(above, None, root) as descriptor:
+            file = os.open(last, READ, dir_fd=descriptor)
+            try:
+                return os.read(file, MOST_LINE).decode("utf-8", "replace")
+            finally:
+                os.close(file)
+    except (Blocked, OSError):
+        return None
+
+
+def said_of_all(differs, more=0):
+    """The first few by name, and how many more there are."""
+    more += max(0, len(differs) - MOST_SHOWN)
+    return {"differs": differs[:MOST_SHOWN], **({"differs_more": more} if more else {})}
+
+
+# Git
+
+
+class Clock:
+    """How long git may still take, for all that it is asked in one call of the program. What we do
+    ourselves does not count, or a large folder would leave nothing for it."""
+
+    left, is_used = 0, False
+
+    @classmethod
+    def start(cls):
+        cls.left, cls.is_used = GIT_SECONDS, False
+
+
+class NoGit(Exception):
+    """Why there is no answer: `git` (it is not there, or says that something is wrong), `time` or
+    `memory`."""
+
+    def __init__(self, word="git"):
+        super().__init__(word)
+        self.word = word
+
+
+def limit_memory():
+    most = resource.getrlimit(resource.RLIMIT_DATA)[1]
+    most = GIT_MEMORY if most == resource.RLIM_INFINITY else min(most, GIT_MEMORY)
+    resource.setrlimit(resource.RLIMIT_DATA, (most, most))
+
+
+def ask_git(git, place, *arguments, send=None):
+    """What it prints, in parts. It runs nothing that a repository says, and changes nothing."""
+    command = [
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.excludesFile=/dev/null",
+        "-c", "core.attributesFile=/dev/null", "-c", "core.untrackedCache=false", *arguments,
+    ]  # fmt: skip
+    environment = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent", "LC_ALL": "C", "GIT_DIR": git, "GIT_WORK_TREE": place,
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0",
+    }  # fmt: skip
+    if Clock.left <= 0:
+        raise NoGit("time")
+    Clock.is_used, end = True, time.monotonic() + Clock.left
+    source = open(send, "rb") if send else subprocess.DEVNULL
+    try:
+        running = subprocess.Popen(
+            command, cwd=place, env=environment, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            preexec_fn=limit_memory,
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        raise NoGit from None
+    finally:
+        if send:
+            source.close()
+    # The end of it says why it gave up.
+    complaint, both = b"", [running.stdout, running.stderr]
+    try:
+        while both:
+            ready = select.select(both, [], [], max(0, end - time.monotonic()))[0]
+            if not ready:
+                raise NoGit("time")
+            for one in ready:
+                data = os.read(one.fileno(), 64 << 10)
+                if not data:
+                    both.remove(one)
+                elif one is running.stderr:
+                    complaint = (complaint + data)[-MOST_LINE:]
+                else:
+                    yield data
+        code = running.wait(max(1, end - time.monotonic()))
+        if code:
+            is_memory = code == -signal.SIGKILL or any(one in complaint for one in (b"ut of memory", b"Cannot allocate memory", b"unable to create thread"))
+            raise NoGit("memory" if is_memory else "git")
+    except subprocess.TimeoutExpired:
+        raise NoGit("time") from None
+    finally:
+        running.stdout.close()
+        running.stderr.close()
+        if running.poll() is None:
+            running.kill()
+            running.wait()
+        Clock.left = end - time.monotonic()
+
+
+def said_by_git(*arguments):
+    found = b""
+    for data in ask_git(*arguments):
+        found += data
+        if len(found) > MOST_LINE:
+            raise NoGit
+    return found.decode("utf-8", "replace").strip("\n")
+
+
+def parts_by_git(*arguments, end=b"\0", **more):
+    rest = b""
+    for data in ask_git(*arguments, **more):
+        *whole, rest = (rest + data).split(end)
+        yield from whole
+        if len(rest) > 1 << 20:
+            raise NoGit
+    if rest:
+        yield rest
+
+
+def sum_by_git(*arguments):
+    """How many lines, and the sum of all of them as they are."""
+    lines_there, found = 0, hashlib.sha256()
+    for data in ask_git(*arguments):
+        lines_there += data.count(b"\n")
+        found.update(data)
+    return lines_there, found.hexdigest()
+
+
+def found_by_git(move, one, git, place):
+    """What the app has said too, and how many files were not counted."""
+    found = {}
+    for key, command in (
+        ("head", ("rev-parse", "--verify", "--quiet", "HEAD^{commit}")), ("branch", ("symbolic-ref", "--quiet", "--short", "HEAD")),
+    ):  # fmt: skip
+        try:
+            found[key] = said_by_git(git, place, *command)
+        except NoGit as error:
+            if error.word != "git":
+                raise
+            found[key] = None
+    heads = ("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads")
+    found["branches"], found["branches_sha256"] = sum_by_git(git, place, *heads)
+    found["stashes"], found["stashes_sha256"] = sum_by_git(git, place, "stash", "list", "--format=%H")
+    changed = new = 0
+    asked = outside(move) + "/asked"
+    remove(asked)
+    with contextlib.closing(Copy(asked)) as file:
+        for line in parts_by_git(
+            git, place, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"
+        ):  # fmt: skip
+            if line.startswith(b"??"):
+                new += 1
+            else:
+                changed += 1
+                file.write(line[3:] + b"\0")
+    filtered = 0
+    if changed:
+        for number, value in enumerate(parts_by_git(git, place, "check-attr", "-z", "--stdin", "filter", send=asked)):
+            filtered += number % 3 == 2 and value not in (b"unspecified", b"unset")
+    return {**found, "changed": changed - filtered, "new": new}, filtered
+
+
+class BadIndex(Exception):
+    """It has a path that git would never have written there."""
+
+
+def index_of(git, place):
+    """What git reads in its index. The file itself is another one after each `git status`. Git
+    looks at a name when it adds it, and not when it reads the file: with `.git/hooks/x` in it, the
+    next `git checkout -- .` would write that."""
+    found = hashlib.sha256()
+    for line in parts_by_git(git, place, "ls-files", "-z", "--stage", "-v"):
+        found.update(line + b"\0")
+        about_it, _, path = line.partition(b"\t")
+        mode, parts = about_it.split()[1], path.decode("utf-8", "surrogateescape").split("/")
+        if mode not in (b"100644", b"100755", b"120000", b"160000") or any(part in ("", ".", "..") or is_like_git(part) for part in parts):
+            raise BadIndex
+        if mode == b"120000" and is_like(LIKE_MODULES, parts[-1]):
+            raise BadIndex
+    return found.hexdigest()
+
+
+def ask_once(log, question, place, ask):
+    """What was found out about one repository. It is noted, so the next call goes on behind it. If
+    git's time runs out, that says something only about a repository that had all of it for
+    itself. Else the call ends, and the next one has fresh time."""
+    key = question, place
+    if key not in log.asked:
+        had_all = not Clock.is_used
+        found = ask()
+        if "time" in found["words"] and not had_all:
+            stop("failed", why="time")
+        log.remember(key, found)
+    return log.asked[key]
+
+
+REPLACES = re.compile(rb"\srefs/replace/")
+
+
+def replaces(path):
+    """Whether a `packed-refs` has a ref that shows another object in the place of one."""
+    rest = b""
+    with contextlib.suppress(FileNotFoundError), open(path, "rb") as file:
+        for data in iter(lambda: file.read(CHUNK), b""):
+            if REPLACES.search(rest + data):
+                return True
+            rest = data[-13:]
+    return False
+
+
+def look_at_index(git, place):
+    if replaces(git + "/packed-refs"):
+        return {"words": ["replace"]}
+    try:
+        index_of(git, place)
+    except BadIndex:
+        return {"words": ["index"]}
+    except NoGit as error:
+        return {"words": [error.word]}
+    return {"words": []}
+
+
+def history_lost(log, project, name, number):
+    """Whether a repository in this folder must not come, and why. Also those of worktrees in
+    other folders: their index is in here."""
+    tree = tree_of(log.move, number)
+    write_ties(log.move, name, tree, project.ties(name, lambda top: tree if top == name else f"{WORKSPACE}/{top}"))
+    for one in project.repositories.values():
+        if top_of(one.git) == name:
+            git = tree + one.git[len(name) :]
+            words = ask_once(log, "index", one.place, lambda git=git: look_at_index(git, tree))["words"]
+            if words:
+                return {"repository": one.place, "why": words[0]}
+    return None
+
+
+def look_into(move, one, git, place):
+    """What git sees in one repository, and in which words that differs from what the app said."""
+    said = {"words": []}
+    words = said["words"]
+    try:
+        said["index"] = index_of(git, place)
+        said["found"], said["filtered"] = found_by_git(move, one, git, place)
+        for what in ("head", "branch", "branches", "stashes", "changed", "new"):
+            keys = [what, what + "_sha256"] if what in ("branches", "stashes") else [what]
+            if any(said["found"][key] != one.said[key] for key in keys):
+                words.append(what)
+    except (NoGit, BadIndex) as error:
+        return {**said, "words": [getattr(error, "word", "git")]}
+    if one.kind != "worktree":
+        try:
+            for _ in ask_git(git, place, "fsck", "--connectivity-only", "--no-dangling", "--no-progress"):
+                pass
+        except NoGit as error:
+            words.append("fsck" if error.word == "git" else error.word)
+    return said
+
+
+def check(log, project, name, number, item):
+    """Whether git sees the same here as on the desktop."""
+    move, tree = log.move, tree_of(log.move, number)
+    names = names_of(log)
+
+    def base(top):
+        return tree if top == name else f"{WORKSPACE}/{names.get(top, top)}"
+
+    # Git looks behind them, so for now they say where everything is right now.
+    write_ties(move, name, tree, project.ties(name, base))
+    those = [one for one in project.repositories.values() if one.top == name]
+    item["repositories"], item["indexes"], differs, filtered = len(those), {}, [], 0
+    for one in those:
+        above = top_of(one.git)
+        git, place = base(above) + one.git[len(above) :], tree + one.place[len(name) :]
+        said = ask_once(log, "check", one.place, lambda one=one, git=git, place=place: look_into(move, one, git, place))
+        words = said["words"]
+        if "index" in said:
+            item["indexes"][one.place] = [one.git, said["index"]]
+        if "found" in said:
+            filtered += said["filtered"]
+            if one.place == name:
+                item["git"] = {key: value for key, value in said["found"].items() if not key.endswith("_sha256")}
+        if words:
+            differs.append({"repository": one.place, "what": words})
+    if differs:
+        item.update(said_of_all(differs))
+    if filtered:
+        item["filtered"] = filtered
+
+
+# Back
+
+
+def save_manifest(move, project, name, number, is_plain):
+    """What the folder is made of, to know one day whether it is still the same."""
+    new = f"{move.path}/folder-{number}.new"
+    remove(new)
+    tree = tree_of(move, number)
+    folders, files, links, made = project.parts(name, is_plain)
+    with contextlib.closing(Copy(new)) as raw, gzip.GzipFile(fileobj=Writes(raw), mode="wb", compresslevel=6, mtime=0) as file:
+        def write(*what):
+            file.write(json.dumps(what).encode() + b"\n")
+
+        for path in folders:
+            write("folder", path, rights(os.lstat(tree + path[len(name) :])))
+        for path, entry in files.items():
+            write("file", path, entry.size, entry.sha256, mode_of(entry))
+        for path, text in made.items():
+            write("file", path, *as_file(text))
+        for path, to in links.items():
+            write("link", path, to)
+        write("end")
+    os.rename(new, f"{move.path}/folder-{number}")
+    sync_directory(move.path)
+
+
+def rights(there):
+    return stat.S_IMODE(there.st_mode)
+
+
+def as_file(text):
+    data = text.encode()
+    return len(data), hashlib.sha256(data).hexdigest(), 0o644
+
+
+class Writes:
+    def __init__(self, copy):
+        self.write = lambda data: len(copy.write(bytes(data)))
+
+    def flush(self):
+        pass
+
+
+def read_manifest(move, number):
+    """None if it cannot be read to its end. Only there gzip says whether all of it is right."""
+    found, is_whole = {}, False
+    try:
+        with gzip.open(f"{move.path}/folder-{number}", "rb") as file:
+            for line in file:
+                kind, *rest = json.loads(line)
+                if kind == "end":
+                    is_whole = True
+                else:
+                    found[rest[0]] = (kind, *rest[1:])
+    except (OSError, EOFError, ValueError, TypeError, IndexError, RecursionError, zlib.error):
+        return None
+    return found if is_whole else None
+
+
+def wanted_in(log, name):
+    """What was placed, by its path with the name of the folder before it. None if nobody knows."""
+    item = log.found[name]
+    manifest = read_manifest(log.move, item["number"])
+    if manifest is not None:
+        manifest.update((path, ("file", *as_file(text))) for path, text in item.get("ties", {}).items())
+    return manifest
+
+
+def seen_in(root, is_known):
+    """Whether everything in a folder is known. For each thing, what tells whether it was touched
+    since. None if something is not."""
+    seen, blocked = {"": about_it(os.lstat(root))}, []
+    for above, folders, files, descriptor in os.fwalk(root, onerror=blocked.append, follow_symlinks=False):
+        inside = os.path.relpath(above, root)
+        for name in (*folders, *files):
+            there = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            path = name if inside == "." else f"{inside}/{name}"
+            if not is_known(path, name, there, descriptor):
+                return None
+            # Git gives this one a new time when it only reads it, as we let it do.
+            seen[path] = about_it(there, 0 if name.startswith("sharedindex.") else None)
+    return None if blocked else seen
+
+
+def about_it(there, at=None):
+    return there.st_ino, there.st_mode, there.st_size, there.st_mtime_ns if at is None else at
+
+
+def look_at(log, name):
+    """What was seen in it if it is as it was placed, or None, and then why it stays."""
+    item = log.found[name]
+    manifest = wanted_in(log, name)
+    indexes = item.get("indexes", {})
+    # If git could not look at one of them then, nobody can tell now.
+    if manifest is None or len(indexes) != item["repositories"]:
+        return None, "unsure"
+    root = place_of(log, name)
+    # That of a worktree in another folder is here too. Its own folder says what is in it.
+    tied = [log.found[other] for other in item["tied"] if other in log.found and is_placed(log.found[other])]
+    of_index = {git for other in tied for git, _ in other["indexes"].values()}
+    met = {name}
+
+    def is_known(path, last, there, descriptor):
+        path = f"{name}/{path}"
+        if is_index(path, of_index):
+            return stat.S_ISREG(there.st_mode)
+        met.add(path)
+        return is_as_placed(manifest.get(path), there, last, descriptor)
+
+    try:
+        if os.path.islink(root) or not is_as_placed(manifest[name], os.lstat(root), None, None):
+            return None, "changed"
+        seen = seen_in(root, is_known)
+    except (OSError, KeyError):
+        return None, "changed"
+    if seen is None or {path for path in manifest if not is_index(path, of_index)} - met:
+        return None, "changed"
+    names = names_of(log)
+    try:
+        # Only now, when the config is known to be ours.
+        for place, (git, wanted_index) in indexes.items():
+            git = f"{WORKSPACE}/{names.get(top_of(git), top_of(git))}{git[len(top_of(git)) :]}"
+            if index_of(git, root + place[len(name) :]) != wanted_index:
+                return None, "changed"
+    except BadIndex:
+        return None, "changed"
+    except NoGit:
+        return None, "unsure"
+    return seen, None
+
+
+def is_as_placed(wanted, there, last, descriptor):
+    kind, *rest = wanted or (None,)
+    if kind == "folder":
+        return stat.S_ISDIR(there.st_mode) and rights(there) == rest[0]
+    if kind == "link":
+        return stat.S_ISLNK(there.st_mode) and os.readlink(last, dir_fd=descriptor) == rest[0]
+    if kind != "file" or not stat.S_ISREG(there.st_mode) or (there.st_size, rights(there)) != (rest[0], rest[2]):
+        return False
+    file = os.open(last, READ, dir_fd=descriptor)
+    try:
+        return sum_of(file, rest[0]) == rest[1]
+    finally:
+        os.close(file)
+
+
+def top_of(path):
+    return path.split("/")[0]
+
+
+def is_index(path, gits):
+    above, _, last = path.rpartition("/")
+    return above in gits and bool(INDEX.fullmatch(last))
+
+
+def is_in_use(log, paths, most_age=0):
+    """Whether a process has its current folder or an open file there. Such a one would go on
+    writing wherever we move it."""
+    paths = [os.path.realpath(path) for path in paths]
+    inside = tuple(path + "/" for path in paths)
+    if not log.used or time.monotonic() - log.used[0] >= most_age:
+        log.used = time.monotonic(), used_paths()
+    return any(path in paths or path.startswith(inside) for path in log.used[1])
+
+
+def used_paths():
+    """Those of the processes of other users are not to be seen from here."""
+    found = set()
+    for process in os.listdir("/proc"):
+        if not process.isdigit() or int(process) == os.getpid():
+            continue
+        above = f"/proc/{process}"
+        links = [f"{above}/{one}" for one in ("cwd", "root", "exe")]
+        with contextlib.suppress(OSError):
+            links += [f"{above}/fd/{one}" for one in os.listdir(above + "/fd")]
+        for link in links:
+            with contextlib.suppress(OSError):
+                found.add(os.readlink(link))
+        with contextlib.suppress(OSError), open(above + "/maps", "rb") as file:
+            # A file can be written like memory, without being open any more.
+            found.update(os.fsdecode(line.split(None, 5)[-1].rstrip(b"\n")) for line in file if b"/" in line)
+    return found
+
+
+def lenders(log):
+    """Repositories that read in another one, in /workspace and in the home folder: which, and
+    where they read. None if there is too much to look at. It is looked for once in a call, also if
+    that did not come to its end: a hundred repositories would else take a hundred minutes."""
+    if log.lenders:
+        return log.lenders[0]
+    log.lenders = (None,)
+    found, todo, end = [], [WORKSPACE, os.path.dirname(CLAUDE)], time.monotonic() + WALK_SECONDS
+
+    def leads(path, those):
+        for one in those:
+            to = real(one)
+            if to:
+                found.append((path, to))
+
+    while todo:
+        if time.monotonic() > end or len(found) > MOST_LENDERS:
+            return None
+        path = todo.pop()
+        try:
+            with os.scandir(path) as inside:
+                entries = [(one.name, one.path, one.is_dir(follow_symlinks=False)) for one in inside]
+        except OSError:
+            continue
+        for name, below, is_folder in entries:
+            if is_folder:
+                if below != outside():
+                    todo.append(below)
+            elif name == "objects" and os.path.islink(below):
+                leads(path, [below])
+            elif name == ".git":
+                leads(path, [below] if os.path.islink(below) else first_lines(below, path)[:1])
+        if os.path.basename(path) == "objects":
+            leads(path, first_lines(path + "/info/alternates", path))
+    log.lenders = (found,)
+    return found
+
+
+def real(path):
+    """The place on the disk, or None if it can be none. It is said by a file that anybody may have
+    written."""
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def first_lines(path, base):
+    """Each line as a path."""
+    try:
+        # Whatever it is: a pipe would let us wait for ever.
+        file = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            text = os.fsdecode(os.read(file, 64 << 10)) if stat.S_ISREG(os.fstat(file).st_mode) else ""
+        finally:
+            os.close(file)
+    except OSError:
+        return []
+    # Git ends a line only here. Other signs can be in a name.
+    those = [one.rstrip("\r") for one in text.split("\n") if one.strip()]
+    return [os.path.join(base, one[len("gitdir: ") :] if one.startswith("gitdir: ") else one.strip('"')) for one in those]
+
+
+def is_borrowed(log, names):
+    """Whether somebody else's repository would be broken without these folders. Or None."""
+    all_of_them = lenders(log)
+    if all_of_them is None:
+        return None
+    roots = tuple(os.path.realpath(place_of(log, name)) + "/" for name in names)
+    return any((to + "/").startswith(roots) and not (os.path.realpath(path) + "/").startswith(roots) for path, to in all_of_them)
+
+
+def take_folders_back(log):
+    removed = stayed = 0
+    for name, item in list(log.found.items()):
+        if not is_placed(item):
+            continue
+        item = log.found[name]
+        if item["step"] in ("ended", "removing"):
+            if item["kind"] == "file":
+                take_loose(log, name, item)
+            else:
+                take_group(log, [other for other in item["tied"] if other in log.found and is_placed(log.found[other])])
+        item = log.found[name]
+        removed += item.get("removed", 0)
+        stayed += item["step"] == "stayed"
+    return removed, stayed
+
+
+def note_back(log, name, step, **more):
+    log.note(name, {**log.found[name], "step": step, "back": step, **more})
+
+
+def slots_of(log, name):
+    """What is out of its place, because we were killed or it could not go back there."""
+    gone, item = f"{outside(log.move)}/gone", log.found[name]
+    if item["kind"] == "file":
+        return [slot for slot in [f"loose-{name}"] if os.path.lexists(f"{gone}/{slot}")]
+    return [slot for slot in names_in(gone) if slot.startswith(f"{item['number']}-")]
+
+
+def loose_back(log, name):
+    for slot in slots_of(log, name):
+        give_back(f"{outside(log.move)}/gone/{slot}", WORKSPACE, name)
+
+
+def take_loose(log, name, item):
+    path = f"{WORKSPACE}/{name}"
+    make_our_own(log.move)
+    loose_back(log, name)
+    if not os.path.lexists(path):
+        return note_back(log, name, "gone")
+    if is_in_use(log, [path], 2):
+        return note_back(log, name, "stayed", back_why="in-use")
+    descriptor = os.open(WORKSPACE, DIRECTORY)
+    try:
+        slot = f"{outside(log.move)}/gone/loose-{name}"
+        is_removed = take(descriptor, name, slot, ("file", item["bytes"], item["sha256"], item["mode"]))
+    finally:
+        os.close(descriptor)
+    return note_back(log, name, "removed", removed=1) if is_removed else note_back(log, name, "stayed", back_why="changed")
+
+
+def make_our_own(move):
+    for path in (outside(), outside(move), outside(move) + "/back", outside(move) + "/gone"):
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(path, 0o700)
+    Files.is_ours(move)
+    if Lease.is_given is None:
+        Lease.look(outside(move) + "/lease")
+
+
+def away_of(log, name):
+    return f"{outside(log.move)}/back/{log.found[name]['number']}"
+
+
+def take_group(log, names):
+    """All of them, or none: a worktree is nothing without its repository."""
+    make_our_own(log.move)
+    steps = {log.found[name]["step"] for name in names}
+    if "removing" in steps and "ended" not in steps:
+        # It was decided, and all had been moved away. What is left is looked at one by one.
+        return finish_group(log, names)
+    for name in names:
+        # Killed before it was noted for all of them. Nothing was removed yet.
+        if log.found[name]["step"] == "removing":
+            log.note(name, {**log.found[name], "step": "ended"})
+    # Of one that was killed while it moved them, or removed some and whose note of that is damaged.
+    for name in names:
+        slots_back(log, name)
+        bring_back(log, name)
+    there = [name for name in names if os.path.lexists(place_of(log, name))]
+    seen, why = {}, None
+    if len(there) != len(names):
+        why = "changed"
+    elif is_in_use(log, [place_of(log, name) for name in names]):
+        why = "in-use"
+    for name in there:
+        if not why:
+            seen[name], why = look_at(log, name)
+    if not why and any(log.found[name]["repositories"] for name in names):
+        why = {True: "borrowed", None: "unsure"}.get(is_borrowed(log, names))
+    if not why:
+        for name in there:
+            try:
+                os.rename(place_of(log, name), away_of(log, name))
+            except OSError:
+                why = "changed"
+                break
+    # Whoever came or changed something while we looked keeps it.
+    if not why:
+        try:
+            sums = {name: sums_of_indexes(log, name) for name in names}
+        except OSError:
+            why = "changed"
+    if not why:
+        if is_in_use(log, [away_of(log, name) for name in names]):
+            why = "in-use"
+        elif any(touched(away_of(log, name), seen[name]) for name in names):
+            why = "changed"
+    if why:
+        for name in names:
+            bring_back(log, name)
+            if name in there:
+                note_back(log, name, "stayed", back_why=why)
+            elif log.found[name]["step"] != "removed":
+                note_back(log, name, "gone")
+        return None
+    sync_directory(outside(log.move) + "/back")
+    for name in names:
+        log.note(name, {**without(log.found[name], "is_left"), "step": "removing", "sums": sums[name]})
+    return finish_group(log, names)
+
+
+def sums_of_indexes(log, name):
+    """Git may have written them anew, so what is removed is what is there now."""
+    found, gits = {}, {git for one in log.found.values() for git, _ in one.get("indexes", {}).values()}
+    for git in gits:
+        if top_of(git) != name:
+            continue
+        above = away_of(log, name) + git[len(name) :]
+        for last in names_in(above):
+            if INDEX.fullmatch(last):
+                there = os.lstat(f"{above}/{last}")
+                file = os.open(f"{above}/{last}", READ)
+                try:
+                    found[f"{git}/{last}"] = ["file", there.st_size, sum_of(file, there.st_size), rights(there)]
+                finally:
+                    os.close(file)
+    return found
+
+
+def finish_group(log, names):
+    for name in names:
+        away, item = away_of(log, name), log.found[name]
+        if item["step"] != "removing":
+            continue
+        slots_back(log, name)
+        was_there = os.path.lexists(away)
+        if was_there:
+            remove_known(log, name, away)
+            slots_back(log, name)
+        if os.path.lexists(away):
+            bring_back(log, name)
+        elif was_there or not item.get("is_left"):
+            note_back(log, name, "removed", removed=item["files"])
+            continue
+        # Something was in it that we do not know, or that would not go.
+        note_back(log, name, "stayed", back_why="left", **what_is_left(log, name))
+
+
+def what_is_left(log, name):
+    """Of a folder that some of was removed from."""
+    left, mine = files_in(place_of(log, name)), wanted_in(log, name)
+    if mine is None:
+        return {"left": len(left), "removed": max(0, log.found[name]["files"] - len(left))}
+    old = sum(mine.get(f"{name}/{path}", ("",))[0] == "file" for path in left)
+    return {"left": len(left), "removed": max(0, log.found[name]["files"] - old)}
+
+
+def files_in(root):
+    """All that is no folder, by its path in there."""
+    return [os.path.relpath(f"{above}/{name}", root) for above, folders, files in os.walk(root)
+            for name in (*files, *(one for one in folders if os.path.islink(f"{above}/{one}")))]  # fmt: skip
+
+
+def remove_known(log, name, away):
+    """Removes what was placed, and only what is still that at this moment. Somebody can have
+    come in who is not to be seen from here, and what he writes stays."""
+    item = log.found[name]
+    wanted = {**(wanted_in(log, name) or {}), **item.get("sums", {})}
+    gone = f"{outside(log.move)}/gone"
+    order = {path: number for number, path in enumerate(order_of(log, name))}
+    if not order:
+        # Nobody knows any more what was placed.
+        return
+    inside = {}
+    for path, what in wanted.items():
+        if what[0] == "folder":
+            inside.setdefault(path, [])
+        else:
+            inside.setdefault(os.path.dirname(path), []).append(path)
+    for path in sorted(inside, reverse=True):
+        try:
+            with folder(path[len(name) + 1 :], None, away) as descriptor:
+                for one in inside[path]:
+                    take(descriptor, os.path.basename(one), f"{gone}/{item['number']}-{order[one]}", wanted[one])
+            place = away + path[len(name) :]
+            if rights(os.lstat(place)) == wanted.get(path, (None, None))[1]:
+                os.rmdir(place)
+        except Blocked:
+            pass
+        except OSError as error:
+            if error.errno in (errno.EIO, errno.EROFS):
+                raise
+
+
+def slots_back(log, name):
+    """If its folder is gone, something goes to the top of what is left. If our record is damaged, it
+    does so under a name that we give it."""
+    gone, away, slots = f"{outside(log.move)}/gone", away_of(log, name), slots_of(log, name)
+    if not slots:
+        return
+    order = order_of(log, name)
+    for slot in slots:
+        number = slot.partition("-")[2]
+        path = order[int(number)] if int(number) < len(order) else f"{name}/{LEFT_OVER}-{number}"
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(away, 0o755)
+        above, last = os.path.split(path[len(name) + 1 :])
+        try:
+            with folder(above, None, away) as descriptor:
+                give_back(f"{gone}/{slot}", descriptor, last)
+        except (Blocked, OSError):
+            give_back(f"{gone}/{slot}", away, last)
+
+
+def order_of(log, name):
+    """All paths that can be out of their place, each by the number that it has there. Those that git
+    has added come last: if that note is lost, the others keep their numbers."""
+    wanted = wanted_in(log, name)
+    return [] if wanted is None else [*sorted(wanted), *sorted(log.found[name].get("sums", {}).keys() - wanted.keys())]
+
+
+def show_rest(log):
+    """What still lies in our own folder, and our record does not say whose it is, goes together into
+    a folder that people see. That is noted like something that we placed."""
+    there, said = outside(log.move), set()
+    if os.path.islink(outside()):
+        return
+    for name, item in log.found.items():
+        # Of these it was said already where they lie.
+        if not item.get("is_rest") and ("rest" in item or item.get("to", "").startswith(OUTSIDE + "/")):
+            said |= {f"back/{item.get('number')}", *(f"gone/{slot}" for slot in slots_of(log, name))}
+    found = {f"{one}/{last}" for one in ("back", "gone") for last in names_in(f"{there}/{one}")} - said
+    if not found:
+        return
+    names = (LEFT_OVER + (f"-{number}" if number > 1 else "") for number in itertools.count(1))
+    name = next(one for one in names if one not in log.found and not os.path.lexists(f"{WORKSPACE}/{one}"))
+    item = {"kind": "folder", "step": "stayed", "status": "failed", "why": "unknown", "files": 0, "bytes": 0, "is_rest": True}
+    item.update(back="stayed", back_why="given-up")
+    log.note(name, item)
+    with contextlib.suppress(OSError):
+        os.mkdir(f"{WORKSPACE}/{name}", 0o755)
+    for one in sorted(found):
+        with contextlib.suppress(OSError):
+            move_folder(f"{there}/{one}", f"{WORKSPACE}/{name}/" + one.replace("back/", "folder-").replace("gone/", ""))
+    left = len(files_in(f"{WORKSPACE}/{name}"))
+    with contextlib.suppress(OSError):
+        # If nothing could be moved.
+        os.rmdir(f"{WORKSPACE}/{name}")
+    if any(os.path.lexists(f"{there}/{one}") for one in found):
+        item["rest"] = there[len(WORKSPACE) + 1 :]
+    log.note(name, {**item, "left": left})
+
+
+def rests_of(log):
+    return sum(bool(item.get("is_rest")) for item in log.found.values())
+
+
+def take(descriptor, last, slot, wanted):
+    """Removes one thing if it is what we placed. It is taken out of its place first: whoever
+    writes to its name from now on makes a new one, which stays."""
+    try:
+        os.rename(last, slot, src_dir_fd=descriptor)
+    except OSError:
+        return False
+    try:
+        is_removed = remove_same_thing(slot, wanted)
+    except OSError:
+        is_removed = False
+    if not is_removed:
+        give_back(slot, descriptor, last)
+    return is_removed
+
+
+class Lease:
+    """Whether this disk tells who else has a file open. There are some that refuse to for every
+    file, and then that says nothing about anybody. None: nobody has looked yet."""
+
+    is_given = None
+
+    @classmethod
+    def look(cls, path):
+        """With a file that nobody else can have."""
+        cls.is_given = True
+        remove(path)
+        with contextlib.suppress(OSError):
+            os.close(os.open(path, NEW, 0o600))
+            file = os.open(path, READ)
+            try:
+                fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            except BlockingIOError:
+                cls.is_given = False
+            finally:
+                os.close(file)
+        remove(path)
+
+
+def remove_same_thing(slot, wanted):
+    there = os.lstat(slot)
+    if wanted[0] == "link":
+        is_same = stat.S_ISLNK(there.st_mode) and os.readlink(slot) == wanted[1]
+        if is_same:
+            os.remove(slot)
+        return is_same
+    if not stat.S_ISREG(there.st_mode) or (there.st_size, rights(there)) != (wanted[1], wanted[3]):
+        return False
+    file = os.open(slot, READ)
+    try:
+        # Only given if nobody else has it open, and whoever opens it then takes it from us. Not
+        # every disk knows this.
+        has_it = True
+        try:
+            fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        except BlockingIOError:
+            if Lease.is_given:
+                return False
+            has_it = False
+        except OSError:
+            has_it = False
+        if sum_of(file, wanted[1]) != wanted[2] or (has_it and fcntl.fcntl(file, fcntl.F_GETLEASE) != fcntl.F_WRLCK):
+            return False
+        os.remove(slot)
+        return True
+    finally:
+        os.close(file)
+
+
+def give_back(slot, above, last):
+    """To where it was, or beside if somebody has made something of that name meanwhile."""
+    descriptor = os.open(above, DIRECTORY) if isinstance(above, str) else above
+    try:
+        for number in range(1, MOST_BESIDE + 1):
+            to = last if number == 1 else f"{last[:50]}-{number}"
+            try:
+                os.link(slot, to, dst_dir_fd=descriptor, follow_symlinks=False)
+            except FileExistsError:
+                if not is_same(slot, descriptor, to):
+                    continue
+                # We were killed before the first name was removed.
+            except OSError:
+                # Not every disk has a second name for a file.
+                if is_name_there(descriptor, to):
+                    continue
+                os.rename(slot, to, dst_dir_fd=descriptor)
+                return
+            os.remove(slot)
+            return
+    finally:
+        if descriptor is not above:
+            os.close(descriptor)
+
+
+def is_same(slot, descriptor, name):
+    try:
+        return os.path.samestat(os.lstat(slot), os.stat(name, dir_fd=descriptor, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
+
+
+def is_name_there(descriptor, name):
+    try:
+        os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def place_of(log, name):
+    return f"{WORKSPACE}/{log.found[name].get('to', name)}"
+
+
+def touched(root, seen):
+    try:
+        return seen_in(root, lambda *_: True) != seen
+    except OSError:
+        return True
+
+
+def bring_back(log, name, is_last=False):
+    """Out of our own folder to where people see it. Its new name is noted before it has it. If it
+    is the last chance and it does not go, then it is said where it lies."""
+    away, item = away_of(log, name), log.found[name]
+    if not os.path.lexists(away):
+        return
+    old = item.get("to", name)
+    for number in range(MOST_BESIDE + 1):
+        to = old if not number else beside(name, number)
+        if not is_free(to):
+            continue
+        try:
+            if to != old or item["step"] == "removing":
+                more = {"why": "taken"} if to != old else {}
+                log.note(name, {**log.found[name], "to": to, **more, "is_left": True})
+            move_folder(away, f"{WORKSPACE}/{to}")
+            return
+        except OSError as error:
+            if error.errno in (errno.EIO, errno.EROFS) and not is_last:
+                raise
+    if not is_last:
+        stop("failed", why="a folder could not be put back")
+    log.note(name, {**log.found[name], "to": away[len(WORKSPACE) + 1 :], "why": "in-the-way"})
+
+
+def move_folder(source, target):
+    try:
+        os.rename(source, target)
+    except PermissionError:
+        # It can only go elsewhere if one may write in it.
+        mode = rights(os.lstat(source))
+        os.chmod(source, mode | 0o700)
+        try:
+            os.rename(source, target)
+        except OSError:
+            os.chmod(source, mode)
+            raise
+        os.chmod(target, mode)
+
+
+FORMATS = (1, 2)
+FORMS[2] = Files
+MORE_VERBS["look"] = (look, [(lambda text: len(text) <= MOST_PLAN,)])
