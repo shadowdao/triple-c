@@ -1,6 +1,6 @@
 //! Keys in the names, the contents and the history of a project.
 
-use super::super::super::folders::shown::Key;
+use super::super::super::folders::shown::{History, Key};
 use super::super::super::folders::sort::Why;
 use super::*;
 
@@ -20,6 +20,11 @@ fn listed(keys: &[Key]) -> Vec<(String, Why, bool)> {
         .collect();
     all.sort();
     all
+}
+
+fn reasons_of(history: &History) -> Vec<(&str, Why)> {
+    let all = history.reasons.iter();
+    all.map(|one| (one.name.as_str(), one.why)).collect()
 }
 
 #[tokio::test]
@@ -59,7 +64,12 @@ async fn what_looks_like_a_key_is_never_ticked_also_if_git_tracks_it() {
     // The history has the name of the one, so it needs a yes too.
     let history = &repository(&shown, "shop").history;
     assert!(history.needs_yes && !history.is_unsure, "{history:?}");
-    assert_eq!(history.keys.names, ["deploy.key"]);
+    let reasons = [
+        ("deploy.key", Why::Key),
+        // Its name says nothing, but git has the file.
+        ("src/client.rs", Why::HasKey),
+    ];
+    assert_eq!(reasons_of(history), reasons);
     let mut choice = Choice {
         history: strings(&["shop"]),
         ..only(&["shop"])
@@ -189,18 +199,18 @@ async fn a_program_about_keys_is_doubtful_if_nothing_is_found_in_all_of_it() {
     let history = &repository(&shown, "shop").history;
     assert!(history.needs_yes);
     assert_eq!(
-        history.keys.names,
+        reasons_of(history),
         [
-            "data/credentials.json",
-            "ssh/id_rsa.py",
-            "binary/secrets.py",
-            "credentials.py",
-            "large/secrets.py",
-            "late/secrets.py",
-            "secrets.py",
-            "src/secrets.rs",
-            "src/ssh_keys.rs",
-            "wifi/secrets.py",
+            ("data/credentials.json", Why::Key),
+            ("ssh/id_rsa.py", Why::Key),
+            ("binary/secrets.py", Why::HasKey),
+            ("large/secrets.py", Why::HasKey),
+            ("late/secrets.py", Why::HasKey),
+            ("secrets.py", Why::HasKey),
+            ("wifi/secrets.py", Why::HasKey),
+            ("credentials.py", Why::Doubtful),
+            ("src/secrets.rs", Why::Doubtful),
+            ("src/ssh_keys.rs", Why::Doubtful),
         ]
     );
 }
@@ -217,9 +227,10 @@ async fn names_of_keys_themselves_are_not_lost_among_programs_about_keys() {
     world.commit("shop", "many");
     let shown = world.folders().await.shown();
     let history = &repository(&shown, "shop").history;
-    assert_eq!(history.keys.names[0], "z/server.pem");
-    assert_eq!(history.keys.names[1], "a0000/secrets.rs");
-    assert_eq!(history.keys.count, 1_501);
+    let reasons = reasons_of(history);
+    assert_eq!(reasons[0], ("z/server.pem", Why::Key));
+    assert_eq!(reasons[1], ("a0000/secrets.rs", Why::Doubtful));
+    assert_eq!(reasons.len() as u64 + history.more_reasons, 1_501);
 }
 
 /// When a folder is ticked that can be made again, the keys in it are asked about too.
@@ -238,6 +249,140 @@ async fn keys_in_what_is_ticked_besides_stay_until_they_are_ticked() {
     let sent: Vec<&str> = files_of(&chosen);
     let sent = sent.iter().filter(|path| path.contains("node_modules"));
     assert_eq!(sent.collect::<Vec<_>>(), [&"shop/node_modules/a/index.js"]);
+}
+
+/// What stays as a file would come in the objects all the same.
+#[tokio::test]
+async fn a_key_in_what_git_has_needs_a_yes_for_the_history() {
+    let world = World::new();
+    for place in ["content", "staged", "doubtful", "main", "fine"] {
+        world.repository(place);
+        world.git(place, &["reset", "-q", "--hard"]);
+    }
+    world.work("content/deploy.yml", format!("t: {}\n", token()));
+    world.commit("content", "with a token");
+    world.work("staged/.env", "PASSWORD=sommerwiese\n");
+    world.git("staged", &["add", ".env"]);
+    // It is gone from the folder, and git still has it.
+    world.work("staged/gone.pem", "x");
+    world.git("staged", &["add", "gone.pem"]);
+    std::fs::remove_file(world.workspace.join("staged/gone.pem")).unwrap();
+    world.work("doubtful/src/secrets.rs", "pub mod tests;\n");
+    world.commit("doubtful", "a program about keys");
+    // The objects of a worktree are in its main repository.
+    world.git("main", &["worktree", "add", "-q", "../tree", "-b", "tree"]);
+    world.work("tree/notes.txt", token());
+    world.work("tree/.env", "A=b");
+    world.git("tree", &["add", "notes.txt", ".env"]);
+    // Not in git: the file stays, and nothing of it is in the history.
+    world.work("fine/.env", "A=b");
+    world.work("fine/notes.txt", token());
+    let shown = world.folders().await.shown();
+    for (place, wanted) in [
+        ("content", &[("deploy.yml", Why::HasKey)][..]),
+        ("staged", &[(".env", Why::Key), ("gone.pem", Why::Key)]),
+        ("doubtful", &[("src/secrets.rs", Why::Doubtful)]),
+        ("main", &[(".env", Why::Key), ("notes.txt", Why::HasKey)]),
+        ("tree", &[]),
+        ("fine", &[]),
+    ] {
+        let history = &repository(&shown, place).history;
+        assert_eq!(reasons_of(history), wanted, "{place}");
+        assert_eq!(history.needs_yes, !wanted.is_empty(), "{place}");
+        if place == "tree" {
+            continue;
+        }
+        let chosen = world.chosen(&only(&[place])).await;
+        let comes = chosen.repositories.len();
+        assert_eq!(comes, usize::from(wanted.is_empty()), "{place}");
+        let choice = Choice {
+            history: strings(&[place]),
+            ..only(&[place])
+        };
+        assert_eq!(world.chosen(&choice).await.repositories.len(), 1, "{place}");
+    }
+}
+
+/// A page shows everything once, and asks again with what was ticked before.
+#[tokio::test]
+async fn the_same_folders_can_be_chosen_from_again_and_again() {
+    let world = World::new();
+    world.repository("shop");
+    world.work("shop/node_modules/a/index.js", "1");
+    world.work("shop/node_modules/a/.envrc", "x=1");
+    // What can be made again in such a folder is a part of it.
+    world.work("shop/node_modules/a/node_modules/b/index.js", "1");
+    world.work("shop/.envrc", "x=1");
+    let mut folders = world.folders().await;
+    let mut choice = Choice {
+        more: strings(&["shop/node_modules", "shop/ignored"]),
+        ..only(&["shop"])
+    };
+    for _ in 0..2 {
+        let answer = folders.choose(&world.inside(), &choice).await.unwrap();
+        let Answer::Ask(open) = answer else {
+            panic!("{answer:?}")
+        };
+        choice.runs = open.into_iter().map(|(_, path)| path).collect();
+        let chosen = ready(folders.choose(&world.inside(), &choice).await);
+        let sent = files_of(&chosen);
+        for path in [
+            "shop/node_modules/a/index.js",
+            "shop/node_modules/a/node_modules/b/index.js",
+            "shop/ignored/two",
+            "shop/.envrc",
+        ] {
+            assert!(sent.contains(&path), "{path}: {sent:?}");
+        }
+        // Less than before.
+        let less = ready(
+            folders
+                .choose(
+                    &world.inside(),
+                    &Choice {
+                        more: strings(&[]),
+                        ..choice.clone()
+                    },
+                )
+                .await,
+        );
+        assert!(!files_of(&less)
+            .iter()
+            .any(|path| path.contains("node_modules")));
+        choice.runs.clear();
+    }
+}
+
+/// The page shows no such line, so whoever asks for one has seen something else.
+#[tokio::test]
+async fn an_ignored_key_is_no_line_and_needs_its_own_tick() {
+    let world = World::new();
+    world.repository("shop");
+    world.work("shop/secret.log", "x");
+    world.work("shop/plain.log", token());
+    world.work("shop/ignored/id_rsa", "x");
+    let mut folders = world.folders().await;
+    for path in ["shop/secret.log", "shop/plain.log"] {
+        let line = Choice {
+            more: strings(&[path]),
+            ..only(&["shop"])
+        };
+        let answer = folders.choose(&world.inside(), &line).await;
+        assert!(matches!(answer, Err(MoveError::Changed { .. })), "{path}");
+        let key = Choice {
+            keys: strings(&[path]),
+            ..only(&["shop"])
+        };
+        let chosen = ready(folders.choose(&world.inside(), &key).await);
+        assert!(files_of(&chosen).contains(&path), "{path}");
+    }
+    let folder = Choice {
+        more: strings(&["shop/ignored"]),
+        ..only(&["shop"])
+    };
+    let chosen = ready(folders.choose(&world.inside(), &folder).await);
+    let sent = files_of(&chosen);
+    assert!(sent.contains(&"shop/ignored/two") && !sent.contains(&"shop/ignored/id_rsa"));
 }
 
 /// Each way in which a key can still be in the objects when no branch shows it any more.
@@ -284,7 +429,10 @@ async fn names_of_keys_are_found_everywhere_in_a_history() {
         ("fine", &[]),
     ] {
         let history = &repository(&shown, place).history;
-        assert_eq!(history.keys.names, wanted, "{place}");
+        let names: Vec<&str> = reasons_of(history).iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, wanted, "{place}");
+        // Also where nothing was found, a page has to say what nobody can know.
+        assert!(history.is_only_by_names);
         assert_eq!(history.needs_yes, !wanted.is_empty(), "{place}");
         // Without a yes only the files come.
         let chosen = world.chosen(&only(&[place])).await;

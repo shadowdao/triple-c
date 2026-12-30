@@ -21,6 +21,7 @@ use super::config::{autocrlf, Setting};
 use super::names::{in_git, is_like_git, is_ref, is_sum, Stage};
 use super::repositories::Repository;
 use super::search::{named, Named};
+use super::sort::Why;
 use super::tree::{mark, next, Id, Kind, Seen, Tree};
 use crate::move_to_web::error::MoveError;
 use crate::move_to_web::inside::{self, Inside};
@@ -189,16 +190,54 @@ impl Sum {
     }
 }
 
-/// Names of keys in the history.
+/// What looks like a key in the history, the index, or a file that git has. **In the history
+/// itself only names were looked at**, and what nothing points to has none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct History {
-    /// Names that are those of a key themselves come before those of programs about keys
-    /// (`true`). Only the names are known, so all of them need a yes.
-    pub keys: BTreeSet<(bool, String)>,
+    /// Names of keys, then files with one in them, then what is doubtful. All need a yes.
+    pub keys: BTreeSet<(Why, String)>,
     /// More than are kept.
     pub more: u64,
     /// Not all of it was looked through.
     pub is_unsure: bool,
+}
+
+/// What the name alone says, below the folder of the repository.
+pub fn by_name(path: &str) -> Option<Why> {
+    let parts: Vec<&str> = path.split('/').collect();
+    match named(&parts) {
+        Named::Key | Named::IsToken => Some(Why::Key),
+        Named::AboutKeys => Some(Why::Doubtful),
+        Named::Fine | Named::Doubtful => None,
+    }
+}
+
+impl History {
+    fn name(&mut self, path: &str) {
+        if let Some(why) = by_name(path) {
+            self.add(why, path);
+        }
+    }
+
+    /// Below the folder of the repository.
+    pub fn add(&mut self, why: Why, path: &str) {
+        let path = keys::blanked_path(path);
+        // The first of these is the one to tell.
+        for other in [Why::Key, Why::HasKey, Why::Doubtful] {
+            let other = (other, path.clone());
+            if other.0 < why && self.keys.contains(&other) {
+                return;
+            }
+            if other.0 > why {
+                self.keys.remove(&other);
+            }
+        }
+        self.keys.insert((why, path));
+        if self.keys.len() > MOST_NAMED {
+            self.keys.pop_last();
+            self.more += 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -259,13 +298,9 @@ pub async fn ask(
                 return Ok((tree, all));
             }
             let place = all[number].place;
-            all[number].known = from.known(&mut tree, place)?;
-            if all[number].is_worktree() {
-                if let Some(known) = &mut all[number].known {
-                    // That is a matter of its main repository.
-                    known.history = History::default();
-                }
-            }
+            // That of a worktree is a matter of its main repository.
+            let has_history = !all[number].is_worktree();
+            all[number].known = from.known(&mut tree, place, has_history)?;
         }
         if from.control()? != "=all" {
             return Err(MoveError::Unexpected);
@@ -372,7 +407,12 @@ impl<'a> Parts<'a> {
     }
 
     /// None if git could not say all of it.
-    fn known(&mut self, tree: &mut Tree, place: Id) -> Result<Option<Known>, MoveError> {
+    fn known(
+        &mut self,
+        tree: &mut Tree,
+        place: Id,
+        has_history: bool,
+    ) -> Result<Option<Known>, MoveError> {
         let mut known = Known {
             settings: Vec::new(),
             filemode: true,
@@ -389,15 +429,14 @@ impl<'a> Parts<'a> {
             gone: 0,
             has_bad_index: false,
             ahead: None,
-            // Until it was looked through.
-            history: History {
-                is_unsure: true,
-                ..History::default()
-            },
+            history: History::default(),
             before: BTreeMap::new(),
             after: BTreeMap::new(),
         };
         let (mut good, mut heard) = (BTreeSet::new(), BTreeSet::new());
+        // Names that were looked at: one can come with each commit.
+        let mut names = Names::default();
+        let mut is_through = !has_history;
         let mut filtered: HashSet<String> = HashSet::new();
         loop {
             let control = self.control()?;
@@ -443,7 +482,7 @@ impl<'a> Parts<'a> {
                     is_good
                 }
                 "refs" => self.refs(&mut known)?,
-                "tracked" => self.tracked(tree, place, &mut known)?,
+                "tracked" => self.tracked(tree, place, &mut names, &mut known)?,
                 "filtered" => self.each(|record| {
                     if set(tree, place, record, mark::FILTERED).is_none() {
                         filtered.insert(String::from_utf8_lossy(record).into_owned());
@@ -456,7 +495,7 @@ impl<'a> Parts<'a> {
                     true
                 }
                 "history" => {
-                    known.history = self.history()?;
+                    is_through = self.history(&mut names, &mut known.history)?;
                     true
                 }
                 _ => return Err(MoveError::Unexpected),
@@ -465,6 +504,7 @@ impl<'a> Parts<'a> {
                 good.insert(part.to_string());
             }
         }
+        known.history.is_unsure = !is_through;
         const NEEDED: &[&str] = &[
             "before", "config", "settings", "others", "head", "branch", "branches", "stashes",
             "refs", "tracked", "filtered", "status", "after",
@@ -533,6 +573,7 @@ impl<'a> Parts<'a> {
         &mut self,
         tree: &mut Tree,
         place: Id,
+        names: &mut Names,
         known: &mut Known,
     ) -> Result<bool, MoveError> {
         self.each(|record| {
@@ -543,6 +584,9 @@ impl<'a> Parts<'a> {
             let mut about = about.split(' ');
             let (tag, mode) = (about.next().unwrap_or(""), about.next().unwrap_or(""));
             known.has_bad_index |= is_bad(mode, path);
+            if names.is_new(path) {
+                known.history.name(&String::from_utf8_lossy(path));
+            }
             let mut marks = mark::TRACKED;
             if mode == "100755" {
                 marks |= mark::INDEX_RUNS;
@@ -583,33 +627,25 @@ impl<'a> Parts<'a> {
         })
     }
 
-    fn history(&mut self) -> Result<History, MoveError> {
-        let mut found = History::default();
-        let mut remembered: HashSet<u64> = HashSet::new();
-        let hasher = RandomState::new();
-        let is_good = self.each(|record| {
-            // One name can come with each commit.
-            let is_new =
-                remembered.len() >= MOST_REMEMBERED || remembered.insert(hasher.hash_one(record));
-            if !is_new {
-                return Ok(());
-            }
-            let path = String::from_utf8_lossy(record);
-            let parts: Vec<&str> = path.split('/').collect();
-            let is_about = match named(&parts) {
-                Named::Key | Named::IsToken => false,
-                Named::AboutKeys => true,
-                Named::Fine | Named::Doubtful => return Ok(()),
-            };
-            found.keys.insert((is_about, keys::blanked_path(&path)));
-            if found.keys.len() > MOST_NAMED {
-                found.keys.pop_last();
-                found.more += 1;
+    fn history(&mut self, names: &mut Names, found: &mut History) -> Result<bool, MoveError> {
+        self.each(|record| {
+            if names.is_new(record) {
+                found.name(&String::from_utf8_lossy(record));
             }
             Ok(())
-        })?;
-        found.is_unsure = !is_good;
-        Ok(found)
+        })
+    }
+}
+
+#[derive(Default)]
+struct Names {
+    seen: HashSet<u64>,
+    hasher: RandomState,
+}
+
+impl Names {
+    fn is_new(&mut self, name: &[u8]) -> bool {
+        self.seen.len() >= MOST_REMEMBERED || self.seen.insert(self.hasher.hash_one(name))
     }
 }
 

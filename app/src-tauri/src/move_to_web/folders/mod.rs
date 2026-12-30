@@ -16,7 +16,7 @@
 //! - `again.rs`: a repository that changes while it is read.
 //! - `shown.rs`: what a page is told, never more than it can show.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub mod again;
 pub mod ask;
@@ -35,9 +35,9 @@ use super::error::MoveError;
 use super::inside::Inside;
 use super::keys;
 use names::is_ref;
-use repositories::{Obstacle, Repository};
-use sort::Sorted;
-use tree::{Id, Kind, Tree};
+use repositories::{Belongs, Obstacle, Repository};
+use sort::{Sorted, Why};
+use tree::{mark, Id, Kind, Tree};
 
 /// How often everything is looked at until nothing has changed meanwhile.
 const ROUNDS: usize = 3;
@@ -88,6 +88,7 @@ pub async fn look(inside: &Inside) -> Result<Folders, MoveError> {
     let asked = sort::to_search(&tree, &sorted);
     search::look_into(inside, &mut tree, asked).await?;
     let sorted = sort::sort(&tree, &repositories, &none);
+    say_what_git_has(&tree, &mut repositories);
     let without_rights = sort::without_rights(&tree);
     Ok(Folders {
         tree,
@@ -96,6 +97,45 @@ pub async fn look(inside: &Inside) -> Result<Folders, MoveError> {
         workspace: inside.workspace(),
         without_rights,
     })
+}
+
+/// A key in a file that git has is most often in its objects too, also if the file itself
+/// stays. Those of a worktree or its index are in its main repository.
+fn say_what_git_has(tree: &Tree, all: &mut [Repository]) {
+    let places: HashMap<Id, usize> = all
+        .iter()
+        .enumerate()
+        .map(|(number, one)| (one.place, number))
+        .collect();
+    for id in tree.ids() {
+        if tree[id].kind != Kind::File || !tree[id].has(mark::TRACKED) {
+            continue;
+        }
+        let Some(why) = sort::key(tree, id) else {
+            continue;
+        };
+        let number = tree.up(id).find_map(|above| places.get(&above).copied());
+        let Some(number) = number else { continue };
+        let path = tree.path_in(id, all[number].place);
+        // All names in the index were looked at, but not the folders above the repository.
+        let is_known = why != Why::HasKey && ask::by_name(&path).is_some();
+        if let Some(known) = all[number].known.as_mut().filter(|_| !is_known) {
+            known.history.add(why, &path);
+        }
+    }
+    for number in 0..all.len() {
+        let Belongs::Worktree(of, _) = all[number].belongs else {
+            continue;
+        };
+        let known = all[number].known.as_mut();
+        let found = known.map(|known| std::mem::take(&mut known.history));
+        if let (Some(found), Some(main)) = (found, &mut all[of].known) {
+            main.history.more += found.more;
+            for (why, path) in found.keys {
+                main.history.add(why, &path);
+            }
+        }
+    }
 }
 
 /// What stands in the way of the history, by what git says.

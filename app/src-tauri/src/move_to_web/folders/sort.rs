@@ -99,6 +99,8 @@ struct Above {
     off: Option<(Line, Why)>,
     /// Somebody has ticked it, or a folder above.
     is_ticked: bool,
+    /// In something ticked that can be made again: what else can be is a part of it.
+    is_remade: bool,
     /// In the `.git` of this one.
     git: Option<u32>,
     stays: Option<Why>,
@@ -129,6 +131,7 @@ pub fn sort(tree: &Tree, all: &[Repository], ticks: &HashSet<Id>) -> Sorted {
             repository: None,
             off: None,
             is_ticked: false,
+            is_remade: false,
             git: None,
             stays: None,
             is_known: false,
@@ -200,8 +203,10 @@ pub fn sort(tree: &Tree, all: &[Repository], ticks: &HashSet<Id>) -> Sorted {
                 here.repository = None;
                 here.is_known = false;
             }
-            if REMADE.contains(&name) && here.off.is_none_or(|(_, why)| why != Why::Remade) {
+            let is_in_one = here.is_remade || matches!(here.off, Some((_, Why::Remade)));
+            if REMADE.contains(&name) && !is_in_one {
                 here.is_ticked = ticks.contains(&id);
+                here.is_remade = here.is_ticked;
                 here.off = (!here.is_ticked).then_some((id, Why::Remade));
             }
             above[id as usize] = here;
@@ -324,7 +329,7 @@ fn find_keys(tree: &Tree, found: &mut Sorted, ticks: &HashSet<Id>) {
     }
 }
 
-fn key(tree: &Tree, id: Id) -> Option<Why> {
+pub fn key(tree: &Tree, id: Id) -> Option<Why> {
     match name_of(tree, id) {
         Named::Key | Named::IsToken => Some(Why::Key),
         _ if tree[id].has(mark::HAS_KEY) => Some(Why::HasKey),

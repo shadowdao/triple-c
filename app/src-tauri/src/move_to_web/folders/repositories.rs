@@ -105,8 +105,9 @@ impl Repository {
         }
     }
 
-    /// There are names of keys in its history, or nobody could look through all of
-    /// it. So it only comes if somebody says yes to that.
+    /// There may be a key in its history, or nobody could look through all of it. So it
+    /// only comes if somebody says yes to that. Of a worktree the main repository is asked
+    /// about, which has its objects.
     pub fn needs_yes(&self) -> bool {
         let Some(known) = &self.known else {
             return false;

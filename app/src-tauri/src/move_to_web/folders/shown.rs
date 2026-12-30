@@ -23,6 +23,7 @@ const MOST_FOLDERS: usize = 1_000;
 const MOST_LINES: usize = 200;
 const MOST_KEYS: usize = 500;
 const MOST_NAMES: usize = 20;
+const MOST_REASONS: usize = 100;
 const MOST_NAME: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -72,10 +73,23 @@ pub struct Runs {
     pub word: Word,
 }
 
+/// Something in a history that may be a key, below the folder of the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reason {
+    pub name: String,
+    /// `key`: by a name in the history or the index. `has-key`: there is one in the file as it
+    /// is now. `doubtful`: a program with a word of keys in its name.
+    pub why: Why,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct History {
-    /// Names of keys in it.
-    pub keys: Named,
+    pub reasons: Vec<Reason>,
+    pub more_reasons: u64,
+    /// **To be said with each history that can come**, also if there is no reason: only names
+    /// were looked at in it. A key in an older version of a harmless file, or in what nothing
+    /// points to any more, such as a dropped stash, would come too.
+    pub is_only_by_names: bool,
     /// Not all of it could be looked through.
     pub is_unsure: bool,
     /// It only comes if somebody says yes to that.
@@ -343,16 +357,19 @@ impl Folders {
                 is_all_pushed: changed == 0 && known.is_some_and(has_all),
                 obstacles,
                 history: History {
-                    keys: known.map_or_else(Named::default, |known| Named {
-                        count: known.history.keys.len() as u64 + known.history.more,
-                        names: known
-                            .history
-                            .keys
-                            .iter()
-                            .take(MOST_NAMES)
-                            .map(|(_, one)| name(one))
-                            .collect(),
+                    reasons: known.map_or_else(Vec::new, |known| {
+                        let all = known.history.keys.iter().take(MOST_REASONS);
+                        all.map(|(why, one)| Reason {
+                            name: name(one),
+                            why: *why,
+                        })
+                        .collect()
                     }),
+                    more_reasons: known.map_or(0, |known| {
+                        known.history.more
+                            + known.history.keys.len().saturating_sub(MOST_REASONS) as u64
+                    }),
+                    is_only_by_names: known.is_some(),
                     is_unsure: known.is_some_and(|known| known.history.is_unsure),
                     needs_yes: one.needs_yes(),
                     amount: std::mem::take(&mut sizes[number]),

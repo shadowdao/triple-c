@@ -167,9 +167,20 @@ impl Folders {
             }
         }
         let mut ticks = HashSet::new();
+        // As it was shown, without the ticks of an earlier choice. A line that is a key
+        // itself, or has nothing else in it, was not shown.
+        let shown = sort(&self.tree, &self.repositories, &ticks);
+        let lines: HashSet<Id> = shown
+            .fates
+            .iter()
+            .filter_map(|fate| match fate {
+                Fate::Off(line) => Some(*line),
+                _ => None,
+            })
+            .collect();
         for path in &choice.more {
             let id = find(path)?;
-            if !self.sorted.lines.contains_key(&id) {
+            if !lines.contains(&id) {
                 return Err(changed(path));
             }
             ticks.insert(id);
