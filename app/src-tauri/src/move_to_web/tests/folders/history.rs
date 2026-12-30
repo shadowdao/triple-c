@@ -105,6 +105,11 @@ async fn each_single_thing_that_is_not_known_asks() {
         (
             "not there",
             |all, at| one(all, at).not_there = 1,
+            &[Open::Gone],
+        ),
+        (
+            "not seen",
+            |all, at| one(all, at).not_seen = 1,
             &[Open::Files],
         ),
         ("more", |all, at| one(all, at).names.more = 1, &[]),
@@ -141,6 +146,7 @@ async fn each_single_thing_that_is_not_known_asks() {
                 Open::Index,
                 Open::Hidden,
                 Open::Files,
+                Open::Gone,
             ],
         ),
         (
@@ -186,11 +192,31 @@ async fn each_single_thing_that_is_not_known_asks() {
     }
 }
 
+/// Git knows that it is there, and we do not.
+#[tokio::test]
+async fn a_file_in_a_folder_that_cannot_be_listed_is_not_taken_for_gone() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let world = World::new();
+    sh(&world, &format!("{CLEAN} mkdir closed; echo x >closed/x; git add .; git commit -qm two; chmod 311 closed"));
+    let shown = world.folders().await.shown();
+    sh(&world, "chmod 755 shop/closed");
+    let history = &repository(&shown, "shop").history;
+    assert_eq!(history.open, [Open::Files].into());
+}
+
 /// The same with real git: whatever keeps somebody from knowing is a reason to ask.
 #[tokio::test]
 async fn whatever_git_or_a_folder_hides_asks() {
     let env = "printf x >.env; git add -f .env";
-    let not_asked = [Open::Git, Open::Index, Open::Worktree, Open::Files];
+    let not_asked = [
+        Open::Git,
+        Open::Index,
+        Open::Worktree,
+        Open::Files,
+        Open::Gone,
+    ];
     let cases: Vec<(&str, String, Vec<Open>)> = vec![
         (
             "a graft hides older commits",
@@ -212,7 +238,12 @@ async fn whatever_git_or_a_folder_hides_asks() {
             "git tag -a one -m one HEAD^{tree}; git tag -a two -m two one; git tag -d one".into(),
             vec![Open::Hidden],
         ),
-        ("a file that is gone", "mv a $HOME/a".into(), vec![Open::Files]),
+        ("a file that is gone", "mv a $HOME/a".into(), vec![Open::Gone]),
+        (
+            "a file whose place another thing has",
+            "mv a $HOME/a; mkdir a; echo x >a/x".into(),
+            vec![Open::Files],
+        ),
         (
             "a file of which only the beginning can be seen",
             "yes line | head -c 17000000 >long; git add .; git commit -qm long".into(),

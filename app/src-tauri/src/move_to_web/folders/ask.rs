@@ -323,9 +323,11 @@ pub struct Known {
     pub names: Names,
     /// Each branch, tag and so on leads to a commit.
     pub points_to_commits: bool,
-    /// Things in the index of which there is nothing to look into: they are gone, are of
-    /// another kind now, or in the folder of another repository.
+    /// Things in the index that are gone.
     pub not_there: u64,
+    /// Things in the index that may be there, and that nobody can look into: in a folder that
+    /// cannot be listed to its end, of another kind now, or in the folder of another repository.
+    pub not_seen: u64,
     /// `HEAD`, the refs, the logs and the index, before and after all of this.
     pub before: BTreeMap<String, Seen>,
     pub after: BTreeMap<String, Seen>,
@@ -549,6 +551,7 @@ impl<'a> Parts<'a> {
             names: Names::default(),
             points_to_commits: false,
             not_there: 0,
+            not_seen: 0,
             before: BTreeMap::new(),
             after: BTreeMap::new(),
         };
@@ -764,11 +767,19 @@ impl<'a> Parts<'a> {
             if tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase()) {
                 marks |= mark::UNWATCHED;
             }
+            let is_text = std::str::from_utf8(path).is_ok();
             let path = String::from_utf8_lossy(path);
             let Some(id) = tree.find(place, &path) else {
-                known.not_there += u64::from(mode != "160000");
-                let is_watched = marks & mark::UNWATCHED == 0;
-                if is_watched && mode != "160000" && is_hidden(tree, place, &path) {
+                if mode == "160000" {
+                    return Ok(());
+                }
+                let is_hidden = is_hidden(tree, place, &path);
+                if is_hidden || !is_text {
+                    known.not_seen += 1;
+                } else {
+                    known.not_there += 1;
+                }
+                if marks & mark::UNWATCHED == 0 && is_hidden {
                     seen.lent.keep(path.len())?;
                     // One with a conflict comes three times.
                     known.gone += u64::from(seen.hidden.insert(path.into_owned()));
@@ -781,11 +792,11 @@ impl<'a> Parts<'a> {
                     u64::from(marks & mark::UNWATCHED != 0 && !tree[id].has(mark::UNWATCHED));
                 tree[id].marks |= marks;
             } else {
-                known.not_there += 1;
+                known.not_seen += 1;
             }
             // What is marked there counts for the inner one.
             let mut between = tree.up(tree[id].above).take_while(|above| *above != place);
-            known.not_there += u64::from(between.any(|above| places.contains(&above)));
+            known.not_seen += u64::from(between.any(|above| places.contains(&above)));
             Ok(())
         })?;
         self.places = places;
@@ -865,7 +876,7 @@ fn is_hidden(tree: &Tree, place: Id, path: &str) -> bool {
             None => break,
         }
     }
-    tree[at].kind == Kind::Folder && tree[at].has(mark::UNREADABLE)
+    tree[at].kind == Kind::Folder && tree[at].has(mark::UNREADABLE | mark::TOO_DEEP)
 }
 
 /// Marks what is at this path of a repository. None if nothing is there.

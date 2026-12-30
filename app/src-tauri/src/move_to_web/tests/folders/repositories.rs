@@ -66,7 +66,7 @@ async fn a_repository_comes_with_all_that_is_not_committed() {
     assert!(
         git.obstacles.is_empty()
             && git.pushed == super::super::super::folders::shown::Pushed::NotAll
-            && git.history.open == [Open::Files].into()
+            && git.history.open == [Open::Gone].into()
     );
 
     let choice = Choice {

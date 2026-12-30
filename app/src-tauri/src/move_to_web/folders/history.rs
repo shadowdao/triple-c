@@ -40,8 +40,10 @@ pub enum Open {
     /// The index of one of its worktrees was not read: its folder is outside of the project or
     /// gone, or git could not be asked there.
     Worktree,
-    /// Files that git has are not there, are too large, or nobody has looked into them yet.
+    /// Files that git has are too large or cannot be read, or nobody has looked into them yet.
     Files,
+    /// Files that git has are not there any more, so nobody can look into them.
+    Gone,
 }
 
 /// All that is held against one history.
@@ -122,7 +124,8 @@ fn open(tree: &Tree, all: &[Repository], one: &Repository) -> BTreeSet<Open> {
         (Open::Git, is(|_| true)),
         (Open::Git, !one.obstacles.contains(&Obstacle::Unreadable)),
         (Open::Index, is(|known| known.names.has_index)),
-        (Open::Files, is(|known| known.not_there == 0)),
+        (Open::Files, is(|known| known.not_seen == 0)),
+        (Open::Gone, is(|known| known.not_there == 0)),
     ];
     // All else is a matter of the main repository.
     if !one.is_worktree() {
