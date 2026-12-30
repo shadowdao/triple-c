@@ -559,10 +559,11 @@ impl Copying {
         let mut tries = 0;
         let mut read = loop {
             tries += 1;
-            let read = self.read(inside, planned, growth).await?;
+            let (mut read, bad) = self.read(inside, planned, growth).await?;
             // Of a note that was written anew meanwhile we would have a half,
             // with zeros behind it.
-            if !read.shrank {
+            if !read.shrank && (bad.is_empty() || tries > 1) {
+                read.leave(&bad);
                 break read;
             }
             if tries == TRIES {
@@ -626,7 +627,7 @@ impl Copying {
         inside: &Inside,
         planned: &[Planned],
         growth: u64,
-    ) -> Result<Taken, MoveError> {
+    ) -> Result<(Taken, BTreeSet<String>), MoveError> {
         // What was a file when it was chosen may be a link now.
         let listing = Listing::read(inside).await?;
         let mut stayed = Vec::new();
@@ -680,12 +681,12 @@ impl Copying {
             shrank: false,
         };
         if waiting.is_empty() {
-            return Ok(read);
+            return Ok((read, BTreeSet::new()));
         }
         let (input, arguments) = inside::names(waiting.keys().map(String::as_str));
         let go_through = move |from: &mut dyn Read| {
             let most = waiting.len();
-            inside::read_archive(from, most, |head, content| {
+            let came = inside::read_files(from, most, |head, content| {
                 // One that was not asked for, or came before.
                 let wanted = waiting.remove(&head.path).ok_or(MoveError::Unexpected)?;
                 read.take(wanted, head, content, growth)
@@ -695,13 +696,17 @@ impl Copying {
                 why: StayedWhy::Gone,
             });
             read.stayed.extend(gone);
-            Ok(read)
+            Ok((read, came))
         };
-        let (mut read, said) = inside
+        let ((mut read, came), said) = inside
             .run_for(inside::TO_PACK, inside::PACK, &arguments, input, go_through)
             .await?;
         read.shrank = said.shrank;
-        Ok(read)
+        if read.shrank {
+            return Ok((read, BTreeSet::new()));
+        }
+        let bad = inside.differing(true, came, said).await?;
+        Ok((read, bad))
     }
 }
 
@@ -800,6 +805,16 @@ impl Taken {
         });
         self.end += size;
         Ok(())
+    }
+
+    /// These could not be read to their end, twice. A skill stays as a whole then.
+    fn leave(&mut self, bad: &BTreeSet<String>) {
+        self.entries.retain(|entry| !bad.contains(&entry.path));
+        self.stayed.retain(|one| !bad.contains(&one.path));
+        self.stayed.extend(bad.iter().map(|path| Stayed {
+            path: path.clone(),
+            why: StayedWhy::Gone,
+        }));
     }
 
     fn write(
