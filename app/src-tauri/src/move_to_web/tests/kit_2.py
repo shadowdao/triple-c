@@ -84,7 +84,10 @@ def begin_in(root, plan):
 
 def unpack(number, data):
     digest = hashlib.sha256(data).hexdigest()
-    Path(f"{kit.WORKSPACE}/.triple-c-moves/{MOVE}/pieces/{number}.{digest}.0.{len(data)}").write_bytes(data)
+    pieces = f"{kit.WORKSPACE}/.triple-c-moves/{MOVE}/pieces/{number}.{digest}"
+    for at in range(0, len(data), 1 << 19):
+        piece = data[at : at + (1 << 19)]
+        Path(f"{pieces}.{at}.{len(piece)}").write_bytes(piece)
     call("unpack", MOVE, number, len(data), digest)
 
 

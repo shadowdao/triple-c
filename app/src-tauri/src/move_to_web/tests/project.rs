@@ -59,7 +59,7 @@ impl World {
 
 /// Bundles as they were sent.
 #[derive(Default)]
-struct Sent(Vec<Vec<u8>>);
+pub(super) struct Sent(pub Vec<Vec<u8>>);
 
 impl Sent {
     async fn next(&mut self, world: &World, copying: &mut Copying) -> bool {
@@ -91,7 +91,7 @@ impl Sent {
     }
 
     /// What the program in the system says of each folder and loose file, and where it is.
-    fn arrive(&self, plan: &Plan) -> Option<(tempfile::TempDir, Vec<Value>)> {
+    fn arrive(&self, plan: &Value) -> Option<(tempfile::TempDir, Vec<Value>)> {
         let root = tempfile::tempdir().unwrap();
         let there = root.path().join("there");
         std::fs::create_dir(&there).unwrap();
@@ -99,14 +99,9 @@ impl Sent {
         let bundles: Vec<PathBuf> = bundles
             .map(|(at, data)| put(root.path(), &format!("sent/{at}"), data))
             .collect();
-        let size = plan.announced();
-        let more = size.of_project.unwrap();
         let said = kit(
             &["bundles", there.to_str().unwrap()],
-            &json!({"bundles": bundles, "plan": {
-                "files": size.files, "bytes": size.bytes, "workspace_files": more.files,
-                "workspace_bytes": more.bytes, "largest": more.largest,
-            }}),
+            &json!({"bundles": bundles, "plan": plan}),
         )?;
         let items = said["items"].as_array().unwrap();
         let of_project = |item: &&Value| item["kind"] == "folder" || item["kind"] == "file";
@@ -114,7 +109,7 @@ impl Sent {
     }
 
     /// All is in its place, and git finds there what it has found here.
-    fn arrives_well(&self, plan: &Plan) -> Option<tempfile::TempDir> {
+    pub(super) fn arrives_well(&self, plan: &Value) -> Option<tempfile::TempDir> {
         let (root, items) = self.arrive(plan)?;
         for item in &items {
             let odd = ["differs", "differs_more", "history", "to", "why"];
@@ -126,17 +121,17 @@ impl Sent {
     }
 }
 
-fn there(root: &tempfile::TempDir, path: &str) -> String {
+pub(super) fn there(root: &tempfile::TempDir, path: &str) -> String {
     let path = root.path().join("there/workspace").join(path);
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
-fn is_there(root: &tempfile::TempDir, path: &str) -> bool {
+pub(super) fn is_there(root: &tempfile::TempDir, path: &str) -> bool {
     let path = root.path().join("there/workspace").join(path);
     path.symlink_metadata().is_ok()
 }
 
-fn project() -> World {
+pub(super) fn project() -> World {
     let world = World::new();
     world.repository("shop");
     world.work("shed/a.txt", "a\n");
@@ -145,11 +140,21 @@ fn project() -> World {
     world
 }
 
-fn choice() -> FolderChoice {
+pub(super) fn choice() -> FolderChoice {
     FolderChoice {
         loose: strings(&["list.txt"]),
         ..only(&["shop", "shed"])
     }
+}
+
+/// What the service is told of it.
+fn told(copying: &Copying) -> Value {
+    let size = copying.plan().announced();
+    let more = size.of_project.unwrap();
+    json!({
+        "files": size.files, "bytes": size.bytes, "workspace_files": more.files,
+        "workspace_bytes": more.bytes, "largest": more.largest,
+    })
 }
 
 fn why_of(copying: &Copying, path: &str) -> Option<StayedWhy> {
@@ -159,7 +164,7 @@ fn why_of(copying: &Copying, path: &str) -> Option<StayedWhy> {
 }
 
 /// A token that is none: in this file it is in two parts.
-fn a_key() -> String {
+pub(super) fn a_key() -> String {
     format!("ghp{}16C7e42F292c6912E7710c838347Ae178B4a", '_')
 }
 
@@ -176,7 +181,7 @@ async fn a_project_goes_in_one_bundle_and_is_looked_at_once_more() {
     assert_eq!(copying.missing().files, 0);
     let seen = copying.plan().project.as_ref().unwrap().seen_files;
     assert_eq!(sent.files(1).len() as u64, seen);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert_eq!(there(&root, "list.txt"), "beans\n");
         assert_eq!(there(&root, "shop/a.txt"), "changed\n");
         assert!(!is_there(&root, "shop/ignored"));
@@ -206,7 +211,7 @@ async fn conversations_go_first_and_never_twice() {
     assert_eq!(sent.files(1).len() as u64, without.files);
     assert!(!sent.files(1).iter().any(|path| path.starts_with("shed")));
     assert_eq!(sent.files(2), ["shed/a.txt", "shed/b.txt"]);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert_eq!(there(&root, "shed/a.txt"), "another a\n");
     }
     // An older app would take it for one of its own, and end in the middle.
@@ -240,7 +245,7 @@ async fn what_was_changed_is_sent_once_more_at_the_end() {
     assert!(sent.files(2).contains(&"shed/a.txt".to_string()));
     assert!(!sent.files(2).contains(&"shop/dir/run.sh".to_string()));
     assert_eq!(copying.missing().files, 0);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert_eq!(there(&root, "shed/a.txt"), "written meanwhile\n");
         assert_eq!(there(&root, "shed/new.txt"), "new\n");
         assert!(!is_there(&root, "shed/b/c.txt"));
@@ -259,7 +264,7 @@ async fn whoever_works_on_and_on_does_not_keep_the_copy_from_its_end() {
         world.work("shed/a.txt", format!("version {number}\n"));
     }
     assert_eq!(number, 2);
-    sent.arrives_well(copying.plan());
+    sent.arrives_well(&told(&copying));
 }
 
 #[tokio::test]
@@ -272,7 +277,7 @@ async fn a_file_that_grows_while_it_is_read_comes_as_it_is_at_the_end() {
     sent.rest(&world, &mut copying).await;
     assert_eq!(sent.0.len(), 2);
     assert_eq!(sent.files(2), ["shed/a.txt"]);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert_eq!(there(&root, "shed/a.txt"), "a\nmore\n");
     }
 }
@@ -286,7 +291,7 @@ async fn a_file_that_never_rests_comes_all_the_same() {
     let mut sent = Sent::default();
     sent.rest(&world, &mut copying).await;
     assert!(sent.0.len() <= 6, "{}", sent.0.len());
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert!(there(&root, "shed/a.txt").starts_with("a\nmore\n"));
     }
 }
@@ -301,7 +306,7 @@ async fn a_file_that_vanishes_while_it_is_read_is_no_error() {
     sent.rest(&world, &mut copying).await;
     // Nobody misses one file of a folder: it was removed.
     assert_eq!(copying.missing().files, 0);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert!(!is_there(&root, "shed/b/c.txt"));
     }
 }
@@ -337,7 +342,7 @@ async fn what_lies_behind_a_link_in_the_place_of_a_folder_does_not_come() {
     // Now it is a link that leads out, and those stay.
     let why = Some(StayedWhy::CannotCome(Cause::Link));
     assert_eq!(why_of(&copying, "shed/b"), why);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert!(!is_there(&root, "shed/b"));
     }
 }
@@ -357,7 +362,7 @@ async fn a_key_that_is_new_does_not_come_and_is_named() {
         assert_eq!(why_of(&copying, path), Some(StayedWhy::HasKey), "{path}");
     }
     assert_eq!(copying.missing().files, 2);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert!(!is_there(&root, "shed/notes.txt"));
         // What was there of it before had no key, but is not the file any more.
         assert!(!is_there(&root, "shed/a.txt"));
@@ -379,7 +384,7 @@ async fn a_key_that_is_written_between_the_look_and_the_reading_does_not_come() 
         assert!(!files.iter().any(has_key), "in bundle {}", at + 1);
     }
     assert_eq!(why_of(&copying, "shed/a.txt"), Some(StayedWhy::HasKey));
-    sent.arrives_well(copying.plan());
+    sent.arrives_well(&told(&copying));
 }
 
 #[tokio::test]
@@ -393,7 +398,7 @@ async fn what_can_run_something_and_is_new_stays_and_is_named() {
     sent.rest(&world, &mut copying).await;
     assert_eq!(why_of(&copying, "shed/.envrc"), Some(StayedWhy::Runs));
     assert_eq!(copying.missing().files, 1);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert!(!is_there(&root, "shed/.envrc"));
         assert_eq!(there(&root, "shed/other.txt"), "fine\n");
     }
@@ -413,7 +418,7 @@ async fn a_folder_that_is_gone_is_named_and_the_rest_comes() {
     assert!(copying.look_again().unwrap());
     sent.rest(&world, &mut copying).await;
     assert_eq!(copying.missing().files, 0);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert_eq!(there(&root, "shed/a.txt"), "a\n");
     }
 }
@@ -429,7 +434,7 @@ async fn a_repository_that_is_packed_meanwhile_comes_whole() {
     world.git("shop", &["gc", "-q", "--prune=now"]);
     sent.rest(&world, &mut copying).await;
     assert_eq!(copying.missing().files, 0);
-    sent.arrives_well(copying.plan());
+    sent.arrives_well(&told(&copying));
 }
 
 #[tokio::test]
@@ -448,7 +453,7 @@ async fn a_repository_in_which_somebody_never_rests_comes_without_its_history() 
     let why = Some(StayedWhy::History(Obstacle::Busy));
     assert_eq!(why_of(&copying, "shop"), why);
     assert_eq!(copying.missing().files, 1);
-    if let Some((root, items)) = sent.arrive(copying.plan()) {
+    if let Some((root, items)) = sent.arrive(&told(&copying)) {
         assert!(
             items.iter().all(|item| item["status"] == "placed"),
             "{items:?}"
@@ -468,7 +473,7 @@ async fn a_new_key_in_a_history_that_has_a_yes_needs_another() {
     world.commit("shop", "a key");
     sent.rest(&world, &mut copying).await;
     assert_eq!(why_of(&copying, "shop"), Some(StayedWhy::HistoryHasKey));
-    if let Some((root, _)) = sent.arrive(copying.plan()) {
+    if let Some((root, _)) = sent.arrive(&told(&copying)) {
         assert!(!is_there(&root, "shop/.git") && !is_there(&root, "shop/id_ed25519"));
     }
 }
@@ -506,7 +511,7 @@ async fn after_a_restart_it_goes_on_with_what_is_not_there_yet() {
     let large = (1..=sent.0.len()).flat_map(|number| sent.files(number));
     let large: Vec<String> = large.filter(|path| path.ends_with(".bin")).collect();
     assert_eq!(large.len(), 3, "sent again: {large:?}");
-    sent.arrives_well(copying.plan());
+    sent.arrives_well(&told(&copying));
 }
 
 #[tokio::test]
@@ -519,7 +524,7 @@ async fn a_bundle_that_was_lost_here_is_made_again() {
     let mut sent = Sent::default();
     sent.rest(&world, &mut copying).await;
     assert_eq!(sent.files(1).len() as u64, first.files);
-    if let Some(root) = sent.arrives_well(copying.plan()) {
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert_eq!(there(&root, "shed/a.txt"), "since\n");
     }
 }

@@ -1357,7 +1357,7 @@ impl Copies {
 }
 
 /// The service takes so many names at once, and so many characters as JSON.
-fn names_to_ask<'a>(names: impl Iterator<Item = &'a String>) -> Vec<Vec<&'a str>> {
+pub(super) fn names_to_ask<'a>(names: impl Iterator<Item = &'a String>) -> Vec<Vec<&'a str>> {
     const MOST: usize = 200;
     const MOST_TEXT: usize = 4_096;
     let mut all: Vec<Vec<&str>> = Vec::new();

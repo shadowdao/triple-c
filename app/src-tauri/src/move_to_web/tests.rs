@@ -42,6 +42,8 @@ mod secrets;
 #[cfg(target_os = "linux")]
 mod sending;
 #[cfg(target_os = "linux")]
+mod sending_files;
+#[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "linux")]
 mod whole;

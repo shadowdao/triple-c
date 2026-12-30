@@ -45,7 +45,7 @@ impl Source for Here {
     }
 }
 
-const FAST: Timing = Timing {
+pub(super) const FAST: Timing = Timing {
     look: Duration::from_millis(20),
     again: Duration::from_millis(20),
     longest: Duration::from_millis(100),
@@ -243,9 +243,18 @@ impl App {
 }
 
 pub(super) fn open(world: &World, keep: Keep, seen: &Arc<Mutex<Vec<View>>>) -> Arc<Copies> {
+    open_with(world, keep, seen, FAST)
+}
+
+pub(super) fn open_with(
+    world: &World,
+    keep: Keep,
+    seen: &Arc<Mutex<Vec<View>>>,
+    timing: Timing,
+) -> Arc<Copies> {
     let seen = seen.clone();
     let tell = Arc::new(move |_: &str, view: &View| seen.lock().unwrap().push(view.clone()));
-    Copies::for_tests(world.store.clone(), keep, FAST, tell)
+    Copies::for_tests(world.store.clone(), keep, timing, tell)
 }
 
 // ── the line ─────────────────────────────────────────────────────────────────
