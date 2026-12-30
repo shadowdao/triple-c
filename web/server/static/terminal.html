@@ -16,6 +16,7 @@
 <script src="/shell.js" defer></script>
 <script src="/terminal.js" defer></script>
 <script src="/write.js" defer></script>
+<script src="/touch.js" defer></script>
 <script src="/dictate.js" defer></script>
 <script src="/aloud.js" defer></script>
 <script src="/manage.js" defer></script>
@@ -90,6 +91,20 @@
 <noscript><p>This page needs JavaScript.</p></noscript>
 <div id="systems"></div>
 <div id="terminal" hidden></div>
+<!-- Seen only where one works with a finger. -->
+<div id="touch-keys" role="group" aria-label="Keys for the terminal">
+<button type="button" data-key="up" aria-label="Arrow up">↑</button>
+<button type="button" data-key="down" aria-label="Arrow down">↓</button>
+<button type="button" data-key="left" aria-label="Arrow left">←</button>
+<button type="button" data-key="right" aria-label="Arrow right">→</button>
+<button type="button" data-key="enter">Enter</button>
+<button type="button" data-key="escape">Esc</button>
+<button type="button" data-key="tab">Tab</button>
+<button type="button" data-key="back-tab">Shift+Tab</button>
+<button type="button" data-key="interrupt">Ctrl+C</button>
+<button type="button" data-key="page-up">Page up</button>
+<button type="button" data-key="page-down">Page down</button>
+</div>
 <section id="writing" aria-label="Write to Claude" hidden></section>
 </main>
 </body>

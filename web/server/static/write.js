@@ -382,6 +382,7 @@ function startWriting(mine, kind) {
     mine,
     show,
     keep,
+    fit: fitField,
     focus: () => field.focus(),
     addPictures,
   };
@@ -430,7 +431,8 @@ function goToWriting() {
 }
 
 element("write").addEventListener("click", () => {
-  const isShown = element("writing").hidden;
+  // On a small screen it can be open without being seen: see app.css.
+  const isShown = element("writing").clientHeight === 0;
   writing.show(isShown);
   writing.keep(isShown);
   if (isShown) writing.focus();
