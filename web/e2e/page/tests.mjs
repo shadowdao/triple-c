@@ -9388,10 +9388,18 @@ const TESTS = {
     way.meddle = (asked) => (asked.method === "PUT" ? { status: 204 } : undefined);
     const before = count(way, "PUT", MINE);
     const saves = () => count(way, "PUT", MINE) - before;
+    // The page's time stands still while something is under way, however slow this computer is.
+    const under = new Set();
+    still.on("request", (asked) => under.add(asked));
+    for (const end of ["requestfinished", "requestfailed"]) still.on(end, (asked) => under.delete(asked));
+    const isQuiet = () => until("all is answered", () => under.size === 0);
     for (let at = 0; at < 60; at += 1) {
       await effort.selectOption(["Low", "High", "Medium"][at % 3]);
       await still.clock.runFor(1000);
+      await isQuiet();
+      // After a save the page asks once more, and that has begun when this is answered.
       await still.evaluate(() => fetch("/api/me").then((answer) => answer.text()));
+      await isQuiet();
     }
     check(saves() > 5 && saves() <= 25, `there were ${saves()} in a minute`);
     await still.close();
