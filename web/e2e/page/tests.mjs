@@ -3589,7 +3589,11 @@ const TESTS = {
     await isRead(page);
     const pressAtOnce = (name) => page.evaluate((name) => new MutationObserver((_, all) => {
       const one = [...document.querySelectorAll("#pages button")].find((one) => one.textContent === name);
-      if (one) all.disconnect(), one.click();
+      if (!one) return;
+      all.disconnect();
+      one.click();
+      // The page counts from this press, and not from when the offer came.
+      globalThis.newSince = performance.now();
     }).observe(document.getElementById("pages"), { childList: true, subtree: true }), name);
     await pressAtOnce("Dismiss");
     await asksFor(page, CLAUDE);
@@ -3608,6 +3612,7 @@ const TESTS = {
     check((await dialog(page).count()) === 0 || !(await dialog(page).isVisible()), "a sign-in was begun");
     check(await finish.evaluate((one) => one === document.activeElement), "the keyboard has lost its place");
     await areOffered(page, "claude.example");
+    await isRead(page);
     await page.keyboard.press("Enter");
     await dialog(page).getByRole("heading", { name: "Finish a sign-in on box" }).waitFor();
   },
