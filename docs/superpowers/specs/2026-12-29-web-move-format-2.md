@@ -415,7 +415,8 @@ Loose files are looked at in the same way, without 4.
 The words of `back_why`: `in-use`, `changed`, `borrowed`, `unsure`, `left`, and `given-up` after a `cancel`.
 
 **Called again** in the state `taken-back`, it looks again at everything in `/workspace` that stayed, also of a move that was only half
-placed, and after `given-up`. So "close the terminal and try again" works. What stayed in `~/.claude` is not looked at again, as in format 1, but after
+placed, and after `given-up`. What the program had removed itself before it was given up is then no change; what somebody has changed or added
+since still keeps the rest. So "close the terminal and try again" works. What stayed in `~/.claude` is not looked at again, as in format 1, but after
 `given-up`.
 
 **If it fails**, the state stays `taking-back`, and no other move can begin, of either format. The folder that it was at may lie in
@@ -614,7 +615,8 @@ only the service says:
 - `place` that ended because the time ran out is begun again at once, and is no failure for anybody.
 - What was cut off is begun again. It counts as one of the three times only if `steps` is not larger than it ever was before.
 - **Nothing is begun more than 200 times in all**, however often `steps` grows: only the system says that it got further. After that `place` has failed, and
-  `take-back` goes on with `cancel`. If the owner asks for it once more, this is counted anew.
+  `take-back` goes on with `cancel`. If the owner asks for it once more, this is counted anew. So it is each hour for a copy that has ended and
+  cannot come to its place, for instance because the disk is full: it is tried once an hour until it can, and the reason can be seen all the time.
 - `take-back` that fails is begun again after a pause, three times. After that it calls `cancel`, also up to three times, which ends it.
 - A second `take-back` counts as done when `steps` has grown since it was begun. The state is `taken-back` before too.
 - What the program says of its end counts when it is not `working` any more: it removes the bundles after it has said so.

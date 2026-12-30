@@ -484,7 +484,7 @@ class Files:
 
     @staticmethod
     def items(move):
-        hidden = ("step", "ino", "ties", "indexes", "tied", "sha256", "number", "mode", "sums", "is_left", "is_rest")
+        hidden = ("step", "ino", "ties", "indexes", "tied", "sha256", "number", "mode", "sums", "is_left", "is_rest", "is_part")
         return [
             (name, {key: value for key, value in item.items() if key not in hidden})
             for name, item in Record(move).found.items()
@@ -590,7 +590,10 @@ class Files:
         with Record(move) as log:
             again = [name for name, item in log.found.items() if is_placed(item) and item["step"] not in ("removed", "gone")]
             for name in again:
-                log.note(name, {**without(log.found[name], "back", "back_why", "left", "rest"), "step": "ended"})
+                item = log.found[name]
+                # Some of it was removed by ourselves, and all that is left is in one place.
+                is_part = "left" in item and "rest" not in item
+                log.note(name, {**without(item, "back", "back_why", "left", "rest"), "step": "ended", "is_part": is_part})
         return bool(again) or Files.hides(move.name)
 
     @staticmethod
@@ -628,7 +631,7 @@ class Files:
             if item["kind"] == "folder":
                 bring_back(log, name, is_last=True)
         if os.path.lexists(place_of(log, name)) or more:
-            if item["step"] == "removing":
+            if item["step"] == "removing" or item.get("is_part"):
                 more.update(what_is_left(log, name))
             note_back(log, name, "stayed", back_why="given-up", **more)
         elif item["step"] == "removing":
@@ -1791,13 +1794,22 @@ def look_at(log, name):
         seen = seen_in(root, is_known)
     except (OSError, KeyError):
         return None, "changed"
-    if seen is None or {path for path in manifest if not is_index(path, of_index)} - met:
+    if seen is None:
         return None, "changed"
+    # What we removed ourselves before that was given up is no change of anybody.
+    is_part = item.get("is_part")
+    if not is_part and {path for path in manifest if not is_index(path, of_index)} - met:
+        return None, "changed"
+    sums = {path: wanted for other in tied for path, wanted in other.get("sums", {}).items()}
     names = names_of(log)
     try:
         # Only now, when the config is known to be ours.
         for place, (git, wanted_index) in indexes.items():
+            said = git
             git = f"{WORKSPACE}/{names.get(top_of(git), top_of(git))}{git[len(top_of(git)) :]}"
+            # In the half of a repository git can read nothing any more.
+            if is_part and are_as_noted(git, said, sums):
+                continue
             if index_of(git, root + place[len(name) :]) != wanted_index:
                 return None, "changed"
     except BadIndex:
@@ -1805,6 +1817,12 @@ def look_at(log, name):
     except NoGit:
         return None, "unsure"
     return seen, None
+
+
+def are_as_noted(git, said, sums):
+    """Whether the indexes that are still there are those that we were about to remove."""
+    there = [last for last in names_in(git) if INDEX.fullmatch(last)]
+    return all(is_as_placed(sums.get(f"{said}/{last}"), os.lstat(f"{git}/{last}"), f"{git}/{last}", None) for last in there)
 
 
 def is_as_placed(wanted, there, last, descriptor):
@@ -1999,6 +2017,8 @@ def away_of(log, name):
 def take_group(log, names):
     """All of them, or none: a worktree is nothing without its repository."""
     make_our_own(log.move)
+    # The last time was ended when it had removed these already.
+    names = [name for name in names if log.found[name]["step"] != "removed"]
     steps = {log.found[name]["step"] for name in names}
     if "removing" in steps and "ended" not in steps:
         # It was decided, and all had been moved away. What is left is looked at one by one.
@@ -2044,7 +2064,8 @@ def take_group(log, names):
         for name in names:
             bring_back(log, name)
             if name in there:
-                note_back(log, name, "stayed", back_why=why)
+                more = what_is_left(log, name) if log.found[name].get("is_part") else {}
+                note_back(log, name, "stayed", back_why=why, **more)
             elif log.found[name]["step"] != "removed":
                 note_back(log, name, "gone")
         return None
