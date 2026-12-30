@@ -1,21 +1,32 @@
 //! The files of a system: see [`crate::files`]. Only its owner gets here, as with terminals.
+//!
+//! A download is two requests: one looks at the file and answers with a link or with what is
+//! wrong, which a page can show, and the browser itself then gets the link.
 
 use std::time::Instant;
 
 use anyhow::Context;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{Extension, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
+use chrono::Utc;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use tokio::time::{sleep_until, timeout_at};
 
-use super::extract::{ApiJson, Id};
+use super::extract::{parameters, ApiJson, Id};
 use super::limit::Browsing;
-use crate::activity::{self, Entry, Outcome};
+use super::terminals::record;
+use crate::activity::{self, Entry, Outcome, Target};
 use crate::agent::AgentClient;
-use crate::auth::{authorize_change, Access, CurrentUser};
+use crate::auth::{authorize_change, session, Access, CurrentUser};
 use crate::error::ApiError;
-use crate::files::{self, Listing, NewName, Problem, RawName, RawPath, Use};
+use crate::files::{
+    self, Download, Giver, Link, Listing, NewName, Part, Problem, RawName, RawPath, Use,
+};
+use crate::serve::Place;
 use crate::settings;
 use crate::systems::{self, SystemId};
 use crate::AppState;
@@ -79,6 +90,227 @@ pub async fn make_folder(
     let agent = admit(&state, &user, SystemId(id), Use::Change).await?;
     files::make_folder(&agent, &RawPath::parse(&folder)?, &NewName::parse(&name)?).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wanted {
+    path: String,
+}
+
+/// Looks at a file, and gives a link by which the browser can get it.
+pub async fn prepare(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    ApiJson(Wanted { path }): ApiJson<Wanted>,
+) -> Result<Json<Value>, ApiError> {
+    let system = SystemId(id);
+    let agent = admit(&state, &user, system, Use::Read).await?;
+    let file = RawPath::parse(&path)?;
+    let found = files::look(&agent, &file).await?;
+    if let Some(problem) = state.downloads.why_none(user.id) {
+        return Err(ApiError::File(problem));
+    }
+    let link = Link::new(file, found, Utc::now());
+    let sealed = link.seal(&state.sealer, user.id, system);
+    Ok(Json(json!({
+        "url": format!("/api/systems/{id}{CONTENT}?link={sealed}"),
+        "name": link.file.to_save_as(),
+        "size": link.state.size,
+        "until": link.until,
+    })))
+}
+
+/// The end of the path of a link.
+pub(super) const CONTENT: &str = "/files/content";
+
+/// What is in a file, or a part of it, as nothing but bytes to save.
+pub async fn content(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Id(id): Id,
+    method: Method,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    place: Option<Extension<Place>>,
+) -> Result<Response, ApiError> {
+    let system = SystemId(id);
+    let agent = admit(&state, &user, system, Use::Read).await?;
+    let link = parameters(query).remove("link").unwrap_or_default();
+    let link = Link::open(&link, &state.sealer, user.id, system, Utc::now());
+    let link = link.map_err(ApiError::File)?;
+    let (size, etag) = (link.state.size, link.etag());
+    let of = |name| headers.get(name).map(|value| value.to_str().unwrap_or(""));
+    let part = Part::read(of(header::RANGE), of(header::IF_RANGE), &etag, size);
+    let (status, from, to) = match part {
+        Part::All => (StatusCode::OK, 0, size),
+        Part::Some(from, to) => (StatusCode::PARTIAL_CONTENT, from, to),
+        Part::Beyond => {
+            let range = [(header::CONTENT_RANGE, format!("bytes */{size}"))];
+            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, range).into_response());
+        }
+    };
+    if size == 0 && method != Method::HEAD && files::look(&agent, &link.file).await? != link.state {
+        // Nothing is read of an empty one that would tell.
+        return Err(ApiError::File(Problem::Changed));
+    }
+    let body = match method == Method::HEAD || from == to {
+        // The length alone, for which no program has to run.
+        true => Body::empty(),
+        false => {
+            let rooms = state.downloads.room(user.id, &agent)?;
+            let (room, of_stream) = rooms;
+            let download = Download::start(
+                &agent,
+                of_stream,
+                &link,
+                (from, to),
+                user.id,
+                (&state.downloads, &state.hub),
+                (state.file_timing, state.terminal_timing.stuck),
+            );
+            let download = download.await?;
+            // The browser's connection has the room until it is closed. In a test there may
+            // be none.
+            let room = match place {
+                Some(Extension(place)) => {
+                    place.lasts(room);
+                    None
+                }
+                None => Some(room),
+            };
+            let (giver, taker) = files::pipe();
+            let sending = Sending {
+                target: systems::find(&state.pool, &user, system).await?.target(),
+                size: to - from,
+                state,
+                user,
+                system,
+            };
+            // Not in the answer, which is dropped when the browser goes: what was sent is
+            // recorded then.
+            let open = sending.state.sockets.token();
+            tokio::spawn(async move {
+                sending.see_through(download, giver).await;
+                drop((room, open));
+            });
+            taker.into_body()
+        }
+    };
+    let name = link.file.to_save_as();
+    let mut answer = (status, body).into_response();
+    let mut set = |name: HeaderName, value: String| {
+        // All of it is plain by now.
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            answer.headers_mut().insert(name, value);
+        }
+    };
+    set(header::CONTENT_TYPE, "application/octet-stream".into());
+    set(header::CONTENT_LENGTH, (to - from).to_string());
+    set(header::CONTENT_DISPOSITION, disposition(&name));
+    set(header::ACCEPT_RANGES, "bytes".into());
+    set(header::ETAG, etag);
+    if status == StatusCode::PARTIAL_CONTENT {
+        let last = to - 1;
+        set(header::CONTENT_RANGE, format!("bytes {from}-{last}/{size}"));
+    }
+    // Else nginx stores it on its disk, and takes it from the system faster than the browser
+    // does.
+    set(HeaderName::from_static("x-accel-buffering"), "no".into());
+    Ok(answer)
+}
+
+/// To be saved under this name, and never shown. Browsers take the second one; the first is
+/// for programs that know no other.
+fn disposition(name: &str) -> String {
+    let is_plain = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '%') || c == ' ';
+    let plain: String = name
+        .chars()
+        .map(|c| if is_plain(c) { c } else { '_' })
+        .collect();
+    let mut coded = String::new();
+    for byte in name.bytes() {
+        match byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            true => coded.push(byte.into()),
+            false => coded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    format!("attachment; filename=\"{plain}\"; filename*=UTF-8''{coded}")
+}
+
+/// A download on its way to a browser.
+struct Sending {
+    state: AppState,
+    user: CurrentUser,
+    system: SystemId,
+    target: Target,
+    size: u64,
+}
+
+impl Sending {
+    async fn see_through(self, download: Download, giver: Giver) {
+        let mut sent = 0;
+        // All else is dropped at once when one of them is done, and with it the program's
+        // input.
+        let is_whole = tokio::select! {
+            biased;
+            () = self.state.stopping.cancelled() => false,
+            () = self.may_not_go_on() => false,
+            // The last of it may be taken and the answer gone before this is told.
+            done = download.run(&giver, &mut sent) => done.is_ok(),
+            () = giver.is_gone() => false,
+        };
+        if !is_whole {
+            giver.breaks_off();
+        }
+        let entry = Entry {
+            actor: self.user.clone().into(),
+            action: "download_file",
+            target: Some(self.target),
+            result: match is_whole {
+                true => Outcome::Ok,
+                false => Outcome::Failed,
+            },
+            detail: json!({ "files": 1, "bytes": sent, "of": self.size }),
+        };
+        if let Err(error) = record(&self.state, entry).await {
+            tracing::error!("a download is not recorded: {error:?}");
+        }
+    }
+
+    /// Whether the user may still have files of this system.
+    async fn check(&self) -> Result<(), ApiError> {
+        let pool = &self.state.pool;
+        if !session::still_valid(pool, &self.user.session, Utc::now()).await? {
+            return Err(ApiError::Unauthenticated);
+        }
+        systems::find(pool, &self.user, self.system).await?;
+        let levels = settings::find(pool, Some(self.user.id), Some(self.system)).await?;
+        match files::why_not(&levels.effective().files, Use::Read) {
+            Some(why) => Err(ApiError::Refused(why.into())),
+            // While the browser takes nothing, nobody would see that the system's door is shut.
+            None => self.state.hub.agent(self.system).map(drop),
+        }
+    }
+
+    /// Looks from time to time, as with terminals, and completes once the user may not, or
+    /// nobody could say so for too long.
+    async fn may_not_go_on(&self) {
+        let timing = self.state.terminal_timing;
+        let mut sure = tokio::time::Instant::now();
+        loop {
+            let give_up = sure + timing.unchecked;
+            let start = tokio::time::Instant::now();
+            sleep_until(give_up.min(start + timing.check_every)).await;
+            let asked = tokio::time::Instant::now();
+            match timeout_at(give_up, self.check()).await {
+                Ok(Ok(())) => sure = asked,
+                Ok(Err(ApiError::Internal(cause))) => tracing::warn!("{cause:#}"),
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
+    }
 }
 
 /// The way to a system for `user`, if it is theirs and the settings let them do this with its

@@ -1470,6 +1470,25 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: FILES_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/download",
+                Access::SignedIn,
+                post(files::prepare),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/files/content",
+                Access::SignedIn,
+                get(files::content),
+            )
+        },
+        Route {
+            object: true,
             ..route(
                 Method::DELETE,
                 "/api/systems/{id}/terminals/{terminal}",
@@ -2041,12 +2060,20 @@ fn in_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// For what is in somebody's file, which is nothing that may run here, whatever it is.
+const CONTENT_POLICY: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
+fn is_content(path: &str) -> bool {
+    path.starts_with("/api/systems/") && path.ends_with(files::CONTENT)
+}
+
 async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let is_api = path == "/api" || path.starts_with("/api/");
     let is_private = is_api || path.starts_with("/auth/");
     let policy = match path {
         page::TERMINAL => TERMINAL_POLICY,
+        path if is_content(path) => CONTENT_POLICY,
         _ => POLICY,
     };
     // Dictation is on that page.

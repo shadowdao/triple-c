@@ -30,7 +30,7 @@ use common::moves::App;
 use common::{add_user, send, Client, Reply, COOKIE, ORIGIN};
 
 /// The routes that take a body, each of which says so in the table.
-const WITH_A_BODY: [(Method, &str); 85] = [
+const WITH_A_BODY: [(Method, &str); 86] = [
     (Method::PUT, "/api/move/plan"),
     (Method::POST, "/api/move/bundles/{bundle}"),
     (Method::PUT, "/api/move/bundles/{bundle}/{offset}"),
@@ -116,6 +116,7 @@ const WITH_A_BODY: [(Method, &str); 85] = [
     (Method::POST, "/api/systems/{id}/files/list"),
     (Method::POST, "/api/systems/{id}/files/rename"),
     (Method::POST, "/api/systems/{id}/files/folders"),
+    (Method::POST, "/api/systems/{id}/files/download"),
     (Method::POST, "/api/systems/{id}/snapshots"),
     (Method::PUT, "/api/update-window"),
     (Method::PUT, "/api/admin/update-windows/everybody"),

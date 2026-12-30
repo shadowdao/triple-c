@@ -35,6 +35,7 @@ use tokio::task::JoinSet;
 
 use crate::client_address;
 use crate::error::ApiError;
+use crate::files::DownloadRoom;
 use crate::hub::PortRequestRoom;
 use crate::memory::{
     Each, FullLog, Minutely, HTTP_BUFFER, MORE_FROM_HERE, MOST_PLAIN, MOST_PLAIN_PER_ADDRESS,
@@ -121,6 +122,11 @@ impl From<Duration> for Limits {
 #[derive(Clone, Default)]
 pub struct Place(Arc<Mutex<Held>>);
 
+/// Room for a connection that may last. There are only so many of each.
+pub trait Lasting: Any + Send {}
+impl Lasting for PortRequestRoom {}
+impl Lasting for DownloadRoom {}
+
 /// Whatever is given back when it is dropped.
 type Room = Box<dyn Any + Send>;
 
@@ -167,12 +173,12 @@ impl Place {
     /// long as its handler wants. Its request is the last on it, or one that is for the
     /// service itself could go on as long.
     ///
-    /// Only what is passed on to a port has such a room, so no route of the service can
-    /// make its connection last.
+    /// Only what is passed on to a port and a download have such a room, so no other route of
+    /// the service can make its connection last.
     ///
     /// Call it as soon as there is the room: [`LONGEST`] counts from the start of the
     /// connection, so on one that is used again a request has only that long for certain.
-    pub fn lasts(&self, room: PortRequestRoom) {
+    pub fn lasts(&self, room: impl Lasting) {
         self.becomes(room);
         self.held().is_lasting = true;
     }

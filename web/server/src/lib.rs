@@ -140,6 +140,10 @@ pub struct AppState {
     pub update_timing: updates::UpdateTiming,
     /// The defaults, except in tests.
     pub move_timing: moves::MoveTiming,
+    /// The defaults, except in tests.
+    pub file_timing: files::FileTiming,
+    /// The downloads that are running.
+    pub downloads: Arc<files::Downloads>,
     /// When systems were asked about their updates in vain.
     pub looks: Arc<updates::look::Looks>,
     /// Who worked when a system was to be updated.
@@ -240,6 +244,8 @@ impl AppState {
             report_timing: reports::ReportTiming::default(),
             update_timing: updates::UpdateTiming::default(),
             move_timing: moves::MoveTiming::default(),
+            file_timing: files::FileTiming::default(),
+            downloads: Arc::default(),
             looks: Arc::default(),
             at_work: Arc::default(),
             wake_jobs: Arc::default(),

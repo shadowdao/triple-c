@@ -44,7 +44,7 @@ const LIMIT_WITHOUT_PORTS: usize = 2048 * MIB;
 
 /// What a stream may take: see `triple_c_mux`.
 pub const STREAM: usize = 960 * KIB;
-/// What a request on a stream takes on top of that: a terminal on its way to
+/// What a request on a stream takes on top of that: a terminal or a file on its way to
 /// the browser, or a command until its answer is read.
 pub const REQUEST: usize = 640 * KIB;
 const _: () = assert!(
