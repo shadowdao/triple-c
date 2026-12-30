@@ -514,8 +514,17 @@ const TESTS = {
     await says(page, "d", "cannot be replaced");
     await until("the new one is there", () => existsSync(at("workspace/e")));
     await upload(page, "a").getByLabel("Do the same with the other 3 files if they are there already").check();
+    // Nobody has seen this one, so the answer does not go for it.
+    const sent = () => pieces(world.way).filter(({ name }) => name === "c").length;
+    const before = sent();
+    put("workspace/c", "somebody else's");
     await answer(page, "a", "Replace");
-    await until("all are replaced", () => ["a", "b", "c"].every((name) => read(`workspace/${name}`).toString() === "newer"));
+    await until("the others are replaced", () => ["a", "b"].every((name) => read(`workspace/${name}`).toString() === "newer"));
+    await until("it was tried", () => sent() > before);
+    await upload(page, "c").getByRole("button", { name: "Replace: c" }).waitFor();
+    check(read("workspace/c").toString() === "somebody else's", "what nobody has seen was replaced");
+    await answer(page, "c", "Replace");
+    await until("now it is replaced too", () => read("workspace/c").toString() === "newer");
     await says(page, "d", "cannot be replaced");
     await answer(page, "d", "Keep both");
     await until("it has another name", () => existsSync(at("workspace/d (2)")));
