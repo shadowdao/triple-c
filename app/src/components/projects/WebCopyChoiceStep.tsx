@@ -21,13 +21,15 @@ interface Props {
   there: WebCopyInventory;
   picked: Picked;
   onChange: (picked: Picked) => void;
+  /** The files of the project are the next step. */
+  withFiles?: boolean;
 }
 
 const day = (seconds: number) =>
   new Date(seconds * 1000).toLocaleDateString(undefined, { dateStyle: "medium" });
 
 /** What to copy, and what is not copied. */
-export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
+export default function WebCopyChoiceStep({ there, picked, onChange, withFiles = false }: Props) {
   const [rows, setRows] = useState(ROWS);
   const { conversations, unlisted } = there;
   const chosen = conversations.filter((one) => picked.conversations.has(one.name));
@@ -63,8 +65,9 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
   return (
     <div className="space-y-4">
       <p className="text-[13px] text-[var(--text-secondary)]">
-        This copies the project&rsquo;s conversations with Claude into a system of Triple-C Web, so
-        that you can go on there. The project here stays as it is.
+        {withFiles
+          ? "This copies the project into a system of Triple-C Web, so that you can go on there. The project here stays as it is. First: what Claude knows. The files come in the next step."
+          : "This copies the project’s conversations with Claude into a system of Triple-C Web, so that you can go on there. The project here stays as it is."}
       </p>
 
       {there.not_copied.is_incomplete && (
@@ -201,7 +204,7 @@ export default function WebCopyChoiceStep({ there, picked, onChange }: Props) {
         ))}
       </section>
 
-      <NotCopied there={there} />
+      <NotCopied there={there} withFiles={withFiles} />
 
       {(mayHaveKeys || hasKey) && (
         <Note>
@@ -310,7 +313,7 @@ function amountText({ files, folders, bytes }: WebCopyLeft): string {
   return inOne(parts);
 }
 
-function NotCopied({ there }: { there: WebCopyInventory }) {
+function NotCopied({ there, withFiles }: { there: WebCopyInventory; withFiles: boolean }) {
   const { not_copied: not, unlisted } = there;
   const fromTripleC = not.from_triple_c.length + unlisted.from_triple_c;
   const fromMarketplace = not.from_marketplace.length + unlisted.from_marketplace;
@@ -351,35 +354,39 @@ function NotCopied({ there }: { there: WebCopyInventory }) {
           </More>
         )}
       </div>
-      <div className="space-y-1">
-        <p>Your files. Push them, and clone them there.</p>
-        {not.repositories === null && <p>What is not pushed could not be found out.</p>}
-        {not.repositories && not.repositories.length > 0 && (
-          <More
-            label={several(
-              not.repositories.length + not.more_repositories,
-              "repository",
-              "repositories",
-            )}
-          >
-            <ul className="space-y-1.5 text-xs">
-              {not.repositories.map((one) => (
-                <li key={one.folder}>
-                  <Foreign mono>{one.folder}</Foreign>: {repositoryText(one)}
-                  {one.remotes.map((remote) => (
-                    <div key={remote.name}>
-                      <Foreign mono>{remote.address ?? `${remote.name}: an unusual address`}</Foreign>
-                    </div>
-                  ))}
-                </li>
-              ))}
-              {unnamed(not.more_repositories).map((text) => (
-                <li key={text}>{text}</li>
-              ))}
-            </ul>
-          </More>
-        )}
-      </div>
+      {withFiles ? (
+        <p>Your files are the next step.</p>
+      ) : (
+        <div className="space-y-1">
+          <p>Your files. Push them, and clone them there.</p>
+          {not.repositories === null && <p>What is not pushed could not be found out.</p>}
+          {not.repositories && not.repositories.length > 0 && (
+            <More
+              label={several(
+                not.repositories.length + not.more_repositories,
+                "repository",
+                "repositories",
+              )}
+            >
+              <ul className="space-y-1.5 text-xs">
+                {not.repositories.map((one) => (
+                  <li key={one.folder}>
+                    <Foreign mono>{one.folder}</Foreign>: {repositoryText(one)}
+                    {one.remotes.map((remote) => (
+                      <div key={remote.name}>
+                        <Foreign mono>{remote.address ?? `${remote.name}: an unusual address`}</Foreign>
+                      </div>
+                    ))}
+                  </li>
+                ))}
+                {unnamed(not.more_repositories).map((text) => (
+                  <li key={text}>{text}</li>
+                ))}
+              </ul>
+            </More>
+          )}
+        </div>
+      )}
       {missed.map(([why, one]) => (
         <div key={why} className="space-y-1">
           <p>

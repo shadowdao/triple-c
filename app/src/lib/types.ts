@@ -1924,13 +1924,22 @@ export interface WebCopyFolders {
   over: WebCopyOverLimit | null;
 }
 
+/** `move_to_web::folders::later::Here`: what stays here, and the project may need there. */
+export interface WebCopyHere {
+  /** Keys, then what can run something, then what git ignores. */
+  files: WebCopyNamed;
+  /** It can be made again there. */
+  again: WebCopyNamed;
+}
+
 /** `move_to_web::copies::Checked`: what comes of the ticks, before anybody signs in. */
 export interface WebCopyChecked {
   folders: ({ path: string } & WebCopyFolderAmount)[];
   files: number;
   bytes: number;
-  /** Nobody said yes to these yet. */
+  /** Nobody said yes to these yet: as it is they stay, and are not in the numbers. */
   runs: WebCopyRuns[];
+  here: WebCopyHere;
   /** Repositories that come without their history only because nobody said yes to it. */
   without_yes: WebCopyPath[];
   over: WebCopyOverLimit | null;
@@ -2056,6 +2065,7 @@ export interface WebCopyOutcome {
   more: number;
   /** Of the project. */
   folders?: WebCopyCame[];
+  here?: WebCopyHere;
 }
 
 /** `move_to_web::copies::View`: where the copy of a project is. */

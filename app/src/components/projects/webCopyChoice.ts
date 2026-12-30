@@ -58,11 +58,17 @@ export const hasWhatClaudeSaw = (choice: WebCopyChoice) =>
 export const hasKeyInInstructions = (there: WebCopyInventory, choice: WebCopyChoice) =>
   choice.instructions && there.instructions_have_key;
 
+export const hasSomething = (choice: WebCopyChoice) =>
+  choice.conversations.length > 0 || choice.memory || choice.own.length > 0 || choice.instructions;
+
 /** Why it cannot go on, or null. */
-export function whatIsMissing(there: WebCopyInventory, choice: WebCopyChoice): string | null {
-  const has =
-    choice.conversations.length > 0 || choice.memory || choice.own.length > 0 || choice.instructions;
-  if (!has) return "Choose something to copy first.";
+export function whatIsMissing(
+  there: WebCopyInventory,
+  choice: WebCopyChoice,
+  /** Files of the project can go alone. */
+  hasFiles = false,
+): string | null {
+  if (!hasSomething(choice) && !hasFiles) return "Choose something to copy first.";
   // Rust asks for the same.
   if ((hasWhatClaudeSaw(choice) || hasKeyInInstructions(there, choice)) && !choice.knows)
     return "Confirm first that you know that passwords and keys can be in it.";

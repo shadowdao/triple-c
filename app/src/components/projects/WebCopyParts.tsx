@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import type { WebCopyBehind } from "../../lib/types";
+import type { WebCopyBehind, WebCopyHere, WebCopyNamed } from "../../lib/types";
 import { stayedText } from "./webCopyText";
 
 /** A checkbox with its text; everything of the text can be clicked. */
@@ -104,14 +104,50 @@ export function First({
 /** What was chosen and was not sent, with the reason. */
 export function Behind({ files, more = 0 }: { files: WebCopyBehind[]; more?: number }) {
   return (
-    <First
-      rows={files.map((one) => (
-        <>
-          <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
-        </>
-      ))}
-      more={more}
-    />
+    <>
+      <First
+        rows={files.map((one) => (
+          <>
+            <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
+          </>
+        ))}
+        more={more}
+      />
+      {files.some((one) => one.why === "unsearched") && (
+        <p className="text-xs">
+          A file that could not be searched does not come with this copy any more. If you need it
+          there and know that no key is in it, upload it on the page <strong>Files</strong> of the
+          system.
+        </p>
+      )}
+    </>
+  );
+}
+
+/** What the project may miss there, such as its `.env`. Its names are only the first. */
+export function Here({ here, isOver = false }: { here?: WebCopyHere; isOver?: boolean }) {
+  const some = ({ names, count }: WebCopyNamed) => {
+    const shown = names.slice(0, 3);
+    return (
+      <>
+        {shown.map((name, at) => (
+          <span key={name}>
+            {at > 0 && ", "}
+            <Foreign mono>{name}</Foreign>
+          </span>
+        ))}
+        {count > shown.length && ` and ${(count - shown.length).toLocaleString("en")} more`}
+      </>
+    );
+  };
+  if (!here || here.files.count + here.again.count === 0) return null;
+  return (
+    <p>
+      {isOver ? "These stayed here" : "These stay here"}, and the project may need them there:{" "}
+      {here.files.count > 0 && some(here.files)}
+      {here.files.count > 0 && here.again.count > 0 && ", "}
+      {here.again.count > 0 && <>{some(here.again)} (install or build that again there)</>}.
+    </p>
   );
 }
 
