@@ -296,7 +296,7 @@ have already, choose **Use one that I have**. [More about SSH keys](../README.md
 ## Files of a system
 
 Press **Files** at a system, or beside a terminal (on a phone it is the sign of a folder). It opens your folder `/workspace`. **Workspace** and
-**Home** lead to the two places where your files are kept, and the names above the list lead back up. Nobody else sees your files here.
+**Home** lead to the two places where your files are kept, and the names above the list lead back up, as far as the top folder of the whole system. Nobody else sees your files here.
 
 - **Open a folder** with a click. A click on a file, or **...** beside anything, shows what you can do with it: view, download, or give it another name.
 - With the keyboard: the arrow keys go through the list, Enter opens, and F2 changes the name.
@@ -319,6 +319,7 @@ Press **Upload files**, or drop files on the page. On a phone you can choose fro
   those lines are lost.
 - **Do not change a file while it is uploaded.** If you do, nothing of it is kept, and you are asked to choose it again.
 - While you type in a terminal, an upload is slower on purpose, so that your keys stay quick.
+- Once all is done, one line at the bottom says how many files were uploaded. **Show** has the whole list, and **Close** puts it away.
 - Up to 200 files at once, and up to 4 GB each. A folder cannot be uploaded: pack it into one file, or use `scp` or `rsync`.
 - While a file is on its way, a folder `.triple-c-uploads` can be there. It goes by itself. Leave it as it is.
 

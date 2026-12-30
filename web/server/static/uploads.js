@@ -107,8 +107,15 @@ function addUploads(place, { id, files }, isThere) {
   list.role = "list";
   const said = added(section, "p", "", "unheard");
   said.role = "status";
+  // Once nothing is left to do, all of it is one line, so that the folder can be seen again.
+  let isShown = false;
+  const show = addedButton(buttons, "Show", "", () => {
+    isShown = !isShown;
+    showAll();
+  });
   const drop = addedButton(buttons, "Remove finished", "", () => {
     for (const item of items.filter(isOver)) forget(item);
+    if (items.length === 0) problem.textContent = "";
     showAll();
     (section.hidden ? element("title") : title).focus();
   });
@@ -144,10 +151,31 @@ function addUploads(place, { id, files }, isThere) {
     section.hidden = items.length === 0 && !problem.textContent;
     for (const item of items) item.show();
     const done = items.filter(({ state }) => state === "done").length;
-    setText(sums, items.length > 0 ? `${done} of ${items.length} ${items.length === 1 ? "file is" : "files are"} there.` : "");
+    const isFinished = items.every(isOver) && !problem.textContent;
+    if (!isFinished) isShown = false;
+    const isShort = isFinished && !isShown;
+    if (isShort && !list.hidden) {
+      // A click that was meant for what was here is none for the folder behind it.
+      filesDrawnAt = performance.now();
+      if (list.contains(document.activeElement)) title.focus();
+    }
+    list.hidden = isShort;
+    section.classList.toggle("is-short", isShort);
+    const left = items.length - done;
+    const inShort = [done > 0 || left === 0 ? `${done} ${done === 1 ? "file" : "files"} uploaded` : "", left > 0 ? `${left} left out` : ""];
+    setText(title, isShort ? inShort.filter(Boolean).join(", ") : "Uploads");
+    setText(sums, items.length > 0 && !isShort ? `${done} of ${items.length} ${items.length === 1 ? "file is" : "files are"} there.` : "");
+    show.hidden = !isFinished;
+    setText(show, isShown ? "Hide" : "Show");
+    show.ariaLabel = `${isShown ? "Hide" : "Show"} the uploads`;
+    show.ariaExpanded = String(isShown);
+    // Nothing else is left then, and the panel goes with it.
+    const closes = items.every(isOver);
+    setText(drop, closes ? "Close" : "Remove finished");
+    drop.ariaLabel = closes ? "Close the uploads" : null;
     keep.hidden = !isUnderWay();
     cancelAll.hidden = items.filter((item) => !isOver(item)).length < 2;
-    drop.hidden = !items.some(isOver);
+    drop.hidden = !closes && !items.some(isOver);
     const kept = items.filter((item) => !isOver(item) && isBegun(item));
     const notes = kept.map((item) => ({ ...aboutOf(item), folderShown: item.folderShown, received: item.at, at: item.since }));
     try {

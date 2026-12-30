@@ -1359,6 +1359,8 @@ with_files! {
     a_file_is_shown_without_being_run
     a_file_is_downloaded
     files_are_uploaded_in_pieces
+    uploads_that_are_finished_are_one_line
+    the_path_is_short_and_says_what_is_at_the_top
     pieces_are_small_while_somebody_types
     pieces_are_small_on_a_slow_line
     a_file_that_is_there_is_asked_about

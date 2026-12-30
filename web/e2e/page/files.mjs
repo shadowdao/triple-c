@@ -170,7 +170,7 @@ const TESTS = {
     await button(page, "Go to /home/claude").click();
     await shows(page, "notes.txt");
     await page.locator(".crumb").first().click();
-    await isIn(page, "/");
+    await isIn(page, "Top folder");
     await sees(page, "Here nothing can be changed: only in /workspace, /home/claude and /tmp.");
     check(!(await page.getByRole("button", { name: "Upload files" }).isVisible()), "it offers what cannot be done");
 
@@ -395,15 +395,103 @@ const TESTS = {
     await shows(page, "empty.txt", "large.bin", "small.txt");
     check(read("workspace/large.bin").equals(large), "it is another file");
     check(read("workspace/small.txt").toString() === "hello" && read("workspace/empty.txt").length === 0, "the small ones are others");
-    await sees(page, "3 of 3 files are there.");
+    await sees(page, "3 files uploaded");
     const sent = pieces(world.way).filter(({ name }) => name === "large.bin");
     check(sent.reduce((all, { length }) => all + length, 0) === large.length, "a part of it was sent twice");
     check(sent[0].length === 128 * KIB && sent.some(({ length }) => length === 512 * KIB), JSON.stringify(sent));
     // Those that go in one piece need no question before it, once one was asked.
     check(asks(world.way, "uploads") === 1, `it asked ${asks(world.way, "uploads")} times`);
-    await button(page, "Remove finished").click();
+    await button(page, "Close the uploads").click();
     await until("the uploads are gone", async () => !(await page.locator(".uploads").isVisible()));
     check((await focused(page)) === "title", "the focus is lost");
+  },
+
+  async uploads_that_are_finished_are_one_line(world) {
+    const { page } = await begin(world, () => {
+      for (let one = 10; one < 50; one += 1) put(`workspace/old ${one}`);
+      put("workspace/b.txt", "old");
+    });
+    await entry(page, "old 49").waitFor();
+    const panel = page.locator(".uploads");
+    const height = () => panel.evaluate((one) => one.getBoundingClientRect().height);
+    const halves = async (what) => {
+      for (const [width, height] of [[1280, 800], [390, 844], [320, 568], [844, 390]]) {
+        await page.setViewportSize({ width, height });
+        const most = await panel.evaluate((one) => one.getBoundingClientRect().height / innerHeight);
+        check(most <= 0.51, `${what}: it covers ${most} of ${width} x ${height}`);
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+    };
+    // It is open while something waits for an answer.
+    const names = Array.from({ length: 12 }, (_, one) => `new ${one}`);
+    await drop(page, ["b.txt", ...names].map((name) => ({ name, text: "newer" })));
+    await until("the others are there", () => names.every((name) => existsSync(at(`workspace/${name}`))));
+    await says(page, "b.txt", "It is there already");
+    await until("they are done", async () => (await page.locator('.upload[data-state="done"]').count()) === 12);
+    check(await upload(page, "b.txt").isVisible(), "the question is not seen");
+    check(!(await button(page, "Show the uploads").isVisible()), "it can be closed over a question");
+    await halves("with a question");
+    // The second of two quick clicks is for nothing that was behind it.
+    await canClick(page);
+    await pause(TOO_SOON);
+    const opened = await page.evaluate(() => {
+      const click = (one) => one.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true }));
+      click([...document.querySelectorAll(".upload button")].find((one) => one.ariaLabel === "Skip: b.txt"));
+      const isShort = document.querySelector(".uploads").classList.contains("is-short");
+      click(document.querySelector(".entry"));
+      return [isShort, document.querySelector("dialog[open]") !== null];
+    });
+    check(opened.join() === "true,false", `it is short, and something was opened: ${opened}`);
+    await sees(page, "12 files uploaded, 1 left out");
+    check(!(await upload(page, "b.txt").isVisible()) && (await height()) < 90, `it has ${await height()}`);
+    check((await focused(page)) !== "BODY", "the focus is lost");
+    await shoot(page, "finished");
+    await page.setViewportSize({ width: 390, height: 844 });
+    check((await height()) < 90, `it has ${await height()} on a phone`);
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // Whoever wants to see them can.
+    await button(page, "Show the uploads").click();
+    await upload(page, "b.txt").waitFor();
+    check((await button(page, "Hide the uploads").getAttribute("aria-expanded")) === "true", "it does not say that it is open");
+    await halves("with all of them");
+    await button(page, "Hide the uploads").click();
+    await until("it is one line again", async () => !(await upload(page, "b.txt").isVisible()));
+
+    // The next one opens it, and stays if it fails.
+    world.way.meddle = (asked) => (isPiece(asked) ? { status: 403, body: { error: "you may not write here", code: "may_not_write" } } : undefined);
+    await drop(page, [{ name: "c.txt" }]);
+    await says(page, "c.txt", "You may not write here.");
+    check(await upload(page, "c.txt").isVisible(), "the failure is not seen");
+    await button(page, "Remove: c.txt").click();
+    await until("it is one line once more", async () => (await page.locator(".uploads h2").textContent()) === "12 files uploaded, 1 left out");
+
+    // What is wrong with a choice is seen too, and can be closed.
+    await drop(page, Array.from({ length: 201 }, (_, one) => ({ name: `f${one}` })));
+    await sees(page, "These are 201 files.");
+    await button(page, "Close the uploads").click();
+    await until("it is gone", async () => !(await panel.isVisible()));
+    check((await focused(page)) === "title", "the focus is lost");
+  },
+
+  async the_path_is_short_and_says_what_is_at_the_top(world) {
+    const { page } = await begin(world, () => mkdirSync(at("workspace/shop")));
+    await press(page, "shop");
+    await isIn(page, "shop");
+    const said = await page.locator(".crumbs li").allTextContents();
+    check(said.join(" / ") === "Top folder / workspace / shop", said.join());
+    const room = () =>
+      page.evaluate(() => {
+        const [above, path, below] = ["#title", ".crumbs", ".folder > .actions"].map((one) => document.querySelector(one).getBoundingClientRect());
+        return [path.top - above.bottom, path.height, below.top - path.bottom, path.right - innerWidth].map(Math.round);
+      });
+    for (const [width, height] of [[1280, 800], [390, 844], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      const [above, high, below, out] = await room();
+      check(above <= 28 && high <= 44 && below <= 12 && out <= 0, `${width}: ${[above, high, below, out]}`);
+    }
+    await button(page, "Top folder").click();
+    await isIn(page, "Top folder");
   },
 
   async pieces_are_small_while_somebody_types(world) {
@@ -451,7 +539,7 @@ const TESTS = {
     // Quick ones make them larger again, but not at once.
     takes = 10;
     const before = pieces(world.way).length;
-    await page.locator('.upload[data-state="done"]').waitFor();
+    await page.locator('.upload[data-state="done"]').waitFor({ state: "attached" });
     await drop(page, [{ name: "b.bin", text: "x".repeat(900 * KIB) }]);
     await until("it has come too", () => existsSync(at("workspace/b.bin")));
     const later = pieces(world.way).slice(before).map(({ length }) => length / KIB);
@@ -529,7 +617,7 @@ const TESTS = {
     await answer(page, "d", "Keep both");
     await until("it has another name", () => existsSync(at("workspace/d (2)")));
     // It goes only for those that were chosen together.
-    await button(page, "Remove finished").click();
+    await button(page, "Close the uploads").click();
     await drop(page, [{ name: "a", text: "again" }]);
     await says(page, "a", "It is there already");
     check(read("workspace/a").toString() === "newer", "it was replaced without a question");
@@ -567,7 +655,7 @@ const TESTS = {
     // Chromium itself sends it once more, if it had kept the connection. So that is lost too.
     isLost = (name) => pieces(world.way).filter((piece) => piece.name === name).at(-1).length > 0;
     await choose(page, [file("a.bin", content), file("b.txt", Buffer.from("hello"))]);
-    await sees(page, "2 of 2 files are there.");
+    await sees(page, "2 files uploaded");
     check(new Set(lost).size === 2, "no answer was lost");
     check(read("workspace/a.bin").equals(content) && read("workspace/b.txt").toString() === "hello", "they are others");
     // What was asked then had nothing in it, and no question was before it.
@@ -643,7 +731,7 @@ const TESTS = {
     await until("it has come", () => existsSync(at("workspace/a.bin")));
     check(read("workspace/a.bin").equals(content), "it is another file");
     check(pieces(world.way)[before].from === 256 * KIB, "it began anew");
-    await sees(page, "1 of 1 file is there.");
+    await sees(page, "1 file uploaded");
 
     // One of the same name and size with something else in it begins anew.
     count = 0;
@@ -724,7 +812,7 @@ const TESTS = {
     await until("the browser has asked", () => isAsked);
     release();
     await until("it has come all the same", () => existsSync(at("workspace/a.bin")));
-    await sees(page, "1 of 1 file is there.");
+    await sees(page, "1 file uploaded");
     // Now nothing is lost.
     await button(page, "All systems").click();
     await title(page, "Systems");

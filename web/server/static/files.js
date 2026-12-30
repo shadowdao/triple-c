@@ -288,7 +288,7 @@ function addFiles(place, first, base) {
 
   const drawCrumbs = (path, shown) => {
     crumbs.replaceChildren();
-    // The two have their slashes at the same places.
+    // The two have their slashes at the same places. A slash alone says little to most people.
     const names = (shown ?? path).split("/");
     const parts = path === "/" ? [""] : path.split("/");
     parts.forEach((part, at) => {
@@ -296,8 +296,7 @@ function addFiles(place, first, base) {
       const target = parts.slice(0, at + 1).join("/") || "/";
       const from = parts[at + 1];
       const button = addedButton(item, "", "crumb", () => load(target, { focus: from ?? "" }));
-      added(button, "bdi", at === 0 ? "/" : names[at]);
-      if (at === 0) button.ariaLabel = "The root folder";
+      added(button, "bdi", at === 0 ? "Top folder" : names[at]);
       if (at === parts.length - 1) button.ariaCurrent = "page";
     });
   };
