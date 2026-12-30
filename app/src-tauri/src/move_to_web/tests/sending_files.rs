@@ -91,7 +91,7 @@ async fn files_of_the_project_go_the_whole_way_and_nothing_stays_here() {
             json!({"kind": "folder", "name": "shop", "status": "placed", "to": "shop-desktop", "why": "taken", "files": 9,
                 "bytes": 90, "links": 1, "repositories": 1, "filtered": 2, "differs": [{"repository": "shop", "what": ["changed"]}],
                 "differs_more": 1}),
-            json!({"kind": "folder", "name": "shed", "status": "placed", "files": 2, "bytes": 4, "history": "damaged"}),
+            json!({"kind": "folder", "name": "shed", "status": "placed", "files": 2, "bytes": 4, "history": {"repository": "shed", "why": "index"}}),
             json!({"kind": "file", "name": format!("list-{}.txt", a_key()), "status": "kept", "why": "other"}),
         ]);
     }
@@ -134,7 +134,11 @@ async fn files_of_the_project_go_the_whole_way_and_nothing_stays_here() {
     assert_eq!((shop.differs_more, shop.filtered), (1, 2));
     let changed = ("shop".to_string(), vec!["changed".to_string()]);
     assert_eq!(shop.differs, [changed]);
-    assert_eq!(outcome.folders[1].history.as_deref(), Some("damaged"));
+    let lost = outcome.folders[1].history.as_ref().unwrap();
+    assert_eq!(
+        (lost.repository.as_str(), lost.why.as_str()),
+        ("shed", "index")
+    );
     assert_eq!(app.files(), ["done.json", "lock"]);
     let plan = service.inner().plan.clone().unwrap();
     assert_eq!(plan["files"], plan["workspace_files"]);

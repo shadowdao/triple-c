@@ -156,12 +156,18 @@ pub struct Came {
     pub bytes: Option<u64>,
     pub links: Option<u64>,
     pub repositories: Option<u64>,
-    /// Its files came, but not its history, and why.
-    pub history: Option<String>,
+    /// Its files came, but not their history: for which repository first, and why.
+    pub history: Option<Lost>,
     /// Repositories in which git finds something else than here, and what.
     pub differs: Vec<(String, Vec<String>)>,
     pub differs_more: u64,
     pub filtered: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    pub repository: String,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -954,7 +960,7 @@ fn sort_in(outcome: &mut Outcome, item: Item) {
 }
 
 impl Came {
-    fn of(item: Item) -> Came {
+    pub(super) fn of(item: Item) -> Came {
         const MOST_DIFFERS: usize = 5;
         let word = |text: String| rules::shown(&text, 80);
         let all = item.differs.len();
@@ -973,7 +979,10 @@ impl Came {
             bytes: item.bytes,
             links: item.links,
             repositories: item.repositories,
-            history: item.history.map(word),
+            history: item.history.map(|lost| Lost {
+                repository: folders::shown::name(&lost.repository),
+                why: word(lost.why),
+            }),
             differs: differs.collect(),
             differs_more: item.differs_more.unwrap_or(0) + all.saturating_sub(MOST_DIFFERS) as u64,
             filtered: item.filtered.unwrap_or(0),

@@ -2027,8 +2027,8 @@ export interface WebCopyCame {
   bytes: number | null;
   links: number | null;
   repositories: number | null;
-  /** Its files came, but not its history, and why. */
-  history: string | null;
+  /** Its files came, but not their history: for which repository first, and why. */
+  history: { repository: string; why: string } | null;
   /** Repositories in which git finds something else than here, and what. */
   differs: [string, string[]][];
   differs_more: number;

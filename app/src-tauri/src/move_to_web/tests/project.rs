@@ -1921,3 +1921,40 @@ async fn a_key_that_only_the_reading_has_found_is_named_in_the_next_look() {
     assert!(world.home.join("was-there").exists() && !sent.has("shed/note.txt"));
     assert_eq!(why_of(&copying, "shed/note.txt"), Some(StayedWhy::HasKey));
 }
+
+/// The program says for which repository, and one item that the app cannot read would hide what
+/// became of all of them.
+#[tokio::test]
+async fn that_a_history_could_not_be_put_in_its_place_can_be_read() {
+    let world = project();
+    let mut copying = world.begin_files(&choice()).await;
+    // An index that no git can read, with the size and the time of the right one.
+    let spoil = "S=$(mktemp -d \"$H/other.XXXXXX\"); cp -a . \"$S\"; \
+        tr '\\000-\\377' x <shop/.git/index >\"$S/shop/.git/index\"; \
+        touch -r shop/.git/index \"$S/shop/.git/index\"; cd \"$S\"";
+    world.before_tar(spoil, false);
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    let Some((root, items)) = sent.arrive(&told(&copying)) else {
+        return;
+    };
+    // Without its history it is not what was seen here, so it comes under another name.
+    assert!(is_there(&root, "shop-desktop/a.txt"));
+    assert!(!is_there(&root, "shop-desktop/.git"));
+    let said = json!({"items": items, "next": null});
+    let said: super::super::client::Items = serde_json::from_value(said).unwrap();
+    let came: Vec<_> = said
+        .items
+        .into_iter()
+        .map(super::super::run::Came::of)
+        .collect();
+    assert_eq!(came.len(), 3);
+    for one in came {
+        let lost = one.history.map(|lost| (lost.repository, lost.why));
+        let is_shop = one.name == "shop";
+        assert_eq!(
+            lost,
+            is_shop.then(|| ("shop".to_string(), "git".to_string()))
+        );
+    }
+}

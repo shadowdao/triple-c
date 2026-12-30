@@ -351,14 +351,22 @@ pub struct Item {
     pub bytes: Option<u64>,
     pub links: Option<u64>,
     pub repositories: Option<u64>,
-    /// Why the files came without the history.
-    pub history: Option<String>,
+    /// The files came without the history.
+    pub history: Option<Lost>,
     /// What is other in the system than it was here.
     #[serde(default)]
     pub differs: Vec<Differs>,
     pub differs_more: Option<u64>,
     /// Changed files that nobody could count.
     pub filtered: Option<u64>,
+}
+
+/// The first repository of a folder whose history could not be put in its place.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Lost {
+    pub repository: String,
+    /// `index`, `replace`, `git`, `memory`, `time` or `no-repository`.
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
