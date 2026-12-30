@@ -136,6 +136,15 @@ class Test(test_move.Test):
     def there(self):
         return content(self.workspace)
 
+    def runs(self, files, **links):
+        files, more = self.folders(shop=files)
+        more = [archives.folder("shop", files, links=len(links))]
+        more += (archives.link(f"shop/{path}", to) for path, to in links.items())
+        self.copy(files, more, files=10_000, workspace_files=10_000, bytes=1 << 24, workspace_bytes=1 << 23)
+        found = self.items()["shop"].get("runs", [])
+        self.anew()
+        return found
+
     def nothing_waits(self):
         self.assertFalse((self.workspace / ".triple-c-moves").exists())
 
@@ -237,7 +246,8 @@ class Format(Test):
         for shape in (kit.Files.PLAN, kit.Files.HEAD, *kit.Files.MORE.values()):
             for key in shape:
                 self.assertIn(f"`{key}`", text, key)
-        for word in (*(word for word, _ in kit.RUNS), "bare-repository", "look", *kit.Files.answer()):
+        kinds = ("claude-" + kind for kind in kit.BY_CONTENT.values())
+        for word in (*(word for word, _ in kit.RUNS), *kinds, "bare-repository", "look", *kit.Files.answer()):
             self.assertIn(f"`{word}", text, word)
         self.assertIn(f"{kit.MOST_FOLDERS:,} folders", text)
         self.assertIn(f"{kit.MOST_INSIDE:,}", text)
@@ -633,14 +643,29 @@ class Content(Test):
     def test_what_can_run_something_is_told(self):
         paths = {
             ".claude/settings.json": "claude-settings", "a/.claude/settings.local.json": "claude-settings", ".mcp.json": "mcp",
-            "b/.vscode/tasks.json": "vscode-tasks", ".envrc": "envrc",
+            "b/.vscode/tasks.json": "vscode-tasks", ".envrc": "envrc", "mise.toml": "mise",
+            "a/.mise.toml": "mise", "a/x.code-workspace": "code-workspace",
         }  # fmt: skip
         for path, word in paths.items():
-            self.copy(*self.folders(shop={path: b"{}", "x.mcp.json": b"", ".vscode/other.json": b"", "HEAD": b""}))
+            self.copy(*self.folders(shop={path: b"{}", "x.mcp.json": b"", ".vscode/other.json": b"", "HEAD": b"", "amise.toml": b""}))
             self.assertEqual(self.items()["shop"]["runs"], [word])
             self.anew()
         self.copy(*self.folders(shop={"x/HEAD": b"", "x/objects/a": b"", "x/refs/heads/a": b"", "objects/a": b"", "HEAD": b""}))
         self.assertEqual(self.items()["shop"]["runs"], ["bare-repository"])
+        self.anew()
+        head = b"---\nname: x\nhooks: {}\n---\n"
+        for path, data, words in (
+            (".claude/skills/a/SKILL.md", head, ["claude-skill"]), (".claude/skills/a/skill.MD", b"!`date`", ["claude-skill"]),
+            (".claude/skills/a/other.md", head, []), (".claude/skills/a/SKILL.md", b"Water", []), ("x/.claude/agents/a/b.md", head, ["claude-agent"]),
+            (".claude/agents/b.md", b"!`date`", []), (".claude/agents/b.txt", head, []), (".claude/commands/b.md", b"!`date`", ["claude-command"]),
+            (".claude/commands/b.md", b"a" * ((1 << 20) + 1), ["claude-command"]), ("commands/b.md", head, []), ("skills/SKILL.md", head, []),
+        ):  # fmt: skip
+            self.assertEqual(self.runs({path: data}), words, path)
+        self.assertEqual(self.runs({"b/x": head, "c": b""}, **{".claude": "a", "a/commands": "../b", "b/y.md": "x"}), ["claude-command"])
+        self.assertEqual(self.runs({"b/x.md": head, "c/z": b""}, **{".claude/commands/d": "../../c", "c/e": "../b"}), ["claude-command"])
+        files = [File("workspace/shop/.claude/skills/a/go", b"", run=True)]
+        self.copy(files, [archives.folder("shop", files)])
+        self.assertEqual(self.items()["shop"]["runs"], ["claude-skill"])
         self.anew()
         files = [File("workspace/.mcp.json", b"{}")]
         self.copy(files)
@@ -909,6 +934,60 @@ class RealGit(Desk):
         for command in (["status", "--porcelain"], ["submodule", "status"]):
             self.assertEqual(git(there, *command), git(shop, *command), command)
         self.assertEqual(git(there, "config", "submodule.a/lib.url").strip(), "https://git.example.com/lib.git")
+        self.goes_back()
+
+    def test_a_submodule_that_was_not_fetched_does_not_look_removed(self):
+        self.with_submodule()
+        shop = self.desktop / "clone"
+        git(self.desktop, "clone", "-q", str(self.desktop / "shop"), str(shop))
+        git(shop, "worktree", "add", "-q", "--detach", "../side")
+        self.assertEqual((git(shop, "status", "--porcelain"), list((shop / "vendor/lib").iterdir())), ("", []))
+        self.arrives("clone", "side")
+        for name in ("clone", "side"):
+            there = self.workspace / name
+            self.assertEqual(git(there, "status", "--porcelain"), "", name)
+            (there / "a").write_text("again\n")
+            git(there, "commit", "-q", "-a", "-m", "Only a file")
+            self.assertEqual(git(there, "show", "--name-only", "--format="), "a\n", name)
+        self.works("take-back", MOVE)
+        self.assertTrue((self.workspace / "clone/vendor/lib").is_dir())
+
+    def test_the_folder_of_a_submodule_goes_back_too(self):
+        self.with_submodule()
+        git(self.desktop, "clone", "-q", str(self.desktop / "shop"), str(self.desktop / "clone"))
+        self.arrives("clone")
+        self.assertTrue((self.workspace / "clone/vendor/lib").is_dir())
+        self.goes_back()
+
+    def test_a_submodule_with_an_odd_name_or_one_that_is_taken_gets_no_folder(self):
+        fill(self.desktop / "shop")
+        shop, one = self.desktop / "shop", git(self.desktop / "shop", "rev-parse", "HEAD").strip()
+        (shop / "real").mkdir()
+        (shop / "real/x").write_text("x")
+        (shop / "file").write_text("a file")
+        (shop / "to").symlink_to("real")
+        for name in ("file", "file/in", "to", "to/in", "free/in", "a\nb", "x" * 300, ".triple-c/in"):
+            # Each of them by itself, or git would take the others out for it.
+            git(shop, "read-tree", "HEAD")
+            git(shop, "update-index", "--add", "--cacheinfo", f"160000,{one},{name}")
+            with self.subTest(name):
+                self.arrives("shop")
+                there = self.workspace / "shop"
+                self.assertEqual((there / "file").read_text(), "a file")
+                self.assertEqual(sorted(path.name for path in (there / "real").iterdir()), ["x"])
+                self.assertEqual((there / "free/in").is_dir(), name == "free/in")
+                self.assertFalse((there / "a\nb").exists())
+            self.anew()
+
+    def test_a_bare_repository_with_packed_refs_is_one_there_too(self):
+        fill(self.desktop / "shop")
+        for kind in ("--bare", "--mirror"):
+            git(self.desktop, "clone", "-q", kind, "shop", f"store/{kind[2:]}.git")
+        self.assertEqual(list((self.desktop / "store/bare.git/refs/heads").iterdir()), [])
+        self.arrives("store")
+        self.assertEqual(self.items()["store"]["runs"], ["bare-repository"])
+        for name in ("store/bare.git", "store/mirror.git"):
+            self.assertEqual(git(self.workspace / name, "log", "--all", "--oneline"), git(self.desktop / name, "log", "--all", "--oneline"))
         self.goes_back()
 
     def test_worktrees_inside_and_beside(self):
@@ -1998,13 +2077,10 @@ class Workspace(Test):
                                   capture_output=True, check=False)  # fmt: skip
             self.assertNotEqual(done.returncode, 0)
 
-    def runs(self, files, **links):
-        files, more = self.folders(shop=files)
-        more = [archives.folder("shop", files, links=len(links))]
-        self.copy(files, [*more, *(archives.link(f"shop/{path}", to) for path, to in links.items())])
-        found = self.items()["shop"].get("runs", [])
-        self.anew()
-        return found
+    def test_a_folder_of_links_to_each_other_is_looked_through_once(self):
+        links = {f".claude/skills/{n}": f"../../d/{n}" for n in range(300)}
+        links.update({f"d/{n}/{m}": f"../{m}" for n in range(300) for m in range(n, min(n + 9, 300)) if m != n})
+        self.assertEqual(self.runs({f"d/{n}/SKILL.md": b"!`date`" if n == 299 else b"x" for n in range(300)}, **links), ["claude-skill"])
 
     def test_what_runs_is_found_behind_links_too(self):
         repository = {"x/HEAD": b"", "x/config": b"", "y/a": b""}
@@ -2025,6 +2101,8 @@ class Workspace(Test):
         self.assertEqual(self.runs({"cfg/b": b""}, **{".claude": "cfg", "l2": ".claude"}), [])
         self.assertEqual(self.runs({"cfg/settings.json": b""}, **{".claude": "not-there/../cfg"}), [])
         self.assertEqual(self.runs({"x/HEAD": b"", "x/objects/a": b""}), [])
+        self.assertEqual(self.runs({"x/HEAD": b"", "x/objects/a": b"", "x/packed-refs": b""}), ["bare-repository"])
+        self.assertEqual(self.runs({"x/HEAD": b"", "x/packed-refs": b""}), [])
         self.assertEqual(self.runs({"x/HEAD": b"", "x/refs/a": b""}), [])
         self.assertEqual(self.runs({"other": b"{}"}, **{".mcp.json": "other"}), ["mcp"])
 
@@ -2657,6 +2735,39 @@ class Kept(Desk):
             self.works("cancel", MOVE)
             item = self.items()["shop"]
             self.assertEqual((item["back_why"], item["left"], item["removed"]), ("given-up", 2, 1))
+        self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 0)
+        self.assertEqual(self.there(), {})
+
+    def test_the_rest_is_not_lost_if_the_next_take_back_ends_at_its_very_start(self):
+        self.copy(*self.folders(shop={"a": b"a", "b": b"b", "c": b"c"}))
+        real, ends = self.kit.os.remove, []
+
+        def cut(path, **more):
+            real(path, **more)
+            if "/gone/" in str(path):
+                raise Cut
+
+        self.kit.os.remove = cut
+        with self.assertRaises(Cut):
+            self.call("take-back", MOVE)
+        self.fresh()
+        self.works("cancel", MOVE)
+        # It has noted what can go back, but not yet that it is at it.
+        for _ in range(2):
+            become = self.kit.Move.become
+
+            def ended(move, state, **more):
+                if state == "taking-back":
+                    ends.append(state)
+                    raise Cut
+                return become(move, state, **more)
+
+            self.kit.Move.become = ended
+            with self.assertRaises(Cut):
+                self.call("take-back", MOVE)
+            self.fresh()
+        self.assertEqual(len(ends), 2)
+        self.assertEqual(self.works("state", MOVE)["state"], "taken-back")
         self.assertEqual(self.works("take-back", MOVE)["back"]["stayed"], 0)
         self.assertEqual(self.there(), {})
 

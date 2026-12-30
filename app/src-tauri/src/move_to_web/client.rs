@@ -346,6 +346,11 @@ struct Received {
     typing: bool,
 }
 
+/// The milliseconds that are kept between two requests, for what the service says.
+pub(super) fn pace_of(said: Option<u64>) -> u64 {
+    said.unwrap_or(PACE).clamp(*PACES.start(), *PACES.end())
+}
+
 /// How much of a bundle is there.
 #[derive(Debug, Clone, Copy)]
 pub struct There {
@@ -462,9 +467,7 @@ impl Client {
     }
 
     fn there(&self, said: Received) -> There {
-        let pace = said.pace.unwrap_or(PACE);
-        let pace = pace.clamp(*PACES.start(), *PACES.end());
-        self.pace.store(pace, Ordering::Relaxed);
+        self.pace.store(pace_of(said.pace), Ordering::Relaxed);
         There {
             received: said.received,
             is_typing: said.typing,
