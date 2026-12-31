@@ -183,7 +183,7 @@ page says for each where your text goes. Code and tables are left out. [More abo
 
 ### Call Claude
 
-You can talk with Claude as on the phone, at a computer. You need:
+You can talk with Claude as on the phone, at a computer or [on a phone](#call-claude-from-a-phone). You need:
 
 - **A Claude account** with which you have signed in to Claude in that terminal. Calls do not work with an API key, with Bedrock or with another
   backend. There is no button **Call** then, or Claude says so in the terminal.
@@ -213,6 +213,17 @@ Good to know:
 - You have one call at a time. If you call from another device, the call goes on there.
 - If the connection breaks off, the page tries again for half a minute. After a longer sleep of the computer the call is over: press **Call** again.
 - The bar names the Claude that you talk with. If one in another terminal was in a call already, it is that one: end the call there first to call another.
+
+#### Call Claude from a phone
+
+It goes as at a computer, with these differences:
+
+- **Keep the page in front.** If you lock the phone, or change to another app or tab, the microphone goes off at once. The same happens if somebody phones you and the page gets no sound any more, or if you take off the earphones that you talk into.
+- **Press Go on when you are back.** For half a minute Claude stays in the call and hears nothing. Later, **Go on** calls again. The microphone never goes on by itself.
+- **The screen stays on** during a call. If the phone does not allow that, as with a low battery, the bar says so: then touch the page now and then.
+- **Use earphones** if Claude interrupts itself. Without them the loudspeaker is right beside the microphone, and not every phone keeps the two apart.
+- **Data:** an hour takes about 350 MB. At a computer it is twice that.
+- If something has to be done in the terminal, the keys below it have **Enter**. The keyboard does not come up by itself.
 
 ### Continue a conversation
 
@@ -645,6 +656,8 @@ updates. The emergency ends by itself once all are done, or with **End the emerg
 | "The browser did not let this page copy." | A setting of your browser | Press Ctrl+Shift+C |
 | "This browser does not let the page use the microphone" | You or your browser have refused it for this address | Click the sign to the left of the address, allow the microphone, and press **Call** again |
 | "Claude did not pick up" | Nobody pressed Enter in the terminal, or Claude cannot call with this login | Look in the terminal: Claude says there why |
+| "This page was not in front any more." | The phone was locked, or another app or tab was in front | Press **Go on** |
+| "The phone gives this page no sound any more" | Somebody phones, or another app has the microphone | End that, then press **Go on** |
 | "There is no answer to read yet" | Claude has not finished an answer in this terminal | Wait for one. If it stays, open a new terminal |
 | "Files are turned off in the settings of this system." | You or an admin have set that | Look under **Settings** at the system, or ask an admin. In a terminal your files are there all the same |
 | "This file was changed on your device while it was uploaded" | Something wrote to it meanwhile | Choose it again once it does not change any more |

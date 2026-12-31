@@ -785,6 +785,15 @@ calling! {
     calls_dictation_and_reading_aloud_do_not_meet
     a_call_says_that_somebody_is_there_once_a_minute
     a_call_has_room_on_every_screen
+    a_phone_calls_with_half_of_the_data
+    a_phone_has_no_keyboard_where_something_is_to_be_typed
+    the_notice_says_what_a_phone_does_in_the_background
+    a_phone_closes_the_microphone_once_its_page_is_not_in_front
+    a_phone_has_no_open_microphone_however_early_the_page_goes
+    a_computer_goes_on_calling_in_the_background
+    what_takes_the_microphone_of_a_phone_pauses_the_call
+    the_screen_of_a_phone_stays_on_as_long_as_a_call
+    a_call_leaves_room_for_the_terminal_on_a_phone
     a_delay_of_the_sound_that_stays_is_worked_off_unheard
     the_measurement_of_calls_takes_no_cut_click_for_another
 }

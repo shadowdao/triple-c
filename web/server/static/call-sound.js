@@ -1,10 +1,11 @@
 "use strict";
 
 // Runs beside the page, where the sound is: gives it what the microphone hears, and plays what
-// Claude says. Both in pieces of 20 ms, as src/calls.rs has them: 48 kHz, one channel, 16 bits.
+// Claude says. Both in pieces of 20 ms, as src/calls.rs has them: one channel, 16 bits, and as many
+// samples a second as the page has chosen for all of its sound.
 
-const RATE = 48_000;
-const PIECE = 960;
+const RATE = sampleRate;
+const PIECE = RATE / 50;
 const ms = (count) => (count * RATE) / 1000;
 
 // So much is in hand before it is played, or each piece that is a little late would be a gap.
@@ -118,7 +119,7 @@ class Speaker extends AudioWorkletProcessor {
     if (most < LEAST_OUT) return void (this.over = 0);
     let [best, count] = [-1, 0];
     // From the longest on, or a pause would go in the smallest steps. Not every sample is needed for that.
-    for (let out = most; out >= LEAST_OUT; out -= 2) {
+    for (let out = most; out >= LEAST_OUT; out -= RATE / 24_000) {
       let [both, here, there] = [0, 0, 0];
       for (let at = 0; at < FADE; at += 4) {
         const [one, other] = [this.ring[this.at(at)], this.ring[this.at(out + at)]];

@@ -2758,8 +2758,13 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   color: var(--accent);
 }
 
-#call-others:not(:empty) {
+:is(#call-others, #call-phone):not(:empty) {
   color: var(--warning);
+}
+
+/* It is there for what a screen reader says, and takes no room. */
+#call-phone:empty {
+  position: absolute;
 }
 
 #call-levels {
@@ -2789,6 +2794,53 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
 /* There is nothing to know of it yet, or any more. */
 #in-call[data-microphone="off"] #call-details {
   display: none;
+}
+
+/* Where one works with a finger: for a thumb, and with enough of the terminal below. */
+@media (pointer: coarse) {
+  #in-call:not([hidden]) {
+    gap: var(--space-1) var(--space-3);
+    max-height: 45vh;
+    padding: var(--space-1) var(--space-3);
+  }
+
+  #in-call .actions {
+    margin-left: auto;
+  }
+
+  #call-others:empty {
+    position: absolute;
+  }
+
+  #in-call button {
+    min-width: 4rem;
+    min-height: 2.75rem;
+  }
+
+  main:has(#terminal:not([hidden])) #call:not([hidden]) {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+
+  #call-details summary {
+    padding: var(--space-1) 0;
+  }
+
+  /* A phone on its side: how loud it is and the numbers are for another time. */
+  body:is([data-room="little"], [data-room="least"]) :is(#call-levels, #call-details) {
+    display: none;
+  }
+}
+
+/* Upright, the buttons are beside the sign of the microphone, and all else is below. */
+@media (pointer: coarse) and (max-width: 34rem) {
+  #in-call :is(#call-says, #call-others, #call-phone, #call-levels, #call-details) {
+    order: 1;
+  }
+
+  #in-call #call-says {
+    flex-basis: 100%;
+  }
 }
 
 main:has(#terminal:not([hidden])) #call {
