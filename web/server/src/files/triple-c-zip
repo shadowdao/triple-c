@@ -24,16 +24,16 @@ import zlib
 MOST_PACKED = 50_000
 MOST_PACKED_BYTES = 4 << 30
 MOST_DEPTH = 100
-# How far it is counted, and for how many seconds, to say which folder has the most.
+# How far it is counted, with what is left out, and for how many seconds, to say what has the most.
 MOST_COUNTED = 500_000
 COUNTS = 7
 # Of names in one answer, or of each kind in the zip.
 MOST_NAMED = 20
 MOST_NAMED_BYTES = 200
 MOST_LISTED = 1_000
+# Of a name, in bytes: no longer one can be given to a file on Linux.
+MOST_NAME = 255
 
-# As on the page: see SECRETS in static/files.js.
-SECRETS = r"^\.env|^\.netrc$|^\.git-credentials$|^\.?credentials|^id_(?!.*\.pub$)|\.(pem|key|p12|pfx|kdbx)$"
 # As for a single download: see `to_save_as` in names.rs.
 ODD = re.compile(
     "[\0-\x1f\x7f-\x9f\\\\<>:\"/|?*\ufffd\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f"
@@ -48,7 +48,7 @@ MADE_UP = {
 
 NOT_HERE = "What is not in this zip.txt"
 WHY = {
-    "secret": "Files whose names look as if there were a key or a password in them. You left them out:",
+    "secret": "Files in which there may be a key or a password, by their names or folders. They were left out:",
     "not-allowed": "You may not read these:",
     "link": "Links. They are not followed, and this is where they lead:",
     "upload": "Uploads that are not finished:",
@@ -57,6 +57,7 @@ WHY = {
     "deep": f"Folders that are in more than {MOST_DEPTH} others:",
     "failed": "These were gone, or could not be read:",
     "part": "Only the beginning of these is here, since the rest could not be read:",
+    "unsized": "These are empty here, although something was in them when they were read:",
     "changed": "These are here, but were changed while they were read, so they may be damaged:",
     "renamed": "These are here with another name, since not every computer takes theirs:",
 }
@@ -94,7 +95,7 @@ def everything(descriptor, are_none, names=()):
     """All that is below a folder, files first. `folder` of each is open until the next one."""
     try:
         with os.scandir(descriptor) as entries:
-            some = [os.fsencode(entry.name) for _, entry in zip(range(MOST_COUNTED), entries)]
+            some = [os.fsencode(entry.name) for _, entry in zip(range(MOST_COUNTED + 1), entries)]
     except OSError as error:
         yield Found(names, why_not(error))
         return
@@ -134,21 +135,36 @@ def everything(descriptor, are_none, names=()):
             os.close(inner)
 
 
-def is_secret(name):
-    return re.search(SECRETS, name.decode("utf-8", "replace"), re.IGNORECASE) is not None
-
-
 def row_of(names):
     """For an answer: where it is, from the folder on. The end tells more than the beginning."""
     path = b"/".join(names)
-    return os.fsdecode(path[-MOST_NAMED_BYTES:]).encode("utf-8", "replace").decode()
+    if len(path) > MOST_NAMED_BYTES:
+        # Not from the middle of a character on.
+        path = "\u2026".encode() + path[3 - MOST_NAMED_BYTES :].lstrip(bytes(range(0x80, 0xC0)))
+    return path.decode("utf-8", "replace")
+
+
+def largest_of(inside, by, at_top, file):
+    """What in the folder has the most, and its size if it is a file. None if so many things are at
+    the top itself that no folder has more."""
+    name = max(inside, key=lambda name: inside[name][by], default=None)
+    most = 0 if name is None else inside[name][by]
+    if by == 1 and file[0] > most:
+        return file[1], file[0]
+    if most == 0 or by != 1 and at_top[by] > most:
+        return None, None
+    return name, None
 
 
 def weigh(folder):
-    descriptor, _ = opened(folder, os.O_RDONLY)
+    # Whoever works in the system goes first.
+    os.nice(10)
+    descriptor, place = opened(folder, os.O_RDONLY)
     end = time.monotonic() + COUNTS
     count, size, are_all, secrets, more_secrets = 0, 0, True, [], 0
-    left, inside = {}, {}
+    # Of each folder at the top, files and folders, bytes, and all things with those that are left
+    # out. The same of what is at the top itself, and the largest file there.
+    left, inside, at_top, file = {}, {}, [0, 0, 0], (0, None)
     for one in everything(descriptor, made_up()):
         if count + sum(left.values()) >= MOST_COUNTED or time.monotonic() > end:
             are_all = False
@@ -156,27 +172,31 @@ def weigh(folder):
         kind = one.kind
         if kind == "file" and not os.access(one.names[-1], os.R_OK, dir_fd=one.folder):
             kind = "not-allowed"
+        is_below = len(one.names) > 1 or kind == "folder"
+        of = inside.setdefault(one.names[0], [0, 0, 0]) if is_below else at_top
+        of[2] += 1
         if kind not in ("file", "folder"):
             left[kind] = left.get(kind, 0) + 1
             continue
         bytes_of = one.about.st_size if kind == "file" else 0
         count, size = count + 1, size + bytes_of
-        if len(one.names) > 1 or kind == "folder":
-            of = inside.setdefault(one.names[0], [0, 0])
-            of[0], of[1] = of[0] + 1, of[1] + bytes_of
-        if kind == "file" and is_secret(one.names[-1]):
+        of[0], of[1] = of[0] + 1, of[1] + bytes_of
+        if not is_below and bytes_of > file[0]:
+            file = bytes_of, one.names[0]
+        if kind == "file" and is_secret(b"/".join((place, *one.names))):
             if len(secrets) < MOST_NAMED:
                 secrets.append(row_of(one.names))
             else:
                 more_secrets += 1
-    by = 0 if count > MOST_PACKED else 1
-    largest = max(inside, key=lambda name: inside[name][by], default=None)
+    by = 0 if count > MOST_PACKED else 1 if size > MOST_PACKED_BYTES else 2
+    largest, largest_file = largest_of(inside, by, at_top, file)
     return {
         "count": count,
         "size": size,
         "are_all": are_all,
         "fits": are_all and count <= MOST_PACKED and size <= MOST_PACKED_BYTES,
         "largest": None if largest is None else row_of([largest]),
+        "largest_file": largest_file,
         "secrets": secrets,
         "more_secrets": more_secrets,
         "left": left,
@@ -222,13 +242,18 @@ class Granted:
         pass
 
 
+def cut(text, most):
+    """At most so many bytes of it, and no half of a character."""
+    return text.encode()[:most].decode("utf-8", "ignore")
+
+
 def saved_as(name):
     """A name that every computer takes."""
     clean = ODD.sub("_", name.decode("utf-8", "replace")).rstrip(". ").lstrip(" ")
     stem = clean.split(".")[0].rstrip()
     if not clean:
         return "download"
-    return f"_{clean}" if DEVICE.fullmatch(stem) else clean
+    return cut(f"_{clean}", MOST_NAME).rstrip(". ") if DEVICE.fullmatch(stem) else clean
 
 
 class Zip:
@@ -248,7 +273,10 @@ class Zip:
         while name.casefold() in taken:
             number += 1
             begin, dot, end = plain.rpartition(".")
-            name = f"{begin} ({number}).{end}" if begin and dot else f"{plain} ({number})"
+            # A long end is none that says what kind of file it is.
+            is_kind = begin and dot and len(end.encode()) <= 50
+            begin, end = (begin, f" ({number}).{end}") if is_kind else (plain, f" ({number})")
+            name = cut(begin, MOST_NAME - len(end.encode())) + end
         taken.add(name.casefold())
         if os.fsencode(name) != names[-1]:
             self.leave("renamed", names, os.fsencode(name))
@@ -328,6 +356,8 @@ class Zip:
                     break
         if is_part:
             return self.leave("part", one.names)
+        if piece and not about.st_size:
+            return self.leave("unsized", one.names)
         if version_of(os.fstat(descriptor)) != version_of(about):
             self.leave("changed", one.names)
         return None
@@ -352,9 +382,8 @@ def marked(path):
 
 
 def packed(folder, which):
-    descriptor, _ = opened(folder, os.O_RDONLY)
+    descriptor, place = opened(folder, os.O_RDONLY)
     are_none = made_up()
-    # Whoever works in the system goes first.
     os.nice(10)
     os.write(sys.stdout.fileno(), in_line({"ok": True}) + b"\n")
     out = Granted()
@@ -364,13 +393,13 @@ def packed(folder, which):
         whole.add_folder((), os.fstat(descriptor))
         for one in everything(descriptor, are_none):
             count, seen = count + (one.kind in ("file", "folder")), seen + 1
-            if count > MOST_PACKED or seen >= MOST_COUNTED:
+            if count > MOST_PACKED or seen > MOST_COUNTED:
                 raise Stop("too-large")
             if one.kind == "folder":
                 whole.add_folder(one.names, one.about)
             elif one.kind != "file":
                 whole.leave(one.kind, one.names, one.more)
-            elif which == "careful" and is_secret(one.names[-1]):
+            elif which == "careful" and is_secret(b"/".join((place, *one.names))):
                 whole.leave("secret", one.names)
             else:
                 whole.add_file(one)

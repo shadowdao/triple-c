@@ -18,7 +18,7 @@ NAME=tcw-ci-files-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')
 
 # shellcheck disable=SC2317,SC2329
 in_container() {
-  tar -c web/files web/server/src/files web/server/static/files.js |
+  tar -c web/files web/server/src/files |
     docker run --rm -i --init --name "$NAME-$1" --network none --cap-drop ALL --memory 512m --pids-limit 100 \
       --user 1000:1000 --tmpfs /t:mode=1777,size=200m,nr_inodes=60000 -e TMPDIR=/t \
       --tmpfs /disks:mode=1777,size=20m --tmpfs /disks/small:mode=1777,size=1m \

@@ -115,6 +115,9 @@ pub struct Entry {
     /// What is there, if it can be found.
     #[serde(skip_serializing_if = "Option::is_none")]
     leads_to: Option<Kind>,
+    /// Whether a key or a password may be in it, by its name or folder. Only the program in the
+    /// system knows such names, so that a folder and a single file are asked about alike.
+    looks_secret: bool,
 }
 
 /// A part of what is in a folder: folders first, then by name.
@@ -164,6 +167,8 @@ struct Row {
     at: Option<i64>,
     to: Option<String>,
     leads: Option<Kind>,
+    #[serde(default)]
+    secret: bool,
 }
 
 impl Row {
@@ -183,6 +188,7 @@ impl Row {
             changed: self.at.and_then(|at| DateTime::from_timestamp(at, 0)),
             to: self.to.map(|to| marked(&to, MOST_TARGET)),
             leads_to: self.leads,
+            looks_secret: self.secret,
         })
     }
 }
@@ -358,9 +364,11 @@ pub struct Weighed {
     pub are_all: bool,
     #[serde(skip_serializing)]
     pub fits: bool,
-    /// What in the folder has the most.
+    /// What in the folder has the most, and how large that is if it is a file.
     #[serde(skip_serializing)]
     pub largest: Option<String>,
+    #[serde(skip_serializing)]
+    pub largest_file: Option<u64>,
     /// Files that often hold a key: where some of them are, for people, and how many more.
     pub secrets: Vec<String>,
     pub more_secrets: u64,
@@ -533,7 +541,7 @@ mod tests {
         json!({
             "ok": true, "path": "2f776f726b", "next": null, "are_all": true, "version": "17",
             "can_change": true, "rows": [
-                { "kind": "file", "name": "a%\n", "size": 7, "at": 0 },
+                { "kind": "file", "name": "a%\n", "size": 7, "at": 0, "secret": true },
                 { "kind": "link", "hex": "ff", "at": i64::MAX, "to": "/x\u{202e}", "leads": "folder" },
             ],
         })
@@ -549,9 +557,9 @@ mod tests {
             "path": "/work", "shown": "/work", "next": null, "are_all": true, "version": "17",
             "can_change": true, "entries": [
                 { "kind": "file", "name": "a%25%0A", "shown": "a%\u{fffd}", "size": 7,
-                  "changed": "1970-01-01T00:00:00Z" },
+                  "changed": "1970-01-01T00:00:00Z", "looks_secret": true },
                 { "kind": "link", "name": "%FF", "shown": "\u{fffd}", "size": null,
-                  "changed": null, "to": "/x\u{fffd}", "leads_to": "folder" },
+                  "changed": null, "to": "/x\u{fffd}", "leads_to": "folder", "looks_secret": false },
             ],
         });
         assert_eq!(read(&said()), Some(expected));

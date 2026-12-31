@@ -1227,19 +1227,44 @@ async fn a_link_to_a_folder_is_good_for_nothing_else() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_more_than_two_folders_are_counted_at_once_in_a_system() {
+    let world = World::new().await;
+    world.folder("shop");
+    let counts = || {
+        let knobs = world.tree.knobs();
+        knobs.asked.iter().filter(|one| one[0] == "weigh").count()
+    };
+    world.tree.knobs().holds = true;
+    let all = futures_util::future::join_all((0..4).map(|_| world.weigh_as(&world.ann, "shop")));
+    let looks = async {
+        until(|| counts() == 2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(counts(), 2);
+        world.tree.knobs().holds = false;
+    };
+    let (replies, ()) = tokio::join!(all, looks);
+    assert!(replies.iter().all(|reply| reply.status == StatusCode::OK));
+    assert_eq!(counts(), 4);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_folder_that_is_too_large_says_what_in_it_is() {
     let world = World::new().await;
     world.folder("shop");
     let said = |count: u64, size: u64, are_all: bool, fits: bool| {
         json!({
             "ok": true, "count": count, "size": size, "are_all": are_all, "fits": fits,
-            "largest": "node\u{202e}_modules", "secrets": ["a\n.env"], "more_secrets": 2, "left": {},
+            "largest": "node\u{202e}_modules", "largest_file": null, "secrets": ["a\n.env"], "more_secrets": 2, "left": {},
         })
     };
     for (said, code) in [
         (said(50_001, 1, true, false), "too_many"),
         (said(50_000, 5 << 30, true, false), "folder_too_large"),
-        (said(70_000, 1, false, false), "not_counted"),
+        // Each of them is so already, whatever else is there.
+        (said(70_000, 1, false, false), "too_many"),
+        (said(7, 5 << 30, false, false), "folder_too_large"),
+        (said(7, 1, false, false), "not_counted"),
     ] {
         world.tree.knobs().says = Some((said.to_string(), 0));
         let reply = world.weigh_as(&world.ann, "shop").await;
@@ -1250,7 +1275,24 @@ async fn a_folder_that_is_too_large_says_what_in_it_is() {
             (&reply["count"], &reply["size"]),
             (&said["count"], &said["size"])
         );
-        assert!(reply["url"].is_null());
+        assert!(reply["url"].is_null() && reply["largest_can_come_alone"].is_null());
+    }
+    let mut many = said(7, 1, false, false);
+    many["left"] = json!({ "link": 499_992 });
+    for (links, reason) in [(499_992, "takes too long"), (499_993, "more than 500,000")] {
+        many["left"]["link"] = links.into();
+        world.tree.knobs().says = Some((many.to_string(), 0));
+        let reply = world.weigh_as(&world.ann, "shop").await;
+        assert_eq!(reply.status, StatusCode::CONFLICT);
+        assert!(reply.text().contains(reason), "{}", reply.text());
+    }
+    for (size, can) in [(16_u64 << 30, true), ((16 << 30) + 1, false)] {
+        let mut large = said(1, size, true, false);
+        large["largest_file"] = size.into();
+        world.tree.knobs().says = Some((large.to_string(), 0));
+        let reply = world.weigh_as(&world.ann, "shop").await;
+        refused(&reply, 409, "folder_too_large");
+        assert_eq!(reply.json()["largest_can_come_alone"], can);
     }
     world.tree.knobs().says = Some((said(1, 1, true, true).to_string(), 0));
     let reply = world.weighed("shop").await;

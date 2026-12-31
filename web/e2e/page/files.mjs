@@ -1039,11 +1039,11 @@ const TESTS = {
     // One question before what may be a secret, also behind a link with another name.
     const before = asks(world.way, "download");
     await view("notes");
-    await sees(page, "Its name looks as if there were a key or a password in it.");
+    await sees(page, "By its name or folder, there may be a key or a password in it.");
     check(asks(world.way, "download") === before, "it was got without a question");
     await close();
     const secret = await view(".env");
-    await sees(page, "Its name looks as if there were a key or a password in it.");
+    await sees(page, "By its name or folder, there may be a key or a password in it.");
     check(asks(world.way, "download") === before, "it was got without a question");
     await until("somebody has read it", async () => {
       const again = secret.getByRole("button", { name: "View all the same" });
@@ -1130,7 +1130,13 @@ const TESTS = {
     // By now it is too large.
     const large = await menu(page, "shop");
     await button(large, packs).click();
-    await sees(page, "It cannot be downloaded: this folder is too large: at most 4 GB can be downloaded as a zip; choose a folder inside it.");
+    await sees(
+      page,
+      "It cannot be downloaded: this folder is too large: at most 4 GB can be downloaded as a zip; choose a folder inside it. The largest in it is the file z, which can be downloaded by itself.",
+    );
+    truncateSync(at("workspace/shop/z"), 17 * 1024 ** 3);
+    await button(large, packs).click();
+    await sees(page, "The largest in it is the file z, which is too large to be downloaded here.");
     world.way.meddle = ({ path }) =>
       path.endsWith("/files/zip") ? { status: 409, body: { error: "this folder has too much in it", code: "too_many", largest: "node_modules" } } : undefined;
     await button(large, packs).click();
@@ -1145,6 +1151,8 @@ const TESTS = {
       put("workspace/shop/.env", "KEY=x");
       put("workspace/shop/certs/server.pem", "x");
       put("workspace/shop/a.txt");
+      mkdirSync(at("workspace/late"));
+      put("workspace/late/a.txt");
       mkdirSync(at("workspace/one"));
       for (let number = 10; number < 33; number += 1) put(`workspace/one/${number}.key`);
       mkdirSync(at("workspace/single"));
@@ -1161,6 +1169,22 @@ const TESTS = {
       });
       return readFileSync(await (await coming).path());
     };
+    // Nobody was asked about one that is written only after the count.
+    world.way.meddle = ({ method, path }) =>
+      method === "POST" && path.endsWith("/files/zip")
+        ? (text) => {
+            put("workspace/late/.env", "KEY=x");
+            return text;
+          }
+        : undefined;
+    const late = await menu(page, "late");
+    const lateComes = page.waitForEvent("download");
+    await button(late, "Download as .zip").click();
+    const zip = readFileSync(await (await lateComes).path());
+    check(zip.includes("late/a.txt") && !zip.includes("late/.env") && zip.includes("What is not in this zip.txt"), "a key came without a question");
+    world.way.meddle = () => undefined;
+    await closed(page);
+
     const asked = await menu(page, "shop");
     // The second press of a double click comes just when the question does.
     await page.evaluate(() => {
@@ -1173,12 +1197,12 @@ const TESTS = {
       }).observe(document.body, { childList: true, subtree: true });
     });
     await button(asked, "Download as .zip").click();
-    await sees(page, "The names of 2 files in it look as if there were a key or a password in them. A download leaves a copy on this device.");
+    await sees(page, "By their names or folders, 2 files in it may have a key or a password in them. A download leaves a copy on this device.");
     const names = await asked.getByRole("listitem").allTextContents();
     check(names.join() === ".env,certs/server.pem", names.join());
     await hasFocus(page, "Leave them out");
     check(await page.evaluate(() => window.wasPressed), "nothing was pressed");
-    check((await asked.isVisible()) && gets() === 0, "it came without an answer");
+    check((await asked.isVisible()) && gets() === 1, "it came without an answer");
     await shoot(page, "zip-keys");
     const without = await got(asked, "Leave them out");
     check(without.includes("shop/a.txt") && !without.includes("shop/.env") && !without.includes("server.pem"), "a key is in it");
@@ -1187,19 +1211,19 @@ const TESTS = {
     await button(again, "Download as .zip").click();
     const all = await got(again, "Download all of it");
     check(all.includes("shop/.env") && all.includes("shop/certs/server.pem"), "it is not all of it");
-    check(gets() === 2, `${gets()} were asked for`);
+    check(gets() === 3, `${gets()} were asked for`);
 
     const many = await menu(page, "one");
     await button(many, "Download as .zip").click();
-    await sees(page, "The names of 23 files");
+    await sees(page, "By their names or folders, 23 files");
     check((await many.getByRole("listitem").count()) === 21, "too many names are said");
     await sees(page, "and 3 more");
     await button(many, "Close").click();
     const single = await menu(page, "single");
     await button(single, "Download as .zip").click();
-    await sees(page, "The name of one file in it looks as if there were a key or a password in it.");
+    await sees(page, "By its name or folder, one file in it may have a key or a password in it.");
     await button(single, "Close").click();
-    check(gets() === 2, "one came although it was closed");
+    check(gets() === 3, "one came although it was closed");
 
     world.way.meddle = ({ path }) => (path.endsWith("/files/list") ? (text) => JSON.stringify({ ...JSON.parse(text), allowed: "upload" }) : undefined);
     await button(page, "Refresh").click();

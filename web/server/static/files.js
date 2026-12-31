@@ -23,10 +23,8 @@ const MOST_PIXELS = 50_000_000;
 const PICTURES = /\.(png|jpe?g|gif|webp)$/i;
 // The longest side of a picture as it is drawn, in pixels.
 const LONGEST_DRAWN = 4096;
-// Names behind which a key or a password may be.
-const SECRETS = /^\.env|^\.netrc$|^\.git-credentials$|^\.?credentials|^id_(?!.*\.pub$)|\.(pem|key|p12|pfx|kdbx)$/i;
 const LOOKS_SECRET =
-  "Its name looks as if there were a key or a password in it. Whoever sees your screen would see it, and a download leaves a copy on this device.";
+  "By its name or folder, there may be a key or a password in it. Whoever sees your screen would see it, and a download leaves a copy on this device.";
 // After a list was drawn, the second half of a double click opens nothing in it.
 const DRAWN = 500;
 let filesDrawnAt = -Infinity;
@@ -745,6 +743,13 @@ function addFiles(place, first, base, beside = null) {
     return parts.filter(Boolean).join(" ");
   };
 
+  // Of a folder that is too large for a zip. The last is null if the most is in a folder.
+  const whereMost = ({ largest, largest_can_come_alone: canComeAlone }) => {
+    if (typeof canComeAlone !== "boolean") return `Most of it is in ${largest}`;
+    const rest = canComeAlone ? "can be downloaded by itself" : "is too large to be downloaded here";
+    return `The largest in it is the file ${largest}, which ${rest}`;
+  };
+
   // What can be done with one of them.
   const showEntry = (entry) => {
     const { kind, shown, size, changed: at, to, path, from } = entry;
@@ -758,8 +763,6 @@ function addFiles(place, first, base, beside = null) {
       at ? `Changed ${moment(at)}.` : "",
     ];
     added(form, "p", about.filter(Boolean).join(" "), "seen");
-    // A link can have a harmless name.
-    const looksSecret = [shown, to?.split("/").at(-1) ?? ""].some((one) => SECRETS.test(one));
     const isAllowed = from.allowed === "allowed" || from.allowed === "download";
     const isPicture = PICTURES.test(shown);
     const most = isPicture ? MOST_PICTURE : MOST_TEXT;
@@ -776,7 +779,7 @@ function addFiles(place, first, base, beside = null) {
     // One question before the first of the two.
     const isMeant = (button) => {
       if (isTooSoon(button, askedAt)) return false;
-      if (!looksSecret || warning.textContent) return true;
+      if (!entry.looks_secret || warning.textContent) return true;
       warning.textContent = LOOKS_SECRET;
       for (const one of [view, get]) one.textContent = `${one.textContent} all the same`;
       askedAt = performance.now();
@@ -818,7 +821,7 @@ function addFiles(place, first, base, beside = null) {
         try {
           return (found = await plainly(change("POST", `${files}/zip`, { path }), true));
         } catch (error) {
-          if (error.largest) error.message += `. Most of it is in ${error.largest}`;
+          if (error.largest) error.message += `. ${whereMost(error)}`;
           throw error;
         }
       };
@@ -829,9 +832,10 @@ function addFiles(place, first, base, beside = null) {
         setText(said, whatComes(found, isWithout));
       };
       const count = found.secrets.length + found.more_secrets;
-      if (count === 0) return starts(found.url, false);
+      // Without what is written there only now: nobody was asked about that.
+      if (count === 0) return starts(found.url_without_secrets, false);
       warning.textContent =
-        `${count === 1 ? "The name of one file in it looks" : `The names of ${count.toLocaleString("en")} files in it look`} as if there were a key or a password in ` +
+        `${count === 1 ? "By its name or folder, one file" : `By their names or folders, ${count.toLocaleString("en")} files`} in it may have a key or a password in ` +
         `${count === 1 ? "it" : "them"}. A download leaves a copy on this device.`;
       const names = document.createElement("ul");
       names.className = "secret-names";

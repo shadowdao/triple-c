@@ -104,6 +104,20 @@ WORDS = {
 }
 
 
+# Names behind which a key or a password may be, folders in which it may be in any file, and what
+# is neither, although it looks so: public halves and templates. This is the only such list: the
+# pages are told what is found by it.
+SECRET_NAMES = re.compile(
+    r"\.env|\.netrc\Z|\.git-credentials\Z|\.?credentials|\..+-credentials\Z|\.npmrc\Z|\.pypirc\Z|\.pgpass\Z"
+    r"|\.claude\.json\Z|\.vault-token\Z|secrets?\.(json|ya?ml|toml)\Z|id_|.*\.(env|pem|key|p12|pfx|kdbx)\Z",
+    re.IGNORECASE | re.DOTALL,
+)
+SECRET_FOLDERS = re.compile(r"/(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.config/gh)/", re.IGNORECASE)
+NO_SECRETS = re.compile(
+    r".*\.pub\Z|known_hosts(\.old)?\Z|authorized_keys2?\Z|\.env.*\.(example|sample|template)\Z",
+    re.IGNORECASE | re.DOTALL,
+)
+
 CANNOT = (errno.EINVAL, errno.ENOSYS, errno.EXDEV)
 
 
@@ -156,6 +170,21 @@ def kind_of(mode):
     if stat.S_ISREG(mode):
         return "file"
     return "link" if stat.S_ISLNK(mode) else "other"
+
+
+def is_secret(path):
+    """Whether a key or a password may be in a file, by its name or its folder."""
+    folder, _, name = path.decode("utf-8", "replace").rpartition("/")
+    if NO_SECRETS.match(name):
+        return False
+    return bool(SECRET_NAMES.match(name) or SECRET_FOLDERS.search(f"/{folder}/"))
+
+
+def looks_secret(place, row):
+    """The same for a row. A link can have a harmless name."""
+    raw = bytes.fromhex(row["hex"]) if "hex" in row else row["name"].encode()
+    paths = [raw, row["to"].encode()] if "to" in row else [raw]
+    return any(is_secret(os.path.normpath(os.path.join(place, path))) for path in paths)
 
 
 def named(name):
@@ -232,6 +261,8 @@ def listed(folder, start):
     rows, size, at = [], 0, start
     for row in rows_of(descriptor, [name for *_, name in entries[start : start + MOST_ROWS]]):
         if row is not None:
+            if row["kind"] != "folder" and looks_secret(place, row):
+                row["secret"] = True
             size += len(in_line(row)) + 1
             if size > MOST_BYTES:
                 break

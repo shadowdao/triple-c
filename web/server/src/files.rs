@@ -53,6 +53,8 @@ pub enum Problem {
     /// For a zip: files and folders, bytes, or what cannot be counted in time.
     TooMany,
     FolderTooLarge,
+    /// With links and what else is left out.
+    TooManyThings,
     NotCounted,
     /// For a link, which is an address and not as long as a path can be.
     PathTooLong,
@@ -94,7 +96,7 @@ impl Problem {
             Problem::CannotHere => "cannot_here",
             Problem::NoFile => "no_file",
             Problem::TooLarge => "too_large",
-            Problem::TooMany => "too_many",
+            Problem::TooMany | Problem::TooManyThings => "too_many",
             Problem::FolderTooLarge => "folder_too_large",
             Problem::NotCounted => "not_counted",
             Problem::PathTooLong => "path_too_long",
@@ -125,6 +127,7 @@ impl Problem {
             | Problem::TooLarge
             | Problem::TooMany
             | Problem::FolderTooLarge
+            | Problem::TooManyThings
             | Problem::NotCounted
             | Problem::Changed
             | Problem::OtherUpload
@@ -168,6 +171,10 @@ impl Problem {
             Problem::FolderTooLarge => {
                 "this folder is too large: at most 4 GB can be downloaded as a zip; choose a \
                  folder inside it"
+            }
+            Problem::TooManyThings => {
+                "this folder has more than 500,000 things in it, with links and others that are left \
+                 out, which are too many for a zip; choose a folder inside it"
             }
             Problem::NotCounted => {
                 "it takes too long to count what is in this folder; choose a folder inside it"
@@ -324,16 +331,25 @@ pub async fn weigh(agent: &AgentClient, folder: &RawPath) -> Result<Weighed, Api
     if weighed.fits {
         return Ok(weighed);
     }
-    let problem = match (weighed.are_all, weighed.count > MOST_PACKED) {
-        (true, true) => Problem::TooMany,
-        (true, false) => Problem::FolderTooLarge,
-        (false, _) => Problem::NotCounted,
+    let things = weighed
+        .left
+        .values()
+        .fold(weighed.count, |all, one| all.saturating_add(*one));
+    // Each is so also if not all was counted.
+    let problem = match weighed {
+        _ if weighed.count > MOST_PACKED => Problem::TooMany,
+        _ if weighed.size > MOST_PACKED_BYTES => Problem::FolderTooLarge,
+        _ if things >= MOST_COUNTED => Problem::TooManyThings,
+        _ => Problem::NotCounted,
     };
+    let can_come_alone = weighed.largest_file.map(|size| size <= MOST_BYTES);
     // With what helps to choose another one.
     let more = [
         ("count", weighed.count.into()),
         ("size", weighed.size.into()),
         ("largest", weighed.largest.into()),
+        // Null if it is a folder.
+        ("largest_can_come_alone", can_come_alone.into()),
     ];
     Err(ApiError::Copy(Box::new(Refusal {
         status: problem.status(),
@@ -347,8 +363,11 @@ pub async fn weigh(agent: &AgentClient, folder: &RawPath) -> Result<Weighed, Api
     })))
 }
 
-/// How many files and folders a zip can have: see `triple-c-zip`.
+/// How many files and folders a zip can have, how much is in them, and how far it is counted: see
+/// `triple-c-zip`.
 const MOST_PACKED: u64 = 50_000;
+const MOST_PACKED_BYTES: u64 = 4 << 30;
+const MOST_COUNTED: u64 = 500_000;
 
 /// What somebody wants to do with files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

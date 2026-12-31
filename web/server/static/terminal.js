@@ -731,8 +731,8 @@ async function ask(path, options = {}) {
     const message = isOwn ? answer.error : `the service answered ${response.status}`;
     // `needed` and `free` in bytes, if a disk has too little room. `largest`: what in a folder has the
     // most, if there is too much in it.
-    const { code, needed, free, largest } = answer ?? {};
-    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code, wait, needed, free, largest });
+    const { code, needed, free, largest, largest_can_come_alone } = answer ?? {};
+    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code, wait, needed, free, largest, largest_can_come_alone });
   }
   return answer;
 }

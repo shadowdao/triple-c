@@ -1623,8 +1623,8 @@ ZIP_STARTER = 'import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-zip",
 NOT_HERE = "What is not in this zip.txt"
 
 
-class Packing(Test):
-    """A folder as a zip file, with the program that is sent along behind the other one."""
+class Packs(Test):
+    """With the program that is sent along behind the other one."""
 
     def setUp(self):
         super().setUp()
@@ -1663,6 +1663,10 @@ class Packing(Test):
 
     def files(self, found):
         return {one: found.read(one) for one in found.namelist() if not one.endswith("/")}
+
+
+class Packing(Packs):
+    """A folder as a zip file."""
 
     def test_all_of_it_comes_with_its_times_and_rights(self):
         (self.shop / "a/b").mkdir(parents=True)
@@ -1742,25 +1746,38 @@ class Packing(Test):
         few = lambda text: text.replace("MOST_PACKED = 50_000", "MOST_PACKED = 7")
         small = lambda text: text.replace("MOST_PACKED_BYTES = 4 << 30", "MOST_PACKED_BYTES = 999")
         exact = lambda text: text.replace("MOST_PACKED = 50_000", "MOST_PACKED = 8").replace("4 << 30\nMOST_DEPTH", "1000\nMOST_DEPTH")
-        for change, fits, largest in ((few, False, "many"), (small, False, "many"), (exact, True, "many")):
+        for change, fits, largest in ((few, False, "many"), (small, False, "large"), (exact, True, "many")):
             said = self.weighed(change=change)
             self.assertEqual((said["fits"], said["count"], said["size"], said["are_all"]), (fits, 8, 1000, True))
             self.assertEqual(said["largest"], largest)
             self.packed(code=0 if fits else 1, change=change)
         said = self.weighed(change=lambda text: text.replace("MOST_COUNTED = 500_000", "MOST_COUNTED = 3"))
         self.assertEqual((said["fits"], said["are_all"]), (False, False))
+        # A part of what is there is never taken for all, whatever it is.
+        for number in range(4):
+            os.symlink("x", self.shop / "many/0" / str(number))
+        for most, fits in ((12, True), (11, False), (3, False)):
+            change = lambda text: text.replace("MOST_COUNTED = 500_000", f"MOST_COUNTED = {most}")
+            said = self.weighed(change=change)
+            self.assertEqual((said["fits"], said["are_all"]), (fits, fits), most)
+            self.packed(code=0 if fits else 1, change=change)
         said = self.weighed(change=lambda text: text.replace("COUNTS = 7", "COUNTS = 0"))
         self.assertEqual((said["fits"], said["are_all"]), (False, False))
 
     def test_what_is_left_out_counts_too_and_is_named_only_so_often(self):
         for number in range(5):
             os.symlink("x", self.shop / f"link{number}")
-        self.packed(code=1, change=lambda text: text.replace("MOST_COUNTED = 500_000", "MOST_COUNTED = 5"))
+        few = lambda text: text.replace("MOST_COUNTED = 500_000", "MOST_COUNTED = 4")
+        said = self.weighed(change=few)
+        self.assertEqual((said["fits"], said["count"], sum(said["left"].values())), (False, 0, 4))
+        self.packed(code=1, change=few)
         found = self.packed(change=lambda text: text.replace("MOST_LISTED = 1_000", "MOST_LISTED = 2"))
         lines = found.read(NOT_HERE).decode().split("\r\n")
         self.assertEqual(lines[1:], ["  shop/link0  ->  x", "  shop/link1  ->  x", "  and 3 more", ""])
 
     def test_it_goes_behind_what_works_in_the_system(self):
+        said = self.weighed(change=lambda text: text.replace('"are_all": are_all,', '"are_all": are_all, "nice": os.nice(0),'))
+        self.assertEqual(said["nice"], min(os.nice(0) + 10, 19))
         program = self.began("zip", digits(self.shop), "all")
         program.stdout.readline()
         child = Path(f"/proc/{program.pid}/task/{program.pid}/children").read_text().split()
@@ -1791,17 +1808,37 @@ class Packing(Test):
             (self.shop / "many" / str(number)).touch()
         (self.shop / "large").mkdir()
         (self.shop / "large/one").write_bytes(bytes(1000))
-        self.assertEqual(self.weighed()["largest"], "large")
+        small = lambda text: text.replace("MOST_PACKED_BYTES = 4 << 30", "MOST_PACKED_BYTES = 999")
         few = lambda text: text.replace("MOST_PACKED = 50_000", "MOST_PACKED = 5")
-        self.assertEqual(self.weighed(change=few)["largest"], "many")
+        largest = lambda change: [self.weighed(change=change)[one] for one in ("largest", "largest_file")]
+        self.assertEqual(largest(small), ["large", None])
+        self.assertEqual(largest(few), ["many", None])
+        # A file at the top can be it too, but not because of its number.
+        (self.shop / "disk.img").write_bytes(bytes(1001))
+        (self.shop / "small").write_bytes(bytes(1))
+        self.assertEqual(largest(small), ["disk.img", 1001])
+        self.assertEqual(largest(few), ["many", None])
+        # No folder has the most.
+        for number in range(12):
+            (self.shop / f"file{number}").touch()
+        self.assertEqual(largest(few), [None, None])
 
     def test_only_some_names_are_said(self):
         for number in range(25):
             (self.shop / f"{'x' * 230}{number:02}.key").touch()
         said = self.weighed()
         self.assertEqual((len(said["secrets"]), said["more_secrets"]), (20, 5))
-        self.assertTrue(all(len(one) == 200 and one.endswith(".key") for one in said["secrets"]))
+        for one in said["secrets"]:
+            self.assertRegex(one, r"\A\u2026x+\d\d\.key\Z")
+            self.assertEqual(len(one.encode()), 200)
         self.assertLess(len(json.dumps(said)), 16 << 10)
+
+    def test_a_long_path_is_cut_between_characters_and_with_a_sign(self):
+        row_of = self.whole()["row_of"]
+        self.assertEqual(row_of([b"a" * 100, b"b" * 99]), "a" * 100 + "/" + "b" * 99)
+        for more in range(4):
+            said = row_of([("\U0001f600" * 60).encode(), b"b" * more])
+            self.assertRegex(said, "\\A\u2026\U0001f600{48,49}/b*\\Z")
 
     def test_folders_that_are_very_deep_are_left_out(self):
         deep = self.shop
@@ -1937,10 +1974,102 @@ class Packing(Test):
         program = self.began("zip", digits(self.shop), "some")
         self.assertEqual(json.loads(program.stdout.read())["error"], "usage")
 
-    def test_it_asks_about_the_same_names_as_the_page(self):
-        page = PROGRAM.parents[2] / "static/files.js"
-        on_page = re.search("^const SECRETS = /(.*)/i;$", page.read_text(), re.MULTILINE).group(1)
-        self.assertEqual(self.whole()["SECRETS"], on_page)
+    def test_no_name_gets_longer_than_linux_takes(self):
+        long = "\u00e9" * 125
+        names = [
+            f"{long}B.txt", f"{long}b.txt", f"{long}b.tx", f"{long}B.tx", "a" * 255, "A" * 255, "con." + "x" * 251,
+            "z." + "x" * 253, "Z." + "x" * 253,
+        ]
+        for name in names:
+            (self.shop / name).write_text(name)
+        found = self.files(self.packed())
+        lines = found.pop(NOT_HERE).decode().split("\r\n")
+        self.assertEqual(sorted(one.decode() for one in found.values()), sorted(names))
+        self.assertEqual(len({one.casefold() for one in found}), len(names))
+        for one in found:
+            self.assertLessEqual(len(one.removeprefix("shop/").encode()), 255, one)
+        self.assertEqual(found["shop/" + "\u00e9" * 123 + " (2).txt"].decode(), f"{long}b.txt")
+        self.assertIn("  shop/" + "a" * 255 + "  ->  " + "a" * 251 + " (2)", lines)
+
+    def test_a_file_that_says_that_it_is_empty_and_is_not_is_named(self):
+        """Some disks that are programs do that. Here a read finds something."""
+        names, real = self.whole(), os.read
+        for name in ("empty", "odd"):
+            (self.shop / name).touch()
+        out = io.BytesIO()
+        whole = names["Zip"](types.SimpleNamespace(write=out.write, flush=out.flush), b"top")
+        whole.add_folder((), os.stat(self.shop))
+        folder = os.open(self.shop, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        for name in ("empty", "odd"):
+            with unittest.mock.patch("os.read", real if name == "empty" else lambda *_: b"something"):
+                whole.add_file(names["Found"]((name.encode(),), "file", os.stat(self.shop / name), folder))
+        whole.end()
+        found = self.files(zipfile.ZipFile(out))
+        lines = found.pop(NOT_HERE).decode().split("\r\n")
+        self.assertEqual(found, {"top/empty": b"", "top/odd": b""})
+        self.assertEqual(lines, ["These are empty here, although something was in them when they were read:", "  top/odd", ""])
+
+
+class Secrets(Packs):
+    """Files in which a key may be. A list and a zip must find the same ones."""
+
+    ASKED = (
+        ".env", ".env.local", ".envrc", "prod.env", ".netrc", ".git-credentials", "credentials", ".credentials.json",
+        ".aws-credentials", ".npmrc", ".pypirc", ".pgpass", ".claude.json", ".vault-token", "secrets.json", "secret.YAML",
+        "id_rsa", "ID_ED25519", "server.pem", "a.key", "a.p12", "a.pfx", "a.kdbx", "new\n.pem",
+        ".ssh/deploy", ".ssh/config", ".aws/config", ".kube/config", ".kube/cache/a", ".docker/config.json", ".config/gh/hosts.yml",
+        ".gnupg/private-keys-v1.d/a",
+    )  # fmt: skip
+    NOT_ASKED = (
+        "id_rsa.pub", "a.txt", "environment", "key", "pem", "monkey.txt", "secrets.rs", "my-credentials.md", "new.pem\n",
+        ".env.example", ".env.sample", ".env.template", ".env.local.example", "known_hosts",
+        ".ssh/id_rsa.pub", ".ssh/deploy.pub", ".ssh/known_hosts", ".ssh/known_hosts.old", ".ssh/authorized_keys",
+        ".config/other/hosts.yml", ".config/gh.txt", "ssh/config", "x.aws/config", ".awsome/config", "folder.pem/a.txt",
+    )  # fmt: skip
+
+    def setUp(self):
+        super().setUp()
+        for name in (*self.ASKED, *self.NOT_ASKED):
+            (self.shop / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.shop / name).write_text(name)
+
+    def asked_in(self, folder):
+        """Of a folder and all below it, as the pages list them."""
+        found = set()
+        for row in self.run_it("list", digits(folder), 0)["rows"]:
+            path = folder / os.fsdecode(name_of(row))
+            if row["kind"] == "folder":
+                self.assertNotIn("secret", row)
+                found |= self.asked_in(path)
+            elif "secret" in row:
+                found.add(path)
+        return found
+
+    def test_a_list_and_a_zip_find_the_same_ones(self):
+        self.assertEqual(self.asked_in(self.shop), {self.shop / name for name in self.ASKED})
+        every = lambda text: text.replace("MOST_NAMED = 20", "MOST_NAMED = 100")
+        self.assertEqual(sorted(self.weighed(change=every)["secrets"]), sorted(self.ASKED))
+        found = self.files(self.packed("careful"))
+        listed = found.pop(NOT_HERE).decode()
+        self.assertEqual(sorted(one.decode() for one in found.values()), sorted(self.NOT_ASKED))
+        for name in self.ASKED:
+            self.assertIn(f"  shop/{name}\r\n".replace("\n.", "\ufffd."), listed)
+
+    def test_the_folder_that_is_chosen_counts_too(self):
+        for folder, names in ((".ssh", ["config", "deploy"]), (".config/gh", ["hosts.yml"]), (".kube/cache", ["a"])):
+            self.assertEqual(self.weighed(self.shop / folder)["secrets"], names)
+            left = self.files(self.packed("careful", self.shop / folder))
+            self.assertFalse({name.encode() for name in names} & {one.rpartition("/")[2].encode() for one in left})
+        # Also behind a link with another name.
+        os.symlink(".ssh", self.shop / "plain")
+        self.assertEqual(self.weighed(self.shop / "plain")["secrets"], ["config", "deploy"])
+
+    def test_a_link_with_a_harmless_name_is_asked_about(self):
+        (self.work / "links").mkdir()
+        for name, to in (("env", "../shop/.env"), ("way", "../shop/.ssh/deploy"), ("gone", "/none/.env"), ("text", "../shop/a.txt")):
+            os.symlink(to, self.work / "links" / name)
+        self.assertEqual({one.name for one in self.asked_in(self.work / "links")}, {"env", "way", "gone"})
 
 
 if __name__ == "__main__":
