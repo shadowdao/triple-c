@@ -49,7 +49,7 @@ docker run -d --rm --name "$name-database" --network "container:$name" --memory 
 there=/tmp/calls
 docker exec "$name" mkdir -p "$there/trial"
 put() { tar -c -C "$1" "${@:3}" | docker exec -i "$name" tar -x -C "$2"; }
-put . "$there" call-echo listen.mjs page.html probe.js worklet.js
+put . "$there" call-echo listen.mjs probe.js
 put ../page "$there" node_modules
 put "$(dirname "$harness")" "$there" "$(basename "$harness")"
 put "$(dirname "$connector")" "$there" triple-c-connector

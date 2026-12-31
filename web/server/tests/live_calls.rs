@@ -265,11 +265,11 @@ struct Session {
 }
 
 impl Browser {
-    fn new(page: SocketAddr, sessions: usize, seconds: u64) -> Browser {
+    fn new((page, path): &(SocketAddr, String), sessions: usize, seconds: u64) -> Browser {
         let mut program = Command::new("node")
             .arg(calls("listen.mjs"))
             // Only there a page may have the microphone without TLS.
-            .arg(format!("http://localhost:{}/", page.port()))
+            .arg(format!("http://localhost:{}/{path}", page.port()))
             .arg(calls("signal.wav"))
             .args([sessions.to_string(), seconds.to_string()])
             .stdout(Stdio::piped())
@@ -317,10 +317,10 @@ enum Which {
 }
 
 /// The page for a browser that is let in already: only the heads of its requests are made to
-/// what the browser would say at the real address. `head` does that, or answers by itself.
+/// what the browser would say at the real address. `head` does that.
 async fn page(
     service: SocketAddr,
-    head: impl Fn(&str) -> Result<String, Vec<u8>> + Send + Sync + 'static,
+    head: impl Fn(&str) -> String + Send + Sync + 'static,
 ) -> SocketAddr {
     let change = Arc::new(head);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -337,10 +337,7 @@ async fn page(
                         Err(_) => return,
                     }
                 }
-                let sent = match change(&String::from_utf8(head).unwrap()) {
-                    Ok(sent) => sent,
-                    Err(answer) => return near.write_all(&answer).await.unwrap(),
-                };
+                let sent = change(&String::from_utf8(head).unwrap());
                 let mut far = TcpStream::connect(service).await.unwrap();
                 far.set_nodelay(true).unwrap();
                 far.write_all(sent.as_bytes()).await.unwrap();
@@ -375,17 +372,18 @@ async fn trial(world: &World, service: SocketAddr) -> SocketAddr {
     let browser = world.let_in(&name).await;
     let cookie = format!("__Host-tcw-port={}", browser.token());
     let host = format!("{name}.example.com");
-    page(service, move |head| Ok(at_host(head, &host, &cookie))).await
+    page(service, move |head| at_host(head, &host, &cookie)).await
 }
 
-/// The service's route, with a page of its own as long as the terminal's has no calls.
-async fn ours(world: &World, service: SocketAddr) -> SocketAddr {
+/// The terminal's page itself, with a terminal of Claude that is open there.
+async fn ours(world: &World, service: SocketAddr) -> (SocketAddr, String) {
     sqlx::query("UPDATE voice_rules SET calls = true")
         .execute(&world.pool)
         .await
         .unwrap();
-    let terminals = format!("/api/systems/{}/terminals", world.system.0);
-    let body = json!({ "kind": "bash", "name": "call" });
+    let system = world.system.0;
+    let terminals = format!("/api/systems/{system}/terminals");
+    let body = json!({ "kind": "claude", "name": "call" });
     let made = world
         .client
         .send(Method::POST, &terminals, Some(body))
@@ -394,23 +392,8 @@ async fn ours(world: &World, service: SocketAddr) -> SocketAddr {
     let terminal = made.json()["id"].as_str().unwrap().to_owned();
     let cookie = format!("{COOKIE}={}", world.client.token.as_ref().unwrap());
     let host = ORIGIN.strip_prefix("https://").unwrap();
-    page(service, move |head| {
-        let file = |name, kind| {
-            let text = std::fs::read_to_string(calls(name)).unwrap();
-            let size = text.len();
-            Err(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{text}").into_bytes())
-        };
-        match head.split(' ').nth(1).unwrap() {
-            "/" => file("page.html", "text/html"),
-            "/worklet.js" => file("worklet.js", "text/javascript"),
-            "/sound" => {
-                let route = format!("GET {terminals}/{terminal}/sound ");
-                Ok(at_host(&head.replacen("GET /sound ", &route, 1), host, &cookie))
-            }
-            _ => Err(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()),
-        }
-    })
-    .await
+    let address = page(service, move |head| at_host(head, host, &cookie)).await;
+    (address, format!("terminal#terminal={system}/{terminal}"))
 }
 
 /// The connector's program, as on a system.
@@ -490,7 +473,7 @@ struct Place {
     _served: common::ports::Served,
     _connector: Connector,
     client: AgentClient,
-    page: SocketAddr,
+    page: (SocketAddr, String),
     service: SocketAddr,
 }
 
@@ -513,7 +496,7 @@ async fn place(which: Which, line: &str) -> Place {
         }
     };
     let page = match which {
-        Which::Trial => trial(&world, served.address).await,
+        Which::Trial => (trial(&world, served.address).await, String::new()),
         Which::Ours => ours(&world, served.address).await,
     };
     Place {
@@ -533,7 +516,7 @@ async fn measure(which: Which, line: &str, load: Load, seconds: u64) {
     let types = load == Load::Nothing;
     let besides = Besides::begin(&place, load, types).await;
     // PulseAudio of ours runs once a page has been there, and Claude comes after that.
-    let mut first = Browser::new(place.page, 1, 1);
+    let mut first = Browser::new(&place.page, 1, 1);
     first.says(HANGS).await;
     first.session(1).await;
     first.program.wait().await.unwrap();
@@ -545,7 +528,7 @@ async fn measure(which: Which, line: &str, load: Load, seconds: u64) {
         ("echo", 1, seconds),
     ] {
         let claude = Claude::new(what).await;
-        let mut browser = Browser::new(place.page, sessions, seconds);
+        let mut browser = Browser::new(&place.page, sessions, seconds);
         let mut all = Vec::new();
         for _ in 0..sessions {
             browser.says(HANGS).await;
