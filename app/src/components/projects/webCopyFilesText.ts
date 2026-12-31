@@ -113,6 +113,10 @@ export function keyText(why: WebCopyFolderWhy): string {
 export const missedText = ({ is_tracked }: WebCopyFolderKey) =>
   is_tracked ? "Git knows this file, so it will call it deleted there." : "";
 
+/** Of a file that stays here and that Git has. */
+export const STILL_IN_HISTORY =
+  "Do not commit that there, or it is deleted for others too. What was committed of it before is still in the history.";
+
 /** How a repository is: what is not known is said to be not known. */
 export function repositoryText(one: WebCopyFolderRepository): string {
   const { ahead, changed, stashes, pushed } = one;

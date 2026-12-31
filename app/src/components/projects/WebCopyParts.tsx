@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import type { WebCopyBehind, WebCopyHere, WebCopyNamed } from "../../lib/types";
+import { STILL_IN_HISTORY } from "./webCopyFilesText";
 import { stayedText } from "./webCopyText";
 
 /** A checkbox with its text; everything of the text can be clicked. */
@@ -124,7 +125,7 @@ export function Behind({ files, more = 0 }: { files: WebCopyBehind[]; more?: num
   );
 }
 
-/** What the project may miss there, such as its `.env`. Its names are only the first. */
+/** What stays here: what the project may miss there, such as its `.env`, and at the end histories. */
 export function Here({ here, isOver = false }: { here?: WebCopyHere; isOver?: boolean }) {
   const some = ({ names, count }: WebCopyNamed) => {
     const shown = names.slice(0, 3);
@@ -140,14 +141,34 @@ export function Here({ here, isOver = false }: { here?: WebCopyHere; isOver?: bo
       </>
     );
   };
-  if (!here || here.files.count + here.again.count === 0) return null;
+  if (!here) return null;
   return (
-    <p>
-      {isOver ? "These stayed here" : "These stay here"}, and the project may need them there:{" "}
-      {here.files.count > 0 && some(here.files)}
-      {here.files.count > 0 && here.again.count > 0 && ", "}
-      {here.again.count > 0 && <>{some(here.again)} (install or build that again there)</>}.
-    </p>
+    <>
+      {here.files.count + here.again.count > 0 && (
+        <p>
+          {isOver ? "These stayed here" : "These stay here"}, and the project may need them there:{" "}
+          {here.files.count > 0 && some(here.files)}
+          {here.files.count > 0 && here.again.count > 0 && ", "}
+          {here.again.count > 0 && <>{some(here.again)} (install or build that again there)</>}.
+        </p>
+      )}
+      {here.missed.count > 0 && (
+        <p>
+          Git {isOver ? "calls" : "will call"} these deleted there, since they{" "}
+          {isOver ? "stayed" : "stay"} here: {some(here.missed)}. {STILL_IN_HISTORY}
+        </p>
+      )}
+      {/* Before that, the summary says it with the reason. */}
+      {isOver && here.history.count > 0 && (
+        <p>
+          The Git history of {some(here.history)} stayed here, since you did not tick it. If you need
+          it there, make a new copy with it: that is put beside this one.
+        </p>
+      )}
+      {isOver && here.no_history.count > 0 && (
+        <p>The Git history of {some(here.no_history)} stayed here, since it could not be copied.</p>
+      )}
+    </>
   );
 }
 

@@ -4,7 +4,7 @@ import WebCopyModal from "./WebCopyModal";
 import type { WebCopy } from "../../hooks/useWebCopy";
 import type { WebCopyOfFiles, WebCopyOutcome, WebCopyRuns, WebCopyView } from "../../lib/types";
 import { questionsOf } from "./webCopyFilesText";
-import { checked, folder, folders, known, repository, usual } from "./webCopyFiles.examples";
+import { checked, folder, folders, known, repository, stays, usual } from "./webCopyFiles.examples";
 
 const calls = vi.hoisted(() => ({
   webCopyLook: vi.fn(),
@@ -273,9 +273,12 @@ describe("files of the project", () => {
     await toFiles();
     fireEvent.click(button("Next"));
     expect((await screen.findByRole("alert")).textContent).toContain("has changed");
+    button("Look again").focus();
     await act(async () => fireEvent.click(button("Look again")));
     expect(calls.webCopyLookFiles).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("alert")).toBeNull();
+    // The button was away for a moment, and the focus must not go behind the dialog.
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
   });
 
   it("says before the code what comes without its history, and what stays here", async () => {
@@ -285,10 +288,11 @@ describe("files of the project", () => {
           { path: "shop", name: "shop" },
           { path: "shop/node_modules/tool", name: "shop/node_modules/tool" },
         ],
-        here: {
+        here: stays({
           files: { count: 5, names: ["shop/.env", "shop/a.key", "shop/b.key", "shop/c.key"] },
           again: { count: 1, names: ["shop/node_modules"] },
-        },
+          missed: { count: 1, names: ["shop/a.key"] },
+        }),
       }),
     );
     show();
@@ -299,6 +303,162 @@ describe("files of the project", () => {
     expect(screen.getByText(/These stay here/).textContent).toBe(
       "These stay here, and the project may need them there: shop/.env, shop/a.key, shop/b.key and 2 more, shop/node_modules (install or build that again there).",
     );
+    expect(screen.getByText(/Git will call these deleted there/).textContent).toContain("shop/a.key.");
+  });
+});
+
+describe("an answer that comes late", () => {
+  const RUN: WebCopyRuns = {
+    path: "shop/.envrc",
+    name: "shop/.envrc",
+    word: "envrc",
+    has_unseen_history: false,
+    is_tracked: false,
+  };
+  /** Each answer waits until it is given. */
+  const held = () => {
+    const answers: ((found: ReturnType<typeof checked>) => void)[] = [];
+    calls.webCopyCheckFiles.mockImplementation(() => new Promise((done) => answers.push(done)));
+    return (at: number, found = checked()) => act(async () => answers[at](found));
+  };
+
+  it("does not bring back the files after somebody went on without them", async () => {
+    const answer = held();
+    const { copy } = show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    fireEvent.click(button("Go on without files"));
+    await answer(0);
+    expect(screen.getByText("Without the files of the project.")).toBeTruthy();
+    expect((await signsIn(copy))[2]).toBeUndefined();
+  });
+
+  it("does not bring a yes back either", async () => {
+    const answer = held();
+    const { copy } = show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    await answer(0, checked({ runs: [RUN] }));
+    fireEvent.click(tick(/Copy this one too/));
+    fireEvent.click(button("Back"));
+    fireEvent.click(button("Go on without files"));
+    await answer(1);
+    expect(screen.getByText("Without the files of the project.")).toBeTruthy();
+    expect((await signsIn(copy))[2]).toBeUndefined();
+  });
+
+  it("does not count for ticks that were set since", async () => {
+    const answer = held();
+    const { copy } = show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    expect(isUnavailable("Next")).toBe(true);
+    fireEvent.click(tick(/shop\/\.env/));
+    // It can be asked again at once.
+    expect(isUnavailable("Next")).toBe(false);
+    await answer(0, checked({ files: 1 }));
+    expect(screen.queryByLabelText("Address and code")).toBeNull();
+    fireEvent.click(button("Next"));
+    await answer(1, checked({ files: 2 }));
+    expect(screen.getByText(/To copy:/).textContent).toContain("2 files");
+    expect((await signsIn(copy))[2]?.keys).toEqual(["shop/.env"]);
+  });
+
+  it("does not take somebody away who went back", async () => {
+    const answer = held();
+    show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    fireEvent.click(button("Back"));
+    await answer(0);
+    expect(screen.getByText("Step 1 of 4: What Claude knows")).toBeTruthy();
+  });
+
+  it("does not count after a new look", async () => {
+    calls.webCopyCheckFiles.mockRejectedValueOnce("shop has changed since it was shown.");
+    const { to, copy } = show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    await screen.findByRole("alert");
+    const answer = held();
+    fireEvent.click(button("Next"));
+    // The project was stopped and started again, so everything is looked at anew.
+    to({ ...copy, view: { state: "stopped", to: null, problem: { code: "x", text: "x" }, can_continue: false, can_cancel: false, can_forget: true } });
+    to({ ...copy, view: { state: "none" } });
+    await screen.findByText("Step 1 of 4: What Claude knows");
+    await answer(0);
+    expect(screen.getByText("Step 1 of 4: What Claude knows")).toBeTruthy();
+  });
+});
+
+describe("a tick that cannot be seen any more", () => {
+  const hidden = () => {
+    const there = usual();
+    const [shop] = there.folders;
+    shop.keys.push({ path: "shop/node_modules/.env", name: "shop/node_modules/.env", why: "key", is_tracked: false });
+    const one = repository("shop/node_modules/tool", { obstacles: ["off"] });
+    shop.repositories.push({ ...one, history: { ...one.history, needs_yes: true, open: ["gone"] } });
+    return there;
+  };
+
+  it("is not in the choice, and is there again with its line", async () => {
+    calls.webCopyLookFiles.mockResolvedValue(hidden());
+    const { copy } = show();
+    await toFiles();
+    fireEvent.click(tick(/shop\/node_modules/));
+    fireEvent.click(tick(/shop\/node_modules\/\.env/));
+    const tool = () => within(screen.getByRole("group", { name: /History of shop\/node_modules\/tool/ }));
+    fireEvent.click(tool().getByRole("checkbox"));
+    fireEvent.click(tick(/shop\/node_modules 800/));
+    expect(screen.queryByText("shop/node_modules/.env")).toBeNull();
+    fireEvent.click(button("Next"));
+    expect((await signsIn(copy))[2]).toMatchObject({ more: [], keys: [], history: [] });
+    fireEvent.click(button("Back"));
+    fireEvent.click(tick(/shop\/node_modules 800/));
+    expect(tick(/shop\/node_modules\/\.env/).checked).toBe(true);
+    fireEvent.click(button("Next"));
+    await signsIn(copy);
+    expect(vi.mocked(copy.signIn).mock.calls[1][2]).toMatchObject({
+      more: ["shop/node_modules"],
+      keys: ["shop/node_modules/.env"],
+      history: ["shop/node_modules/tool"],
+    });
+  });
+
+  it("is there with a line of its own in another one that is off", async () => {
+    const there = hidden();
+    const own = { ...there.folders[0].lines[0], path: "shop/node_modules/tool", name: "shop/node_modules/tool" };
+    there.folders[0].lines.push(own);
+    calls.webCopyLookFiles.mockResolvedValue(there);
+    const { copy } = show();
+    await toFiles();
+    const question = { name: /History of shop\/node_modules\/tool/ };
+    fireEvent.click(tick(/shop\/node_modules 800/));
+    expect(screen.queryByRole("group", question)).toBeNull();
+    fireEvent.click(tick(/shop\/node_modules 800/));
+    fireEvent.click(tick(/shop\/node_modules\/tool 800/));
+    fireEvent.click(within(screen.getByRole("group", question)).getByRole("checkbox"));
+    fireEvent.click(button("Next"));
+    expect((await signsIn(copy))[2]).toMatchObject({
+      more: ["shop/node_modules/tool"],
+      history: ["shop/node_modules/tool"],
+    });
+  });
+
+  it("sends no yes for a history that is not asked about", async () => {
+    const there = usual();
+    const [shop] = there.folders[0].repositories;
+    calls.webCopyLookFiles.mockResolvedValueOnce(there);
+    const { copy } = show();
+    await toFiles();
+    fireEvent.click(tick(/Copy the history too/));
+    // Whatever the look says of it, only what is asked about can be in the choice.
+    shop.history.needs_yes = false;
+    fireEvent.click(tick(/^shop1/));
+    fireEvent.click(tick(/^shop1/));
+    expect(screen.queryByText("Copy the history too")).toBeNull();
+    fireEvent.click(button("Next"));
+    expect((await signsIn(copy))[2]?.history).toEqual([]);
   });
 });
 
@@ -308,6 +468,7 @@ describe("what can run something", () => {
     name: path,
     word,
     has_unseen_history: word === "bare-repository",
+    is_tracked: word === "mcp",
   });
   const RUNS = [run("shop/.envrc", "envrc"), run("shop/old.git", "bare-repository")];
 
@@ -340,6 +501,72 @@ describe("what can run something", () => {
     fireEvent.click(button("Next"));
     const [, , files] = await signsIn(copy);
     expect(files?.runs).toEqual(["shop/.envrc", "shop/old.git", "shop/.mcp.json"]);
+  });
+
+  it("sends none of them once the tick is taken away again", async () => {
+    calls.webCopyCheckFiles.mockImplementation(async (_: string, { runs }: { runs: string[] }) =>
+      checked({ files: 10 + runs.length, runs: RUNS.filter((one) => !runs.includes(one.path)) }),
+    );
+    const { copy } = show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /Copy these 2 too/ }));
+    await waitFor(() => expect(isUnavailable("Next")).toBe(false));
+    fireEvent.click(tick(/Copy these 2 too/));
+    await waitFor(() => expect(isUnavailable("Next")).toBe(false));
+    fireEvent.click(button("Next"));
+    expect(screen.getByText(/To copy:/).textContent).toContain("10 files");
+    const [, , files] = await signsIn(copy);
+    expect(files?.runs).toEqual([]);
+  });
+
+  it("goes on with nothing else than these after a yes, and without any files if there is none", async () => {
+    calls.webCopyCheckFiles.mockImplementation(async (_: string, { runs }: { runs: string[] }) =>
+      runs.length > 0 ? checked() : checked({ files: 0, folders: [], runs: RUNS }),
+    );
+    const { copy } = show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    await screen.findByText("shop/.envrc");
+    fireEvent.click(button("Next"));
+    expect(screen.getByText("Without the files of the project.")).toBeTruthy();
+    expect((await signsIn(copy))[2]).toBeUndefined();
+    fireEvent.click(button("Back"));
+    fireEvent.click(tick(/Copy these 2 too/));
+    await waitFor(() => expect(isUnavailable("Next")).toBe(false));
+    fireEvent.click(button("Next"));
+    await signsIn(copy);
+    expect(vi.mocked(copy.signIn).mock.calls[1][2]?.runs).toHaveLength(2);
+  });
+
+  it("stops there if it becomes too much with them, and goes on without them", async () => {
+    const over = { what: "files" as const, has: 310_000, most: 200_000, name: "shop" };
+    calls.webCopyCheckFiles.mockImplementation(async (_: string, { runs }: { runs: string[] }) =>
+      runs.length > 0 ? checked({ files: 0, folders: [], over }) : checked({ runs: RUNS }),
+    );
+    const { copy } = show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /Copy these 2 too/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("One copy can hold 200,000 files");
+    expect(isUnavailable("Next")).toBe(true);
+    fireEvent.click(button("Next"));
+    expect(screen.queryByLabelText("Address and code")).toBeNull();
+    fireEvent.click(tick(/Copy these 2 too/));
+    await waitFor(() => expect(isUnavailable("Next")).toBe(false));
+    fireEvent.click(button("Next"));
+    expect(screen.getByText(/To copy:/).textContent).toContain("4,210 files");
+    expect((await signsIn(copy))[2]?.runs).toEqual([]);
+  });
+
+  it("says before the yes what Git will call deleted", async () => {
+    calls.webCopyCheckFiles.mockResolvedValue(checked({ runs: [...RUNS, run("shop/.mcp.json", "mcp")] }));
+    show();
+    await toFiles();
+    fireEvent.click(button("Next"));
+    expect((await screen.findByText(/it will call deleted there/)).textContent).toMatch(
+      /^Git knows 1 of these\. .*deleted for others too.*still in the history\.$/,
+    );
   });
 
   it("asks once more after the ticks were changed", async () => {
@@ -385,6 +612,27 @@ describe("the check before the start", () => {
     to({ ...copy, view: view({ taken: taken("shop-desktop-2") }) });
     expect(isUnavailable("Start")).toBe(true);
     expect(tick(/Put mine beside what is there/).checked).toBe(false);
+  });
+
+  it("takes the yes back with its tick", () => {
+    const { copy } = show(copyWith(view({ taken: taken("shop-desktop") })));
+    fireEvent.click(tick(/Put mine beside what is there/));
+    fireEvent.click(tick(/Put mine beside what is there/));
+    expect(isUnavailable("Start")).toBe(true);
+    fireEvent.click(button("Start"));
+    expect(copy.start).not.toHaveBeenCalled();
+  });
+
+  it("asks anew for another copy, also with the same names", async () => {
+    const signed = view({ taken: taken("shop-desktop") });
+    const { copy, to } = show(copyWith(signed));
+    fireEvent.click(tick(/Put mine beside what is there/));
+    fireEvent.click(button("Cancel the copy"));
+    // As "Begin anew" does it.
+    to({ ...copy, view: { state: "going", to: TO, progress: { stage: "sending", done: 0, all: 1, seconds_left: null, waiting: null } } });
+    to({ ...copy, view: signed });
+    expect(tick(/Put mine beside what is there/).checked).toBe(false);
+    expect(isUnavailable("Start")).toBe(true);
   });
 
   it("names a file that stays, without a question", () => {
@@ -503,10 +751,10 @@ describe("on its way and over", () => {
   });
 
   it("is short if nothing is wrong", () => {
-    const here = {
+    const here = stays({
       files: { count: 1, names: ["shop/.env"] },
       again: { count: 1, names: ["shop/node_modules"] },
-    };
+    });
     const counts = { folder: { placed: 1 }, conversation: { placed: 7 } };
     show(copyWith(done({ placed: { files: 9, bytes: 9, counts }, folders: [came("shop")], here })));
     const said = [...screen.getByRole("dialog").querySelectorAll("p")];
@@ -516,6 +764,21 @@ describe("on its way and over", () => {
       "These stayed here, and the project may need them there: shop/.env, shop/node_modules (install or build that again there).",
       expect.stringContaining("From now on there are two copies."),
     ]);
+  });
+
+  it("says that a history stayed here, and what git calls deleted", () => {
+    const here = stays({
+      missed: { count: 1, names: ["shop/.mcp.json"] },
+      history: { count: 1, names: ["shed"] },
+      no_history: { count: 1, names: ["till"] },
+    });
+    show(copyWith(done({ folders: [came("shop")], here })));
+    const text = screen.getByRole("dialog").textContent;
+    expect(text).toContain("The Git history of shed stayed here, since you did not tick it.");
+    expect(text).toContain("that is put beside this one.");
+    expect(text).toContain("The Git history of till stayed here, since it could not be copied.");
+    expect(text).toContain("Git calls these deleted there, since they stayed here: shop/.mcp.json.");
+    expect(text).not.toContain("the project may need them");
   });
 
   it("shows no word of the service that it does not know", () => {

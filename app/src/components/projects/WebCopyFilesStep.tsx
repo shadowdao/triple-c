@@ -8,10 +8,11 @@ import type {
 } from "../../lib/types";
 import { First, Foreign, More, Note, Tick } from "./WebCopyParts";
 import {
+  areAllTicked,
   inTheWay,
   isAsked,
   isEmptyFolder,
-  isInOffLine,
+  shownIn,
   withTick,
   type PickedFiles,
 } from "./webCopyFiles";
@@ -43,9 +44,7 @@ interface Props {
 export default function WebCopyFilesStep({ there, picked, onChange }: Props) {
   const { folders, loose } = there;
   const shown = folders.filter((one) => picked.folders.has(one.path));
-  const repositories = shown.flatMap((one) =>
-    one.repositories.filter((git) => !isInOffLine(one, git.path, picked)),
-  );
+  const repositories = shown.flatMap((one) => shownIn(one, picked).repositories);
   const withHistory = repositories.some((one) => inTheWay(one).length === 0);
   const tick = (what: keyof PickedFiles) => (paths: string[], isOn: boolean) =>
     onChange({ ...picked, [what]: withTick(picked[what], paths, isOn) });
@@ -125,7 +124,7 @@ function Folder({ one, picked, tick }: { one: WebCopyFolder; picked: PickedFiles
   const isEmpty = isEmptyFolder(one);
   const isLarge = !one.is_on && !isEmpty && one.over === null;
   // What is in a line that is off is told by that line.
-  const repositories = one.repositories.filter((git) => !isInOffLine(one, git.path, picked));
+  const { repositories } = shownIn(one, picked);
   return (
     <div className="space-y-2">
       <Tick
@@ -285,10 +284,9 @@ function Question({
 }
 
 function Keys({ one, picked, tick }: { one: WebCopyFolder; picked: PickedFiles; tick: OnTick }) {
-  const keys = one.keys.filter((key) => !isInOffLine(one, key.path, picked));
-  const { doubtful } = one;
+  const { keys, doubtful } = shownIn(one, picked);
   const paths = doubtful.map((key) => key.path);
-  const isAll = paths.length > 0 && paths.every((path) => picked.keys.has(path));
+  const isAll = areAllTicked(doubtful, picked.keys);
   return (
     <>
       {keys.length > 0 && (
@@ -317,7 +315,6 @@ function Keys({ one, picked, tick }: { one: WebCopyFolder; picked: PickedFiles; 
           <First rows={doubtful.map((key) => <Foreign mono>{key.name}</Foreign>)} most={3} />
           <Tick
             checked={isAll}
-            isPartly={!isAll && paths.some((path) => picked.keys.has(path))}
             onChange={(isOn) => tick("keys")(paths, isOn)}
             hint={!isAll && doubtful.some((key) => key.is_tracked) && "Without them, Git will call them deleted there."}
           >

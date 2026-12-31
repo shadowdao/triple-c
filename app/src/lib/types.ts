@@ -1832,6 +1832,8 @@ export interface WebCopyRuns extends WebCopyPath {
   word: WebCopyRunsWord;
   /** A bare repository: nobody has looked into its history. */
   has_unseen_history: boolean;
+  /** Git has it, and the history comes: without a yes, git will call it deleted there. */
+  is_tracked: boolean;
 }
 
 /** `move_to_web::folders::history::Open`: what is not known of a history. */
@@ -1930,6 +1932,12 @@ export interface WebCopyHere {
   files: WebCopyNamed;
   /** It can be made again there. */
   again: WebCopyNamed;
+  /** Those of `files` that Git will call deleted there. */
+  missed: WebCopyNamed;
+  /** Repositories that come without their history: nobody ticked it. */
+  history: WebCopyNamed;
+  /** The same for another reason. */
+  no_history: WebCopyNamed;
 }
 
 /** `move_to_web::copies::Checked`: what comes of the ticks, before anybody signs in. */

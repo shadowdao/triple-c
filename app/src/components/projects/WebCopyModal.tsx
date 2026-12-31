@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import * as commands from "../../lib/tauri-commands";
 import type {
   WebCopyChecked,
+  WebCopyFolderChoice,
   WebCopyFolders,
   WebCopyInventory,
   WebCopyNotes,
@@ -25,6 +26,7 @@ import {
   bytesOf,
   filesChoiceOf,
   isEmptyChoice,
+  isSameChoice,
   pickedFilesAtFirst,
   withoutHistory,
   type PickedFiles,
@@ -79,14 +81,18 @@ export default function WebCopyModal({
   const [folders, setFolders] = useState<WebCopyFolders | null>(null);
   const [files, setFiles] = useState<PickedFiles | null>(null);
   const [filesError, setFilesError] = useState<string | null>(null);
-  const [checked, setChecked] = useState<WebCopyChecked | null>(null);
+  /** What Rust said of a choice, and of which. */
+  const [answer, setAnswer] = useState<{
+    choice: WebCopyFolderChoice;
+    checked: WebCopyChecked;
+  } | null>(null);
   const [isChecking, setIsChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
-  /** All that can run something in what was chosen, and those with a yes. */
+  /** All that can run something in what was chosen, and the one tick for them. */
   const [runs, setRuns] = useState<WebCopyRuns[]>([]);
-  const [agreed, setAgreed] = useState<string[]>([]);
+  const [agrees, setAgrees] = useState(false);
   /** Files go only if somebody has gone through their step. */
-  const [hasFiles, setHasFiles] = useState(false);
+  const [wantsFiles, setWantsFiles] = useState(false);
   const [line, setLine] = useState("");
   const [notes, setNotes] = useState<WebCopyNotes>("beside");
   const [asksCancel, setAsksCancel] = useState(false);
@@ -96,14 +102,30 @@ export default function WebCopyModal({
   const refresh = useRef(copy.refresh);
   refresh.current = copy.refresh;
   const isNew = view.state === "none";
+  // What the files are at this moment, of nothing but what is drawn. An answer about anything else
+  // does not count.
+  const goes =
+    wantsFiles && folders && files
+      ? filesChoiceOf(folders, files, agrees ? runs.map((one) => one.path) : [])
+      : null;
+  const checked = answer && goes && isSameChoice(answer.choice, goes) ? answer.checked : null;
+  const hasFiles = checked !== null && !checked.over && hasAny(checked);
+
+  /** Whoever presses something does not wait for an answer any more: it must not come after that. */
+  const questions = useRef(0);
+  const dropQuestion = useCallback(() => {
+    questions.current += 1;
+    setIsChecking(false);
+    setCheckError(null);
+  }, []);
   const looks = useRef(0);
   const lookFiles = useCallback(async () => {
     const mine = ++looks.current;
+    dropQuestion();
     setFilesError(null);
-    setCheckError(null);
     setFolders(null);
-    setChecked(null);
-    setIsChecking(false);
+    setAnswer(null);
+    setWantsFiles(false);
     try {
       const found = await commands.webCopyLookFiles(project.id);
       if (mine !== looks.current) return;
@@ -112,7 +134,7 @@ export default function WebCopyModal({
     } catch (e) {
       if (mine === looks.current) setFilesError(String(e));
     }
-  }, [project.id]);
+  }, [project.id, dropQuestion]);
   const look = useCallback(async () => {
     const mine = ++looks.current;
     setLookError(null);
@@ -139,17 +161,23 @@ export default function WebCopyModal({
   useEffect(() => {
     if (!isNew || !isRunning || isSigningIn) return;
     setAt("know");
-    setHasFiles(false);
+    setWantsFiles(false);
     void look();
     return () => {
       looks.current += 1;
+      dropQuestion();
       // Reading in the container need not go on for nobody.
       commands.webCopyStopLooking(project.id).catch(() => {});
     };
-  }, [isNew, isRunning, isSigningIn, look, project.id]);
+  }, [isNew, isRunning, isSigningIn, look, dropQuestion, project.id]);
 
   // Another window, or an unlocked keychain, may have changed it since.
   useEffect(() => refresh.current(), []);
+
+  // That yes was for one system and one copy.
+  useEffect(() => {
+    if (view.state !== "signed-in") setAgreesBeside(null);
+  }, [view.state]);
 
   // Another step: what was asked or went wrong in the last one is over.
   const { clearError } = copy;
@@ -191,66 +219,80 @@ export default function WebCopyModal({
     onClose();
   };
 
+  /** Nothing goes that was not added up as it is now. */
+  const isUnchecked = wantsFiles && (checked === null || checked.over !== null);
   const signIn = async () => {
-    if (!there || !picked || copy.busy || !line.trim()) return;
+    if (!there || !picked || copy.busy || !line.trim() || isUnchecked) return;
     const choice = choiceOf(there, picked);
-    const mine = withFiles && hasFiles && folders && files;
-    const isDone = mine
-      ? await copy.signIn(line, choice, filesChoiceOf(folders, files, agreed))
-      : await copy.signIn(line, choice);
+    const isDone =
+      goes && hasFiles ? await copy.signIn(line, choice, goes) : await copy.signIn(line, choice);
     if (isDone) setLine("");
   };
 
-  /** Rust adds up what comes of the ticks. The answer is null if there is nothing to go on with. */
-  const check = async (yes: string[]): Promise<WebCopyChecked | null> => {
-    if (!folders || !files || isChecking) return null;
-    const mine = looks.current;
+  /** Rust adds up what comes of these. The answer is null if nobody waits for it any more. */
+  const check = async (choice: WebCopyFolderChoice): Promise<WebCopyChecked | null> => {
+    dropQuestion();
+    const mine = questions.current;
     setIsChecking(true);
-    setCheckError(null);
     try {
-      const found = await commands.webCopyCheckFiles(
-        project.id,
-        filesChoiceOf(folders, files, yes),
-      );
-      if (mine !== looks.current) return null;
-      setChecked(found);
+      const found = await commands.webCopyCheckFiles(project.id, choice);
+      if (mine !== questions.current) return null;
+      setAnswer({ choice, checked: found });
       return found;
     } catch (e) {
-      if (mine === looks.current) setCheckError(String(e));
+      if (mine === questions.current) setCheckError(String(e));
       return null;
     } finally {
-      if (mine === looks.current) setIsChecking(false);
+      if (mine === questions.current) setIsChecking(false);
     }
   };
+  const goTo = (step: Step) => {
+    dropQuestion();
+    setAt(step);
+  };
   const leaveFiles = async () => {
-    const found = await check([]);
+    if (!folders || !files || isChecking) return;
+    // A yes was for the ticks that there were then.
+    setAgrees(false);
+    setRuns([]);
+    setWantsFiles(true);
+    const found = await check(filesChoiceOf(folders, files));
     if (!found || found.over) return;
     if (!hasAny(found) && found.runs.length === 0) {
       setCheckError("Nothing of what you have ticked can be copied as it is.");
       return;
     }
     setRuns(found.runs);
-    setAgreed([]);
-    setHasFiles(hasAny(found));
     setAt(found.runs.length > 0 ? "runs" : "line");
   };
   const agree = async (isAgreed: boolean) => {
-    const yes = isAgreed ? runs.map((one) => one.path) : [];
-    const found = await check(yes);
+    if (!folders || !files) return;
+    setAgrees(isAgreed);
+    const found = await check(
+      filesChoiceOf(folders, files, isAgreed ? runs.map((one) => one.path) : []),
+    );
     if (!found || found.over) return;
-    // What comes now can bring something more that nobody has seen yet.
+    // What comes now can bring something more that nobody has seen yet. The one tick is for all of
+    // them, so it is asked about once more, and without it none of them comes.
     const known = new Set(runs.map((one) => one.path));
-    setRuns([...runs, ...found.runs.filter((one) => !known.has(one.path))]);
-    setAgreed(yes);
-    setHasFiles(hasAny(found));
+    const more = found.runs.filter((one) => !known.has(one.path));
+    if (more.length === 0) return;
+    setRuns([...runs, ...more]);
+    setAgrees(false);
+    await check(filesChoiceOf(folders, files));
   };
   const withoutFiles = () => {
     if (!folders) {
       looks.current += 1;
       commands.webCopyStopLooking(project.id).catch(() => {});
     }
-    setHasFiles(false);
-    setAt("line");
+    setWantsFiles(false);
+    goTo("line");
+  };
+  const lookAgain = () => {
+    // The button goes away.
+    top.current?.focus();
+    void lookFiles();
   };
 
   const cancel = asksCancel ? (
@@ -303,8 +345,8 @@ export default function WebCopyModal({
   );
 
   const backFromLine = () => {
-    if (!withFiles) return setAt("know");
-    setAt(runs.length > 0 && checked ? "runs" : "files");
+    if (!withFiles) return goTo("know");
+    goTo(wantsFiles && runs.length > 0 ? "runs" : "files");
     // The look was ended by "Go on without files".
     if (!folders) void lookFiles();
   };
@@ -367,7 +409,7 @@ export default function WebCopyModal({
               variant="primary"
               unavailable={missing !== null}
               unavailableReason={missing ?? ""}
-              onClick={() => setAt(withFiles ? "files" : "line")}
+              onClick={() => goTo(withFiles ? "files" : "line")}
             >
               Next
             </Button>
@@ -387,7 +429,7 @@ export default function WebCopyModal({
           </Button>
         );
         const back = (
-          <Button size="md" variant="ghost" onClick={() => setAt("know")}>
+          <Button size="md" variant="ghost" onClick={() => goTo("know")}>
             Back
           </Button>
         );
@@ -413,7 +455,7 @@ export default function WebCopyModal({
               {back}
               {without}
               {filesError && (
-                <Button size="md" onClick={() => void lookFiles()}>
+                <Button size="md" onClick={lookAgain}>
                   Try again
                 </Button>
               )}
@@ -433,8 +475,8 @@ export default function WebCopyModal({
                 there={folders}
                 picked={files}
                 onChange={(now) => {
+                  dropQuestion();
                   setFiles(now);
-                  setChecked(null);
                 }}
               />
               {checked?.over && (
@@ -456,7 +498,7 @@ export default function WebCopyModal({
             <>
               <Reason>{reason ?? `About ${size(bytesOf(folders, files))}`}</Reason>
               {back}
-              <Button size="md" variant="ghost" disabled={isChecking} onClick={() => void lookFiles()}>
+              <Button size="md" variant="ghost" disabled={isChecking} onClick={lookAgain}>
                 Look again
               </Button>
               {without}
@@ -473,24 +515,28 @@ export default function WebCopyModal({
           );
         }
       } else if (at === "runs") {
-        const isAgreed = runs.every((one) => agreed.includes(one.path));
         const isNothing = !hasFiles && !hasSomething(choiceOf(there, picked));
         const reason = isChecking
           ? "Adding up what you have chosen…"
-          : isNothing
-            ? "Without these there is nothing to copy."
-            : null;
+          : checked === null
+            ? "This could not be added up. Take the tick away or set it again, or go back."
+            : checked.over
+              ? "This is too much for one copy."
+              : isNothing
+                ? "Without these there is nothing to copy."
+                : null;
         body = (
           <>
             <Head>Before you go on: what can run something</Head>
             <WebCopyRunsStep
               runs={runs}
-              isAgreed={isAgreed}
+              isAgreed={agrees}
               onChange={(now) => void agree(now)}
             />
             {checked?.over && (
               <Note tone="error">
-                <p role="alert">{overText(checked.over)} Go back, and leave out something.</p>
+                <p role="alert">{overText(checked.over)} {agrees && "Take the tick away, or go"}{!agrees && "Go"} back, and leave
+                  out something.</p>
               </Note>
             )}
             {checkError && (
@@ -503,7 +549,7 @@ export default function WebCopyModal({
         footer = (
           <>
             <Reason>{reason}</Reason>
-            <Button size="md" variant="ghost" onClick={() => setAt("files")}>
+            <Button size="md" variant="ghost" onClick={() => goTo("files")}>
               Back
             </Button>
             <Button
@@ -511,7 +557,7 @@ export default function WebCopyModal({
               variant="primary"
               unavailable={reason !== null}
               unavailableReason={reason ?? ""}
-              onClick={() => setAt("line")}
+              onClick={() => goTo("line")}
             >
               Next
             </Button>
@@ -577,8 +623,14 @@ export default function WebCopyModal({
             <Button
               size="md"
               variant="primary"
-              unavailable={copy.busy || !line.trim()}
-              unavailableReason={copy.busy ? "It is signing in." : "Paste the line first."}
+              unavailable={copy.busy || isUnchecked || !line.trim()}
+              unavailableReason={
+                copy.busy
+                  ? "It is signing in."
+                  : isUnchecked
+                    ? "What you have chosen has to be added up again. Go back."
+                    : "Paste the line first."
+              }
               onClick={() => void signIn()}
             >
               Sign in
@@ -591,7 +643,9 @@ export default function WebCopyModal({
       const isTooFull = view.free !== null && view.free < view.needed;
       const ours = view.files;
       const hasNoRoom = ours != null && ours.free !== null && ours.free < ours.needed;
-      const beside = JSON.stringify(ours?.taken.filter((one) => one.is_folder && one.to) ?? []);
+      const beside = JSON.stringify(
+        ours?.taken.filter((one) => one.is_folder && one.to) ?? [],
+      );
       const cannotStart =
         ours === undefined
           ? null

@@ -1,6 +1,6 @@
 import type { WebCopyRuns } from "../../lib/types";
 import { First, Foreign, Tick } from "./WebCopyParts";
-import { runsText } from "./webCopyFilesText";
+import { runsText, STILL_IN_HISTORY } from "./webCopyFilesText";
 
 /** What a program can start by itself as soon as it opens the folder: one yes, after the names. */
 export default function WebCopyRunsStep({
@@ -14,6 +14,7 @@ export default function WebCopyRunsStep({
 }) {
   const words = [...new Set(runs.map((one) => one.word))];
   const many = runs.length.toLocaleString("en");
+  const missed = runs.filter((one) => one.is_tracked).length;
   return (
     <div className="space-y-3 text-[13px] text-[var(--text-secondary)]">
       <p>
@@ -37,6 +38,12 @@ export default function WebCopyRunsStep({
           );
         })}
       </ul>
+      {missed > 0 && (
+        <p>
+          Git knows {missed < runs.length ? `${missed.toLocaleString("en")} of these` : missed === 1 ? "this" : "these"}.
+          What stays here, it will call deleted there. {STILL_IN_HISTORY}
+        </p>
+      )}
       <Tick
         checked={isAgreed}
         onChange={onChange}

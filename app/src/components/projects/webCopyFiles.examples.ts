@@ -1,4 +1,5 @@
 import type {
+  WebCopyHere,
   WebCopyChecked,
   WebCopyFolder,
   WebCopyFolderRepository,
@@ -74,12 +75,21 @@ export const folders = (more: Partial<WebCopyFolders> = {}): WebCopyFolders => (
   ...more,
 });
 
+export const stays = (more: Partial<WebCopyHere> = {}): WebCopyHere => ({
+  files: none,
+  again: none,
+  missed: none,
+  history: none,
+  no_history: none,
+  ...more,
+});
+
 export const checked = (more: Partial<WebCopyChecked> = {}): WebCopyChecked => ({
   folders: [{ path: "shop", ...amount(4_210, 1.2 * 2 ** 30) }],
   files: 4_210,
   bytes: 1.2 * 2 ** 30,
   runs: [],
-  here: { files: none, again: none },
+  here: stays(),
   without_yes: [],
   over: null,
   ...more,

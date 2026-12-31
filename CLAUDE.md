@@ -1187,6 +1187,10 @@ never a "move".
   `folders::look`, `shown()` for a page, `choose()` for what somebody has ticked. The commands are there (`web_copy_look_files`, `web_copy_check_files`,
   `files` of `web_copy_sign_in`, `web_copy_without_files`). The page has the steps for them (`WebCopyFilesStep.tsx`, `WebCopyRunsStep.tsx`, words in
   `webCopyFilesText.ts`), **behind `COPIES_FILES` in `WebCopyModal.tsx`, which is off** as long as `TCW_COPY_FILES` of the service is. Turn on both together.
+  - **What is sent is what the page shows at that moment.** The choice is made by one function (`filesChoiceOf`, of what `shownIn` draws)
+    at each drawing; an answer of Rust counts only for the very choice it was asked about, and each press drops the question under way.
+    No state may hold a choice, or numbers of one. Rust keeps what a look has shown (`offered.rs`) and refuses the rest (`NotShown`).
+    `WebCopyFilesOrders.test.tsx` presses at random: a new control of these steps belongs into it.
   - **What can run something and has no yes stays, and the rest comes** (`without_open_runs`): over links, inside of a line that was ticked, and what only
     shows once something else comes. With a skill or a bare repository all of it stays. `Told.kept_back` keeps it away in all later rounds.
   - **Git must not run what a repository names** (`ask.rs`): our settings go over the repository's through `GIT_CONFIG_COUNT`, a
