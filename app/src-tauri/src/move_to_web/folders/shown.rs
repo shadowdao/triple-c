@@ -79,14 +79,17 @@ pub struct Runs {
     /// versions come with it. Nobody has looked for keys in any of them, not by their names
     /// either, so the yes to this is one to that too.
     pub has_unseen_history: bool,
+    /// Git has it, and the history comes: without a yes, git will say there that it is gone.
+    pub is_tracked: bool,
 }
 
 impl Runs {
-    pub fn of(word: Word, path: String) -> Runs {
+    fn of(word: Word, path: &str, is_tracked: bool) -> Runs {
         Runs {
-            thing: thing(path),
+            thing: thing(path.to_string()),
             word,
             has_unseen_history: word == Word::BareRepository,
+            is_tracked,
         }
     }
 }
@@ -296,10 +299,8 @@ impl Folders {
             more_runs: all.runs.len().saturating_sub(MOST_KEYS) as u64,
             ..Shown::default()
         };
-        let runs = all.runs.iter().take(MOST_KEYS);
-        found.runs = runs
-            .map(|(word, path)| Runs::of(*word, path.clone()))
-            .collect();
+        let (comes, _) = self.with_history(|_| true, &Choice::default());
+        found.runs = self.asked(all.runs.iter().take(MOST_KEYS), &comes);
 
         // Only then does it have to be known of which.
         let is_over = over(&all).is_some();
@@ -374,6 +375,25 @@ impl Folders {
             .folders
             .sort_by(|one, other| one.path.cmp(&other.path));
         found
+    }
+
+    /// `comes`: which histories, by [`Folders::with_history`].
+    pub fn asked<'a>(
+        &self,
+        runs: impl Iterator<Item = &'a (Word, String)>,
+        comes: &[bool],
+    ) -> Vec<Runs> {
+        runs.map(|(word, path)| {
+            let id = self.first_link(path);
+            Runs::of(*word, path, id.is_some_and(|id| self.is_missed(id, comes)))
+        })
+        .collect()
+    }
+
+    /// If it stays, git says there that it is gone.
+    pub(super) fn is_missed(&self, id: Id, comes: &[bool]) -> bool {
+        let is_one = self.tree[id].kind != Kind::Folder && self.tree[id].has(mark::TRACKED);
+        is_one && self.sorted.repository(id).is_some_and(|of| comes[of])
     }
 
     fn fill(&self, folders: &mut HashMap<Id, Folder>, left_links: &BTreeSet<String>) {

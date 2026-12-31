@@ -201,6 +201,155 @@ async fn ticks_are_added_up_and_ask_for_a_yes() {
     assert!(check(only(&["shed"])).await.is_err());
 }
 
+/// The page leaves these out by itself. If it does not, nothing goes: nobody has seen a tick.
+#[tokio::test]
+async fn a_choice_with_something_that_the_page_did_not_show_as_ticked_is_refused() {
+    let service = Service::start().await;
+    service.takes_files();
+    let world = project();
+    world.work("shop/ignored/id_rsa", "x\n");
+    world.work("shop/.env", "x\n");
+    world.work("shop/.envrc", "x\n");
+    world.work("shed/.envrc", "x\n");
+    world.repository("shop/node_modules/tool");
+    world.work("shop/node_modules/index.js", "x\n");
+    world.work("id_rsa", "x\n");
+    let app = App::of(world, memory());
+    let look = app.copies.look_files(&app.project, app.source());
+    look.await.unwrap();
+    let check = |choice: FolderChoice| {
+        let app = &app;
+        async move {
+            let check = app.copies.check_files(&app.project, app.source(), &choice);
+            check.await
+        }
+    };
+    let with = |change: &dyn Fn(&mut FolderChoice)| {
+        let mut choice = only(&["shop"]);
+        change(&mut choice);
+        choice
+    };
+    type Change = Box<dyn Fn(&mut FolderChoice)>;
+    let odd: Vec<(&str, Change)> = vec![
+        // Its line is off, so the page says nothing of it.
+        (
+            "shop/ignored/id_rsa",
+            Box::new(|one| one.keys = strings(&["shop/ignored/id_rsa"])),
+        ),
+        (
+            "shop/node_modules/tool",
+            Box::new(|one| one.history = strings(&["shop/node_modules/tool"])),
+        ),
+        (
+            "shop/node_modules/tool",
+            Box::new(|one| {
+                one.more = strings(&["shop/node_modules"]);
+                one.history = strings(&["shop/node_modules/tool"]);
+            }),
+        ),
+        // Its folder is off.
+        (
+            "shop/.env",
+            Box::new(|one| {
+                one.folders = strings(&["shed"]);
+                one.keys = strings(&["shop/.env"]);
+            }),
+        ),
+        (
+            "shop/ignored",
+            Box::new(|one| {
+                one.folders = strings(&["shed"]);
+                one.more = strings(&["shop/ignored"]);
+            }),
+        ),
+        ("id_rsa", Box::new(|one| one.keys = strings(&["id_rsa"]))),
+        // Nobody was asked about it, or only with other ticks.
+        (
+            "shop/.envrc",
+            Box::new(|one| one.runs = strings(&["shop/.envrc"])),
+        ),
+    ];
+    for (name, change) in &odd {
+        let choice = with(change);
+        let error = check(choice.clone()).await.unwrap_err();
+        assert!(
+            error.starts_with(&format!("{name} would come too")),
+            "{error}"
+        );
+        let home = Choice::default();
+        let line = service.line();
+        let sign_in = app
+            .copies
+            .sign_in(&app.project, app.source(), &line, &home, Some(&choice));
+        let error = sign_in.await.unwrap_err();
+        assert!(
+            error.starts_with(&format!("{name} would come too")),
+            "{error}"
+        );
+    }
+    let yes = |one: &mut FolderChoice| one.runs = strings(&["shop/.envrc"]);
+    assert_eq!(check(with(&|_| {})).await.unwrap().runs.len(), 1);
+    assert!(check(with(&yes)).await.unwrap().runs.is_empty());
+    // The yes was for these ticks. With one more it is asked anew.
+    let more = |one: &mut FolderChoice| one.keys = strings(&["shop/.env"]);
+    let both = |one: &mut FolderChoice| {
+        yes(one);
+        more(one);
+    };
+    assert!(check(with(&both)).await.is_err());
+    assert_eq!(check(with(&more)).await.unwrap().runs.len(), 1);
+    assert!(check(with(&both)).await.is_ok());
+    assert!(check(with(&yes)).await.is_err());
+    // As soon as the line is ticked, all that is in it can be.
+    let all = |one: &mut FolderChoice| {
+        // The repository has a line of its own in the other one, and that is what counts.
+        one.more = strings(&["shop/ignored", "shop/node_modules/tool"]);
+        one.keys = strings(&["shop/ignored/id_rsa"]);
+        one.history = strings(&["shop", "shop/node_modules/tool"]);
+    };
+    check(with(&all)).await.unwrap();
+    assert_eq!(service.count("POST /"), 0);
+}
+
+/// The page asks again as soon as a tick is changed, and does not wait for the answer.
+#[tokio::test]
+async fn a_new_question_ends_the_one_before_and_gets_its_answer() {
+    let world = project();
+    world.work("shed/node_modules/x/a.js", "1\n");
+    let (begun, go) = (world.home.join("begun"), world.home.join("go"));
+    let app = App::of(world, memory());
+    let look = app.copies.look_files(&app.project, app.source());
+    look.await.unwrap();
+    // Only the first has something to read, and waits for longer than the test may take.
+    let wait = format!(
+        ": > '{}'; n=0; while [ ! -e '{}' ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n + 1)); done\nprintf '%s",
+        begun.display(),
+        go.display()
+    );
+    let script = super::super::inside::PACK_PROJECT;
+    let script = script.replacen("printf '%s", &wait, 1);
+    app.world.instead("--hard-dereference", &script);
+    let first = FolderChoice {
+        more: strings(&["shed/node_modules"]),
+        ..only(&["shed"])
+    };
+    let choice = only(&["shed"]);
+    let first = app.copies.check_files(&app.project, app.source(), &first);
+    let second = async {
+        while !begun.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let check = app.copies.check_files(&app.project, app.source(), &choice);
+        check.await
+    };
+    let both = async { tokio::join!(first, second) };
+    let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+    std::fs::write(&go, "").unwrap();
+    let (first, second) = both.unwrap();
+    assert!(first.is_err());
+    assert_eq!(second.unwrap().folders[0].path, "shed");
+}
+
 #[tokio::test]
 async fn if_nothing_is_left_without_a_yes_no_code_is_used() {
     let service = Service::start().await;

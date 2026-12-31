@@ -20,6 +20,7 @@ use super::copying::Copying;
 use super::error::{MoveError, OverLimit};
 use super::folders::choose::{Amount, Choice as FolderChoice};
 use super::folders::later::Here;
+use super::folders::offered::Offered;
 use super::folders::shown::{self, Runs, Shown};
 use super::folders::{self, Folders};
 use super::inside::Inside;
@@ -282,12 +283,45 @@ struct Entry {
     doing: Doing,
     run: Option<JoinHandle<()>>,
     /// What was found in the project's folders, as long as the page asks about it.
-    folders: Option<Box<Folders>>,
+    folders: Option<Box<Found>>,
     /// Raised when the page is gone or looks anew: whoever has taken `folders` out by then
     /// must not put it back.
     looks: u64,
     /// Commands for one project come one after another.
     turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What was found in the folders, and what of it was shown.
+struct Found {
+    folders: Folders,
+    offered: Offered,
+}
+
+impl Found {
+    fn is_shown(&self, choice: &FolderChoice) -> Result<(), MoveError> {
+        self.offered.unseen(choice).map_or(Ok(()), |path| {
+            Err(MoveError::NotShown {
+                name: shown::name(path),
+            })
+        })
+    }
+}
+
+/// `Found` for as long as a command needs it, so that nobody else changes it meanwhile. It is
+/// there again afterwards, also if the command was ended.
+struct Borrowed<'a> {
+    copies: &'a Copies,
+    project_id: &'a str,
+    looks: u64,
+    found: Option<Box<Found>>,
+}
+
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) {
+        if let Some(found) = self.found.take() {
+            self.copies.put_back(self.project_id, self.looks, found);
+        }
+    }
 }
 
 /// For what needs nothing of the project any more.
@@ -313,6 +347,10 @@ pub struct Copies {
     timing: Timing,
     tell: Tell,
     entries: Mutex<HashMap<String, Entry>>,
+}
+
+fn look_again() -> String {
+    "Look through the project's folders again.".to_string()
 }
 
 fn no_copy() -> String {
@@ -591,6 +629,10 @@ impl Copies {
         };
         let found = self.looking(project_id, look).await?;
         let shown = found.shown();
+        let found = Found {
+            offered: Offered::of(&shown),
+            folders: found,
+        };
         self.put_back(project_id, number, Box::new(found));
         Ok(shown)
     }
@@ -602,15 +644,26 @@ impl Copies {
         source: impl Source,
         choice: &FolderChoice,
     ) -> Result<Checked, String> {
-        let (mut found, number) = self.kept_folders(project_id)?;
+        // Taken when it is our turn: an earlier question, which this one ends, has it until then.
         let checked = self.looking(project_id, async {
+            let Some(mut taken) = self.taken(project_id) else {
+                return Ok(None);
+            };
+            let found = taken.found.as_mut().ok_or(MoveError::Unexpected)?;
+            found.is_shown(choice)?;
             let inside = source.inside().await?;
-            let chosen = found.choose(&inside, choice).await;
-            Ok(chosen.map(|chosen| (found.here(&chosen, choice), chosen)))
+            let chosen = found.folders.choose(&inside, choice).await;
+            Ok(Some(chosen.map(|chosen| {
+                found
+                    .offered
+                    .ask(choice, chosen.open_runs.iter().map(|(_, path)| path));
+                let is_chosen = |name: &str| choice.folders.contains(name);
+                let (comes, _) = found.folders.with_history(is_chosen, choice);
+                let runs = found.folders.asked(chosen.open_runs.iter(), &comes);
+                (found.folders.here(&chosen, choice), runs, chosen)
+            })))
         });
-        let checked = checked.await;
-        self.put_back(project_id, number, found);
-        let (here, chosen) = match checked? {
+        let (here, runs, chosen) = match checked.await?.ok_or_else(look_again)? {
             Ok(all) => all,
             Err(MoveError::OverLimit(over)) => {
                 return Ok(Checked {
@@ -631,25 +684,23 @@ impl Copies {
                 .map(|(path, amount)| CheckedFolder { path, amount })
                 .collect(),
             without_yes: chosen.without_yes.into_iter().map(shown::thing).collect(),
-            runs: chosen
-                .open_runs
-                .into_iter()
-                .map(|(word, path)| Runs::of(word, path))
-                .collect(),
+            runs,
             here,
             over: None,
         })
     }
 
-    /// Taken out, so that nobody else changes it meanwhile.
-    fn kept_folders(&self, project_id: &str) -> Result<(Box<Folders>, u64), String> {
-        let kept = self.with(project_id, |entry| {
-            Some((entry.folders.take()?, entry.looks))
-        });
-        kept.ok_or_else(|| "Look through the project's folders again.".to_string())
+    fn taken<'a>(&'a self, project_id: &'a str) -> Option<Borrowed<'a>> {
+        let (found, looks) = self.with(project_id, |entry| (entry.folders.take(), entry.looks));
+        Some(Borrowed {
+            copies: self,
+            project_id,
+            looks,
+            found: Some(found?),
+        })
     }
 
-    fn put_back(&self, project_id: &str, number: u64, folders: Box<Folders>) {
+    fn put_back(&self, project_id: &str, number: u64, folders: Box<Found>) {
         self.with(project_id, |entry| {
             if entry.looks == number {
                 entry.folders = Some(folders);
@@ -706,15 +757,14 @@ impl Copies {
         files: Option<&FolderChoice>,
     ) -> Result<View, String> {
         let (address, code) = client::read_line(line).map_err(|bad| Problem::from(bad).text)?;
-        let mut folders = match files {
-            Some(_) => Some(self.kept_folders(project_id)?),
+        let (_turn, stop) = self.turn(project_id).await;
+        // With a wrong code nobody should have to look through everything again: it is put back.
+        let mut taken = match files {
+            Some(_) => Some(self.taken(project_id).ok_or_else(look_again)?),
             None => None,
         };
-        let of_project = folders
-            .as_mut()
-            .map(|(folders, _)| &mut **folders)
-            .zip(files);
-        let (_turn, stop) = self.turn(project_id).await;
+        let of_project = taken.as_mut().and_then(|taken| taken.found.as_deref_mut());
+        let of_project = of_project.zip(files);
         self.with(project_id, |entry| entry.doing = Doing::SigningIn);
         let signed = self
             .signed_in(
@@ -732,10 +782,10 @@ impl Copies {
                 entry.folders = None;
             }
         });
-        if let Some((folders, number)) = folders.filter(|_| signed.is_err()) {
-            // With a wrong code nobody should have to look through everything again.
-            self.put_back(project_id, number, folders);
+        if let Some(taken) = taken.as_mut().filter(|_| signed.is_ok()) {
+            taken.found = None;
         }
+        drop(taken);
         let (client, to, plan) = signed?;
         // Now the page may go on, whatever the system says.
         self.with(project_id, |entry| entry.doing = Doing::AskingRoom);
@@ -749,7 +799,7 @@ impl Copies {
         source: impl Source,
         address: Address,
         code: Secret,
-        (choice, files): (&Choice, Option<(&mut Folders, &FolderChoice)>),
+        (choice, files): (&Choice, Option<(&mut Found, &FolderChoice)>),
         stop: &CancellationToken,
     ) -> Result<(Client, To, Plan), String> {
         let stopped = || "This was stopped.".to_string();
@@ -761,9 +811,11 @@ impl Copies {
         };
         let choose = async {
             let inside = source.inside().await?;
-            let Some((folders, files)) = files else {
+            let Some((found, files)) = files else {
                 return plan::choose(&inside, &source.known(), choice, None).await;
             };
+            found.is_shown(files)?;
+            let folders = &mut found.folders;
             let chosen = folders.choose(&inside, files).await?;
             // All that there was can run something.
             if chosen.is_empty() {

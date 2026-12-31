@@ -46,11 +46,27 @@ pub struct Here {
     pub files: Named,
     /// It can be made again there.
     pub again: Named,
+    /// Those of `files` that git has, if the history comes: it says there that they are gone.
+    #[serde(default)]
+    pub missed: Named,
+    /// Repositories that come without their history since nobody ticked it.
+    #[serde(default)]
+    pub history: Named,
+    /// The same for another reason.
+    #[serde(default)]
+    pub no_history: Named,
 }
 
 impl Here {
     pub fn is_empty(&self) -> bool {
-        self.files.count + self.again.count == 0
+        let all = [
+            &self.files,
+            &self.again,
+            &self.missed,
+            &self.history,
+            &self.no_history,
+        ];
+        all.iter().all(|one| one.count == 0)
     }
 }
 
@@ -566,6 +582,22 @@ impl Folders {
                 (_, Some(Why::Remade)) => found.again.add(|| name(&tree.path(id))),
                 (_, Some(_)) => ignored.push(id),
                 _ => {}
+            }
+        }
+        let (comes, _) = self.with_history(|name| choice.folders.contains(name), choice);
+        let kept_back = chosen.kept_back.iter();
+        let kept_back = kept_back.filter_map(|path| tree.find(ROOT, path));
+        for id in keys.iter().copied().chain(kept_back) {
+            // Of a skill all that is in it.
+            let mut all = std::iter::once(id).chain(tree.all_in(id));
+            if all.any(|id| self.is_missed(id, &comes)) {
+                found.missed.add(|| name(&tree.path(id)));
+            }
+        }
+        for place in self.without_history(choice).keys() {
+            match chosen.without_yes.contains(place) {
+                true => found.history.add(|| name(place)),
+                false => found.no_history.add(|| name(place)),
             }
         }
         let keys = keys.into_iter().map(|id| tree.path(id));

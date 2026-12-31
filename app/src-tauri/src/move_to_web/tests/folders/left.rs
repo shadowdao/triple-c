@@ -813,6 +813,77 @@ async fn without_a_yes_only_what_can_run_something_stays() {
     assert_eq!(items[0]["runs"], json!(["claude-skill"]));
 }
 
+/// Git there finds that they are gone, and a `git commit -a` would take them away for everybody.
+/// So it is said of just those of which git says it.
+#[tokio::test]
+async fn what_git_will_call_deleted_there_is_named() {
+    let world = World::new();
+    world.repository("shop");
+    world.work("shop/.mcp.json", "{}");
+    world.work("shop/.env", "x");
+    world.work("shop/.claude/skills/one/SKILL.md", RUNS);
+    world.commit("shop", "all of it");
+    world.work("shop/new/.envrc", "a");
+    world.work("shop/new/.env", "x");
+    let mut folders = world.folders().await;
+    let choice = agreed(&["shop"], &["shop"]);
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    let here = folders.here(&chosen, &choice);
+    let missed = ["shop/.claude/skills/one", "shop/.env", "shop/.mcp.json"];
+    let mut named = here.missed.names.clone();
+    named.sort_unstable();
+    assert_eq!(
+        (named, here.missed.count),
+        (missed.map(String::from).to_vec(), 3)
+    );
+    assert_eq!((here.history.count, here.no_history.count), (0, 0));
+    let (comes, _) = folders.with_history(|name| name == "shop", &choice);
+    let asked = folders.asked(chosen.open_runs.iter(), &comes);
+    let asked: Vec<_> = asked
+        .iter()
+        .map(|one| (one.thing.path.as_str(), one.is_tracked))
+        .collect();
+    let wanted = [
+        ("shop/.mcp.json", true),
+        ("shop/new/.envrc", false),
+        ("shop/.claude/skills/one/SKILL.md", true),
+    ];
+    assert!(
+        wanted.iter().all(|one| asked.contains(one)) && asked.len() == 3,
+        "{asked:?}"
+    );
+    if let Some((root, _)) = world.place(&chosen) {
+        let said = git(
+            &root.path().join("there/workspace/shop"),
+            &["status", "--porcelain"],
+        );
+        let deleted = said
+            .lines()
+            .filter(|line| line.starts_with(" D ") && *line != " D gone.txt");
+        let deleted: Vec<_> = deleted.collect();
+        assert_eq!(
+            deleted,
+            [" D .claude/skills/one/SKILL.md", " D .env", " D .mcp.json"]
+        );
+    }
+
+    // Without the history there is no git to say it. That it stays is said instead.
+    let choice = only(&["shop"]);
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    let here = folders.here(&chosen, &choice);
+    assert_eq!(here.missed.count, 0);
+    assert_eq!(here.history.names, ["shop"]);
+    // It is not for want of a tick.
+    world.work("shop/.git/MERGE_HEAD", "0".repeat(40));
+    let mut folders = world.folders().await;
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    let here = folders.here(&chosen, &choice);
+    assert_eq!(
+        (here.history.count, here.no_history.names),
+        (0, vec!["shop".to_string()])
+    );
+}
+
 /// In what is ticked with a line, and in a skill that is a repository of its own.
 #[tokio::test]
 async fn without_a_yes_nothing_comes_that_can_run_something_in_other_places_either() {
