@@ -20,19 +20,25 @@ const theExtension = (() => {
     // is after a "#", and tells one from another by its `state`.
     canTake: ({ end, state, isInQuery }) =>
       own.version !== null && isInQuery && Boolean(state) && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(end),
-    // Has it bring what ends there with this `state` to /finish. Whether it will.
-    expect: ({ end, state }) =>
+    // It hears of each one that ends on this computer, also if it cannot take it: another service
+    // may have it wait for something there, which must not get this one.
+    canHear: ({ end }) => own.version !== null && /^http:/.test(end),
+    // Has it bring what ends there with this `state` to /finish. "yes", "no", or "blocked" if it
+    // brings nothing from there for a while.
+    expect: (signIn) =>
       new Promise((resolve) => {
         const id = (asked += 1);
-        const done = (isExpected) => {
+        const { end } = signIn;
+        const state = own.canTake(signIn) ? signIn.state : null;
+        const done = (answer) => {
           answers.delete(id);
-          resolve(isExpected);
+          resolve(answer);
         };
         answers.set(id, done);
         setTimeout(() => {
           if (!answers.has(id)) return;
           own.version = null;
-          done(false);
+          done("no");
         }, LONGEST_ANSWER);
         say({ kind: "expect", id, end, state });
       }),
@@ -44,10 +50,12 @@ const theExtension = (() => {
     if (source !== window || origin !== location.origin || data?.from !== NAME) return;
     if (data.kind === "expected") {
       const done = answers.get(data.id);
-      if (done) done(data.isExpected === true);
+      if (done) done(data.isBlocked === true ? "blocked" : data.isExpected === true ? "yes" : "no");
       // It was only slow. Otherwise it would count as removed until the page is loaded again.
       else say({ kind: "hello" });
     }
+    // It has said "yes" to one at this port, and now another service has one there too.
+    if (data.kind === "blocked") window.dispatchEvent(new CustomEvent("sign-in-blocked", { detail: String(data.port) }));
     if (data.kind !== "here") return;
     own.version = String(data.version);
     window.dispatchEvent(new Event("extension"));

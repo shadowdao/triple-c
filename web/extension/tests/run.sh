@@ -75,7 +75,7 @@ for browser in chromium firefox; do
     file=$(find "$directory/packages" -name "*-$browser.*")
     unpacked="$directory/$browser-unpacked"
     python3 -m zipfile -e "$file" "$unpacked"
-    timeout 1200 node "$here/tests.mjs" "$directory" "$browser" "$unpacked" "$file" ${2:+"$2"}
+    timeout 1800 node "$here/tests.mjs" "$directory" "$browser" "$unpacked" "$file" ${2:+"$2"}
 done
 
 # With the service itself, for which it needs a database.

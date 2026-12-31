@@ -1205,7 +1205,7 @@ const pretendExtension = (context) =>
       if (data?.to !== "triple-c-sign-in") return;
       toExtension.push(data);
       if (data.kind === "hello") say({ kind: "here", version: "1.1.0" });
-      if (data.kind === "expect" && extensionSays !== "silent") say({ kind: "expected", id: data.id, isExpected: extensionSays === "yes" });
+      if (data.kind === "expect" && extensionSays !== "silent") say({ kind: "expected", id: data.id, isExpected: extensionSays === "yes", isBlocked: extensionSays === "blocked" });
     });
   });
 const toExtension = (page, kind) => page.evaluate((kind) => toExtension.filter((one) => one.kind === kind), kind);
@@ -3975,7 +3975,9 @@ const TESTS = {
       const opened = context.waitForEvent("page");
       await button(offer, "Open").click();
       await (await opened).close();
-      check((await toExtension(page, "expect")).length === 0, `it is asked to bring number ${n}`);
+      // It hears of it, as it may wait there for another service, and is not asked to bring it.
+      const heard = await toExtension(page, "expect");
+      check(heard.length === n + 1 && heard[n].state === null, `it is asked to bring number ${n}`);
       await areOffered(page, "claude.example");
       await button(offer, "Dismiss").click();
       await areOffered(page);
@@ -3988,6 +3990,45 @@ const TESTS = {
     await button(offer, "Open").click();
     await (await opened).close();
     await reads(offer, "Your browser extension cannot wait for this one by itself: press “Wait for a sign-in” in it before you sign in.");
+    await areOffered(page, "claude.example");
+    await button(offer, "Dismiss").click();
+    // Another service has one at this port: then its button would not help.
+    const old = "copy the whole address of that page and finish it here";
+    const alike = "Another service has opened a sign-in that ends at the same port. So your browser extension brings neither.";
+    await page.evaluate(() => (globalThis.extensionSays = "blocked"));
+    await asksFor(page, signInAt(8250, "alike-0123456789ab"));
+    await areOffered(page, "claude.example");
+    opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    await (await opened).close();
+    await reads(offer, alike);
+    await reads(offer, old);
+    check(!(await offer.textContent()).includes("Wait for a sign-in"), "it leads to the button");
+    await areOffered(page, "claude.example");
+    await button(offer, "Dismiss").click();
+    // Or it finds out only later, and has said that it brings this one.
+    await page.evaluate(() => (globalThis.extensionSays = "yes"));
+    await asksFor(page, signInAt(8250, "later-0123456789ab"));
+    await areOffered(page, "claude.example");
+    opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    await (await opened).close();
+    await reads(offer, "Sign in in the window that has opened.");
+    // Until the page has heard it: messages come one after the other.
+    const says = (port) =>
+      page.evaluate(
+        (port) =>
+          new Promise((resolve) => {
+            addEventListener("message", resolve, { once: true });
+            postMessage({ from: "triple-c-sign-in", kind: "blocked", port }, location.origin);
+          }),
+        port,
+      );
+    await says("8251");
+    check(!(await offer.textContent()).includes(alike), "it is another one that is meant");
+    await says("8250");
+    await reads(offer, alike);
+    await reads(offer, old);
     await areOffered(page, "claude.example");
     await button(offer, "Dismiss").click();
     // A window that a browser has not let come up.
@@ -18058,11 +18099,17 @@ const TESTS = {
 
       const other = await world.open();
       await knowsOfWaking(other);
+      await other.evaluate(() => {
+        const open = window.open;
+        window.open = (...how) => (window.opened = open.apply(window, how));
+      });
       await button(other, "New terminal").click();
       await nameField(other).fill("unwanted");
       const [tab] = await Promise.all([context.waitForEvent("page"), button(other, "Create terminal").click()]);
       await until("it is looked", () => held.length === 2 * at + 2);
       await tab.close();
+      // The page hears of it from the browser, a moment later on a busy computer.
+      await until("the page can know it", () => other.evaluate(() => window.opened.closed));
       // Before the page looks whether the tab is there.
       held.at(-1)(answer);
       await sees(other, "The terminal was not created: its tab was closed.");
