@@ -33,7 +33,7 @@ playwright="$here/../../e2e/page/node_modules/playwright-core/cli.js"
 
 misses() { # BROWSER FILE [LIBRARIES]: installs what is not found
     if LD_LIBRARY_PATH="${3:-}" ldd "$2" 2>/dev/null | grep 'not found'; then
-        echo 'APT::Get::Upgrade "false";' > "$directory/apt.conf"
+        echo 'APT::Get::Upgrade "false"; DPkg::Lock::Timeout "600";' > "$directory/apt.conf"
         sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive \
             APT_CONFIG="$directory/apt.conf" "$(command -v node)" "$playwright" install-deps "$1"
     fi
