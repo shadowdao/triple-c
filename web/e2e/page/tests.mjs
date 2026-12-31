@@ -17945,6 +17945,11 @@ const TESTS = {
           await page.screenshot({ path: `${process.env.SHOTS}/phone-${what}-${width}x${height}-${colorScheme}.png` });
         }
         check(small.length === 0, `${what} at ${width} x ${height}: too small is ${small}`);
+        // Its words take one line more with some fonts once it is paused, and on the narrowest
+        // screen the buttons do too while it is muted.
+        const isLong = what === "paused" || width < 360;
+        const most = width < height ? (isLong ? 160 : 130) : isLong ? 95 : 80;
+        check(bar <= most, `${what} at ${width} x ${height}: the bar has ${bar}`);
         check(lines >= rows, `${what} at ${width} x ${height}: there are ${lines} lines, and the bar has ${bar}`);
       }
     };
