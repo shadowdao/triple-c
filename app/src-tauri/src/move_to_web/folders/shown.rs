@@ -6,8 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use super::budget::Budget;
 use super::choose::{amounts, hooks, lost, over, Amount, Choice, Chosen};
 use super::config::Lost;
 use super::history::Open;
@@ -36,14 +37,14 @@ pub struct Thing {
 }
 
 /// Some of them by name, and how many there are.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Named {
     pub count: u64,
     pub names: Vec<String>,
 }
 
 impl Named {
-    fn add(&mut self, name: impl FnOnce() -> String) {
+    pub(super) fn add(&mut self, name: impl FnOnce() -> String) {
         self.count += 1;
         if self.names.len() < MOST_NAMES {
             self.names.push(name());
@@ -78,6 +79,19 @@ pub struct Runs {
     /// versions come with it. Nobody has looked for keys in any of them, not by their names
     /// either, so the yes to this is one to that too.
     pub has_unseen_history: bool,
+    /// Git has it, and the history comes: without a yes, git will say there that it is gone.
+    pub is_tracked: bool,
+}
+
+impl Runs {
+    fn of(word: Word, path: &str, is_tracked: bool) -> Runs {
+        Runs {
+            thing: thing(path.to_string()),
+            word,
+            has_unseen_history: word == Word::BareRepository,
+            is_tracked,
+        }
+    }
 }
 
 /// Something in a history that may be a key, below the folder of the repository.
@@ -261,7 +275,7 @@ fn is_usual_in_git(name: &str) -> bool {
     USUAL.contains(&name) || name.starts_with("sharedindex.") || name.starts_with("fsmonitor--")
 }
 
-fn thing(path: String) -> Thing {
+pub fn thing(path: String) -> Thing {
     Thing {
         name: name(&path),
         path,
@@ -269,27 +283,30 @@ fn thing(path: String) -> Thing {
 }
 
 impl Folders {
+    /// The look has worked out all of them already, and has found that there is room for it.
+    fn settled_before(&self, is_chosen: impl Fn(&str) -> bool) -> Chosen {
+        let (none, room) = (Choice::default(), Budget::of(usize::MAX, 0).lend());
+        self.settle_with(is_chosen, &none, &HashSet::new(), room)
+            .unwrap_or_default()
+    }
+
     pub fn shown(&self) -> Shown {
         let tree = &self.tree;
-        let none = Choice::default();
         // As if all were ticked. A history that needs a yes is not in it.
-        let all = self.settle(|_| true, &none, &HashSet::new());
+        let mut all = self.settled_before(|_| true);
         let mut found = Shown {
             is_incomplete: tree.is_incomplete,
             more_runs: all.runs.len().saturating_sub(MOST_KEYS) as u64,
             ..Shown::default()
         };
-        let runs = all.runs.iter().take(MOST_KEYS);
-        found.runs = runs
-            .map(|(word, path)| Runs {
-                thing: thing(path.clone()),
-                word: *word,
-                has_unseen_history: *word == Word::BareRepository,
-            })
-            .collect();
+        let (comes, _) = self.with_history(|_| true, &Choice::default());
+        found.runs = self.asked(all.runs.iter().take(MOST_KEYS), &comes);
 
         // Only then does it have to be known of which.
         let is_over = over(&all).is_some();
+        // The largest lists: below, each folder is worked out by itself.
+        let sent: HashSet<Id> = all.files.iter().map(|file| file.id).collect();
+        (all.files, all.links) = Default::default();
         let mut folders: HashMap<Id, Folder> = HashMap::new();
         for id in tree.children(ROOT).iter().copied() {
             let path = tree.path(id);
@@ -299,7 +316,7 @@ impl Folders {
                     let is_empty = amount.files + amount.links == 0;
                     let is_alone = |one: &str| one == path;
                     let over = is_over
-                        .then(|| over(&self.settle(is_alone, &none, &HashSet::new())))
+                        .then(|| over(&self.settled_before(is_alone)))
                         .flatten();
                     let folder = Folder {
                         name: name(&path),
@@ -340,10 +357,10 @@ impl Folders {
                 .filter(|one| one.is_on)
                 .map(|one| one.path.as_str())
                 .collect();
-            found.over = over(&self.settle(|one| on.contains(one), &none, &HashSet::new()));
+            found.over = over(&self.settled_before(|one| on.contains(one)));
         }
         self.fill(&mut folders, &all.left_links);
-        self.set_aside(&mut folders, &all);
+        self.set_aside(&mut folders, &all, &sent);
         let mut repositories = self.repositories();
         // Also if the outer one is a submodule, which is found last.
         repositories.sort_by_key(|(number, _)| self.repositories[*number].place);
@@ -358,6 +375,25 @@ impl Folders {
             .folders
             .sort_by(|one, other| one.path.cmp(&other.path));
         found
+    }
+
+    /// `comes`: which histories, by [`Folders::with_history`].
+    pub fn asked<'a>(
+        &self,
+        runs: impl Iterator<Item = &'a (Word, String)>,
+        comes: &[bool],
+    ) -> Vec<Runs> {
+        runs.map(|(word, path)| {
+            let id = self.first_link(path);
+            Runs::of(*word, path, id.is_some_and(|id| self.is_missed(id, comes)))
+        })
+        .collect()
+    }
+
+    /// If it stays, git says there that it is gone.
+    pub(super) fn is_missed(&self, id: Id, comes: &[bool]) -> bool {
+        let is_one = self.tree[id].kind != Kind::Folder && self.tree[id].has(mark::TRACKED);
+        is_one && self.sorted.repository(id).is_some_and(|of| comes[of])
     }
 
     fn fill(&self, folders: &mut HashMap<Id, Folder>, left_links: &BTreeSet<String>) {
@@ -421,7 +457,7 @@ impl Folders {
         }
     }
 
-    fn set_aside(&self, folders: &mut HashMap<Id, Folder>, all: &Chosen) {
+    fn set_aside(&self, folders: &mut HashMap<Id, Folder>, all: &Chosen, sent: &HashSet<Id>) {
         let tree = &self.tree;
         let mut add = |why: Aside, id: Id| {
             if let Some(folder) = folders.get_mut(&tree.top(id)) {
@@ -453,7 +489,7 @@ impl Folders {
         // Of each folder: whether something is in it that is no folder.
         let mut is_empty = vec![true; tree.count()];
         for id in tree.ids() {
-            if tree[id].kind != Kind::Folder || tree[id].has(mark::UNREADABLE | mark::TOO_DEEP) {
+            if tree[id].kind != Kind::Folder || tree[id].has(mark::UNLISTED | mark::TOO_DEEP) {
                 for one in tree.up(id) {
                     if !std::mem::replace(&mut is_empty[one as usize], false) {
                         break;
@@ -463,7 +499,6 @@ impl Folders {
         }
         // In what stays or is off as a whole, and in a `.git`, nobody has to know of it.
         let mut is_out = vec![false; tree.count()];
-        let sent: HashSet<Id> = all.files.iter().map(|file| file.id).collect();
         for id in tree.ids().filter(|id| tree[*id].kind == Kind::Folder) {
             let (above, here) = (tree[id].above, id as usize);
             is_out[here] = is_out[above as usize]

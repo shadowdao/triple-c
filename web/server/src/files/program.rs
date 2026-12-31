@@ -5,6 +5,7 @@
 //! Whoever has the system can answer whatever they like. An answer is only good if it is in
 //! the form that is read here, has a largest size, and none of it goes into a log.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,6 +23,13 @@ use crate::memory::REQUEST;
 const PROGRAM: &str = include_str!("triple-c-browse");
 const STARTER: &str =
     r#"import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-browse", "exec"))"#;
+/// The same with the part that packs a folder, which is sent along only for that.
+const ZIP: &str = concat!(
+    include_str!("triple-c-browse"),
+    "\n",
+    include_str!("triple-c-zip")
+);
+const ZIP_STARTER: &str = r#"import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-zip", "exec"), {"__name__": "zip"})"#;
 /// How long the system lets it take, in seconds. So it ends also if nobody waits any more.
 const LIMIT: &str = "10";
 /// How long it may take as a whole, with the wait for its turn and the way there and back.
@@ -41,6 +49,7 @@ pub(super) const MOST_VERSION: usize = 80;
 /// The largest answer, and that of a list.
 const ANSWER: usize = 1024;
 const LIST: usize = 60 * 1024;
+const WEIGHED: usize = 16 * 1024;
 /// What the program gives at most: rows in one answer, and entries of a folder.
 const MOST_ROWS: usize = 500;
 const MOST_ENTRIES: u32 = 20_000;
@@ -52,6 +61,8 @@ const MOST_TARGET: usize = 1024;
 // longest path comes in digits.
 const _: () = assert!(PROGRAM.len() + 7 < 128 * 1024);
 const _: () = assert!(3 * PROGRAM.len() + 8 * LIST + 3 * 16 * 1024 <= REQUEST);
+const _: () = assert!(ZIP.len() + 7 < 128 * 1024);
+const _: () = assert!(3 * ZIP.len() + 8 * WEIGHED + 3 * 16 * 1024 <= REQUEST);
 
 /// The words of the program for what went wrong.
 #[derive(Deserialize)]
@@ -104,6 +115,9 @@ pub struct Entry {
     /// What is there, if it can be found.
     #[serde(skip_serializing_if = "Option::is_none")]
     leads_to: Option<Kind>,
+    /// Whether a key or a password may be in it, by its name or folder. Only the program in the
+    /// system knows such names, so that a folder and a single file are asked about alike.
+    looks_secret: bool,
 }
 
 /// A part of what is in a folder: folders first, then by name.
@@ -153,6 +167,8 @@ struct Row {
     at: Option<i64>,
     to: Option<String>,
     leads: Option<Kind>,
+    #[serde(default)]
+    secret: bool,
 }
 
 impl Row {
@@ -172,6 +188,7 @@ impl Row {
             changed: self.at.and_then(|at| DateTime::from_timestamp(at, 0)),
             to: self.to.map(|to| marked(&to, MOST_TARGET)),
             leads_to: self.leads,
+            looks_secret: self.secret,
         })
     }
 }
@@ -208,15 +225,19 @@ impl SaidList {
 
 /// `limit` is how many seconds the system lets it take.
 fn spec(limit: &str, arguments: &[&str]) -> ExecSpec {
+    let (program, starter) = match arguments[0] {
+        "weigh" | "zip" => (ZIP, ZIP_STARTER),
+        _ => (PROGRAM, STARTER),
+    };
     let command = ["timeout", "-k", "1", limit];
     // With its path: the user can put another one before it.
-    let python = ["/usr/bin/python3", "-I", "-c", STARTER];
+    let python = ["/usr/bin/python3", "-I", "-c", starter];
     let command = command.iter().chain(&python).chain(arguments);
     ExecSpec {
         cmd: command.map(|word| word.to_string()).collect(),
         user: "claude".into(),
         working_dir: Some("/".into()),
-        env: vec![format!("BROWSE={PROGRAM}")],
+        env: vec![format!("BROWSE={program}")],
     }
 }
 
@@ -331,6 +352,53 @@ pub(super) async fn look(agent: &AgentClient, file: &RawPath) -> Result<State, R
     state.ok_or(AgentError::Broken.into())
 }
 
+/// What a zip of a folder would have in it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Weighed {
+    /// Files and folders.
+    pub count: u64,
+    /// Before it is packed.
+    pub size: u64,
+    /// False if there are more than were counted, or if that took too long.
+    #[serde(skip_serializing)]
+    pub are_all: bool,
+    #[serde(skip_serializing)]
+    pub fits: bool,
+    /// What in the folder has the most, and how large that is if it is a file.
+    #[serde(skip_serializing)]
+    pub largest: Option<String>,
+    #[serde(skip_serializing)]
+    pub largest_file: Option<u64>,
+    /// Files that often hold a key: where some of them are, for people, and how many more.
+    pub secrets: Vec<String>,
+    pub more_secrets: u64,
+    /// How many of what is not in it, for each reason.
+    pub left: BTreeMap<Left, u64>,
+}
+
+/// Why something is not taken along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all(deserialize = "kebab-case", serialize = "snake_case"))]
+pub enum Left {
+    NotAllowed,
+    Link,
+    Upload,
+    Special,
+    MadeUp,
+    Deep,
+    Failed,
+}
+
+pub(super) async fn weigh(agent: &AgentClient, folder: &RawPath) -> Result<Weighed, Refused> {
+    let arguments = ["weigh", &folder.hex()];
+    let said = ask(agent, &arguments, WEIGHED, Problem::NotRead).await?;
+    let mut weighed: Weighed = serde_json::from_slice(&said).map_err(|_| AgentError::Broken)?;
+    for name in weighed.secrets.iter_mut().chain(&mut weighed.largest) {
+        *name = marked(name, MOST_TARGET);
+    }
+    Ok(weighed)
+}
+
 /// How much of an upload is there, and what has its name.
 pub(super) async fn begun(agent: &AgentClient, of: &Upload) -> Result<Begun, Refused> {
     let (folder, name, key) = (of.folder.hex(), of.name.hex(), of.key.hex());
@@ -397,7 +465,27 @@ impl Sending {
     ) -> Result<Sending, Refused> {
         let [size, from, to] = [state.size, from, to].map(|number| number.to_string());
         let arguments = ["send", &file.hex(), &state.version, &size, &from, &to];
-        let mut program = agent.pipe_in(room, &spec(LASTS, &arguments)).await?;
+        Sending::with(agent, room, &arguments).await
+    }
+
+    /// A folder as a zip file, which has no length before it has come. `leaves` is whether files
+    /// that often hold a key stay out of it.
+    pub(super) async fn pack(
+        agent: &AgentClient,
+        room: TerminalRoom,
+        folder: &RawPath,
+        leaves: bool,
+    ) -> Result<Sending, Refused> {
+        let which = if leaves { "careful" } else { "all" };
+        Sending::with(agent, room, &["zip", &folder.hex(), which]).await
+    }
+
+    async fn with(
+        agent: &AgentClient,
+        room: TerminalRoom,
+        arguments: &[&str],
+    ) -> Result<Sending, Refused> {
+        let mut program = agent.pipe_in(room, &spec(LASTS, arguments)).await?;
         let first = timeout(LONGEST, first_line(&mut program)).await;
         let (line, begun) = first.unwrap_or(Err(AgentError::TimedOut.into()))?;
         read_head(&line, Problem::NotRead)?;
@@ -408,14 +496,15 @@ impl Sending {
         self.program.send(format!("{bytes}\n").into()).await
     }
 
-    /// The next bytes. If this is dropped before it is done, nothing is lost.
-    pub(super) async fn next(&mut self) -> Result<Bytes, AgentError> {
+    /// The next bytes, or `None` if it says that there are no more. Of a file nobody asks for
+    /// more then. If this is dropped before it is done, nothing is lost.
+    pub(super) async fn next(&mut self) -> Result<Option<Bytes>, AgentError> {
         if !self.begun.is_empty() {
-            return Ok(std::mem::take(&mut self.begun));
+            return Ok(Some(std::mem::take(&mut self.begun)));
         }
         match self.program.next().await? {
-            Output::Data(data) => Ok(data),
-            // It ends when all is sent, and nobody asks for more then.
+            Output::Data(data) => Ok(Some(data)),
+            Output::Ended(0) => Ok(None),
             Output::Ended(_) => Err(AgentError::Broken),
         }
     }
@@ -452,7 +541,7 @@ mod tests {
         json!({
             "ok": true, "path": "2f776f726b", "next": null, "are_all": true, "version": "17",
             "can_change": true, "rows": [
-                { "kind": "file", "name": "a%\n", "size": 7, "at": 0 },
+                { "kind": "file", "name": "a%\n", "size": 7, "at": 0, "secret": true },
                 { "kind": "link", "hex": "ff", "at": i64::MAX, "to": "/x\u{202e}", "leads": "folder" },
             ],
         })
@@ -468,9 +557,9 @@ mod tests {
             "path": "/work", "shown": "/work", "next": null, "are_all": true, "version": "17",
             "can_change": true, "entries": [
                 { "kind": "file", "name": "a%25%0A", "shown": "a%\u{fffd}", "size": 7,
-                  "changed": "1970-01-01T00:00:00Z" },
+                  "changed": "1970-01-01T00:00:00Z", "looks_secret": true },
                 { "kind": "link", "name": "%FF", "shown": "\u{fffd}", "size": null,
-                  "changed": null, "to": "/x\u{fffd}", "leads_to": "folder" },
+                  "changed": null, "to": "/x\u{fffd}", "leads_to": "folder", "looks_secret": false },
             ],
         });
         assert_eq!(read(&said()), Some(expected));

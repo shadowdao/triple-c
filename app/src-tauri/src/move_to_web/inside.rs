@@ -11,12 +11,14 @@
 //! path on this computer, and nothing of it, the error output least of all,
 //! gets into an error or the log.
 
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
@@ -39,6 +41,19 @@ const TO_END: Duration = Duration::from_secs(10);
 const TO_ANSWER: Duration = Duration::from_secs(60);
 /// What `tar` says of a file that became shorter.
 const SHRANK: &[u8] = b": File shrank by ";
+/// What else it says of files that it leaves out, or that somebody works on.
+const USUAL: [&[u8]; 8] = [
+    b": Cannot stat: No such file or directory",
+    b": Cannot open: No such file or directory",
+    b": Cannot stat: Permission denied",
+    b": Cannot open: Permission denied",
+    b": File removed before we read it",
+    b": file changed as we read it",
+    b": socket ignored",
+    b": Exiting with failure status due to previous errors",
+];
+/// Of one line in the error output. A name in it can be four times as long as it is.
+const MOST_SAID: usize = 32 << 10;
 
 const WORKSPACE: &str = "/workspace";
 
@@ -101,6 +116,9 @@ pub enum Inside {
 pub struct Said {
     /// `tar` filled up a file that became shorter while it was read.
     pub shrank: bool,
+    /// Something was said that we do not know, or that a file could not be read to its end:
+    /// `tar` fills that up with zeros too, and ends as if all were well.
+    pub is_odd: bool,
 }
 
 impl Inside {
@@ -240,6 +258,46 @@ impl Inside {
         self.run_for(TO_LOOK, script, arguments, input, read).await
     }
 
+    /// Which of these files did not come as they are. If one cannot be read to its end, `tar`
+    /// fills it up with zeros, warns, and ends as if all were well. So **each that ends with a zero
+    /// is read once more by something else**, and compared; and all of them if `tar` has said
+    /// something that is not known here. A file that was changed since is none of these, unless
+    /// something was said.
+    pub async fn differing(
+        &self,
+        is_home: bool,
+        came: Vec<Member>,
+        said: Said,
+    ) -> Result<BTreeSet<String>, MoveError> {
+        let is_unsure = |one: &Member| one.size > 0 && (said.is_odd || one.ends_with_zero);
+        let came: Vec<Member> = came.into_iter().filter(is_unsure).collect();
+        if came.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let sizes: Vec<String> = came.iter().map(|one| one.size.to_string()).collect();
+        let both = came.iter().zip(&sizes);
+        let both = both.flat_map(|(one, size)| [one.path.as_str(), size.as_str()]);
+        let (input, mut arguments) = names(both);
+        arguments.push(if is_home { "home" } else { "" }.to_string());
+        let most = came.len() * 128;
+        let read = move |from: &mut dyn Read| read_all(from, most);
+        let run = self.run_for(TO_PACK, PROVE, &arguments, input, read);
+        let answer = String::from_utf8(run.await?.0).map_err(|_| MoveError::Unexpected)?;
+        let answer: Vec<&str> = answer.lines().collect();
+        if answer.len() != came.len() {
+            return Err(MoveError::Unexpected);
+        }
+        let mut found = BTreeSet::new();
+        for (one, line) in came.into_iter().zip(answer) {
+            let (sum, now) = line.split_once(' ').ok_or(MoveError::Unexpected)?;
+            let is_as_it_was = now == format!("{}:{}", one.size, one.time);
+            if sum != super::pack::hex(&one.sum) && (is_as_it_was || said.is_odd) {
+                found.insert(one.path);
+            }
+        }
+        Ok(found)
+    }
+
     /// The same, and it is over after `longest`.
     pub async fn run_for<T: Send + 'static>(
         &self,
@@ -303,7 +361,7 @@ impl Inside {
                 }
             }
             drop(sender);
-            said.shrank
+            said.end()
         };
         // At the same time: the script may print before it has read everything.
         // But one that no longer reads must not keep us from going on.
@@ -312,11 +370,11 @@ impl Inside {
         tokio::pin!(over);
         // Kept until the end: the script ends with it.
         let mut _stdin = None;
-        let mut shrank = None;
+        let mut said = None;
         let found = loop {
             tokio::select! {
                 written = &mut write, if _stdin.is_none() => _stdin = Some(written),
-                heard = &mut listen, if shrank.is_none() => shrank = Some(heard),
+                heard = &mut listen, if said.is_none() => said = Some(heard),
                 found = &mut reader => break found,
                 // What is not read any more ends the reader too.
                 _ = &mut over => return Err(MoveError::Interrupted),
@@ -325,13 +383,13 @@ impl Inside {
 
         match found {
             Ok(Ok(found)) => {
-                let shrank = match shrank {
-                    Some(shrank) => shrank,
+                let said = match said {
+                    Some(said) => said,
                     None => tokio::time::timeout(TO_END, listen)
                         .await
                         .map_err(|_| MoveError::Unexpected)?,
                 };
-                Ok((found, Said { shrank }))
+                Ok((found, said))
             }
             Ok(Err(MoveError::Interrupted)) => Err(match self.exit_code(&exec_id).await {
                 Some(NO_TOOLS | 126 | 127) => MoveError::Tools,
@@ -344,23 +402,46 @@ impl Inside {
     }
 }
 
-/// Looks for one thing in the error output, however much of it there is.
+/// Goes through the error output, however much of it there is.
 #[derive(Default)]
 struct Watched {
-    shrank: bool,
-    /// It can be cut in the middle.
-    last: Vec<u8>,
+    said: Said,
+    line: Vec<u8>,
 }
 
 impl Watched {
     fn look_at(&mut self, data: &[u8]) {
-        if self.shrank {
-            return;
+        for part in data.split_inclusive(|byte| *byte == b'\n') {
+            match part.strip_suffix(b"\n") {
+                Some(end) => {
+                    self.line.extend_from_slice(end);
+                    self.look_at_line();
+                    self.line.clear();
+                }
+                None => self.line.extend_from_slice(part),
+            }
+            if self.line.len() > MOST_SAID {
+                self.look_at_line();
+                self.said.is_odd = true;
+                // What we look for can be cut in the middle.
+                let keep = SHRANK.len() - 1;
+                self.line.drain(..self.line.len() - keep);
+            }
         }
-        self.last.extend_from_slice(data);
-        self.shrank = self.last.windows(SHRANK.len()).any(|part| part == SHRANK);
-        let keep = self.last.len().min(SHRANK.len() - 1);
-        self.last.drain(..self.last.len() - keep);
+    }
+
+    fn look_at_line(&mut self) {
+        let line = &self.line;
+        if line.windows(SHRANK.len()).any(|part| part == SHRANK) {
+            self.said.shrank = true;
+        } else if !line.is_empty() && !USUAL.iter().any(|end| line.ends_with(end)) {
+            self.said.is_odd = true;
+        }
+    }
+
+    fn end(mut self) -> Said {
+        self.look_at_line();
+        self.said
     }
 }
 
@@ -424,6 +505,23 @@ command -v tar >/dev/null && tar --version 2>/dev/null | grep -q GNU || exit 3
 cd -P "$2" 2>/dev/null || exit 4
 input "$3"
 printf '%s\n' "$names" | tr '\n' '\0' | tar -c -f - --format=gnu --null --no-recursion --hard-dereference --ignore-failed-read -T - | gzip -1
+"#;
+
+/// Reads files on its own, each up to a size, and says the sum of that, and how large it is now
+/// and when it was changed. The names and sizes come by turns. `$4` is `home`, or nothing. A file
+/// that cannot be read has the sum of something shorter.
+pub const PROVE: &str = r#"
+command -v sha256sum >/dev/null && command -v stat >/dev/null || exit 3
+if [ "$4" = home ]; then cd "$H/.claude"; else cd -P "$2"; fi 2>/dev/null || exit 4
+input "$3"
+printf '%s\n' "$names" | while IFS= read -r one && IFS= read -r size; do
+  sum=- now=-
+  if [ -f "$one" ]; then
+    sum=$(head -c "$size" -- "$one" 2>/dev/null | sha256sum)
+    now=$(stat -L -c '%s:%Y' -- "$one" 2>/dev/null)
+  fi
+  printf '%s %s\n' "${sum%% *}" "${now:--}"
+done | gzip -1
 "#;
 
 /// One file that `tar` brings.
@@ -510,6 +608,61 @@ pub fn read_archive(
             }
         }
     }
+}
+
+/// A file as it came.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub path: String,
+    pub size: u64,
+    pub time: u64,
+    sum: [u8; 32],
+    /// The last byte is a zero, as in one that could not be read to its end.
+    pub ends_with_zero: bool,
+}
+
+/// Remembers what goes through it.
+struct Summed<'a> {
+    from: &'a mut dyn Read,
+    sum: Sha256,
+    last: Option<u8>,
+}
+
+impl Read for Summed<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let size = self.from.read(buffer)?;
+        self.sum.update(&buffer[..size]);
+        self.last = buffer[..size].last().copied().or(self.last);
+        Ok(size)
+    }
+}
+
+/// [`read_archive`], and what is needed for [`Inside::differing`]. Of each file all is read.
+pub fn read_files(
+    from: &mut dyn Read,
+    most: usize,
+    mut each: impl FnMut(Head, &mut dyn Read) -> Result<(), MoveError>,
+) -> Result<Vec<Member>, MoveError> {
+    let mut found = Vec::new();
+    read_archive(from, most, |head, content| {
+        let (path, size, time) = (head.path.clone(), head.size, head.time);
+        let mut content = Summed {
+            from: content,
+            sum: Sha256::new(),
+            last: None,
+        };
+        each(head, &mut content)?;
+        io::copy(&mut content, &mut io::sink()).map_err(broken)?;
+        found.push(Member {
+            path,
+            size,
+            time,
+            sum: content.sum.finalize().into(),
+            ends_with_zero: content.last == Some(0),
+        });
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 fn check_sum(head: &tar::Header) -> Result<(), MoveError> {

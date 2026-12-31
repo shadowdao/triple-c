@@ -33,11 +33,17 @@ pub enum MoveError {
     },
     /// What is chosen of the project is more than a copy can hold.
     OverLimit(OverLimit),
+    /// So much was changed in the project since it was announced that it does not fit any more.
+    Outgrown,
     NothingChosen,
     /// The person has not said yes to what conversations can contain.
     NotAgreed,
     /// Since it was shown, this skill, agent or command is gone, or brings more.
     Changed {
+        name: String,
+    },
+    /// It is in the choice, and the page had no tick for it.
+    NotShown {
         name: String,
     },
     /// There is no copy of this project under way.
@@ -104,6 +110,10 @@ impl std::fmt::Display for OverLimit {
     }
 }
 
+/// What can be done about too many files, whoever has counted them.
+const LESS: &str =
+    "Folders that can be made again, such as node_modules, count too: remove them, then look again.";
+
 impl std::fmt::Display for MoveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -127,23 +137,28 @@ impl std::fmt::Display for MoveError {
             MoveError::TooManyThings { name } => {
                 return write!(
                     f,
-                    "This project has more than 2,000,000 files and folders, so its folders cannot be looked through. \
-                     The most are in {name}. Folders that can be made again, such as node_modules, count too: \
-                     remove them, then look again."
+                    "This project has more files and folders than can be looked through, or very long names, so its \
+                     folders cannot be copied. The most are in {name}. Move it out of them if it does not have to come. {LESS}"
                 )
             }
             MoveError::TooMuchOfGit { name } => {
                 return write!(
                     f,
                     "Git has more to say about the repository {name} than can be looked through, \
-                     so the project's folders cannot be copied."
+                     so the project's folders cannot be copied. Move it out of them if it does not have to come. {LESS}"
                 )
             }
             MoveError::OverLimit(over) => return over.fmt(f),
+            MoveError::Outgrown => {
+                "Much more was changed in the project's folders than was left for that. Cancel the copy and begin again with a new code."
+            }
             MoveError::NothingChosen => "Nothing is chosen that could be copied.",
             MoveError::NotAgreed => "What you have chosen can contain passwords and keys. Confirm that first.",
             MoveError::Changed { name } => {
                 return write!(f, "{} has changed since it was shown. Look through the project again.", name)
+            }
+            MoveError::NotShown { name } => {
+                return write!(f, "{} would come too, but there is no tick for it on this page, so nothing was sent. Go back, and look through the project again.", name)
             }
             MoveError::NoCopy => "No copy of this project is under way.",
             MoveError::WrongBundle => "This part of the copy cannot be made now.",

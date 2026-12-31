@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::budget::Lent;
 use super::config::{values, Follows, Lost, Module, Remote};
 use super::links::{self, Word};
 use super::names::{is_place, Stage, IN_WORKSPACE};
 use super::repositories::{coming, Belongs, Obstacle, Repository};
 use super::search;
-use super::sort::{sort, Fate, Sorted, Why};
+use super::sort::{sort, Fate, Sorted};
 use super::tree::{mark, Id, Kind, Seen, ROOT};
 use super::Folders;
 use crate::move_to_web::brings;
@@ -20,7 +21,7 @@ use crate::move_to_web::inside::Inside;
 use crate::move_to_web::rules;
 
 /// Of a copy, by the format.
-const MOST_BYTES: u64 = 64 << 30;
+pub const MOST_BYTES: u64 = 64 << 30;
 const MOST_FOLDERS: usize = 1_000;
 /// Of all skills, agents and commands of a project, so much is read.
 const MOST_BROUGHT: u64 = 256 << 20;
@@ -88,6 +89,10 @@ pub struct Said {
     pub new: u64,
 }
 
+/// So often `settle` holds a path, and what it needs for each besides, in bytes.
+const HELD: usize = 5;
+const FOR_EACH: usize = 256;
+
 #[derive(Debug, Default)]
 pub struct Chosen {
     /// In the order in which they are to be read.
@@ -105,53 +110,113 @@ pub struct Chosen {
     pub unread: BTreeSet<Id>,
     /// Repositories that come without their history only because nobody said yes to it.
     pub without_yes: BTreeSet<String>,
+    /// What can run something, and stays since nobody said yes to it: for the question.
+    pub open_runs: BTreeSet<(Word, String)>,
+    /// What was kept back for that: these files, or the whole skill or bare repository, or the
+    /// link that leads there.
+    pub kept_back: BTreeSet<String>,
     /// Links that would lead out of their folder. They stay.
     pub left_links: BTreeSet<String>,
     /// Absolute links that became relative ones.
     pub turned_links: BTreeSet<String>,
-}
-
-#[derive(Debug)]
-pub enum Answer {
-    Ready(Box<Chosen>),
-    /// These can run something, and nobody said yes to them.
-    Ask(BTreeSet<(Word, String)>),
+    /// For as long as all this is held.
+    pub(in crate::move_to_web) room: Lent,
 }
 
 impl Folders {
     /// Works out what is ticked. A path that is not there any more, or is not of the
     /// kind that it was ticked as, is an error: somebody saw something else.
-    pub async fn choose(&mut self, inside: &Inside, choice: &Choice) -> Result<Answer, MoveError> {
-        let ticks = self.ticks(choice)?;
+    ///
+    /// What can run something and has no yes is not in it, and is named in `open_runs`. If
+    /// that is all there was, no file is in it.
+    pub async fn choose(&mut self, inside: &Inside, choice: &Choice) -> Result<Chosen, MoveError> {
+        let ticks = self.ticks(choice, true)?;
+        // By the choice before.
+        self.withheld.clear();
         // Nobody has looked into what can be made again.
         self.sorted = sort(&self.tree, &self.repositories, &ticks);
         self.search(inside, &ticks).await?;
 
-        let is_chosen = |name: &str| choice.folders.contains(name);
-        let mut chosen = self.settle(is_chosen, choice, &ticks);
-        if self.read_unread(inside, &chosen).await? {
-            chosen = self.settle(is_chosen, choice, &ticks);
-        }
-        if chosen.files.is_empty() && chosen.links.is_empty() {
+        let chosen = self.settled(inside, choice, &ticks).await?;
+        let chosen = self
+            .without_open_runs(inside, choice, &ticks, chosen, true)
+            .await?;
+        if chosen.is_empty() && chosen.open_runs.is_empty() {
             return Err(MoveError::NothingChosen);
         }
         if let Some(over) = over(&chosen) {
             return Err(MoveError::OverLimit(over));
         }
-        let open: BTreeSet<_> = chosen
-            .runs
-            .iter()
-            .filter(|(_, path)| !choice.runs.contains(path))
-            .cloned()
-            .collect();
-        Ok(if open.is_empty() {
-            Answer::Ready(Box::new(chosen))
-        } else {
-            Answer::Ask(open)
-        })
+        Ok(chosen)
     }
 
-    fn ticks(&self, choice: &Choice) -> Result<HashSet<Id>, MoveError> {
+    /// Reads what the ticks need, and works out what comes of them.
+    pub(super) async fn settled(
+        &mut self,
+        inside: &Inside,
+        choice: &Choice,
+        ticks: &HashSet<Id>,
+    ) -> Result<Chosen, MoveError> {
+        let is_chosen = |name: &str| choice.folders.contains(name);
+        let chosen = self.settle(is_chosen, choice, ticks)?;
+        if !self.read_unread(inside, &chosen).await? {
+            return Ok(chosen);
+        }
+        // There is not room for both.
+        drop(chosen);
+        self.settle(is_chosen, choice, ticks)
+    }
+
+    /// Keeps back whatever can run something and has no yes, until there is nothing more of it.
+    /// `is_whole`: with a skill or a bare repository all of its folder stays, since a part of
+    /// it is of no use.
+    pub(super) async fn without_open_runs(
+        &mut self,
+        inside: &Inside,
+        choice: &Choice,
+        ticks: &HashSet<Id>,
+        mut chosen: Chosen,
+        is_whole: bool,
+    ) -> Result<Chosen, MoveError> {
+        let (mut all, mut kept_back) = (BTreeSet::new(), BTreeSet::new());
+        // What one of these brings can be what another needs.
+        loop {
+            let open = chosen.runs.iter();
+            let open: Vec<_> = open
+                .filter(|(_, path)| !choice.runs.contains(path))
+                .cloned()
+                .collect();
+            if open.is_empty() {
+                (chosen.open_runs, chosen.kept_back) = (all, kept_back);
+                return Ok(chosen);
+            }
+            let before = self.withheld.len();
+            for (word, path) in open {
+                let what = if is_whole { whole(word, &path) } else { &path };
+                if let Some(id) = self.first_link(what) {
+                    self.withhold(id);
+                    kept_back.insert(self.tree.path(id));
+                }
+                all.insert((word, path));
+            }
+            // One that nobody can keep back must not come either.
+            if self.withheld.len() == before {
+                return Err(MoveError::Unexpected);
+            }
+            drop(chosen);
+            chosen = self.settled(inside, choice, ticks).await?;
+        }
+    }
+
+    /// With all that is in it.
+    pub(super) fn withhold(&mut self, id: Id) {
+        self.withheld.insert(id);
+        self.withheld.extend(self.tree.all_in(id));
+    }
+
+    /// `is_shown`: each line has to be one that is shown. Later a part of it may not be ignored
+    /// any more.
+    pub(super) fn ticks(&self, choice: &Choice, is_shown: bool) -> Result<HashSet<Id>, MoveError> {
         let changed = |path: &String| MoveError::Changed {
             name: rules::shown(&crate::move_to_web::keys::blanked_path(path), 300),
         };
@@ -193,7 +258,7 @@ impl Folders {
             .collect();
         for path in &choice.more {
             let id = find(path)?;
-            if !lines.contains(&id) {
+            if is_shown && !lines.contains(&id) {
                 return Err(changed(path));
             }
             ticks.insert(id);
@@ -242,6 +307,7 @@ impl Folders {
             is_chosen(self.tree.name(self.tree.top(one.place)))
                 && is_place(&self.tree.path(one.place))
                 && !self.lacks_yes(number, choice)
+                && !one.git.is_some_and(|git| self.withheld.contains(&git))
         });
         (comes, all.into_iter().map(|one| one.obstacles).collect())
     }
@@ -257,7 +323,18 @@ impl Folders {
         is_chosen: impl Fn(&str) -> bool,
         choice: &Choice,
         ticks: &HashSet<Id>,
-    ) -> Chosen {
+    ) -> Result<Chosen, MoveError> {
+        self.settle_with(is_chosen, choice, ticks, self.budget.lend())
+            .map_err(|_| self.tree.too_many())
+    }
+
+    pub(super) fn settle_with(
+        &self,
+        is_chosen: impl Fn(&str) -> bool,
+        choice: &Choice,
+        ticks: &HashSet<Id>,
+        mut room: Lent,
+    ) -> Result<Chosen, MoveError> {
         let tree = &self.tree;
         let (comes, obstacles) = self.with_history(&is_chosen, choice);
         let mut chosen = Chosen::default();
@@ -280,7 +357,7 @@ impl Folders {
                     _ => choice.loose.contains(name),
                 };
             }
-            if !is_wanted {
+            if !is_wanted || self.withheld.contains(&id) {
                 continue;
             }
             let place = match self.fate(id) {
@@ -294,6 +371,12 @@ impl Folders {
                 _ => continue,
             };
             let path = tree.path(id);
+            let leads_to = match node.kind {
+                Kind::Link => tree.target(id).len(),
+                _ => 0,
+            };
+            // Below there is a copy in each of the lists.
+            room.take(HELD * (path.len() + leads_to) + FOR_EACH)?;
             if node.kind == Kind::Link {
                 match links::relative(&path, tree.target(id), &self.workspace) {
                     Some(to) if super::names::is_target(&to) => {
@@ -387,7 +470,8 @@ impl Folders {
             .map(|(link, (_, to))| (link, to))
             .collect();
         self.say(&mut chosen, &comes);
-        chosen
+        chosen.room = room;
+        Ok(chosen)
     }
 
     /// What of the skills, agents and commands needs a yes, as far as it was read.
@@ -586,6 +670,25 @@ impl Folders {
     }
 }
 
+/// The folder of the skill or of the bare repository, or the file itself.
+fn whole(word: Word, path: &str) -> &str {
+    match word {
+        Word::BareRepository => path.rsplit_once('/').map_or(path, |(above, _)| above),
+        Word::ClaudeSkill => {
+            const SKILLS: &str = ".claude/skills/";
+            let at = match path.starts_with(SKILLS) {
+                true => Some(0),
+                false => path.find(&format!("/{SKILLS}")).map(|at| at + 1),
+            };
+            let name = at.map(|at| at + SKILLS.len());
+            // What is behind a link has another path, and belongs to others too.
+            name.and_then(|name| Some(name + path[name..].find('/')?))
+                .map_or(path, |end| &path[..end])
+        }
+        _ => path,
+    }
+}
+
 /// The first limit of a copy that this is over.
 pub fn over(chosen: &Chosen) -> Option<OverLimit> {
     let paths = chosen.files.iter().map(|file| &file.path);
@@ -679,6 +782,10 @@ fn folders_of<'a>(paths: impl Iterator<Item = &'a String>) -> HashSet<String> {
 }
 
 impl Chosen {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.links.is_empty()
+    }
+
     /// The lines that are said at the end, all but those of the folders, whose size is
     /// only known when everything was read.
     pub fn lines(&self) -> Vec<Value> {
@@ -701,6 +808,10 @@ impl Chosen {
     /// The path in the list of a bundle.
     pub fn in_list(path: &str) -> String {
         format!("{IN_WORKSPACE}{path}")
+    }
+
+    pub fn out_of_list(path: &str) -> &str {
+        path.strip_prefix(IN_WORKSPACE).unwrap_or(path)
     }
 }
 
@@ -777,12 +888,4 @@ pub fn amounts(folders: &Folders, sorted: &Sorted) -> HashMap<Id, Amount> {
         }
     }
     found
-}
-
-/// Why something stays, as it is counted for the page.
-pub fn why_of(fate: Fate) -> Option<Why> {
-    match fate {
-        Fate::Stays(why) => Some(why),
-        _ => None,
-    }
 }

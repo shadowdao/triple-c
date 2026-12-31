@@ -319,11 +319,10 @@ async fn the_same_folders_can_be_chosen_from_again_and_again() {
         ..only(&["shop"])
     };
     for _ in 0..2 {
-        let answer = folders.choose(&world.inside(), &choice).await.unwrap();
-        let Answer::Ask(open) = answer else {
-            panic!("{answer:?}")
-        };
-        choice.runs = open.into_iter().map(|(_, path)| path).collect();
+        let open = folders.choose(&world.inside(), &choice).await.unwrap();
+        assert_eq!(open.open_runs.len(), 2);
+        assert!(!files_of(&open).iter().any(|path| path.ends_with(".envrc")));
+        choice.runs = open.open_runs.into_iter().map(|(_, path)| path).collect();
         let chosen = ready(folders.choose(&world.inside(), &choice).await);
         let sent = files_of(&chosen);
         for path in [
@@ -550,4 +549,20 @@ async fn whatever_a_file_is_called_somebody_looks_into_it() {
     let found: BTreeSet<String> = keys.iter().map(|(path, ..)| path.clone()).collect();
     assert_eq!(found, wanted);
     assert!(keys.iter().all(|(_, why, _)| *why == Why::HasKey));
+}
+
+/// Its zeros would be a file in which nobody can write a key.
+#[tokio::test]
+async fn a_file_that_could_not_be_read_to_its_end_was_not_searched() {
+    use super::super::project::{half_read, READ_ERROR};
+    let world = World::new();
+    world.init("pile");
+    world.work("pile/a.txt", "only words\n");
+    world.commit("pile", "one");
+    let history = |shown: Shown| repository(&shown, "pile").history.clone();
+    let before = history(world.folders().await.shown());
+    assert!(!before.needs_yes, "{before:?}");
+    world.before_tar(&half_read("pile/a.txt", 0, READ_ERROR), false);
+    let shown = world.folders().await.shown();
+    assert!(history(shown).needs_yes);
 }

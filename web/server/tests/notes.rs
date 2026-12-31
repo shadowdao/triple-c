@@ -1314,8 +1314,9 @@ async fn many_short_notes_that_all_have_the_words_are_searched_in_time() {
     .execute(&pool)
     .await
     .unwrap();
-    // It took more than the 2 s that a statement has.
-    assert_eq!(agent.search(&words).await.len(), notes::MOST);
+    // It took more than the 2 s that a statement has. `search` would try again then.
+    let reply = agent.call("search_notes", json!({ "words": words })).await;
+    assert_eq!(told(&reply).found().len(), notes::MOST);
 
     common::drop_test_db(pool).await;
 }

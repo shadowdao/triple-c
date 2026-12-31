@@ -33,7 +33,8 @@ playwright="$here/../../e2e/page/node_modules/playwright-core/cli.js"
 
 misses() { # BROWSER FILE [LIBRARIES]: installs what is not found
     if LD_LIBRARY_PATH="${3:-}" ldd "$2" 2>/dev/null | grep 'not found'; then
-        echo 'APT::Get::Upgrade "false";' > "$directory/apt.conf"
+        "$here/../../../scripts/ci-apt-update.sh"
+        echo 'APT::Get::Upgrade "false"; DPkg::Lock::Timeout "600";' > "$directory/apt.conf"
         sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive \
             APT_CONFIG="$directory/apt.conf" "$(command -v node)" "$playwright" install-deps "$1"
     fi
@@ -75,7 +76,7 @@ for browser in chromium firefox; do
     file=$(find "$directory/packages" -name "*-$browser.*")
     unpacked="$directory/$browser-unpacked"
     python3 -m zipfile -e "$file" "$unpacked"
-    timeout 1200 node "$here/tests.mjs" "$directory" "$browser" "$unpacked" "$file" ${2:+"$2"}
+    timeout 1800 node "$here/tests.mjs" "$directory" "$browser" "$unpacked" "$file" ${2:+"$2"}
 done
 
 # With the service itself, for which it needs a database.

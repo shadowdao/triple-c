@@ -899,3 +899,466 @@ async fn a_download_makes_room_for_whoever_types() {
     assert!(speed().await < 2 << 20);
     world.setup.finish().await;
 }
+
+impl World {
+    fn folder(&self, name: &str) {
+        fs::create_dir_all(self.tree.path("workspace").join(name)).unwrap();
+    }
+
+    async fn weigh_as(&self, who: &Client, name: &str) -> Reply {
+        let path = format!("/api/systems/{}/files/zip", self.system.0);
+        let body = json!({ "path": self.at(name) });
+        who.send(Method::POST, &path, Some(body)).await
+    }
+
+    async fn weighed(&self, name: &str) -> Value {
+        let reply = self.weigh_as(&self.ann, name).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        reply.json()
+    }
+
+    /// A zip of a folder that is too large for the buffers, of which something has come.
+    async fn packing(&self) -> Answer {
+        self.folder("big");
+        // It cannot be made smaller.
+        let noise = (0..8 << 20).map(|_| rand::random()).collect::<Vec<u8>>();
+        for number in 0..8 {
+            self.write(&format!("big/{number}"), &noise);
+        }
+        let link = self.weighed("big").await["url"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut answer = self.get(&link, &[]).await;
+        assert_eq!(answer.status, 200);
+        answer.stream.read_exact(&mut [0; 1000]).await.unwrap();
+        assert!(self.tree.knobs().sending > 0);
+        answer
+    }
+
+    async fn recorded_folders(&self, count: u64) -> Vec<(String, Value)> {
+        let begin = Instant::now();
+        loop {
+            let rows = triple_c_web::activity::list(&self.setup.pool, None, 200).await;
+            let mut rows = rows.unwrap();
+            rows.reverse();
+            rows.retain(|row| row.action == "download_folder");
+            let folders = rows
+                .iter()
+                .map(|row| row.detail["folders"].as_u64().unwrap());
+            if folders.sum::<u64>() >= count {
+                let rows = rows.into_iter();
+                return rows.map(|row| (row.result, row.detail)).collect();
+            }
+            assert!(begin.elapsed() < Duration::from_secs(10), "not recorded");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Answer {
+    /// What came of an answer without a length, and whether it says that this is all.
+    async fn pieces(&mut self) -> (Vec<u8>, bool) {
+        assert_eq!(self.header("transfer-encoding"), "chunked");
+        let mut said = Vec::new();
+        let read = async {
+            let mut piece = vec![0; 1 << 16];
+            while let Ok(more @ 1..) = self.stream.read(&mut piece).await {
+                said.extend_from_slice(&piece[..more]);
+            }
+        };
+        let read = timeout(Duration::from_secs(30), read).await;
+        read.expect("it does not end");
+        let (mut all, mut rest) = (Vec::new(), &said[..]);
+        while let Some(end) = rest.windows(2).position(|two| two == b"\r\n") {
+            let size = std::str::from_utf8(&rest[..end]).unwrap();
+            let size = usize::from_str_radix(size, 16).unwrap();
+            rest = &rest[end + 2..];
+            if size == 0 {
+                return (all, rest == b"\r\n");
+            }
+            let part = &rest[..size.min(rest.len())];
+            all.extend_from_slice(part);
+            rest = rest.get(size + 2..).unwrap_or_default();
+        }
+        (all, false)
+    }
+}
+
+/// What a zip has in it by another program, or `None` if that says that it is no whole zip.
+fn unpacked(zip: &[u8]) -> Option<std::collections::BTreeMap<String, String>> {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(zip).unwrap();
+    let program = "import json, sys, zipfile
+try:
+    zip = zipfile.ZipFile(sys.argv[1])
+except zipfile.BadZipFile:
+    sys.exit(3)
+assert zip.testzip() is None
+print(json.dumps({one: zip.read(one).decode('latin-1') for one in zip.namelist()}))";
+    let done = std::process::Command::new("python3")
+        .args(["-I", "-c", program])
+        .arg(file.path())
+        .output()
+        .unwrap();
+    match done.status.code() {
+        Some(3) => None,
+        code => {
+            assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&done.stderr));
+            Some(serde_json::from_slice(&done.stdout).unwrap())
+        }
+    }
+}
+
+const NOT_HERE: &str = "What is not in this zip.txt";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_comes_as_a_zip_with_a_list_of_what_is_not_in_it() {
+    let world = World::new().await;
+    world.folder("shop/src/empty");
+    world.write("shop/src/a.txt", b"hello");
+    world.write("shop/.env", b"KEY=fake");
+    world.write("shop/src/server.pem", b"fake");
+    std::os::unix::fs::symlink("/etc/passwd", world.tree.path("workspace/shop/link")).unwrap();
+    // Each has the name that it has if it is downloaded alone.
+    let odd = ["con.txt", "a:b", "50% \u{e9}\u{202e}\u{1f600}'", "end. ."];
+    for name in odd {
+        world.write(&format!("shop/{name}"), b"odd");
+    }
+    let said = world.weighed("shop").await;
+    assert_eq!(
+        (&said["name"], &said["count"], &said["size"]),
+        (&"shop.zip".into(), &9.into(), &29.into())
+    );
+    assert_eq!(said["secrets"], json!([".env", "src/server.pem"]));
+    assert_eq!(said["more_secrets"], 0);
+    assert_eq!(said["left"], json!({ "link": 1 }));
+
+    for (which, has_all) in [("url", true), ("url_without_secrets", false)] {
+        let link = said[which].as_str().unwrap();
+        assert!(!link.contains("shop") && !link.contains("workspace"));
+        let sent = world.tree.knobs().sent;
+        let head = world.ask(&world.ann, "HEAD", link, &[]).await;
+        assert_eq!((head.status, world.tree.knobs().sent), (200, sent));
+        // A part of it cannot be had: all comes.
+        let mut answer = world.get(link, &[("range", "bytes=5-")]).await;
+        assert_eq!(answer.status, 200);
+        for (header, value) in [
+            ("content-type", "application/octet-stream"),
+            ("x-content-type-options", "nosniff"),
+            ("cache-control", "no-store"),
+            ("accept-ranges", "none"),
+            ("etag", ""),
+            ("content-length", ""),
+            ("x-accel-buffering", "no"),
+            (
+                "content-disposition",
+                "attachment; filename=\"shop.zip\"; filename*=UTF-8''shop.zip",
+            ),
+            (
+                "content-security-policy",
+                "sandbox; default-src 'none'; frame-ancestors 'none'",
+            ),
+        ] {
+            assert_eq!(answer.header(header), value, "{header}");
+        }
+        let (zip, is_whole) = answer.pieces().await;
+        assert!(is_whole);
+        let mut found = unpacked(&zip).unwrap();
+        let list = found.remove(NOT_HERE).unwrap();
+        assert!(list.contains("shop/link  ->  /etc/passwd"), "{list}");
+        assert_eq!(list.contains("shop/.env"), !has_all, "{list}");
+        assert_eq!(list.contains("shop/src/server.pem"), !has_all, "{list}");
+        assert_eq!(found.remove("shop/.env").is_some(), has_all);
+        assert_eq!(found.remove("shop/src/server.pem").is_some(), has_all);
+        for name in odd {
+            let single = world.prepare_as(&world.ann, &format!("shop/{name}")).await;
+            let name = format!("shop/{}", single.json()["name"].as_str().unwrap());
+            assert_eq!(found.remove(&name).as_deref(), Some("odd"), "{name}");
+        }
+        assert_eq!(
+            json!(found),
+            json!({ "shop/": "", "shop/src/": "", "shop/src/empty/": "", "shop/src/a.txt": "hello" })
+        );
+    }
+    let all = world.recorded_folders(2).await;
+    assert_eq!(
+        (all.len(), &all[0].0[..], &all[0].1["folders"]),
+        (1, "ok", &2.into())
+    );
+    assert!(!format!("{all:?}").contains("shop"));
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zip_that_broke_off_is_never_taken_for_the_whole() {
+    let world = World::with(|state| {
+        state.terminal_timing.check_every = Duration::from_millis(300);
+        // So that it does not come to its end before.
+        state.file_timing.most.rate = 10 << 20;
+    })
+    .await;
+    for how in ["program", "session"] {
+        let mut answer = world.packing().await;
+        match how {
+            "program" => {
+                let big = world.tree.path("workspace/big");
+                for number in 1..8 {
+                    // More than there may be, by the time that it comes there.
+                    let file = fs::OpenOptions::new()
+                        .write(true)
+                        .open(big.join(number.to_string()));
+                    file.unwrap().set_len(5 << 30).unwrap();
+                }
+            }
+            _ => {
+                let pool = &world.setup.pool;
+                let query = sqlx::query("DELETE FROM sessions");
+                query.execute(pool).await.unwrap();
+            }
+        }
+        // What has come before is not looked at: some of it was read already.
+        let mut last = Vec::new();
+        let mut piece = vec![0; 1 << 16];
+        let read = async {
+            while let Ok(more @ 1..) = answer.stream.read(&mut piece).await {
+                last.extend_from_slice(&piece[..more]);
+                let end = last.len().saturating_sub(100);
+                last.drain(..end);
+            }
+        };
+        timeout(Duration::from_secs(60), read).await.expect(how);
+        assert!(
+            !last.ends_with(b"0\r\n\r\n"),
+            "{how}: the answer says that it is whole"
+        );
+        assert!(
+            !last.windows(4).any(|four| four == b"PK\x05\x06"),
+            "{how}: it looks whole"
+        );
+        world.has_ended(Duration::from_secs(5)).await;
+    }
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_program_that_ends_well_has_sent_all() {
+    let world = World::new().await;
+    world.folder("shop");
+    let link = world.weighed("shop").await["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (code, is_whole) in [(0, true), (1, false), (137, false)] {
+        world.tree.knobs().instead = Some(format!(
+            "import os, time
+os.write(1, b'{{\"ok\":true}}\\n')
+os.read(0, 100)
+time.sleep(1)
+os.write(1, b'something')
+time.sleep(0.5)
+os._exit({code})"
+        ));
+        let said = world.get(&link, &[]).await.pieces().await;
+        assert_eq!(said.1, is_whole, "{code}");
+        // The end of one that breaks off can overtake what came before it.
+        assert!(!is_whole || said.0 == b"something", "{said:?}");
+    }
+    let all = world.recorded_folders(3).await;
+    let results: Vec<_> = all.iter().map(|(result, _)| &result[..]).collect();
+    assert_eq!(results, ["ok", "failed"]);
+    // One that says more than it was asked for.
+    world.tree.knobs().instead = instead("os.write(1, bytes(1 << 20))");
+    assert!(!world.get(&link, &[]).await.pieces().await.1);
+    world.has_ended(Duration::from_secs(5)).await;
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zip_that_is_ready_before_the_browser_takes_it_is_whole() {
+    let world = World::new().await;
+    world.folder("shop");
+    let link = world.weighed("shop").await["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Gives what it is asked for, and ends well once nobody asks for a while: the browser takes
+    // nothing. By the time that it does, nobody is there who could be asked for more.
+    world.tree.knobs().instead = Some(
+        "import os, select
+os.write(1, b'{\"ok\":true}\\n')
+while select.select([0], [], [], 3)[0]:
+    for line in os.read(0, 4096).split():
+        rest = int(line)
+        while rest:
+            rest -= os.write(1, bytes(rest))
+os._exit(0)"
+            .into(),
+    );
+    let mut answer = world.get(&link, &[]).await;
+    world.has_ended(Duration::from_secs(60)).await;
+    let (came, is_whole) = answer.pieces().await;
+    assert!(is_whole, "after {} bytes", came.len());
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_than_a_folder_can_give_is_not_the_whole() {
+    let world = World::with(|state| state.file_timing.most_zip = 100_000).await;
+    world.folder("shop");
+    let noise = (0..200_000).map(|_| rand::random()).collect::<Vec<u8>>();
+    world.write("shop/noise", &noise);
+    let said = world.weighed("shop").await;
+    let mut answer = world.get(said["url"].as_str().unwrap(), &[]).await;
+    let (came, is_whole) = answer.pieces().await;
+    // The end of one that breaks off can overtake what came before it.
+    assert!(came.len() <= 100_000 && !is_whole, "{} bytes", came.len());
+    world.has_ended(Duration::from_secs(5)).await;
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_cancel_nothing_is_packed_any_more() {
+    let world = World::new().await;
+    let answer = world.packing().await;
+    // Until all buffers are full.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(answer);
+    world.has_ended(Duration::from_secs(2)).await;
+    assert_eq!(world.recorded_folders(1).await[0].0, "failed");
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_to_a_folder_is_good_for_nothing_else() {
+    let world = World::new().await;
+    world.folder("shop");
+    world.write("shop/file", b"x");
+    let folder = world.weighed("shop").await["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let file = world.link("shop/file").await;
+    let sealed = |link: &str| link.split_once("link=").unwrap().1.to_owned();
+    for (path, link) in [(&file, &folder), (&folder, &file)] {
+        let path = path.split_once("link=").unwrap().0;
+        let mixed = format!("{path}link={}", sealed(link));
+        says(&mut world.get(&mixed, &[]).await, 410, "link_over").await;
+    }
+    let bob = add_user(&world.setup.pool, "bob", true, &[]).await;
+    let bob = world.setup.client(bob).await;
+    assert_eq!(world.ask(&bob, "GET", &folder, &[]).await.status, 404);
+    let theirs = world.weigh_as(&bob, "shop").await;
+    assert_eq!(theirs.status, StatusCode::NOT_FOUND);
+    for (value, status) in [("download", 200), ("upload", 403), ("off", 403)] {
+        world.set(value).await;
+        let reply = world.weigh_as(&world.ann, "shop").await;
+        assert_eq!(reply.status.as_u16(), status, "{value}");
+        assert_eq!(world.get(&folder, &[]).await.status, status, "{value}");
+    }
+    world.set("allowed").await;
+    let from = [("sec-fetch-site", "cross-site")];
+    assert_eq!(world.get(&folder, &from).await.status, 403);
+    // One that is not there any more, and what is none.
+    fs::rename(
+        world.tree.path("workspace/shop"),
+        world.tree.path("workspace/other"),
+    )
+    .unwrap();
+    says(&mut world.get(&folder, &[]).await, 409, "gone").await;
+    refused(&world.weigh_as(&world.ann, "shop").await, 409, "gone");
+    refused(&world.weigh_as(&world.ann, "large").await, 409, "no_folder");
+    let long = "other/../".repeat(120);
+    refused(
+        &world.weigh_as(&world.ann, &long).await,
+        400,
+        "path_too_long",
+    );
+    // As many at once as of files.
+    let _running = [world.begun().await, world.packing().await];
+    refused(
+        &world.weigh_as(&world.ann, "other").await,
+        409,
+        "two_running",
+    );
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_more_than_two_folders_are_counted_at_once_in_a_system() {
+    let world = World::new().await;
+    world.folder("shop");
+    let counts = || {
+        let knobs = world.tree.knobs();
+        knobs.asked.iter().filter(|one| one[0] == "weigh").count()
+    };
+    world.tree.knobs().holds = true;
+    let all = futures_util::future::join_all((0..4).map(|_| world.weigh_as(&world.ann, "shop")));
+    let looks = async {
+        until(|| counts() == 2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(counts(), 2);
+        world.tree.knobs().holds = false;
+    };
+    let (replies, ()) = tokio::join!(all, looks);
+    assert!(replies.iter().all(|reply| reply.status == StatusCode::OK));
+    assert_eq!(counts(), 4);
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_is_too_large_says_what_in_it_is() {
+    let world = World::new().await;
+    world.folder("shop");
+    let said = |count: u64, size: u64, are_all: bool, fits: bool| {
+        json!({
+            "ok": true, "count": count, "size": size, "are_all": are_all, "fits": fits,
+            "largest": "node\u{202e}_modules", "largest_file": null, "secrets": ["a\n.env"], "more_secrets": 2, "left": {},
+        })
+    };
+    for (said, code) in [
+        (said(50_001, 1, true, false), "too_many"),
+        (said(50_000, 5 << 30, true, false), "folder_too_large"),
+        // Each of them is so already, whatever else is there.
+        (said(70_000, 1, false, false), "too_many"),
+        (said(7, 5 << 30, false, false), "folder_too_large"),
+        (said(7, 1, false, false), "not_counted"),
+    ] {
+        world.tree.knobs().says = Some((said.to_string(), 0));
+        let reply = world.weigh_as(&world.ann, "shop").await;
+        refused(&reply, 409, code);
+        let reply = reply.json();
+        assert_eq!(reply["largest"], "node\u{fffd}_modules");
+        assert_eq!(
+            (&reply["count"], &reply["size"]),
+            (&said["count"], &said["size"])
+        );
+        assert!(reply["url"].is_null() && reply["largest_can_come_alone"].is_null());
+    }
+    let mut many = said(7, 1, false, false);
+    many["left"] = json!({ "link": 499_992 });
+    for (links, reason) in [(499_992, "takes too long"), (499_993, "more than 500,000")] {
+        many["left"]["link"] = links.into();
+        world.tree.knobs().says = Some((many.to_string(), 0));
+        let reply = world.weigh_as(&world.ann, "shop").await;
+        assert_eq!(reply.status, StatusCode::CONFLICT);
+        assert!(reply.text().contains(reason), "{}", reply.text());
+    }
+    for (size, can) in [(16_u64 << 30, true), ((16 << 30) + 1, false)] {
+        let mut large = said(1, size, true, false);
+        large["largest_file"] = size.into();
+        world.tree.knobs().says = Some((large.to_string(), 0));
+        let reply = world.weigh_as(&world.ann, "shop").await;
+        refused(&reply, 409, "folder_too_large");
+        assert_eq!(reply.json()["largest_can_come_alone"], can);
+    }
+    world.tree.knobs().says = Some((said(1, 1, true, true).to_string(), 0));
+    let reply = world.weighed("shop").await;
+    assert_eq!(reply["secrets"], json!(["a\u{fffd}.env"]));
+    assert_eq!(reply["more_secrets"], 2);
+    for wrong in ["{\"ok\":true}", "{\"ok\":true,\"count\":-1}"] {
+        world.tree.knobs().says = Some((wrong.into(), 0));
+        assert_eq!(world.weigh_as(&world.ann, "shop").await.status, 503);
+    }
+    world.setup.finish().await;
+}

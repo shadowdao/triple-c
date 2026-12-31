@@ -1,7 +1,6 @@
 //! The files of the project, for format 2 of the copy (`docs/superpowers/specs/
 //! 2026-12-29-web-move-format-2.md`): which folders and repositories there are in
 //! `/workspace`, what of them may come, and what somebody has to be asked about.
-//! Nothing here is shown or sent yet.
 //!
 //! **Every answer comes from a container that may be hostile.** What is read has a
 //! limit, what does not fit its form ends the look, no name of a file becomes a path
@@ -16,18 +15,24 @@
 //! - `sort.rs`, `search.rs`, `secrets.rs`: what comes, what is off, and what looks like a key.
 //! - `choose.rs`, `links.rs`: what comes of the ticks of somebody.
 //! - `again.rs`: a repository that changes while it is read.
+//! - `later.rs`: the same choice, when everything is looked at once more.
+//! - `before.rs`: what there was when it was made, and that a no holds until the end.
 //! - `shown.rs`: what a page is told, never more than it can show.
+//! - `offered.rs`: that a choice has nothing in it that was not shown.
 
 use std::collections::{HashMap, HashSet};
 
 pub mod again;
 pub mod ask;
+pub mod before;
 pub mod budget;
 pub mod choose;
 pub mod config;
 pub mod history;
+pub mod later;
 pub mod links;
 pub mod names;
+pub mod offered;
 pub mod repositories;
 pub mod search;
 pub mod secrets;
@@ -63,6 +68,10 @@ pub struct Folders {
     /// Whether the text of a skill or command, or of an agent, needs a yes, for those that were
     /// read.
     brings: HashMap<Id, [bool; 2]>,
+    /// They would come, but must not: `later.rs`.
+    withheld: HashSet<Id>,
+    /// What is left of it after the look, for what is worked out of it.
+    budget: Budget,
     /// By repository: what is held against its history, by all that was read until now.
     pub against: Vec<Against>,
 }
@@ -78,7 +87,7 @@ pub async fn look_within(
     budget: impl Fn() -> Budget,
 ) -> Result<Folders, MoveError> {
     let mut round = 1;
-    let (tree, mut repositories) = loop {
+    let (tree, mut repositories, budget) = loop {
         let budget = budget();
         let tree = Tree::read(inside, &budget).await?;
         let found = repositories::find(inside, &tree, &budget).await?;
@@ -92,7 +101,7 @@ pub async fn look_within(
             {
                 one.obstacles.insert(Obstacle::Busy);
             }
-            break (tree, found);
+            break (tree, found, budget);
         }
         round += 1;
     };
@@ -112,10 +121,13 @@ pub async fn look_within(
         workspace: inside.workspace(),
         without_rights,
         brings: HashMap::new(),
+        withheld: HashSet::new(),
+        budget,
         against: Vec::new(),
     };
     folders.search(inside, &none).await?;
-    let all = folders.settle(|_| true, &choose::Choice::default(), &none);
+    // `shown` holds no more than this.
+    let all = folders.settle(|_| true, &choose::Choice::default(), &none)?;
     folders.read_unread(inside, &all).await?;
     Ok(folders)
 }

@@ -272,6 +272,8 @@ same. For each repository the app does this:
    an object before anything names it. So whatever the refs and the index name is there when the objects are read.
 2. At the end it **looks again** at everything that it sent, by size, time and number of the file, and at what is new. In
    this second look the order is the same. What is different comes again in a further bundle; what is not there any more is `gone`.
+   **Not known is not gone**: files in a folder that could not be listed stay as they were sent, and the app names the folder. Only
+   a history does not stay so, since the check needs what git says of it here.
 3. **A repack** (a pack that was read is gone) means that the repository begins anew from step 1: a new pack comes whole, the
    old one is `gone`.
 4. **The numbers for the line `repository` are asked in the second look**, after the refs and the index were read for the last

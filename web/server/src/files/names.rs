@@ -236,7 +236,55 @@ impl NewName {
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
     use super::*;
+
+    /// By the program that packs a folder, for each character that there is, and by this.
+    #[test]
+    fn a_file_in_a_zip_has_the_same_name_as_one_alone() {
+        let names = |c: char| {
+            [
+                format!("a{c}b"),
+                format!("{c}x"),
+                format!("com{c}.x"),
+                format!("y{c}"),
+            ]
+        };
+        let here = (1..=0x10ffff)
+            .filter_map(char::from_u32)
+            .filter(|c| *c != '/')
+            .flat_map(names)
+            .map(|name| RawPath(format!("/{name}").into_bytes()).to_save_as());
+        let mut sum = Sha256::new();
+        for name in here {
+            sum.update(name + "\n");
+        }
+        let program = concat!(
+            include_str!("triple-c-browse"),
+            "\n",
+            include_str!("triple-c-zip"),
+            r#"
+sum = hashlib.sha256()
+for number in range(1, 0x110000):
+    c = chr(number)
+    if c != "/" and not 0xd800 <= number < 0xe000:
+        for name in (f"a{c}b", f"{c}x", f"com{c}.x", f"y{c}"):
+            sum.update((saved_as(name.encode()) + "\n").encode())
+print(sum.hexdigest())"#
+        );
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, program.as_bytes()).unwrap();
+        // Under another name than its own it does nothing by itself.
+        let start = "import sys; exec(open(sys.argv[1]).read(), {'__name__': 'names'})";
+        let done = std::process::Command::new("python3")
+            .args(["-I", "-c", start])
+            .arg(file.path())
+            .output()
+            .unwrap();
+        let there = String::from_utf8(done.stdout).unwrap();
+        assert_eq!(there.trim(), to_hex(&sum.finalize()));
+    }
 
     #[test]
     fn a_file_is_saved_under_a_name_that_every_system_takes() {

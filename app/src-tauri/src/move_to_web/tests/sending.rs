@@ -45,11 +45,12 @@ impl Source for Here {
     }
 }
 
-const FAST: Timing = Timing {
+pub(super) const FAST: Timing = Timing {
     look: Duration::from_millis(20),
     again: Duration::from_millis(20),
     longest: Duration::from_millis(100),
     felt: Duration::from_secs(20),
+    measure: 8 << 20,
 };
 
 pub(super) fn memory() -> Keep {
@@ -97,7 +98,7 @@ impl App {
     pub async fn sign_in(&self, line: &str) -> Result<View, String> {
         let choice = self.choice().await;
         self.copies
-            .sign_in(&self.project, self.source(), line, &choice)
+            .sign_in(&self.project, self.source(), line, &choice, None)
             .await
     }
 
@@ -242,9 +243,18 @@ impl App {
 }
 
 pub(super) fn open(world: &World, keep: Keep, seen: &Arc<Mutex<Vec<View>>>) -> Arc<Copies> {
+    open_with(world, keep, seen, FAST)
+}
+
+pub(super) fn open_with(
+    world: &World,
+    keep: Keep,
+    seen: &Arc<Mutex<Vec<View>>>,
+    timing: Timing,
+) -> Arc<Copies> {
     let seen = seen.clone();
     let tell = Arc::new(move |_: &str, view: &View| seen.lock().unwrap().push(view.clone()));
-    Copies::for_tests(world.store.clone(), keep, FAST, tell)
+    Copies::for_tests(world.store.clone(), keep, timing, tell)
 }
 
 // ── the line ─────────────────────────────────────────────────────────────────
@@ -331,6 +341,7 @@ async fn everything_that_was_chosen_arrives_and_nothing_stays_here() {
         conversations,
         has_memory,
         trouble,
+        files: None,
     } = app.sign_in(&service.line()).await.unwrap()
     else {
         panic!("not signed in");
@@ -382,7 +393,7 @@ async fn a_code_is_not_used_up_for_nothing() {
     let line = service.line();
     let refused = app
         .copies
-        .sign_in(&app.project, app.source(), &line, &choice)
+        .sign_in(&app.project, app.source(), &line, &choice, None)
         .await;
     assert!(refused.unwrap_err().contains("Confirm that first"));
     let closed = App::with(Keep::Broken);
@@ -587,7 +598,14 @@ async fn pieces(service: &Service, timing: Timing, size: usize) -> (Vec<usize>, 
 /// Without a clock: in a slow build the pieces are that far apart by themselves.
 #[test]
 fn no_pace_is_without_a_pause_or_hardly_goes_on() {
-    let paces = [None, Some(0), Some(19), Some(26), Some(1_001), Some(1 << 40)];
+    let paces = [
+        None,
+        Some(0),
+        Some(19),
+        Some(26),
+        Some(1_001),
+        Some(1 << 40),
+    ];
     let kept = paces.map(super::super::client::pace_of);
     assert_eq!(kept, [105, 20, 20, 26, 1_000, 1_000]);
 }
@@ -1167,7 +1185,7 @@ async fn two_copies_of_one_project_do_not_mix() {
     app.sign_in(&service.line()).await.unwrap();
     let again = app
         .copies
-        .sign_in(&app.project, app.source(), &line, &choice);
+        .sign_in(&app.project, app.source(), &line, &choice, None);
     let error = again.await.unwrap_err();
     assert!(error.contains("not finished"), "{error}");
     assert_eq!(other.count(""), 0);
@@ -1182,7 +1200,7 @@ async fn a_dialog_that_is_closed_ends_looking_but_not_signing_in() {
     // The code would be used up, and nobody would have the pass.
     let signing = app
         .copies
-        .sign_in(&app.project, app.source(), &line, &choice);
+        .sign_in(&app.project, app.source(), &line, &choice, None);
     let closing = async {
         while app.view() == View::None {
             app.copies.stop_looking(&app.project);

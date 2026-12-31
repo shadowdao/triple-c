@@ -51,7 +51,10 @@ async fn copy(app: &App, line: &str) -> Result<Value, String> {
     says(json!({ "looked": there.conversations.len() }));
     let choice = everything(&there);
     let (project, source) = (&app.project, app.source());
-    let signed = app.copies.sign_in(project, source, line, &choice).await?;
+    let signed = app
+        .copies
+        .sign_in(project, source, line, &choice, None)
+        .await?;
     match signed {
         View::SignedIn {
             to,

@@ -5,6 +5,9 @@ Triple-C Web the program is not on the computer of the person who signs in, so t
 address can be pasted into the service's page. With this extension that is not needed: press **Open** at the sign-in in
 the terminal of the service, and sign in. The window closes itself, and the program goes on.
 
+It can be used with several services, such as one at home and one at work: a sign-in goes to the one in which it was
+opened.
+
 For a sign-in that was opened in another way, press the extension's button first. The browser then goes to the
 service's `/finish` page with the address, where one click finishes the sign-in.
 
@@ -22,40 +25,64 @@ Nothing is published, and no address is built in.
 
 - **After "Open" in the service** it waits for that one sign-in, ten minutes at most: for the host, the port and the
   path at which it ends, and for its `state`, a value that the program has made up for it. Whatever else opens on
-  `localhost` is left alone, also a program of your own computer that signs in at the same port. Five can be open at once;
-  of more, the last ones.
+  `localhost` is left alone, also a program of your own computer that signs in at the same port. Five can be open at
+  once for each service; of more, the last ones.
 - Of a long `state` only the beginning is compared, as much as the browser takes: in Chromium 16 to 80 characters. A
-  few it refuses altogether, for example one of umlauts. A sign-in without a `state` is not waited for either, as it could
-  be that of any program. The page of the service then says that the button is needed.
-- The page of the service that has opened it compares the whole `state`, and hands the address to the program. If that page
-  was closed or loaded again, if the `state` has fewer than 16 characters, or if the program that asked does not itself
-  wait for the sign-in (it may only have opened a link), `/finish` asks as it does after the button.
+  few it refuses altogether, for example one of umlauts. A sign-in without a `state` is not waited for either, as it
+  could be that of any program. The page of the service then says that the button is needed.
+- **It goes to the service whose page has opened it**, and never to another. Who that is says the browser, not the page.
+- **A port belongs to one service for ten minutes.** If a second service opens a sign-in that ends at the same port in
+  that time, neither is brought. Nothing else is taken there either, until only one of the two has opened one there in the
+  last ten minutes. That holds after a restart of the browser too. The button waits for any port: while it waits for one
+  service, or if another has opened a sign-in in the last ten minutes, that one's port is left alone too. Both pages and
+  the popup say so: copy the address and finish it by hand. Most programs, Claude too, take a port by chance, so this is
+  rare.
+- A service on the list can bring that about on purpose, as its page can open sign-ins without a press. Then nothing
+  goes to a wrong place, but nothing is taken there either: remove that service, and wait ten minutes.
+- Twenty ports are noted for each service. One with more counts as having every port.
+- **List only services that you trust.** One that means harm, and knows the port, the path and the beginning of the
+  `state`, could still be brought a sign-in of another one. The extension notes only those that were opened with "Open" and
+  say in their address where they end (`redirect_uri`), and after ten minutes it knows nothing of them any more. After its
+  button it takes whatever opens next, also a page that a listed service opens.
+- The page of the service that has opened it compares the whole `state`, and hands the address to the program. If that
+  page was closed or loaded again, if the `state` has fewer than 16 characters, or if the program that asked does not
+  itself wait for the sign-in (it may only have opened a link), `/finish` asks as it does after the button.
 - It closes a window only if it came after "Open", has nothing else in it, and has brought that sign-in.
 - **After its own button was pressed** it takes the next page on `localhost`, whichever program it is for, also one of
-  your own computer. It waits for five minutes at most. "Open" in the service ends this: then only that sign-in is taken.
-  So does any sign-in that has come.
-- The icon says `ON` while it waits, and the button then ends all of it. It also ends when the browser is closed. If the computer sleeps meanwhile, it should end within a minute after it wakes.
-  If its clock is set back meanwhile, Chromium waits longer by as much, or until the popup is opened: its alarms go by
-  the clock.
+  your own computer. It waits for five minutes at most. With several services the popup says for which one, and lets
+  you choose another before you press: first it is that of the tab in front, or else the one for which the button was
+  pressed last. "Open" in the same service ends this: then only that sign-in is taken. "Open" in another one does not,
+  and its sign-in is not brought. It also ends with any sign-in that has come.
+- The icon says `ON` while it waits, and the button then ends all of it. It also ends when the browser is closed. If
+  the computer sleeps meanwhile, it should end within a minute after it wakes. If its clock is set back meanwhile,
+  Chromium waits longer by as much, or until the popup is opened: its alarms go by the clock.
 - It ends as soon as a tab was sent to the service, whatever the service answers. Only pages that are opened in the
   very same moment can go there together.
-- While it waits after its button, the next page that a tab opens on `http://localhost` or `http://127.0.0.1`, with any port, goes to
-  `https://SERVICE/finish#ADDRESS`. That is **any** page there, not only a sign-in: `/finish` shows what it was asked
-  to do and does nothing without a click.
-- In Chromium a page can end the waiting after the button early: if it tells the browser to load a `localhost` address ahead
-  (`prefetch` or `prerender`), the extension cannot tell that from a visit. The address goes to your service at most,
-  never to that page. Press the button again.
+- While it waits after its button, the next page that a tab opens on `http://localhost` or `http://127.0.0.1`, with any
+  port, goes to `https://SERVICE/finish#ADDRESS`. That is **any** page there, not only a sign-in: `/finish` shows what
+  it was asked to do and does nothing without a click.
+- In Chromium a page can end the waiting after the button early: if it tells the browser to load a `localhost` address
+  ahead (`prefetch` or `prerender`), the extension cannot tell that from a visit. The address goes to your service at
+  most, never to that page. Press the button again.
 - The address comes after a `#`, which a browser does not send. The service's server and its logs do not get it; the
   page `/finish` does. If `/finish` sent the browser on to another address, that one would get it. So an address is
   only saved if its `/finish` answers itself, see [below](#a-proxy-with-a-sign-in-of-its-own).
-- On disk it stores the address of the service and nothing else, and it reads no page. While it waits for a sign-in from
-  "Open", the browser keeps in memory where that ends, its `state`, until when it waits, and the numbers of the windows that
-  were open before. For a minute after the sign-in has come it keeps those and the number of its tab, to close no other
-  window. It never keeps the code.
-- In the pages of the service it has a small script, which hears from the page which sign-in was opened. No other site
+- On disk it stores the addresses of the services, ten at most, and with several for which one the button was pressed
+  last. For ten minutes it stores the port at which a sign-in ends, its service and the time, and nothing else of it. It
+  reads no page. With several services the popup looks at the address of the tab in front, to suggest that service.
+  While it waits for a sign-in from "Open", the browser keeps in memory where that ends, its `state`, until when it
+  waits, the number of the service's tab, and the numbers of the windows that were open before. For a minute after the
+  sign-in has come it keeps those, the number of its tab and the address of its service, to close no other window. It
+  never keeps the code.
+- If the set-up page is closed while it still asks a new service, the browser keeps the permission for that address,
+  and it is not on the list: add it again, or take the permission away in the browser's settings.
+- A service on the list can find out whether `http://localhost:PORT` is on it too, as the extension says that it does
+  not wait there.
+- In the pages of the services it has a small script, which hears from the page which sign-in was opened. No other site
   gets it, and it takes nothing from frames or other windows.
-- The service's own pages are never caught, also if the service runs on `localhost`. Then a program that uses the very
-  same host and port as the service cannot be told apart from it, and that sign-in has to be pasted.
+- The pages of the services on the list are never caught, whichever one it waits for, also if one runs on `localhost`.
+  Then a program that uses the very same host and port as the service cannot be told apart from it, and that sign-in
+  has to be pasted.
 
 It does not catch:
 
@@ -88,7 +115,8 @@ It is gone when Firefox closes, and its settings with it, because it is not sign
 
 ### Then, in both
 
-1. Press the icon, then **Set it up**. Enter the address of your service as you use it, and press **Save**.
+1. Press the icon, then **Set it up**. Enter the address of your service as you use it, and press **Add**. Do the same
+   for each other service.
 2. The browser may ask whether the extension may use that one site. Allow it: without it the extension does not hear
    which sign-in you open. Chrome calls it reading and changing all your data on that site.
 3. In a terminal of your system start a sign-in that ends at `localhost`, for example `claude auth login`.
@@ -100,8 +128,11 @@ It is gone when Firefox closes, and its settings with it, because it is not sign
 To see it without a program: press **Wait for a sign-in** and open `http://localhost:8250/test?code=1`. If the browser
 said that it cannot reach `localhost` before you pressed the button, press it and reload that page.
 
-**From version 1.0:** the button works as before. For the rest the browser has to allow one more thing: press the icon,
-then **Let it take sign-ins by itself**, then **Allow**. The update itself asks for nothing.
+**From version 1.0**, also straight to 1.2: the service is on the list, and the button works as before. For the rest the browser has to allow one more thing: press the icon,
+then **Let it take sign-ins by itself**, then **Allow** at the service. The update itself asks for nothing.
+
+**From version 1.1:** nothing has to be done. The service is on the list, with its permission. A sign-in that is waited for
+in the moment of the update may have to be begun again, as a browser may forget at an update what an extension waits for.
 
 ## What was found out
 
@@ -131,7 +162,7 @@ before they know what will be sent (up to two connections were seen). Nothing is
 Tried on 2026-12-27 with the same versions. A page can only speak to an extension directly
 ([`externally_connectable`](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/externally_connectable))
 in Chromium, and only if its address is in the manifest, where that of your service cannot be. So the extension
-registers a content script for the one address, with the permission that you give at the set-up. An update of the
+registers a content script for the hosts of the services, with the permission that you give at the set-up. An update of the
 extension [clears it](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/scripting/RegisteredContentScript),
 so it is registered again after each.
 
@@ -153,7 +184,7 @@ A browser takes what is after the `#` along when a page sends it on. If a revers
 for a sign-in of its own, and sends whoever has none to a provider, that provider's page gets the address with the
 code. The same happens with an address that only leads to another, like a bare domain that leads to `www`.
 
-So the extension asks for `SERVICE/finish` when the address is saved, without cookies, and refuses it if the answer is
+So the extension asks for `SERVICE/finish` when the address is added, without cookies, and refuses it if the answer is
 a redirect, an error, or none within ten seconds. If it is a 401 or 403, it says that something in front of the
 service asks for a sign-in. **Such a proxy has to let `/finish` through without its own sign-in.** The page itself is public and shows nothing without a session of the service. The extension does not ask
 again later: whoever puts such a proxy in front of a service that is in use already has to think of it.
@@ -164,20 +195,21 @@ again later: whoever puts such a proxy in front of a service that is in use alre
 | --- | --- |
 | `declarativeNetRequestWithHostAccess` | The rule. This variant can do nothing on sites without a permission of their own. |
 | `alarms` | The end of the waiting, also if the browser ended the extension's background meanwhile. |
-| `storage` | The address of the service, and in memory what it waits for. |
+| `storage` | The addresses of the services, and in memory what it waits for. |
 | `webRequest` | To be told that a tab is on its way to `localhost`, and so that a sign-in was caught. The extension listens for those two hosts only, and this permission cannot change a request. |
 | `http://localhost/*`, `http://127.0.0.1/*` | A redirect needs the permission for the address that is left. Permissions are for all ports. |
-| `scripting` | To put its script into the pages of the service, and only there. |
-| The service's origin, asked for when it is saved | For that script, and to ask for `/finish` once and see whether it is a redirect. Given back when another service is saved, or if the address was refused. |
+| `scripting` | To put its script into the pages of the services, and only there. |
+| Each service's origin, asked for when it is added | For that script, and to ask for `/finish` once and see whether it is a redirect. Given back when the service is removed, or if the address was refused, unless another one on the list is on the same host. |
 
 The last one is in the manifest as `optional_host_permissions: https://*/*`, because the address is not known before.
-It gives nothing by itself: the browser asks for the one site when its address is saved. Permissions are for a host with
-all its ports; the script speaks only at the address that was saved. Without this permission, or if you take it away in
+It gives nothing by itself: the browser asks for the one site when its address is added. Permissions are for a host with
+all its ports; the script speaks only at the addresses on the list. Without this permission, or if you take it away in
 the browser's settings, the button still works. `tabs`, `webNavigation` and `<all_urls>` are not needed.
 
 **With `webRequest` the extension is told of every page that a tab opens on those two hosts, with its address, also
 when it does not wait.** It then does nothing with it and keeps nothing. Neither browser mentions this permission
-or `scripting` when the extension is installed: they only name the hosts. So the update from 1.0 asks for nothing.
+or `scripting` when the extension is installed: they only name the hosts. So the update from 1.0 asks for nothing,
+and 1.2 has the same permissions as 1.1: a test compares the two.
 
 Firefox also says, when it is installed, that the extension wants to **"Share authentication information with extension
 developer"**. That is Firefox's fixed text for `authenticationInfo`. Here the sign-in goes to the service that the
@@ -249,7 +281,7 @@ Firefox installs only what Mozilla signed. It need not be in Mozilla's catalogue
     "addons": {
       "sign-in@your-domain.example": {
         "updates": [
-          { "version": "1.1.0", "update_link": "https://your-domain.example/extension/triple-c-sign-in-1.1.0.xpi" }
+          { "version": "1.2.0", "update_link": "https://your-domain.example/extension/triple-c-sign-in-1.2.0.xpi" }
         ]
       }
     }
@@ -280,7 +312,7 @@ itself, and both browsers bring two sign-ins to a program on a system that is no
 What these tests cannot do:
 
 - In Chromium nothing can answer the browser's question for the permission or type into the address bar. The tested
-  copy has the permission for one service from the start, so what the question leads to is only tested in Firefox. That a
+  copy has the permission for its services from the start, so what the question leads to is only tested in Firefox. That a
   sign-in is caught after the button without it is tested in both, with a second service.
 - In Firefox an extension that is not signed is gone after a restart, so what a restart does is only tested in
   Chromium. Firefox [forgets session rules](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/declarativeNetRequest)
@@ -289,6 +321,8 @@ What these tests cannot do:
   clears it too, when it was installed for good, is not tested.
 - The popup is opened in a tab, not from the icon.
 - A clock that is set back was tried once by hand, in Chromium. A computer that sleeps was not tried.
-- An update from the package of 1.0 was tried once by hand in both, as unsigned packages. Signing, the stores, and what a
-  browser says at an update from there were not tried.
+- The updates from 1.0 and 1.1 are tested with these versions themselves, which are in `tests/1.0.0` and `tests/1.1.0`, as
+  unsigned packages with a page that stays open. Such a package is updated without a question, so the browser is asked
+  what it would warn of: nothing new. In Chromium 1.0 is not set up on its page, as nothing can answer the question there.
+  Signing, the stores, and an update from there were not tried.
 - Real providers were not tried.

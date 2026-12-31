@@ -1413,6 +1413,12 @@
           "markdownDescription": "Enables the web_copy_cancel command without any pre-configured scope."
         },
         {
+          "description": "Enables the web_copy_check_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-check-files",
+          "markdownDescription": "Enables the web_copy_check_files command without any pre-configured scope."
+        },
+        {
           "description": "Enables the web_copy_continue command without any pre-configured scope.",
           "type": "string",
           "const": "allow-web-copy-continue",
@@ -1429,6 +1435,12 @@
           "type": "string",
           "const": "allow-web-copy-look",
           "markdownDescription": "Enables the web_copy_look command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_look_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-look-files",
+          "markdownDescription": "Enables the web_copy_look_files command without any pre-configured scope."
         },
         {
           "description": "Enables the web_copy_open command without any pre-configured scope.",
@@ -1459,6 +1471,12 @@
           "type": "string",
           "const": "allow-web-copy-stop-looking",
           "markdownDescription": "Enables the web_copy_stop_looking command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the web_copy_without_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-web-copy-without-files",
+          "markdownDescription": "Enables the web_copy_without_files command without any pre-configured scope."
         },
         {
           "description": "Denies the acquire_claude_token command without any pre-configured scope.",
@@ -2529,6 +2547,12 @@
           "markdownDescription": "Denies the web_copy_cancel command without any pre-configured scope."
         },
         {
+          "description": "Denies the web_copy_check_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-check-files",
+          "markdownDescription": "Denies the web_copy_check_files command without any pre-configured scope."
+        },
+        {
           "description": "Denies the web_copy_continue command without any pre-configured scope.",
           "type": "string",
           "const": "deny-web-copy-continue",
@@ -2545,6 +2569,12 @@
           "type": "string",
           "const": "deny-web-copy-look",
           "markdownDescription": "Denies the web_copy_look command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_look_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-look-files",
+          "markdownDescription": "Denies the web_copy_look_files command without any pre-configured scope."
         },
         {
           "description": "Denies the web_copy_open command without any pre-configured scope.",
@@ -2575,6 +2605,12 @@
           "type": "string",
           "const": "deny-web-copy-stop-looking",
           "markdownDescription": "Denies the web_copy_stop_looking command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the web_copy_without_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-web-copy-without-files",
+          "markdownDescription": "Denies the web_copy_without_files command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

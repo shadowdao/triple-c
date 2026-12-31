@@ -1205,7 +1205,7 @@ const pretendExtension = (context) =>
       if (data?.to !== "triple-c-sign-in") return;
       toExtension.push(data);
       if (data.kind === "hello") say({ kind: "here", version: "1.1.0" });
-      if (data.kind === "expect" && extensionSays !== "silent") say({ kind: "expected", id: data.id, isExpected: extensionSays === "yes" });
+      if (data.kind === "expect" && extensionSays !== "silent") say({ kind: "expected", id: data.id, isExpected: extensionSays === "yes", isBlocked: extensionSays === "blocked" });
     });
   });
 const toExtension = (page, kind) => page.evaluate((kind) => toExtension.filter((one) => one.kind === kind), kind);
@@ -3975,7 +3975,9 @@ const TESTS = {
       const opened = context.waitForEvent("page");
       await button(offer, "Open").click();
       await (await opened).close();
-      check((await toExtension(page, "expect")).length === 0, `it is asked to bring number ${n}`);
+      // It hears of it, as it may wait there for another service, and is not asked to bring it.
+      const heard = await toExtension(page, "expect");
+      check(heard.length === n + 1 && heard[n].state === null, `it is asked to bring number ${n}`);
       await areOffered(page, "claude.example");
       await button(offer, "Dismiss").click();
       await areOffered(page);
@@ -3988,6 +3990,45 @@ const TESTS = {
     await button(offer, "Open").click();
     await (await opened).close();
     await reads(offer, "Your browser extension cannot wait for this one by itself: press “Wait for a sign-in” in it before you sign in.");
+    await areOffered(page, "claude.example");
+    await button(offer, "Dismiss").click();
+    // Another service has one at this port: then its button would not help.
+    const old = "copy the whole address of that page and finish it here";
+    const alike = "Another service has opened a sign-in that ends at the same port. So your browser extension brings neither.";
+    await page.evaluate(() => (globalThis.extensionSays = "blocked"));
+    await asksFor(page, signInAt(8250, "alike-0123456789ab"));
+    await areOffered(page, "claude.example");
+    opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    await (await opened).close();
+    await reads(offer, alike);
+    await reads(offer, old);
+    check(!(await offer.textContent()).includes("Wait for a sign-in"), "it leads to the button");
+    await areOffered(page, "claude.example");
+    await button(offer, "Dismiss").click();
+    // Or it finds out only later, and has said that it brings this one.
+    await page.evaluate(() => (globalThis.extensionSays = "yes"));
+    await asksFor(page, signInAt(8250, "later-0123456789ab"));
+    await areOffered(page, "claude.example");
+    opened = context.waitForEvent("page");
+    await button(offer, "Open").click();
+    await (await opened).close();
+    await reads(offer, "Sign in in the window that has opened.");
+    // Until the page has heard it: messages come one after the other.
+    const says = (port) =>
+      page.evaluate(
+        (port) =>
+          new Promise((resolve) => {
+            addEventListener("message", resolve, { once: true });
+            postMessage({ from: "triple-c-sign-in", kind: "blocked", port }, location.origin);
+          }),
+        port,
+      );
+    await says("8251");
+    check(!(await offer.textContent()).includes(alike), "it is another one that is meant");
+    await says("8250");
+    await reads(offer, alike);
+    await reads(offer, old);
     await areOffered(page, "claude.example");
     await button(offer, "Dismiss").click();
     // A window that a browser has not let come up.
@@ -13400,7 +13441,13 @@ const TESTS = {
       const found = page.locator(".copy");
       await until(`${shot}: "${title}" with "${wanted}"`, async () =>
         (await found.count()) === 1 && (await found.locator(".copy-title").textContent()) === title && (await buttons()) === wanted);
-      const all = await found.textContent();
+      // Two states after each other can have the same title and buttons.
+      let all = "";
+      const isSaid = async () => {
+        all = await found.textContent();
+        return texts.every((text) => all.includes(text));
+      };
+      await until(`${shot}: ${JSON.stringify(texts)}`, isSaid).catch(() => {});
       for (const text of texts) check(all.includes(text), `${shot}: "${text}" is not in "${all}"`);
       check(!/undefined|null|NaN|\bmove\b/i.test(all), `${shot}: ${all}`);
       const isBad = await found.locator(".copy-title").evaluate((one) => one.classList.contains("is-bad"));
@@ -13435,6 +13482,148 @@ const TESTS = {
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await sees(page, "What you see of copies may be old: the database does not answer. It is tried again.");
     check((await page.locator(".copy").count()) === 5, "what was known is gone");
+  },
+
+  async files_of_a_project_that_come_with_a_copy_are_said_in_words(world) {
+    const { way, create } = world;
+    const id = await create("box");
+    const path = `/api/systems/${id}/moves`;
+    let [now, items, later, offers] = [[], [], 0, false];
+    way.meddle = (asked) => {
+      if (asked.path === path && asked.method === "GET") {
+        return { status: 200, body: { moves: now, trouble: null, now: ago(-later), ...(offers && { with_files: true }) } };
+      }
+      return asked.path.startsWith(`${path}/${COPY}/items`) ? { status: 200, body: { items, next: null } } : undefined;
+    };
+    const page = await openSettled(world);
+    const looks = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    const reads = async (what, more) => {
+      now = [copyOf(more.state ?? "open", more)];
+      await looks();
+      const copy = page.locator(".copy");
+      await until(`"${what}" is said`, async () => (await copy.textContent().catch(() => "")).includes(what));
+      const all = await copy.textContent();
+      check(!/undefined|null|NaN/.test(all), all);
+      return all;
+    };
+
+    // What the dialog says of files, as long as the service does not offer them, and then.
+    for (const isOffered of [false, true]) {
+      offers = isOffered;
+      await looks();
+      await copyHere(page).click();
+      await sees(page, isOffered ? "and the folders of the project that you choose in the app." : "Its files do not.");
+      await lineIn(page);
+      await isWithin(page, `the question, ${isOffered ? "with" : "without"} files`, "dialog");
+      await shots(page, `copy-ask-${isOffered ? "with" : "without"}-files`);
+      now = [];
+      await inDialog(page, "Close").click();
+      await dialog(page).waitFor({ state: "detached" });
+    }
+
+    const placing = { is_placing: true, work: "place" };
+    let all = await reads("1,200 steps so far.", { ...placing, steps: 1200 });
+    check(!all.includes("Restarting"), "it is said to stand still at once");
+    await isWithin(page, "steps");
+    await shots(page, "copy-steps");
+    later = 59;
+    await reads("1,200 steps so far.", { ...placing, steps: 1200 });
+    later = 61;
+    await reads("Nothing has happened for about an hour. Restarting the system helps then", { ...placing, steps: 1200 });
+    await isWithin(page, "a copy that stands still");
+    await shots(page, "copy-stands-still");
+    await reads("1,201 steps so far.", { ...placing, steps: 1201 });
+    // Another work counts for itself, and a copy without files has no steps.
+    later = 130;
+    await reads("1,201 steps so far.", { ...placing, work: "take-back", steps: 1201 });
+    all = await reads("being put into its place", placing);
+    check(!/steps|Nothing has happened/.test(all), all);
+    later = 0;
+
+    for (const [disk, says] of [["home", "the disk with the home folder"], ["workspace", "the disk with the projects"]]) {
+      await reads(says, { is_placing: true, failure: { work: "place", error: "no-room", needed: 3e9, free: 5e8, disk } });
+    }
+
+    const counts = { folder: { placed: 3, failed: 1 }, file: { placed: 1, kept: 1 }, conversation: { placed: 1 } };
+    const placed = { files: 900, bytes: 5e6, counts };
+    await reads("1 conversation, 3 folders of the project, and 1 file beside the folders", { state: "finished", placed });
+    await shots(page, "copy-done-files");
+    await atCopy(page, "Take back").click();
+    await sees(page, "A folder of the project goes only if nothing in it was changed, added or removed.");
+    await isWithin(page, "the question about taking back files", "dialog");
+    await shots(page, "copy-take-back-files");
+    await inDialog(page, "Cancel").click();
+
+    const folder = (name, more = {}) => ({ kind: "folder", name, status: "placed", files: 12, bytes: 4096, repositories: 1, ...more });
+    items = [
+      folder("shop", { to: "shop-desktop", why: "taken", git: { branch: "main" }, filtered: 2 }),
+      folder("odd<i>", { to: "odd-desktop", why: "differs", differs: [{ repository: "odd<i>/lib", what: ["branch", "changed", "from-later"] }], differs_more: 2 }),
+      folder("old", { history: "memory" }),
+      folder("tools", { runs: ["envrc", "claude-skill", "from-later"], repositories: 0 }),
+      folder("lost", { status: "failed", why: "damaged" }),
+      folder("same", { status: "same" }),
+      { kind: "file", name: "list.txt", status: "placed", files: 1, bytes: 10 },
+      { kind: "file", name: "notes.txt", status: "kept", why: "other", files: 1, bytes: 10 },
+    ];
+    await atCopy(page, "Show what came").click();
+    await sees(page, "These can run something (1)");
+    const heads = (await dialog(page).locator("h3").allTextContents()).join("; ");
+    check(heads === "These can run something (1); Folders and files of the project (4); Left as it was here (1); Here already, and the same (1); Could not be put into place (1)", heads);
+    all = await dialog(page).textContent();
+    for (const wanted of [
+      "12 files, 4 KB, 1 Git repository, on the branch main.",
+      "There was something of this name here, which stays as it is. So it is beside it, in shop-desktop.",
+      "2 files are kept by Git LFS.",
+      "Git finds something else in it than on the computer, so it is in odd-desktop.",
+      "In odd<i>/lib this is different: the branch that is in use, which files are changed, and something else.",
+      "2 more repositories differ.",
+      "Its files came without their Git history: Git needed too much memory.",
+      "It has .envrc, with commands that run when somebody enters the folder, a skill for Claude, and something that this page does not know.",
+      "It did not arrive whole.",
+      "Another one of this name is here, and stays as it is.",
+    ]) check(all.includes(wanted), `"${wanted}" is not in "${all}"`);
+    check(!/undefined|null|NaN/.test(all), all);
+    check((await dialog(page).locator("i").count()) === 0, "a name was taken for HTML");
+    await isWithin(page, "the list with files", "dialog");
+    await shots(page, "copy-list-files", 1500);
+    await page.keyboard.press("Escape");
+
+    // Something stayed: why, and once more.
+    items = [
+      folder("a", { back: "stayed", back_why: "in-use" }),
+      folder("b", { back: "stayed", back_why: "changed" }),
+      folder("c", { back: "stayed", back_why: "left", left: 3 }),
+      folder("d", { back: "stayed", back_why: "from-later" }),
+      folder("e", { back: "removed" }),
+      folder("f", { back: "stayed", back_why: "borrowed", rest: ".triple-c-moves/rest" }),
+    ];
+    const back = { removed: 12, stayed: 5, unknown: 0 };
+    all = await reads("You can take it back once more.", { state: "finished", placed, back, can_take_back_again: true });
+    check(all.includes("5 things stay.") && !all.includes("changed since"), all);
+    await shots(page, "copy-back-files");
+    await atCopy(page, "Show what came").click();
+    await sees(page, "because a program is working in it. Close its terminals");
+    all = await dialog(page).textContent();
+    for (const wanted of [
+      "because something in it was changed, added or removed.",
+      "Most of it was removed. 3 files are still here, because of a change, in c.",
+      "It stayed when the copy was taken back.",
+      "another repository uses its history.",
+      "They are in .triple-c-moves/rest. Nobody removes them there.",
+    ]) check(all.includes(wanted), `"${wanted}" is not in "${all}"`);
+    // What stayed stands out, and what is gone does not.
+    check((await dialog(page).locator("p.why", { hasText: "It stayed" }).count()) === 4, "what stayed does not stand out");
+    check((await dialog(page).locator("p.seen", { hasText: "It was taken back." }).count()) === 1, "what is gone stands out");
+    await isWithin(page, "the list of what stayed", "dialog");
+    await shots(page, "copy-list-stayed", 1200);
+    await page.keyboard.press("Escape");
+    await atCopy(page, "Take back").click();
+    await inDialog(page, "Take it back").click();
+    await until("it was asked for", async () => count(way, "POST", `${path}/${COPY}/take-back`) === 1);
+    await reads("The copy is being taken back once more", { state: "finished", placed, back, work: "take-back" });
+    all = await reads("A copy was taken back", { state: "finished", placed, back: { ...back, stayed: 0 } });
+    check(!all.includes("once more"), all);
+    check((await button(page, copyAction("Take back")).count()) === 0, "there is nothing left to take back");
   },
 
   async cancelling_and_taking_back_ask_first_and_say_what_goes(world) {

@@ -23,9 +23,9 @@ pub use download::{
     pipe, Download, DownloadRoom, Downloads, FileTiming, Giver, Pace, MOST_DOWNLOADS,
     MOST_DOWNLOADS_PER_USER,
 };
-pub use link::{Link, Part};
+pub use link::{FolderLink, Link, Part};
 pub use names::{NewName, RawName, RawPath};
-pub use program::{Entry, Kind, Listing, State};
+pub use program::{Entry, Kind, Listing, State, Weighed};
 pub use upload::{
     Begun, Piece, Sum, Upload, Uploads, BLOCK, MOST_PIECE, MOST_UPLOAD, MOST_UPLOADS,
 };
@@ -50,6 +50,12 @@ pub enum Problem {
     /// A folder, a pipe, a device, or a file of the kernel's.
     NoFile,
     TooLarge,
+    /// For a zip: files and folders, bytes, or what cannot be counted in time.
+    TooMany,
+    FolderTooLarge,
+    /// With links and what else is left out.
+    TooManyThings,
+    NotCounted,
     /// For a link, which is an address and not as long as a path can be.
     PathTooLong,
     /// It is another file than the one that was asked for, or has other contents.
@@ -90,6 +96,9 @@ impl Problem {
             Problem::CannotHere => "cannot_here",
             Problem::NoFile => "no_file",
             Problem::TooLarge => "too_large",
+            Problem::TooMany | Problem::TooManyThings => "too_many",
+            Problem::FolderTooLarge => "folder_too_large",
+            Problem::NotCounted => "not_counted",
             Problem::PathTooLong => "path_too_long",
             Problem::Changed => "changed",
             Problem::LinkOver => "link_over",
@@ -116,6 +125,10 @@ impl Problem {
             | Problem::CannotHere
             | Problem::NoFile
             | Problem::TooLarge
+            | Problem::TooMany
+            | Problem::FolderTooLarge
+            | Problem::TooManyThings
+            | Problem::NotCounted
             | Problem::Changed
             | Problem::OtherUpload
             | Problem::Busy
@@ -151,6 +164,21 @@ impl Problem {
             }
             Problem::NoFile => "this is a device or the like, not a file",
             Problem::TooLarge => "this file is too large: at most 16 GB can be downloaded here",
+            Problem::TooMany => {
+                "this folder has more than 50,000 files and folders in it, which are too many for \
+                 a zip; choose a folder inside it"
+            }
+            Problem::FolderTooLarge => {
+                "this folder is too large: at most 4 GB can be downloaded as a zip; choose a \
+                 folder inside it"
+            }
+            Problem::TooManyThings => {
+                "this folder has more than 500,000 things in it, with links and others that are left \
+                 out, which are too many for a zip; choose a folder inside it"
+            }
+            Problem::NotCounted => {
+                "it takes too long to count what is in this folder; choose a folder inside it"
+            }
             Problem::PathTooLong => {
                 "the path is too long to download; rename a folder, or copy the file elsewhere"
             }
@@ -293,6 +321,53 @@ pub async fn look(agent: &AgentClient, file: &RawPath) -> Result<State, ApiError
         false => Ok(state),
     }
 }
+
+/// What a zip of a folder would have in it, if there can be one.
+pub async fn weigh(agent: &AgentClient, folder: &RawPath) -> Result<Weighed, ApiError> {
+    if !folder.fits_link() {
+        return Err(ApiError::File(Problem::PathTooLong));
+    }
+    let weighed = program::weigh(agent, folder).await?;
+    if weighed.fits {
+        return Ok(weighed);
+    }
+    let things = weighed
+        .left
+        .values()
+        .fold(weighed.count, |all, one| all.saturating_add(*one));
+    // Each is so also if not all was counted.
+    let problem = match weighed {
+        _ if weighed.count > MOST_PACKED => Problem::TooMany,
+        _ if weighed.size > MOST_PACKED_BYTES => Problem::FolderTooLarge,
+        _ if things >= MOST_COUNTED => Problem::TooManyThings,
+        _ => Problem::NotCounted,
+    };
+    let can_come_alone = weighed.largest_file.map(|size| size <= MOST_BYTES);
+    // With what helps to choose another one.
+    let more = [
+        ("count", weighed.count.into()),
+        ("size", weighed.size.into()),
+        ("largest", weighed.largest.into()),
+        // Null if it is a folder.
+        ("largest_can_come_alone", can_come_alone.into()),
+    ];
+    Err(ApiError::Copy(Box::new(Refusal {
+        status: problem.status(),
+        code: problem.code(),
+        message: problem.message(),
+        wait: None,
+        more: more
+            .map(|(name, value): (&str, serde_json::Value)| (name.to_owned(), value))
+            .into_iter()
+            .collect(),
+    })))
+}
+
+/// How many files and folders a zip can have, how much is in them, and how far it is counted: see
+/// `triple-c-zip`.
+const MOST_PACKED: u64 = 50_000;
+const MOST_PACKED_BYTES: u64 = 4 << 30;
+const MOST_COUNTED: u64 = 500_000;
 
 /// What somebody wants to do with files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

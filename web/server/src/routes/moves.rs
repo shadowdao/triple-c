@@ -66,9 +66,12 @@ pub async fn list(
     let moves = moves::list(&state.pool, &user, system.id, now).await?;
     // Why nothing goes on now, if so.
     let trouble = sending::trouble(&state, system.id);
-    Ok(Json(
-        json!({ "moves": moves, "trouble": trouble, "now": now.to_rfc3339() }),
-    ))
+    let mut answer = json!({ "moves": moves, "trouble": trouble, "now": now.to_rfc3339() });
+    // The page says then that files can come too. While they are not offered, nothing says it.
+    if state.copies_files {
+        answer["with_files"] = true.into();
+    }
+    Ok(Json(answer))
 }
 
 /// Withdraws a code, or ends a move whose app has its pass already.
