@@ -1471,15 +1471,13 @@ const TESTS = {
       [servers.other, over],
     );
     let tries = 0;
-    await until("it is waited for", async () => {
-      const state = `of-the-first-one-${10 + tries}`;
-      if (await isExpected(one, end, state)) return true;
-      tries += 1;
+    while (!(await isExpected(one, end, `of-the-first-one-${10 + tries}`))) {
+      check(Date.now() < over + 60_000, "it is blocked still");
       const [{ until } = {}] = await blocked();
       check(until === undefined || until === over, "it is blocked for longer than the other one has it");
-      if (Date.now() < over) await reachNobody(browser, [at(state)]);
-      return false;
-    });
+      if (Date.now() < over) await reachNobody(browser, [at(`of-the-first-one-${10 + tries}`)]);
+      tries += 1;
+    }
     check(Date.now() >= over && tries > 1, `after ${tries} tries, ${over - Date.now()} ms too early`);
     // What the other one opened before is not brought to this one.
     await reachNobody(browser, [at("of-the-other-one-01"), at("of-the-first-one-10")]);
