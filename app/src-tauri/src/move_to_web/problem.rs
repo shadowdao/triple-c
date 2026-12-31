@@ -4,7 +4,7 @@
 
 use serde::Serialize;
 
-use super::client::{word, BadLine, Failure, Refusal, Said};
+use super::client::{word, BadLine, Disk, Failure, Refusal, Said};
 use super::copying::Missing;
 use super::error::MoveError;
 use super::run::Lack;
@@ -21,6 +21,8 @@ pub struct Problem {
 
 const TOO_OLD: &str =
     "This service is too old for copies from the app. An administrator can update it.";
+/// Of [`Problem::no_files`]: the page offers the rest without them.
+pub const NO_FILES: &str = "no-files";
 const NOT_THROUGH: &str = "Something between this computer and the service, such as a proxy or a firewall, does not let the copy \
      through. An administrator has to allow /api/move there, with bodies of 512 KiB.";
 const STRANGE: &str = "The service answers in a way that this version of Triple-C does not understand. One of the two may be \
@@ -60,6 +62,20 @@ impl Problem {
             other => name(other),
         };
         Problem::new(code, format!("{text} {BY_ITSELF}"))
+    }
+
+    /// While somebody makes room in the system.
+    pub fn no_room(needed: Option<u64>, free: Option<u64>, disk: Option<Disk>) -> Problem {
+        let text = room(needed, free, disk)
+            .replace(CONTINUE, "Make some there, then it goes on by itself.");
+        Problem::new("no-room", text)
+    }
+
+    /// Conversations and all that could come from the app before can go there, but nothing else.
+    pub fn no_files() -> Problem {
+        let text = "This service cannot take files of the project yet. An administrator can update it. The rest of what you chose can \
+             be copied without them.";
+        Problem::new(NO_FILES, text)
     }
 
     /// `trouble` in what the service shows.
@@ -119,7 +135,7 @@ impl Problem {
 
     /// The system could not unpack or place.
     pub fn failed(failure: &Failure) -> Problem {
-        let text = of_fault(&failure.error, failure.needed, failure.free);
+        let text = of_fault(&failure.error, failure.needed, failure.free, failure.disk);
         let said = failure.why.as_deref();
         Problem {
             said: said.map(|why| super::rules::shown(why, 300)),
@@ -203,7 +219,7 @@ fn trouble(code: &str) -> &'static str {
 
 fn of_code(code: &str, said: &Said) -> String {
     let text = match code {
-        "no_room" => return room(said.needed, said.free),
+        "no_room" => return room(said.needed, said.free, said.disk),
         "wrong_plan" | "too_much" => {
             "This is more than one copy can have. Cancel it and choose fewer conversations, or leave out the work of subagents."
         }
@@ -216,7 +232,10 @@ fn of_code(code: &str, said: &Said) -> String {
             "An earlier copy into this system could not be brought to its end. On the page of the system it can be tried again \
              or taken back. Then continue here."
         }
-        "failed" => return of_fault(said.reason.as_deref().unwrap_or_default(), said.needed, said.free),
+        "failed" => {
+            let reason = said.reason.as_deref().unwrap_or_default();
+            return of_fault(reason, said.needed, said.free, said.disk);
+        }
         "wrong_checksum" => "What is sent arrives damaged again and again. Something on the way changes it.",
         _ => STRANGE,
     };
@@ -224,9 +243,9 @@ fn of_code(code: &str, said: &Said) -> String {
 }
 
 /// The words of the program in the system.
-fn of_fault(fault: &str, needed: Option<u64>, free: Option<u64>) -> String {
+fn of_fault(fault: &str, needed: Option<u64>, free: Option<u64>, disk: Option<Disk>) -> String {
     let text = match fault {
-        "no-room" => return room(needed, free),
+        "no-room" => return room(needed, free, disk),
         "old-python" => "Python in the system is too old. Rebuild the system in its settings, which keeps its files, and continue.",
         "wrong-user" => "In the system the copy does not run as the user that it needs. An administrator can look into it.",
         "other-format" => return of_code("other_format", &Said::default()),
@@ -244,7 +263,14 @@ fn of_fault(fault: &str, needed: Option<u64>, free: Option<u64>) -> String {
     text.to_string()
 }
 
-fn room(needed: Option<u64>, free: Option<u64>) -> String {
+const CONTINUE: &str = "Make some there, then continue.";
+
+fn room(needed: Option<u64>, free: Option<u64>, disk: Option<Disk>) -> String {
+    let place = match disk {
+        Some(Disk::Workspace) => "on the disk with the projects of the system",
+        Some(Disk::Home) => "on the disk with the home folder of the system",
+        _ => "in the system",
+    };
     let numbers = match (needed, free) {
         (Some(needed), Some(free)) => {
             format!(" {} are needed, and {} are free.", size(needed), size(free))
@@ -252,7 +278,7 @@ fn room(needed: Option<u64>, free: Option<u64>) -> String {
         (Some(needed), None) => format!(" {} are needed.", size(needed)),
         _ => String::new(),
     };
-    format!("There is not enough room in the system.{numbers} Make some there, then continue. Nothing has to be sent again.")
+    format!("There is not enough room {place}.{numbers} {CONTINUE} Nothing has to be sent again.")
 }
 
 /// As the page writes sizes of files.

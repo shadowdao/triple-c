@@ -1,7 +1,7 @@
 //! What is worked out without a container.
 
 use super::super::super::doubt::has_fixed_value;
-use super::super::super::folders::again::{compare, packed_refs};
+use super::super::super::folders::again::{compare, packed_refs, Was};
 use super::super::super::folders::choose::File;
 use super::super::super::folders::config::{values, Lost, Setting};
 use super::super::super::folders::links::relative;
@@ -464,8 +464,14 @@ fn the_second_look_says_what_is_new_gone_or_packed_anew() {
         is_rewritten: false,
     };
     let pack = format!("shop/.git/objects/pack/pack-{}.pack", "a".repeat(40));
-    let sent: BTreeMap<String, Seen> = [("shop/a", 1), ("shop/b", 2), ("shop/gone", 3), (&pack, 4)]
-        .map(|(path, size)| (path.to_string(), seen(size)))
+    let was = |size| Was {
+        seen: Some(seen(size)),
+        size,
+        run: false,
+        private: false,
+    };
+    let sent: BTreeMap<String, Was> = [("shop/a", 1), ("shop/b", 2), ("shop/gone", 3), (&pack, 4)]
+        .map(|(path, size)| (path.to_string(), was(size)))
         .into();
     let now = Chosen {
         files: vec![file("shop/b", 5), file("shop/a", 1), file("shop/new", 6)],
@@ -480,6 +486,24 @@ fn the_second_look_says_what_is_new_gone_or_packed_anew() {
         files: vec![file("shop/a", 1)],
         ..Chosen::default()
     };
-    let sent = BTreeMap::from([("shop/a".to_string(), seen(1))]);
+    let sent = BTreeMap::from([("shop/a".to_string(), was(1))]);
     assert!(compare(&sent, &same).is_nothing());
+    // Read as another one than the list had said, or with other rights.
+    for other in [
+        Was {
+            seen: None,
+            ..was(1)
+        },
+        Was {
+            run: true,
+            ..was(1)
+        },
+        Was {
+            private: true,
+            ..was(1)
+        },
+    ] {
+        let sent = BTreeMap::from([("shop/a".to_string(), other)]);
+        assert_eq!(compare(&sent, &same).anew, ["shop/a"]);
+    }
 }

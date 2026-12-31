@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::ask::Known;
 use super::budget::Budget;
@@ -23,7 +23,7 @@ const MOST_TIES: usize = 5 * MOST;
 const MOST_INDEX: u64 = 16 << 20;
 
 /// Why only the files of a repository can come, and not its history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Obstacle {
     /// A merge, rebase, cherry-pick, revert or bisect. Finish it first, or end it.
@@ -50,7 +50,7 @@ pub enum Obstacle {
     Branch,
     /// There is an address with a password in the log of the stashes.
     StashLog,
-    /// Something in its `.git` may not be read.
+    /// Something in its `.git` may not be read, or the disk gives an error.
     Unreadable,
     /// Git is not there, or cannot read it, or needed too long.
     Git,
@@ -66,6 +66,8 @@ pub enum Obstacle {
     TooLarge,
     /// The path of something that it needs is longer than the system takes.
     LongPath,
+    /// Something in its `.git` was changed or is new, and what was announced has no room for it.
+    NoRoom,
     /// It is in a folder that is off, such as an ignored one, and comes if its line is ticked.
     Off,
 }
@@ -315,7 +317,7 @@ pub async fn find(
             continue;
         };
         // Nobody can say what is in such a folder, so it is named as if one were in it.
-        let is_closed = |id: Id| tree[id].kind == Kind::Folder && tree[id].has(mark::UNREADABLE);
+        let is_closed = |id: Id| tree[id].kind == Kind::Folder && tree[id].has(mark::UNLISTED);
         let modules = tree.child(git, "modules");
         let of_modules = modules
             .into_iter()
@@ -564,7 +566,7 @@ fn seen_in(tree: &Tree, one: &Repository) -> Vec<Obstacle> {
         if all().any(|id| tree[id].kind == Kind::Link) {
             found.push(Obstacle::Link);
         }
-        if all().any(|id| tree[id].has(mark::UNREADABLE)) {
+        if all().any(|id| tree[id].has(mark::UNLISTED)) {
             found.push(Obstacle::Unreadable);
         }
     }

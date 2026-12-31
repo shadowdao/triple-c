@@ -551,3 +551,19 @@ async fn whatever_a_file_is_called_somebody_looks_into_it() {
     assert_eq!(found, wanted);
     assert!(keys.iter().all(|(_, why, _)| *why == Why::HasKey));
 }
+
+/// Its zeros would be a file in which nobody can write a key.
+#[tokio::test]
+async fn a_file_that_could_not_be_read_to_its_end_was_not_searched() {
+    use super::super::project::{half_read, READ_ERROR};
+    let world = World::new();
+    world.init("pile");
+    world.work("pile/a.txt", "only words\n");
+    world.commit("pile", "one");
+    let history = |shown: Shown| repository(&shown, "pile").history.clone();
+    let before = history(world.folders().await.shown());
+    assert!(!before.needs_yes, "{before:?}");
+    world.before_tar(&half_read("pile/a.txt", 0, READ_ERROR), false);
+    let shown = world.folders().await.shown();
+    assert!(history(shown).needs_yes);
+}

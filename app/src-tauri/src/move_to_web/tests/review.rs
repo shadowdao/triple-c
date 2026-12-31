@@ -27,7 +27,7 @@ async fn opened_again_during(at: &'static str) -> (Service, App) {
     let line = service.line();
     let signing = app
         .copies
-        .sign_in(&app.project, app.source(), &line, &choice);
+        .sign_in(&app.project, app.source(), &line, &choice, None);
     let again = async {
         app.copies.stop_looking(&app.project);
         let at = at.replacen("/api/move", "/", 1).replace("//", "/");
@@ -68,7 +68,8 @@ async fn a_second_line_does_not_end_the_first_sign_in() {
     let (line, second) = (service.line(), other.line());
     let sign_in = |line| {
         let source = app.source();
-        app.copies.sign_in(&app.project, source, line, &choice)
+        app.copies
+            .sign_in(&app.project, source, line, &choice, None)
     };
     let later = async {
         service.until("POST /").await;
@@ -89,7 +90,7 @@ async fn a_project_that_is_removed_while_it_signs_in_leaves_nothing_at_the_servi
     let line = service.line();
     let signing = app
         .copies
-        .sign_in(&app.project, app.source(), &line, &choice);
+        .sign_in(&app.project, app.source(), &line, &choice, None);
     let removing = async {
         service.until("POST /").await;
         app.copies.remove(&app.project).await;

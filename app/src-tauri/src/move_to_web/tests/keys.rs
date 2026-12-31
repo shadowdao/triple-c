@@ -821,7 +821,7 @@ async fn tokens_outside_of_skills_are_blanked_or_told() {
                 knows,
                 ..Choice::default()
             };
-            let chosen = plan::choose(&world.inside(), &known, &choice).await;
+            let chosen = plan::choose(&world.inside(), &known, &choice, None).await;
             let refused = (has_key && !knows).then_some(MoveError::NotAgreed);
             assert_eq!(chosen.err(), refused);
         }

@@ -10,9 +10,9 @@
 //! what nothing points to, such as a dropped stash, not even those. That is said with each
 //! history (`shown.rs`, `is_only_by_names`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::ask::{self, Known};
 use super::repositories::{Belongs, Obstacle, Repository};
@@ -24,7 +24,7 @@ use crate::move_to_web::keys;
 pub const MOST_REASONS: usize = 1_000;
 
 /// What is not known of a history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Open {
     /// Git could not be asked or did not answer everything, or something in its `.git` cannot
@@ -57,7 +57,43 @@ pub struct Against {
     pub open: BTreeSet<Open>,
 }
 
+/// What was held against a history when somebody chose, and saw it. Empty: it was clean.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    /// Each with the reason that was shown with it.
+    pub names: BTreeMap<String, Why>,
+    pub more: u64,
+    pub open: BTreeSet<Open>,
+}
+
 impl Against {
+    pub fn shown(&self) -> Shown {
+        Shown {
+            names: self
+                .keys
+                .iter()
+                .map(|(why, name)| (name.clone(), *why))
+                .collect(),
+            more: self.more,
+            open: self.open.clone(),
+        }
+    }
+
+    /// Whether what was agreed to then still covers all of it. A yes to a name in which nothing
+    /// was found is none to a key that is found in it now: the worst reason is the least. **A file that is deleted
+    /// meanwhile is no reason to ask anew**: that is work as usual, and whatever was in it when
+    /// somebody chose was looked at or agreed to. What it got after that is only in an older
+    /// version, of which nobody ever sees more than the names.
+    pub fn is_within(&self, before: &Shown) -> bool {
+        let is_agreed = |open: &Open| *open == Open::Gone || before.open.contains(open);
+        self.more <= before.more
+            && self
+                .keys
+                .iter()
+                .all(|(why, name)| before.names.get(name).is_some_and(|then| then <= why))
+            && self.open.iter().all(is_agreed)
+    }
+
     pub fn is_clean(&self) -> bool {
         self.keys.is_empty() && self.more == 0 && self.open.is_empty()
     }
@@ -132,6 +168,7 @@ fn open(tree: &Tree, all: &[Repository], one: &Repository) -> BTreeSet<Open> {
         settled.extend([
             (Open::Names, is(|known| known.names.has_history)),
             (Open::Hidden, is(|known| known.points_to_commits)),
+            (Open::Hidden, is(|known| !known.has_unread_refs)),
             (Open::Hidden, hides_nothing(tree, one)),
             (Open::Worktree, has_all_worktrees(tree, all, one)),
         ]);
@@ -143,13 +180,25 @@ fn open(tree: &Tree, all: &[Repository], one: &Repository) -> BTreeSet<Open> {
 /// None of the files is there that make git leave commits out.
 fn hides_nothing(tree: &Tree, one: &Repository) -> bool {
     let Some(git) = one.git else { return false };
-    let is_listed = |id: Id| tree[id].kind == Kind::Folder && !tree[id].has(mark::UNREADABLE);
+    let is_listed = |id: Id| tree[id].kind == Kind::Folder && !tree[id].has(mark::UNLISTED);
     let is_empty = |id: Id| tree[id].kind == Kind::File && tree[id].size == 0;
     is_listed(git)
         && tree.child(git, "info").is_none_or(is_listed)
         && ["info/grafts", "shallow"]
             .iter()
             .all(|path| tree.find(git, path).is_none_or(is_empty))
+        && !has_own_refs(tree, git)
+}
+
+/// A worktree can have refs of its own, of which git tells nobody else.
+fn has_own_refs(tree: &Tree, git: Id) -> bool {
+    let worktrees = tree.child(git, "worktrees").into_iter();
+    let mut refs = worktrees
+        .flat_map(|id| tree.children(id))
+        .filter_map(|id| tree.child(*id, "refs"));
+    refs.any(|refs| {
+        ask::could_be_ref(tree, refs) || tree.all_in(refs).any(|id| ask::could_be_ref(tree, id))
+    })
 }
 
 /// Git was asked in each, or there is nothing that could be staged.
@@ -158,7 +207,7 @@ fn has_all_worktrees(tree: &Tree, all: &[Repository], one: &Repository) -> bool 
     let Some(worktrees) = tree.child(git, "worktrees") else {
         return true;
     };
-    let is_listed = |id: Id| tree[id].kind == Kind::Folder && !tree[id].has(mark::UNREADABLE);
+    let is_listed = |id: Id| tree[id].kind == Kind::Folder && !tree[id].has(mark::UNLISTED);
     let asked: BTreeSet<Id> = all
         .iter()
         .filter(|one| one.known.is_some())

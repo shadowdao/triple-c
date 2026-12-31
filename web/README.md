@@ -2365,8 +2365,9 @@ and the offer says "Handed to the program on NAME".
 #### The browser extension
 
 With it nobody has to copy the address: the browser brings it to `/finish`. From version 1.1 it is told which sign-in
-was opened from a terminal, and brings exactly that one by itself. Users of 1.0 press "Let it take sign-ins by itself" in it
-once; until then, and for sign-ins that were opened in another way or that the offer says it for (those without a `state`,
+was opened from a terminal, and brings exactly that one by itself. From 1.2 it can be used with several
+services: each person adds them in it, and a sign-in goes to the one in which it was opened. Users of 1.0 press "Let it take sign-ins by itself" in it
+once, then "Allow"; until then, and for sign-ins that were opened in another way or that the offer says it for (those without a `state`,
 for example), they press "Wait for a sign-in" in it first. That takes the next page on `localhost`, whichever it is.
 The service does not come with it. You
 publish it yourself, unlisted, or your users load it by hand: see [extension/README.md](extension/README.md) and, for the
@@ -2376,7 +2377,7 @@ Then put its addresses in `.env` and run `docker compose up -d`:
 
 ```sh
 TCW_EXTENSION_CHROMIUM_URL=https://chromewebstore.google.com/detail/your-extension
-TCW_EXTENSION_FIREFOX_URL=https://files.example.com/triple-c/triple-c-sign-in-1.1.0.xpi
+TCW_EXTENSION_FIREFOX_URL=https://files.example.com/triple-c/triple-c-sign-in-1.2.0.xpi
 ```
 
 The page offers the one for the browser in use, where it asks for the address and in the account menu, with a link to
@@ -2395,7 +2396,7 @@ server {
     ssl_certificate     /etc/nginx/files.crt;
     ssl_certificate_key /etc/nginx/files.key;
     location /triple-c/ {
-        root /srv/files;    # /srv/files/triple-c/triple-c-sign-in-1.1.0.xpi
+        root /srv/files;    # /srv/files/triple-c/triple-c-sign-in-1.2.0.xpi
         types {
             application/x-xpinstall xpi;
             application/json json;

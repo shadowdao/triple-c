@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::names::{
     in_git, is_like_git, is_link, is_loose, is_part, is_target, is_top, Stage, MOST_INSIDE,
@@ -27,7 +27,7 @@ const REMADE: &[&str] = &[
     ".tox",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Why {
     /// It can be made again in the system.

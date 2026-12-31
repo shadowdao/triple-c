@@ -5,6 +5,7 @@
 //! inventory::look      what is there, and what is not copied
 //! plan::choose         what goes, and into which bundle
 //! client::sign_in      the pasted code becomes a pass
+//! folders, project     the same for the files of the project, which are sent in rounds
 //! copying              makes bundle after bundle, one at a time on the disk
 //! run                  sends them, waits, goes on, to the end
 //! copies               all of that for the page, and after a restart
@@ -33,17 +34,17 @@ pub mod copies;
 pub mod copying;
 mod doubt;
 pub mod error;
-// Nothing calls it yet: the sending of files comes next.
-#[allow(dead_code)]
 pub mod folders;
 pub mod git;
 mod inside;
 pub mod inventory;
 mod keys;
+mod lanes;
 mod listing;
 mod pack;
 pub mod plan;
 pub mod problem;
+pub mod project;
 pub mod rules;
 pub mod run;
 pub mod store;

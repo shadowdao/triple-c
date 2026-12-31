@@ -8,13 +8,16 @@ import { NAMES } from "./servers.mjs";
 
 const require = createRequire(new URL("../../e2e/page/", import.meta.url));
 
-export async function startChromium({ extension, directory, options = {}, allowed = "service.example" }) {
+export async function startChromium({ extension, directory, options = {}, allowed = ["service.example"], before }) {
   const { chromium } = require("playwright-core");
   const copy = `${directory}/chromium-extension`;
-  fs.cpSync(extension, copy, { recursive: true });
-  const manifest = JSON.parse(fs.readFileSync(`${copy}/manifest.json`));
-  manifest.host_permissions.push(`https://${allowed}/*`);
-  fs.writeFileSync(`${copy}/manifest.json`, JSON.stringify(manifest));
+  const put = (source) => {
+    fs.cpSync(source, copy, { recursive: true });
+    const manifest = JSON.parse(fs.readFileSync(`${copy}/manifest.json`));
+    manifest.host_permissions.push(...allowed.map((name) => `https://${name}/*`));
+    fs.writeFileSync(`${copy}/manifest.json`, JSON.stringify(manifest));
+  };
+  put(before ?? extension);
 
   let context;
   let id;
@@ -27,6 +30,8 @@ export async function startChromium({ extension, directory, options = {}, allowe
       args: [
         // Playwright's own option forgets it after a redirect by a rule.
         "--ignore-certificate-errors",
+        // For the update from another version.
+        "--enable-unsafe-extension-debugging",
         `--disable-extensions-except=${copy}`,
         `--load-extension=${copy}`,
         `--host-resolver-rules=${NAMES.map((name) => `MAP ${name} 127.0.0.1`).join(",")}`,
@@ -102,6 +107,23 @@ export async function startChromium({ extension, directory, options = {}, allowe
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
       await page.close();
+    },
+    // From the version of `before` to the one that is tested, while pages are open. Returns
+    // what the browser would warn of that it did not before: with anything of that it
+    // switches the extension off until somebody agrees. `more` are hosts that are allowed from now on.
+    async updateFrom(more = []) {
+      allowed = [...allowed, ...more];
+      put(extension);
+      const session = await context.browser().newBrowserCDPSession();
+      const now = await session.send("Extensions.loadUnpacked", { path: copy });
+      if (now.id !== id) throw new Error("it is another extension now");
+      await session.detach();
+      const page = await context.newPage();
+      await page.goto(`chrome-extension://${id}/manifest.json`);
+      const manifests = [before, extension].map((from) => `${fs.readFileSync(`${from}/manifest.json`)}`);
+      const [had, has] = await page.evaluate((all) => Promise.all(all.map((one) => chrome.management.getPermissionWarningsByManifest(one))), manifests);
+      await page.close();
+      return has.filter((warning) => !had.includes(warning));
     },
     async restart() {
       await context.close();
