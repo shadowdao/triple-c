@@ -56,6 +56,7 @@ pub mod restore;
 pub mod restore_calls;
 pub mod service;
 pub mod sign_in;
+pub mod slow_line;
 pub mod snapshots;
 pub mod ssh_keys;
 pub mod stt;
