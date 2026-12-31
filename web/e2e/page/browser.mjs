@@ -33,7 +33,8 @@ export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // The browser speaks to this in the clear, and it speaks to the service as a
 // proxy with a certificate would. `way.session` is whose cookie is sent. `way.asked`
 // has each request, with the `status` that the service answered.
-// `way.meddle` may return, for a request: "hang" (it never arrives), "lose" (it
+// `way.meddle` may return, for a request: "hang" (it never arrives), "cut" (nor does
+// that, and the connection ends), "lose" (it
 // arrives, and its answer does not), a wait in ms, an answer `{ status, body }`,
 // or a function that changes the service's answer, or holds it back; or a promise of one of
 // these. What `way.pipes` is
@@ -53,6 +54,8 @@ export async function startProxy(session) {
       const options = { ...SERVICE, method: request.method, path: request.url, headers: asTheProxy(request.headers) };
       const onward = http.request(options, (answer) => {
         response.writeHead(answer.statusCode, answer.headers);
+        // One that breaks off does so here too.
+        answer.on("aborted", () => response.destroy());
         answer.pipe(response);
       });
       onward.on("error", () => response.destroy());
@@ -67,6 +70,7 @@ export async function startProxy(session) {
     way.asked.push(asked);
     const instead = await way.meddle(asked);
     if (instead === "hang") return;
+    if (instead === "cut") return response.destroy();
     const wait = SLOW + (typeof instead === "number" ? instead : 0);
     if (wait > 0) await pause(wait);
     if (instead?.status) {

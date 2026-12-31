@@ -23,10 +23,8 @@ const MOST_PIXELS = 50_000_000;
 const PICTURES = /\.(png|jpe?g|gif|webp)$/i;
 // The longest side of a picture as it is drawn, in pixels.
 const LONGEST_DRAWN = 4096;
-// Names behind which a key or a password may be.
-const SECRETS = /^\.env|^\.netrc$|^\.git-credentials$|^\.?credentials|^id_(?!.*\.pub$)|\.(pem|key|p12|pfx|kdbx)$/i;
 const LOOKS_SECRET =
-  "Its name looks as if there were a key or a password in it. Whoever sees your screen would see it, and a download leaves a copy on this device.";
+  "By its name or folder, there may be a key or a password in it. Whoever sees your screen would see it, and a download leaves a copy on this device.";
 // After a list was drawn, the second half of a double click opens nothing in it.
 const DRAWN = 500;
 let filesDrawnAt = -Infinity;
@@ -44,6 +42,22 @@ const KIND_NAMES = new Map([
   ["other", "a device or the like"],
   ["unknown", "not known what it is"],
 ]);
+
+// As somebody types it for a shell or for Claude, or null if it has something in it that nobody
+// sees: a line's end in it would be Enter.
+function typedPath(written) {
+  let path = null;
+  try {
+    path = decodeURIComponent(written);
+  } catch {
+    // It is no text.
+    return null;
+  }
+  if (/\p{Cc}/u.test(path) || marked(path) !== path) return null;
+  return /^[\p{L}\p{N}_./+:@,=-]+$/u.test(path) ? path : `'${path.replaceAll("'", "'\\''")}'`;
+}
+// As the API writes one that has nothing else to be written in another way.
+const writtenName = (name) => name.replaceAll("%", "%25");
 
 const folderKey = (id) => `files:${id}`;
 const inFolder = (path, name) => `${path === "/" ? "" : path}/${name}`;
@@ -130,6 +144,145 @@ async function showFiles(part) {
   }
 }
 
+// Beside a terminal
+
+// The terminal beside which files are shown, or were before it was closed: uploads go on then.
+let besideOf = null;
+// Whether somebody has seen that all is uploaded.
+let isDoneSeen = false;
+// Where somebody has typed last: in the terminal, or in the box to write.
+let typedIn = null;
+document.addEventListener("focusin", ({ target }) => {
+  if (target.closest?.("#terminal, #writing")) typedIn = target;
+});
+function goBackToTyping() {
+  typedIn?.focus();
+  if (!document.activeElement?.closest("#terminal, #writing")) shown?.term.focus();
+}
+// As in app.css. With less room they are over the terminal, as after a tablet was turned.
+const hasRoomBeside = matchMedia("(min-width: 64rem)");
+const isOverTerminal = () => !element("beside").hidden && !hasRoomBeside.matches;
+let hasMovedFocus = false;
+// Nobody would see what is typed into what is covered.
+function coverTerminal() {
+  const isOver = isOverTerminal();
+  const under = ["terminal", "touch-keys", "writing"].map(element);
+  if (isOver && under.some((one) => one.contains(document.activeElement))) {
+    hasMovedFocus = true;
+    element("beside-title").focus();
+  }
+  for (const one of under) one.inert = isOver;
+  if (isOver || !hasMovedFocus) return;
+  hasMovedFocus = false;
+  if (element("beside").contains(document.activeElement)) goBackToTyping();
+}
+hasRoomBeside.addEventListener("change", coverTerminal);
+
+// For what is left.
+function dropBeside() {
+  besideOf = null;
+  element("files-beside").hidden = true;
+  element("files-beside").querySelector(".news").textContent = "";
+  closeBeside();
+  element("beside").replaceChildren();
+}
+function closeBeside() {
+  element("beside").hidden = true;
+  element("files-beside").ariaExpanded = "false";
+  coverTerminal();
+}
+// In a word, how uploads go while the place is closed.
+function noteBeside({ name }, word) {
+  if (word !== "done") isDoneSeen = false;
+  else if (!element("beside").hidden) isDoneSeen = true;
+  const news = word === "done" && isDoneSeen ? "" : word;
+  const button = element("files-beside");
+  setText(button.querySelector(".news"), news && `(${news})`);
+  button.ariaLabel = `Files of ${name}${news && `, ${news}`}`;
+}
+const areMissing = (count) => (count === 1 ? "a file is missing" : `${count} files are missing`);
+// After the page was loaded again nobody would know of them before the place is opened.
+async function noteMissing(terminal) {
+  const { length } = await takeUploadNotes(terminal.system.id);
+  if (shown === terminal && besideOf !== terminal && length > 0) noteBeside(terminal.system, areMissing(length));
+}
+function openBeside() {
+  const place = element("beside");
+  place.hidden = false;
+  element("files-beside").ariaExpanded = "true";
+  if (element("files-beside").querySelector(".news").textContent === "(done)") noteBeside(shown.system, "done");
+  if (besideOf !== shown) fillBeside(place, shown);
+  element("beside-title").focus();
+}
+async function fillBeside(place, terminal) {
+  besideOf = terminal;
+  // Until another terminal is opened, or something else.
+  const mine = {};
+  listing = mine;
+  const { system } = terminal;
+  const path = `/api/systems/${encodeURIComponent(system.id)}`;
+  place.replaceChildren();
+  const head = added(place, "div", "", "beside-head");
+  const title = added(head, "h2", "Files");
+  title.id = "beside-title";
+  title.tabIndex = -1;
+  const own = added(head, "a", "In a tab of its own", "button");
+  own.href = `/terminal#${partOfFiles(system.id)}`;
+  own.target = `triple-c-${partOfFiles(system.id)}`;
+  const close = addedButton(head, "Close", "", () => {
+    closeBeside();
+    goBackToTyping();
+  });
+  close.ariaLabel = "Close the files";
+  const problem = addProblem(place);
+  const beside = {
+    // Where paths go: into the message that somebody writes, or else into the terminal.
+    whereTo: () => (element("writing").clientHeight > 0 ? "message" : "terminal"),
+    // Returns whether they are there.
+    putPaths: (paths) => {
+      const text = `${paths.join(" ")} `;
+      const isForMessage = beside.whereTo() === "message";
+      if (!isForMessage && !isOpen(terminal.socket)) {
+        problem.textContent = "The terminal is not connected. Try again once it is.";
+        return false;
+      }
+      problem.textContent = "";
+      // Or nobody would see it.
+      if (isOverTerminal()) closeBeside();
+      if (isForMessage) writing.putIn(text);
+      else {
+        // As one that is pasted: a program can tell it from keys, and there is no Enter.
+        terminal.term.paste(text);
+        terminal.term.focus();
+      }
+      return true;
+    },
+    note: (word) => noteBeside(system, word),
+    // For whoever does not see the button while the place is closed.
+    tell: (text) => {
+      if (element("beside").hidden) setText(element("pages-said"), `Files of ${system.name}: ${text}`);
+    },
+  };
+  const load = async () => {
+    const found = await lookAtSystem(path);
+    if (listing !== mine || !found) return found;
+    again.remove();
+    const update = addFiles(place, found, path, beside);
+    // What goes wrong is said by the terminal already.
+    follow(mine, () => lookAtSystem(path).catch(() => null), update, isUnderWay);
+    following.isSoon = isUnderWay(found);
+    planLook();
+    return found;
+  };
+  const again = addedButton(place, "Try again", "", () => once(again, "Loading", problem, "The files cannot be shown", load));
+  again.click();
+}
+element("files-beside").addEventListener("click", () => {
+  if (element("beside").hidden) return openBeside();
+  closeBeside();
+  goBackToTyping();
+});
+
 // A question or a menu over the page. The focus goes back to where it was, or `comeBack` sees to
 // it if that is gone.
 function openOver(title, className = "", comeBack = () => element("title").focus()) {
@@ -182,8 +335,9 @@ function askForName({ title, label, value, action, doing, failed, run, goTo }) {
   input.setSelectionRange(0, dot > 0 ? dot : value.length);
 }
 
-// Returns what shows the state of the system as it is later.
-function addFiles(place, first, base) {
+// Returns what shows the state of the system as it is later. `beside` is for those beside a
+// terminal: they are no part of the browser's history.
+function addFiles(place, first, base, beside = null) {
   const mine = listing;
   const { id } = first;
   const files = `${base}/files`;
@@ -263,7 +417,7 @@ function addFiles(place, first, base) {
   const rest = added(whole, "p", "", "none");
   // Until it is known what can be done.
   upload.hidden = make.hidden = table.hidden = more.hidden = true;
-  const uploads = addUploads(place, { id, files }, (into) => {
+  const uploads = addUploads(place, { id, files, ...beside }, (into) => {
     if (listed && into === listed.path && !isOpening()) load(into, { least: listed.entries.length });
   });
   const canChange = (folder) => Boolean(folder?.can_change && folder.allowed !== "download");
@@ -274,13 +428,13 @@ function addFiles(place, first, base) {
   const askList = (path, from = 0) => change("POST", `${files}/list`, { path, from });
   const known = foldersOf(id);
   const folderOf = (step) => known.steps.find(([number]) => number === step)?.[1];
-  let wanted = folderOf(history.state?.step) ?? known.last ?? FIRST_FOLDER;
+  let wanted = (beside ? null : folderOf(history.state?.step)) ?? known.last ?? FIRST_FOLDER;
   const here = { listing, url: location.href, step: history.state?.step, staysFrom: null, goBack: null };
-  filesHere = here;
+  if (!beside) filesHere = here;
 
   const noteFolder = (path) => {
     known.last = path;
-    if (folderOf(here.step) !== path) {
+    if (!beside && folderOf(here.step) !== path) {
       here.step = Math.max(0, ...known.steps.map(([number]) => number)) + 1;
       known.steps.push([here.step, path]);
       known.steps.splice(0, known.steps.length - MOST_STEPS);
@@ -569,6 +723,33 @@ function addFiles(place, first, base) {
     });
   };
 
+  const startDownload = ({ url, name }) => {
+    const link = added(document.body, "a", "");
+    link.href = url;
+    link.download = name;
+    link.click();
+    link.remove();
+  };
+
+  // Of a zip only the browser knows how far it is, and whether it broke off.
+  const whatComes = ({ name, count, size, left }, isWithout) => {
+    const out = Object.values(left).reduce((sum, one) => sum + one, 0);
+    const parts = [
+      `Your browser downloads ${name} now: ${count.toLocaleString("en")} ${count === 1 ? "file or folder" : "files and folders"} with ${sizeOf(size)}, which are packed on the way.`,
+      left.not_allowed ? `${left.not_allowed.toLocaleString("en")} of what is in it you may not read.` : "",
+      out > 0 || isWithout ? `What is left out, such as links, is named in a list in the zip.` : "",
+      "If your browser says that it failed, nothing of it can be used: download it anew.",
+    ];
+    return parts.filter(Boolean).join(" ");
+  };
+
+  // Of a folder that is too large for a zip. The last is null if the most is in a folder.
+  const whereMost = ({ largest, largest_can_come_alone: canComeAlone }) => {
+    if (typeof canComeAlone !== "boolean") return `Most of it is in ${largest}`;
+    const rest = canComeAlone ? "can be downloaded by itself" : "is too large to be downloaded here";
+    return `The largest in it is the file ${largest}, which ${rest}`;
+  };
+
   // What can be done with one of them.
   const showEntry = (entry) => {
     const { kind, shown, size, changed: at, to, path, from } = entry;
@@ -582,22 +763,23 @@ function addFiles(place, first, base) {
       at ? `Changed ${moment(at)}.` : "",
     ];
     added(form, "p", about.filter(Boolean).join(" "), "seen");
-    // A link can have a harmless name.
-    const looksSecret = [shown, to?.split("/").at(-1) ?? ""].some((one) => SECRETS.test(one));
     const isAllowed = from.allowed === "allowed" || from.allowed === "download";
     const isPicture = PICTURES.test(shown);
     const most = isPicture ? MOST_PICTURE : MOST_TEXT;
     const isShowable = kind !== "file" || size === null || size <= most;
     const warning = added(form, "p", "", "why");
     warning.role = "status";
-    if (isFile && !isAllowed) added(form, "p", "The settings do not let it be viewed or downloaded here.", "hint");
+    const isFolder = (kind === "link" ? leads : kind) === "folder";
+    if ((isFile || isFolder) && !isAllowed) {
+      added(form, "p", `The settings do not let it be ${isFolder ? "" : "viewed or "}downloaded here.`, "hint");
+    }
     const trouble = addProblem(form);
     const actions = added(form, "div", "", "actions");
     let askedAt = -Infinity;
     // One question before the first of the two.
     const isMeant = (button) => {
       if (isTooSoon(button, askedAt)) return false;
-      if (!looksSecret || warning.textContent) return true;
+      if (!entry.looks_secret || warning.textContent) return true;
       warning.textContent = LOOKS_SECRET;
       for (const one of [view, get]) one.textContent = `${one.textContent} all the same`;
       askedAt = performance.now();
@@ -630,19 +812,63 @@ function addFiles(place, first, base) {
       const run = async () => (found = await plainly(change("POST", `${files}/download`, { path }), true));
       if (!(await once(get, "Preparing", trouble, "It cannot be downloaded", run)) || !dialog.open) return;
       dialog.close();
-      const link = added(document.body, "a", "");
-      link.href = found.url;
-      link.download = found.name;
-      link.click();
-      link.remove();
+      startDownload(found);
       setText(said, `Your browser downloads ${shown} now. You can go on here meanwhile.`);
     });
+    const pack = addedButton(actions, "Download as .zip", "primary", async () => {
+      let found = null;
+      const run = async () => {
+        try {
+          return (found = await plainly(change("POST", `${files}/zip`, { path }), true));
+        } catch (error) {
+          if (error.largest) error.message += `. ${whereMost(error)}`;
+          throw error;
+        }
+      };
+      if (!(await once(pack, "Counting", trouble, "It cannot be downloaded", run)) || !dialog.open) return;
+      const starts = (url, isWithout) => {
+        dialog.close();
+        startDownload({ url, name: found.name });
+        setText(said, whatComes(found, isWithout));
+      };
+      const count = found.secrets.length + found.more_secrets;
+      // Without what is written there only now: nobody was asked about that.
+      if (count === 0) return starts(found.url_without_secrets, false);
+      warning.textContent =
+        `${count === 1 ? "By its name or folder, one file" : `By their names or folders, ${count.toLocaleString("en")} files`} in it may have a key or a password in ` +
+        `${count === 1 ? "it" : "them"}. A download leaves a copy on this device.`;
+      const names = document.createElement("ul");
+      names.className = "secret-names";
+      for (const name of found.secrets) added(names, "li", name);
+      if (found.more_secrets) added(names, "li", `and ${found.more_secrets.toLocaleString("en")} more`);
+      warning.after(names);
+      const askedAt = performance.now();
+      const choices = [
+        ["Leave them out", "primary", () => starts(found.url_without_secrets, true)],
+        ["Download all of it", "", () => starts(found.url, false)],
+      ].map(([text, className, act]) => {
+        const button = addedButton(actions, text, className, () => isTooSoon(button, askedAt) || act());
+        return button;
+      });
+      pack.hidden = true;
+      rename.hidden = true;
+      actions.prepend(...choices);
+      choices[0].focus();
+    });
+    pack.hidden = !(isFolder && isAllowed);
     view.hidden = !(isFile && isAllowed && isShowable);
     get.hidden = !(isFile && isAllowed);
     if (isFile && isAllowed && !isShowable) {
       added(form, "p", `It is too large to be shown here, where at most ${amount(most)} are.`, "hint");
     }
     form.append(trouble, actions);
+    const typed = beside ? typedPath(path) : null;
+    if (typed) {
+      addedButton(actions, `Put the path into the ${beside.whereTo()}`, "", () => {
+        dialog.close();
+        beside.putPaths([typed]);
+      });
+    }
     const rename = addedButton(actions, "Rename", "", () => {
       dialog.close();
       askForNew(entry);
@@ -664,12 +890,16 @@ function addFiles(place, first, base) {
     // So that the same one can be chosen again.
     input.value = "";
   });
-  // On all of the page, or the browser would show a file that misses the place for it.
+  // On all of the page, or the browser would show a file that misses the place for it. Beside a
+  // terminal only the list takes them, and a message to Claude those that are pictures.
+  const isMine = ({ target }) => !beside || place.contains(target);
   const drops = {
     dragover: (event) => {
       if (!isWithFiles(event)) return;
+      if (!isMine(event)) section.classList.remove("is-over");
+      if (event.defaultPrevented) return;
       event.preventDefault();
-      const isFree = canUpload() && !document.querySelector("dialog[open]");
+      const isFree = isMine(event) && canUpload() && !document.querySelector("dialog[open]");
       event.dataTransfer.dropEffect = isFree ? "copy" : "none";
       section.classList.toggle("is-over", isFree);
     },
@@ -677,10 +907,10 @@ function addFiles(place, first, base) {
       if (!relatedTarget) section.classList.remove("is-over");
     },
     drop: (event) => {
-      if (!isWithFiles(event)) return;
-      event.preventDefault();
       section.classList.remove("is-over");
-      if (!canUpload() || document.querySelector("dialog[open]")) return;
+      if (!isWithFiles(event) || event.defaultPrevented) return;
+      event.preventDefault();
+      if (!isMine(event) || !canUpload() || document.querySelector("dialog[open]")) return;
       const items = [...event.dataTransfer.items].filter(({ kind }) => kind === "file");
       const isFolder = (item) => item.webkitGetAsEntry?.()?.isDirectory;
       const some = items.filter((item) => !isFolder(item)).map((item) => item.getAsFile());

@@ -198,14 +198,14 @@
   // It is forgotten when somebody signs out, and written only here. An answer can come after that
   // to what was asked before: only one to a later question shows that somebody is signed in again.
   // A browser may let a page keep nothing, or have no room: then nothing is remembered, and all the
-  // rest goes on, above all signing out.
-  const ifItCan = (act) => {
+  // rest goes on, above all signing out. For the other scripts too.
+  const ifItCan = (globalThis.ifItCan = (act) => {
     try {
       return act();
     } catch {
       return null;
     }
-  };
+  });
   let outs = 0;
   let isKept = true;
   globalThis.fileNames = {
@@ -234,7 +234,7 @@
     });
   }
   const outBefore = lastOut();
-  if (outBefore !== null && sessionStorage.getItem(LAST_OUT) !== outBefore) {
+  if (outBefore !== null && ifItCan(() => sessionStorage.getItem(LAST_OUT)) !== outBefore) {
     forgetFiles();
     isKept = true;
   }

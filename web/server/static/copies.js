@@ -189,7 +189,7 @@ function hiddenCopies() {
     return [];
   }
 }
-const hideCopy = (id) => localStorage.setItem(HIDDEN_COPIES, JSON.stringify([id, ...hiddenCopies()].slice(0, MOST_HIDDEN)));
+const hideCopy = (id) => ifItCan(() => localStorage.setItem(HIDDEN_COPIES, JSON.stringify([id, ...hiddenCopies()].slice(0, MOST_HIDDEN))));
 
 // Whether something may happen within seconds.
 function isGoingOn(copy, { now, trouble }) {

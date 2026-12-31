@@ -2558,7 +2558,33 @@ comes can be mixed from old and new.
 - A browser has to take about 5 KB a second, or the download ends. So does a backup that makes hard links to the file, or
   a `chown -R` over it: for the service that is a file that changes.
 
-**Uploads.** A page cuts a file into pieces of 512 KiB at most and sends each with `PUT /api/systems/ID/files/uploads`: a line of
+**A folder as a zip.** `POST /api/systems/ID/files/zip` with `{"path": ...}` counts what is in a folder and answers with two links that
+work as those above: `url` with all of it, and `url_without_secrets` without the files in which there may be a key. `secrets`
+has the first 20 of these, and `more_secrets` how many more there are; the page asks before it uses one of the links. If there are none, it uses
+the second, so that one that is written only after the count is left out and named.
+
+- **In which files there may be a key** is decided by names alone, by one list for folders and single files (`SECRET_NAMES` and what follows it in
+  `src/files/triple-c-browse`): `.env`, `*.env`, `.npmrc`, `*.pem`, `id_...` and the like, and each file in `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker` and
+  `.config/gh`. Public halves (`*.pub`, `known_hosts`, `authorized_keys`) and templates (`.env.example`, `.env.sample`, `.env.template`) are none. A key in a
+  file with another name is not noticed.
+- **It is packed as it is sent**: nothing of it is written on the disk of the system or of the service, and neither keeps more than the piece that is on
+  its way, and the names. So nobody knows how long it will be, and it cannot go on after a cut (no `Range`).
+- **One that broke off can be told from a whole one.** The answer then ends without its proper end, which browsers show as a failed
+  download, and the zip has no directory. `unzip` and Python refuse such a file; `7z` and `bsdtar` unpack what has come of it. A proxy in front of the service must
+  pass that on as it is.
+- At most 50,000 files and folders with 4 GB before they are packed. It is counted for at most 7 seconds. What does not fit is refused with
+  `too_many` (also for more than 500,000 things with those that are left out), `folder_too_large` or `not_counted`, and `largest` names what in the folder
+  has the most. If that is a file, `largest_can_come_alone` says whether it is small enough for a download of its own. If the folder grows beyond the limits
+  while it is sent, it breaks off. At most two folders of a system are counted at once, behind whatever else works there.
+- No link is followed, also none that takes the place of a file meanwhile. Pipes, devices, what the kernel makes up (`/proc`), folders in more than 100
+  others, and uploads that are not finished are left out. A file that says that it is empty although it is not, as on some disks that are programs, comes empty. All of
+  that is named in `What is not in this zip.txt`, up to 1,000 of each kind.
+- Each file has its time and its rights (never setuid or setgid), and a name that every computer takes, by the same rules as a single download, with 255 bytes at most.
+- Of a file that grows only what it had at the beginning comes, and one that was changed meanwhile, or got
+  shorter, is named in the list.
+- It counts as one of the 2 downloads of a person, with the same speed. The activity log has it as `download_folder`, without a name.
+
+**Uploads.** A page cuts a file into pieces of 992 KiB at most and sends each with `PUT /api/systems/ID/files/uploads`: a line of
 JSON, and behind it the bytes. The last one gives the file its name, so **nobody ever sees a part of a file under its
 name**, whatever goes away in the middle. Before it, all waits in `.triple-c-uploads` in the same one of the three places,
 or beside its folder as `.triple-c-upload-...` if that is on another disk.
@@ -2567,6 +2593,9 @@ or beside its folder as `.triple-c-upload-...` if that is on another disk.
   how much is `received`. Whoever chooses the same file for the same folder within a day goes on; it can have another name there.
   What waits for longer than a day is removed by the next upload into that system, and `POST .../uploads/give-up` does it
   at once. What waits beside a folder on another disk goes only with an upload into that same folder.
+- **The page keeps a note of what is not finished in the storage of its tab**, for when it is loaded again. A tab that is opened from
+  another one gets a copy of that storage, so each note names the page that sends the file. As long as that page is open, which a Web Lock
+  with its name says, the note is dropped in other tabs: they neither show the file as missing nor can they throw it away.
 - **If the answer to the last piece is lost, send that piece again**: the answer is `done` if just this file has the name by then. `POST`
   alone cannot tell: it says that nothing is `received` any more, and what is `there`. For that the system reads the whole file,
   which with 4 GB on a disk that reads less than about 100 MB a second can take longer than the 40 seconds that there are.
@@ -2586,11 +2615,15 @@ or beside its folder as `.triple-c-upload-...` if that is on another disk.
   that keys stay quick, also over a narrow line.
 - The activity log has them as `upload_file`, without a name: for each person and system one entry a minute, with the number of whole
   `files`, their `bytes`, and how many of them were `replaced`.
-- A proxy in front of the service has to let bodies of 528 KiB pass. nginx does by itself.
+- A proxy in front of the service should let bodies of 1008 KiB pass. nginx does by itself. If it lets only less pass, the page sends pieces of
+  512 KiB, for which it has to be 528 KiB.
+- **A piece on its way takes nothing from the room that a person has for other requests**, and all pieces together leave a quarter of the room for
+  bodies to everybody else.
 
 What the page does with this:
 
-- It begins with pieces of 128 KiB, takes 512 KiB if they are quick, and 32 KiB if one took more than 5 seconds or while the person types.
+- It begins with pieces of 128 KiB, takes 512 KiB if they are quick, and 32 KiB if one took more than 5 seconds or while the person types. It takes
+  992 KiB once one of 512 KiB took less than a quarter of a second, as in one's own network: on a narrow line a key would have to wait for them.
 - A file that goes in one piece is sent without a question before it, so many small ones do not use up the 120 questions a minute.
 - Before the last piece it reads all that it has sent of the file once more, and compares the sums: **a file that changed meanwhile is given up**, and never
   put together from old and new.

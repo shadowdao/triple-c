@@ -309,6 +309,20 @@ Press **Files** at a system, or beside a terminal (on a phone it is the sign of 
 - On a very narrow screen there may be no room for **Files** beside a terminal. It is always at the system.
 - The system has to run. If it is off, the page says so, and has the button to start it.
 
+### Beside a terminal
+
+On a wide screen, **Files** above a terminal opens the list beside it, and the terminal gets a little narrower. **Close** puts it away.
+
+- **Put the path into the terminal** is there after an upload, and under **...** at each file and folder. The path is typed where the
+  cursor is, with quotes if it needs them and without Enter: so you can name a file to Claude or in a command. After an upload only the
+  paths are put there that you have not put there yet. While the box **Write** is open, the path goes into your message.
+- Drop files on the list to upload them. A picture that you drop on Claude's terminal goes into a message to Claude, as before.
+- Uploads go on while the list is closed, and the button says so. It also says when all is done, or that a file is
+  missing after you have loaded the page again. If you leave the terminal, you are asked first.
+- **In a tab of its own** opens the page with the files, where uploads go on whatever you do in the terminal. Those that you have begun
+  beside the terminal go on there, and only there you see them.
+- On a narrow screen, or if the text is made much larger, **Files** opens that page at once.
+
 ### Upload
 
 Press **Upload files**, or drop files on the page. On a phone you can choose from your pictures and files.
@@ -316,7 +330,7 @@ Press **Upload files**, or drop files on the page. On a phone you can choose fro
 - **Keep the page open until all is there.** On a phone keep the screen on too: the page asks for that by itself, but not every phone allows it.
 - If your network is away, it goes on by itself. If the page was closed, it says which files are missing, also those that had not begun. Press **Choose them again** and choose the same
   files, all at once if you like. Within a day each goes on where it was.
-- On a phone the files are shown in place of the terminal, so **going back to the terminal ends an upload**. You are asked before. On a computer they have a tab of their own.
+- On a phone the files are shown in place of the terminal, so **going back to the terminal ends an upload**. You are asked before. On a computer they are beside it, or in a tab of their own.
 - If you press **Cancel** when a file has just arrived, the page says that it was uploaded already. The file is there then.
 - **If a file is there already, you are asked**, with the size and the time of both: *Replace*, *Keep both* or *Skip*. Nothing is replaced without that.
 - What takes the place of a file is a new file: a program that has the old one open, such as one that writes a log, goes on writing into the old one, and
@@ -335,6 +349,17 @@ Press **Upload files**, or drop files on the page. On a phone you can choose fro
 - A download needs a connection of about 5 KB a second, and ends if your browser pauses it for more than a minute. Press *Resume* in the
   list of downloads of your browser: it goes on where it was, if the file is still the same and you are signed in.
 - For systems at AWS what you download is traffic that somebody pays for.
+
+**A folder** comes as one `.zip` file: press **...** beside it, then **Download as .zip**.
+
+- It can have up to 50,000 files and folders with 4 GB together. If there is more, the page says what in it has the most:
+  often that is `node_modules` or the like, and it is enough to download the folders beside it. If it is one large file, download that by itself.
+- If there may be a password or a key in some of its files, you see how many there are and which, and choose whether they are left out. Only their names and
+  folders are looked at, such as `.env`, `server.pem` or all in `.ssh`: a password in a file with another name is not noticed.
+- Links are not followed. What is not in the zip, such as links and what you may not read, is named in the list
+  `What is not in this zip.txt` in it. It also says which files have another name there, since not every computer takes theirs, and which ones were
+  changed while they were read.
+- **If your browser says that the download failed, download it anew.** It cannot go on where it was, and what has come is not whole, or cannot be opened at all.
 
 [More about the files of a system](../README.md#files-of-a-system)
 
