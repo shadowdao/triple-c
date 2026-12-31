@@ -185,8 +185,26 @@
 //! Docker, the image and `TCW_LIVE_APP`, so it too runs only when asked for:
 //!
 //! ```sh
-//! cargo test --locked --test live_proxmox the_test_of_a_copy -- --ignored --nocapture
+//! cargo test --locked --test live_proxmox the_test_of_a_copy_ -- --ignored --nocapture --test-threads 1
 //! ```
+//!
+//! ## With the files of the project
+//!
+//! `a_copy_with_files_from_first_to_last` is started in the same way, and makes one VM with a disk of 20 GB. It
+//! copies about 5 GB of files, and what Claude knows is little. `common/made_up_files.py` makes them: a
+//! repository in which somebody works (a branch, a tag, a stash, changes, a link), one with a name in its
+//! history that looks like a key, 50,000 small files, one of 3.5 GB, and names that the system has too. The app
+//! goes through the steps of the dialog, and is told what to tick.
+//!
+//! - Before anything is sent there has to be room on the disks of the VM.
+//! - While it is sent, the service is stopped and started, and later the VM. The copy has to go on by itself.
+//! - Every file is compared by its checksum, mode, owner and time, and git has to say the same of the
+//!   repository. What had to stay must not be there, and both the steps and the last page have to name it.
+//!   What the system had is as it was, and a folder of the same name is beside it.
+//! - It is taken back, and a second copy is cancelled half way: both times all is as before.
+//!
+//! It needs 4 GB of free memory and 8 GB of disk here. `the_test_of_a_copy_with_files_works_with_the_fake` does the
+//! same with a container and 480 MB.
 //!
 //! If it is killed, the containers `tcw-test-copy-…` end by themselves after four hours at the latest.
 //!
@@ -253,6 +271,8 @@ use url::Url;
 use uuid::Uuid;
 
 mod common;
+#[path = "common/live_copy_files.rs"]
+mod copy_files;
 
 use common::by_hand;
 use common::container::{agent_in, Container};
@@ -2317,8 +2337,8 @@ impl TheApp {
         app
     }
 
-    async fn copy(&mut self, line: &str) {
-        let line = format!("{line}\n");
+    async fn copy(&mut self, asked: &Value) {
+        let line = format!("{asked}\n");
         self.input.write_all(line.as_bytes()).await.unwrap();
     }
 
@@ -2390,6 +2410,27 @@ struct Copied<'a> {
     /// What the VM had before.
     before: Listing,
     parts: Vec<(String, Duration)>,
+    /// What the app has said, but for how far it is.
+    said: Vec<Value>,
+}
+
+/// What happens while something is sent.
+#[derive(Clone, Copy)]
+enum Trouble {
+    Line,
+    Service,
+    Vm,
+}
+
+const TROUBLES: [(u64, Trouble); 2] = [(1, Trouble::Line), (4, Trouble::Service)];
+
+/// What a log takes of what the app says.
+fn shortened(said: &Value) -> String {
+    let said = said.to_string();
+    match said.char_indices().nth(1500) {
+        Some((end, _)) => format!("{}…", &said[..end]),
+        None => said,
+    }
 }
 
 impl Copied<'_> {
@@ -2441,16 +2482,24 @@ impl Copied<'_> {
         self.took("the service was away", start);
     }
 
-    /// Ann gets a code, and the app copies with it. Says what became of it, for the app.
-    async fn copy(&mut self, which: &str, is_disturbed: bool) -> Value {
+    async fn the_vm_restarts(&mut self) {
+        let start = Instant::now();
+        let ann = self.live.setup.ann().await;
+        self.live.restart(&ann, self.system).await;
+        self.took("the VM was away", start);
+    }
+
+    /// Ann gets a code, and the app copies with it, `asked` what else it is told. Says what
+    /// became of it, for the app. Each of `disturbed` happens once so many eighths have been sent.
+    async fn copy(&mut self, which: &str, mut asked: Value, disturbed: &[(u64, Trouble)]) -> Value {
         let begin = Instant::now();
         let ann = self.live.setup.ann().await;
         let made = ann.send(Method::POST, &self.path("/moves"), None).await;
         assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
         let code = common::moves::code_in(&made.json());
-        let line = format!("http://{}/move#{code}", self.to_app.address);
-        self.app.copy(&line).await;
-        let mut breaks = if is_disturbed { 0 } else { 2 };
+        asked["line"] = json!(format!("http://{}/move#{code}", self.to_app.address));
+        self.app.copy(&asked).await;
+        let mut left = disturbed;
         let (mut stage, mut since) = (String::from("looking and signing in"), 0.0);
         let mut stages = BTreeMap::<String, f64>::new();
         let mut waited_for = Vec::new();
@@ -2461,7 +2510,8 @@ impl Copied<'_> {
                 break done.clone();
             }
             let Some(going) = said.get("going") else {
-                self.live.says(&format!("the app: {said}"));
+                self.live.says(&format!("the app: {}", shortened(&said)));
+                self.said.push(said.clone());
                 assert!(said.get("failed").is_none(), "the app has failed: {said}");
                 continue;
             };
@@ -2481,29 +2531,34 @@ impl Copied<'_> {
                 since = at;
             }
             let (done, all) = (going["done"].as_u64(), going["all"].as_u64().unwrap());
-            let is_past = |part| stage == "sending" && done > Some(all / part);
-            if breaks == 0 && is_past(8) {
-                breaks = 1;
-                self.the_line_breaks().await;
-            } else if breaks == 1 && is_past(2) {
-                breaks = 2;
-                self.the_service_restarts().await;
+            let is_past = |eighths| stage == "sending" && done > Some(all / 8 * eighths);
+            if let Some(((eighths, trouble), rest)) = left.split_first() {
+                if is_past(*eighths) {
+                    left = rest;
+                    match trouble {
+                        Trouble::Line => self.the_line_breaks().await,
+                        Trouble::Service => self.the_service_restarts().await,
+                        Trouble::Vm => self.the_vm_restarts().await,
+                    }
+                }
             }
         };
-        assert_eq!(breaks, 2, "it was over before all was disturbed");
+        assert!(left.is_empty(), "it was over before all was disturbed");
         waited_for.dedup();
         self.live
             .says(&format!("the app waited for {waited_for:?}"));
-        assert_eq!(waited_for.is_empty(), !is_disturbed);
+        assert_eq!(waited_for.is_empty(), disturbed.is_empty());
         for (stage, took) in stages {
             let took = Duration::from_secs_f64(took);
             self.parts.push((format!("  of {which}, {stage}"), took));
         }
         self.took(which, begin);
-        let most = outcome["most_memory"].as_u64().unwrap_or(0) / 1024;
-        self.live
-            .says(&format!("the app needed at most {most} MiB"));
-        outcome["outcome"].clone()
+        if let Some(most) = outcome["most_memory"].as_u64() {
+            let most = most / 1024;
+            self.live
+                .says(&format!("the app needed at most {most} MiB"));
+        }
+        outcome
     }
 
     /// Runs it in the VM's workspace as its user, not in a terminal.
@@ -2518,13 +2573,33 @@ impl Copied<'_> {
     }
 
     async fn listing(&self) -> Listing {
-        let script = STANDARD.encode(LIST);
+        read_listing(&self.listed(LIST).await)
+    }
+
+    /// What this program prints there, however much it is and however long it takes: one call
+    /// may last a minute, and a disk with some GB is read for longer.
+    async fn listed(&self, script: &str) -> String {
+        let script = STANDARD.encode(script);
         let make = format!(
-            "echo {script} | base64 -d > /tmp/live-copy-list.py && \
-             python3 -I /tmp/live-copy-list.py > /tmp/live-copy-list && \
-             wc -c < /tmp/live-copy-list"
+            "echo {script} | base64 -d > /tmp/live-copy-list.py && : > /tmp/live-copy-size"
         );
-        let size: usize = self.inside(&make).await.trim().parse().unwrap();
+        self.inside(&make).await;
+        let run = "python3 -I /tmp/live-copy-list.py > /tmp/live-copy-list && \
+                   wc -c < /tmp/live-copy-list > /tmp/live-copy-size || \
+                   echo failed > /tmp/live-copy-size";
+        let agent = self.live.setup.state.hub.agent(self.system);
+        let agent = agent.unwrap_or_else(|_| panic!("the system is not connected"));
+        agent.exec_detached(&in_workspace(run)).await.unwrap();
+        let start = Instant::now();
+        let size: usize = loop {
+            let size = self.inside("cat /tmp/live-copy-size").await;
+            // Only a whole line is a number.
+            if size.ends_with('\n') {
+                break size.trim().parse().expect("the list was made");
+            }
+            assert!(start.elapsed() < PATIENCE, "too long until all is listed");
+            sleep(Duration::from_millis(200)).await;
+        };
         let mut text = String::new();
         // More than one answer can have.
         while text.len() < size {
@@ -2532,7 +2607,7 @@ impl Copied<'_> {
             let read = format!("tail -c +{from} /tmp/live-copy-list | head -c 48000");
             text += &self.inside(&read).await;
         }
-        read_listing(&text)
+        text
     }
 
     /// Every file of the project is in its place, and nothing else has changed.
@@ -2608,7 +2683,7 @@ impl Copied<'_> {
     }
 
     /// "Show what came".
-    async fn all_is_shown(&self) {
+    async fn shown(&self) -> BTreeMap<String, usize> {
         let newest = self.newest().await;
         assert_eq!(newest["state"], "finished", "{newest}");
         assert_eq!(newest["failure"], Value::Null);
@@ -2617,7 +2692,8 @@ impl Copied<'_> {
         loop {
             let page = self.asks(&format!("{path}?from={from}")).await;
             for item in page["items"].as_array().unwrap() {
-                assert_eq!(item["status"], "placed", "{item}");
+                let is_there = item["status"] == "placed" || item["kind"] == "file";
+                assert!(is_there, "{item}");
                 *kinds
                     .entry(item["kind"].as_str().unwrap().into())
                     .or_default() += 1;
@@ -2628,6 +2704,11 @@ impl Copied<'_> {
             }
         }
         self.live.says(&format!("\"Show what came\": {kinds:?}"));
+        kinds
+    }
+
+    /// All that Claude knew.
+    fn known(&self) -> BTreeMap<String, usize> {
         let is_conversation = |path: &&String| {
             path.ends_with(".jsonl")
                 && path.starts_with("projects/")
@@ -2643,8 +2724,11 @@ impl Copied<'_> {
             ("plan", 1),
             ("skill", 1),
         ];
-        let expected = expected.map(|(kind, count)| (kind.to_owned(), count));
-        assert_eq!(kinds, BTreeMap::from(expected));
+        BTreeMap::from(expected.map(|(kind, count)| (kind.to_owned(), count)))
+    }
+
+    async fn all_is_shown(&self) {
+        assert_eq!(self.shown().await, self.known());
     }
 
     /// The service lists the conversation, and Claude Code finds it in a terminal, where it
@@ -2750,8 +2834,8 @@ impl Copied<'_> {
         agent.exec_detached(&watch).await.unwrap();
         let mut used = vec![("before", self.used().await)];
 
-        let outcome = self.copy("the first copy", true).await;
-        self.is_well(&outcome);
+        let outcome = self.copy("the first copy", json!({}), &TROUBLES).await;
+        self.is_well(&outcome["outcome"]);
         used.push(("after the first copy", self.used().await));
         let service = most_memory();
         let needs = "touch /tmp/live-copy-enough; cat /tmp/live-copy-needs";
@@ -2771,8 +2855,8 @@ impl Copied<'_> {
 
         self.is_taken_back().await;
         used.push(("after taking it back", self.used().await));
-        let outcome = self.copy("the second copy", false).await;
-        self.is_well(&outcome);
+        let outcome = self.copy("the second copy", json!({}), &[]).await;
+        self.is_well(&outcome["outcome"]);
         self.is_all_there("in the VM once more").await;
         self.all_is_shown().await;
         self.a_terminal_goes_on_with_it().await;
@@ -2817,6 +2901,7 @@ impl Live {
         service: &mut Option<Service>,
         line: &Line,
         sender: &Sender,
+        megabytes: Option<u32>,
     ) {
         let list = ["python3", "-I", "-c", LIST];
         let source = sender.project.exec("claude", &list, b"");
@@ -2841,21 +2926,30 @@ impl Live {
             source,
             before: Listing::new(),
             parts: Vec::new(),
+            said: Vec::new(),
         };
         copied.took("the system was created", start);
         copied.inside(OWN_THINGS).await;
         copied.before = copied.listing().await;
-        copied.goes_through().await;
+        match megabytes {
+            Some(megabytes) => copied.brings_files(sender, megabytes).await,
+            None => copied.goes_through().await,
+        }
         let Copied { app, .. } = copied;
         app.end().await;
         self.delete(&self.setup.ann().await, system).await;
     }
 
     /// `line` leads the VM's connections to the service.
-    async fn run_copies(mut self, line: Line, sender: Sender) {
+    /// With files of the project too, so many MiB, if that is given.
+    async fn run_copies(mut self, line: Line, sender: Sender, megabytes: Option<u32>) {
+        if megabytes.is_some() {
+            self.setup.state.copies_files = true;
+            self.takes_a_large_disk().await;
+        }
         let place = self.makes_room().await;
         let mut service = None;
-        let test = self.copies(&place, &mut service, &line, &sender);
+        let test = self.copies(&place, &mut service, &line, &sender, megabytes);
         let test = tokio::time::timeout(LONGEST, test);
         let done = AssertUnwindSafe(test).catch_unwind().await;
         if let Some(service) = service {
@@ -3257,7 +3351,11 @@ async fn a_copy_from_first_to_last() {
     }
     // Before anything is made at Proxmox.
     let program = Sender::program().unwrap_or_else(|why| panic!("refused: {why}"));
-    let sender = Sender::new(program, LARGE);
+    copy_for_real(Sender::new(program, LARGE), None).await;
+}
+
+/// `megabytes` of files of the project, if they are to be copied.
+async fn copy_for_real(sender: Sender, megabytes: Option<u32>) {
     let mut line = None;
     let front = async |service: SocketAddr| {
         let new = Line::new(service.ip(), service).await;
@@ -3266,7 +3364,20 @@ async fn a_copy_from_first_to_last() {
     let Some((live, _proxy)) = with_the_real_one_behind(front).await else {
         return;
     };
-    live.run_copies(line.unwrap(), sender).await;
+    live.run_copies(line.unwrap(), sender, megabytes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "makes VMs on a real Proxmox: see the top of this file"]
+async fn a_copy_with_files_from_first_to_last() {
+    if std::env::var_os("TCW_LIVE_PROXMOX").is_none() {
+        println!("skipped: TCW_LIVE_PROXMOX is not set");
+        return;
+    }
+    // Before anything is made at Proxmox.
+    let program = Sender::program().unwrap_or_else(|why| panic!("refused: {why}"));
+    let sender = Sender::with_files(program, copy_files::LARGE);
+    copy_for_real(sender, Some(copy_files::LARGE)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3884,6 +3995,10 @@ async fn updates_with_the_fake(about: About) {
 /// The test of a copy with a container in the place of the VM: the real agent, and all that is
 /// in the workspace image. How the test ended.
 async fn copies_with_the_fake(program: PathBuf, megabytes: u32) -> std::thread::Result<()> {
+    with_the_fake(Sender::new(program, megabytes), None).await
+}
+
+async fn with_the_fake(sender: Sender, files: Option<u32>) -> std::thread::Result<()> {
     let (fake, gate, platform, from) = behind_a_gate().await;
     let setup = Setup::empty(|state| state.machine_timing = patient()).await;
     let line = Line::new(setup.address.ip(), setup.address).await;
@@ -3902,10 +4017,9 @@ async fn copies_with_the_fake(program: PathBuf, megabytes: u32) -> std::thread::
             run_vm(started, service, agent, Arc::default()).await;
         }
     });
-    let sender = Sender::new(program, megabytes);
     let project = (*sender.project).clone();
     let live = Live::new(setup, gate.clone(), platform, quick()).await;
-    let ended = AssertUnwindSafe(live.run_copies(line, sender));
+    let ended = AssertUnwindSafe(live.run_copies(line, sender, files));
     let ended = ended.catch_unwind().await;
     // Whatever became of it.
     assert_eq!(vmids(&gate), [FIRST]);
@@ -3934,6 +4048,20 @@ async fn the_test_of_a_copy_works_with_the_fake() {
     }
     let program = Sender::program().unwrap_or_else(|why| panic!("{why}"));
     if let Err(failed) = copies_with_the_fake(program, LARGE).await {
+        std::panic::resume_unwind(failed);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker, the workspace image and TCW_LIVE_APP: see the top of this file"]
+async fn the_test_of_a_copy_with_files_works_with_the_fake() {
+    if std::env::var_os("TCW_LIVE_APP").is_none() {
+        println!("skipped: TCW_LIVE_APP is not set");
+        return;
+    }
+    let program = Sender::program().unwrap_or_else(|why| panic!("{why}"));
+    let sender = Sender::with_files(program, copy_files::SMALL);
+    if let Err(failed) = with_the_fake(sender, Some(copy_files::SMALL)).await {
         std::panic::resume_unwind(failed);
     }
 }

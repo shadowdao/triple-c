@@ -244,6 +244,8 @@ class Case(unittest.TestCase):
         """The stand-in that was started last does nothing any more."""
         pid = self.calls(name)[-1][0]
         os.kill(pid, signal.SIGSTOP)
+        # On a slow computer that takes a moment, in which it would still take what comes.
+        until(lambda: Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "T", "it stands still")
         return pid
 
 

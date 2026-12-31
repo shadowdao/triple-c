@@ -75,9 +75,17 @@ beforeEach(() => {
   calls.webCopyCheckFiles.mockResolvedValue(checked());
 });
 
-describe("as long as files are off", () => {
+describe("the dialog as people get it", () => {
+  it("has a step for the files", async () => {
+    show(undefined, {});
+    await toFiles();
+    expect(tick(/^shop1/).checked).toBe(true);
+  });
+});
+
+describe("without the switch", () => {
   it("is as it was, and never looks through the folders", async () => {
-    const { copy } = show(undefined, {});
+    const { copy } = show(undefined, { withFiles: false });
     fireEvent.click(await screen.findByRole("checkbox", { name: KNOWS }));
     expect(screen.getByText("Your files. Push them, and clone them there.")).toBeTruthy();
     expect(screen.queryByText(/Step 1/)).toBeNull();
