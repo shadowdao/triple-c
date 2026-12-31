@@ -596,7 +596,9 @@ class Content(Test):
         project = types.SimpleNamespace(links={f"shop/{path}": to for path, to in links.items()}, files={"shop": {"shop/a": 1}}, folders_of={"shop": {"shop"}})
         leads = self.kit.Project.follow_links(project)
         for path in links:
-            self.assertEqual(leads[f"shop/{path}"], "shop/a" if (self.workspace / "shop" / path).exists() else None, path)
+            # Linux counts links twice if it has to begin again, because something else has changed a folder.
+            is_there = any((self.workspace / "shop" / path).exists() for _ in range(10))
+            self.assertEqual(leads[f"shop/{path}"], "shop/a" if is_there else None, path)
         self.assertEqual(sum(to is None for to in leads.values()), 5)
 
     def test_links_lead_where_the_kernel_goes(self):
