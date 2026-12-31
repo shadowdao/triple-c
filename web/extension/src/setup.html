@@ -15,29 +15,43 @@
         Yours runs in a system of your Triple-C service. When you open such a sign-in there, this extension hands
         that address to the service.
       </p>
+      <section id="yours" aria-labelledby="yours-title" hidden>
+        <h2 id="yours-title">Your services</h2>
+        <p id="removed" tabindex="-1"></p>
+        <ul id="services"></ul>
+        <!-- What is said at a row, for whoever does not see it. -->
+        <p id="heard" class="unseen" role="status"></p>
+      </section>
       <form novalidate>
+        <h2 id="add-title">Your service</h2>
         <label for="address">Address of the service</label>
         <input id="address" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="hint message">
         <p id="hint" class="note">As in the address bar when you use it, for example https://triple-c.example.com</p>
         <p>
           The address that this extension hands over contains the code of that sign-in. Your service gives it
-          to the program that has asked for the sign-in. Only enter a service that you trust.
+          to the program that has asked for the sign-in. Only enter a service that you trust. If you use several,
+          add each: a sign-in goes only to the one in which you have opened it.
         </p>
-        <button type="submit">Save</button>
+        <button type="submit">Add</button>
         <p id="message" role="status"></p>
       </form>
       <h2>What it does with your data</h2>
       <ul>
         <li>
-          It waits after you press Open at a sign-in in a terminal of your service: for that one sign-in, and for ten
+          It waits after you press Open at a sign-in in a terminal of a service: for that one sign-in, and for ten
           minutes at most. It also waits after you press its own button: then for the next page
-          on <code>localhost</code>, and for five minutes at most.
+          on <code>localhost</code>, and for five minutes at most. With several services you choose there for which one.
         </li>
-        <li>On your disk the extension stores the address of your service. It reads no pages.</li>
         <li>
-          Your browser may ask you to let it use this one site, and may call that reading and changing all your data
+          On your disk the extension stores the addresses of your services, and with several for which one you pressed its
+          button last. For ten minutes it stores at which port a sign-in ends that you open, and for which service. If two
+          services open one at the same port in that time, it takes neither. It reads no pages.
+        </li>
+        <li>
+          Your browser may ask you to let it use each of these sites, and may call that reading and changing all your data
           there. It needs that to be told by the service's page which sign-in you have opened, and to check that the
-          service itself answers there. It does nothing else with it.
+          service itself answers there. With several services it also looks, when you press its icon, which page is in
+          front, and suggests that service if it is one of them. It does nothing else with it.
         </li>
       </ul>
     </main>

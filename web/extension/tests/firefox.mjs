@@ -21,14 +21,27 @@ const freePort = () =>
     });
   });
 
-export async function startFirefox({ package: file, directory }) {
+// Firefox does not always come up, on a busy computer: it hangs before any test has begun. So it is
+// started once more then. Whatever goes wrong later is a fault.
+class NotUp extends Error {}
+export async function startFirefox(given) {
+  try {
+    return await startOnce(given, "firefox-profile");
+  } catch (error) {
+    if (!(error instanceof NotUp)) throw error;
+    console.log(`    ${error.message}, once more`);
+    return startOnce(given, "firefox-profile-2");
+  }
+}
+
+async function startOnce({ package: file, directory, before }, profile) {
   const { FIREFOX, GECKODRIVER } = process.env;
   const id = JSON.parse(fs.readFileSync(new URL("../src/manifest.json", import.meta.url))).browser_specific_settings.gecko.id;
   const port = await freePort();
-  fs.mkdirSync(`${directory}/firefox-profile`);
+  fs.mkdirSync(`${directory}/${profile}`);
   const driver = spawn(
     GECKODRIVER,
-    ["--port", port, "--binary", FIREFOX, "--profile-root", `${directory}/firefox-profile`, "--allow-system-access"],
+    ["--port", port, "--binary", FIREFOX, "--profile-root", `${directory}/${profile}`, "--allow-system-access"],
     // Its own libraries, before those of the system.
     { env: { ...process.env, LD_LIBRARY_PATH: path.dirname(FIREFOX) }, stdio: "ignore", detached: true },
   );
@@ -41,12 +54,12 @@ export async function startFirefox({ package: file, directory }) {
   };
   process.on("exit", kill);
 
-  const call = async (method, where, body) => {
+  const call = async (method, where, body, most = 120_000) => {
     const answer = await fetch(`http://127.0.0.1:${port}${where}`, {
       method,
       headers: { "content-type": "application/json" },
       body: body && JSON.stringify(body),
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(most),
     });
     const { value } = await answer.json();
     if (value?.error) throw new Error(`${value.error}: ${value.message}`);
@@ -62,10 +75,14 @@ export async function startFirefox({ package: file, directory }) {
     "security.notification_enable_delay": 0,
     "extensions.webextensions.uuids": JSON.stringify({ [id]: UUID }),
   };
-  const { sessionId, capabilities } = await call("POST", "/session", {
+  const wanted = {
     capabilities: {
       alwaysMatch: { acceptInsecureCerts: true, "moz:firefoxOptions": { args: ["-headless"], prefs } },
     },
+  };
+  const { sessionId, capabilities } = await call("POST", "/session", wanted, 60_000).catch((error) => {
+    kill();
+    throw new NotUp(`Firefox did not start (${error.message})`);
   });
   const session = (method, where, body) => call(method, `/session/${sessionId}${where}`, body);
   const execute = async (run, argument) => {
@@ -84,8 +101,9 @@ export async function startFirefox({ package: file, directory }) {
       await session("POST", "/moz/context", { context: "content" });
     }
   };
-  const update = () => session("POST", "/moz/addon/install", { path: file, temporary: true });
-  await update();
+  const install = (path) => session("POST", "/moz/addon/install", { path, temporary: true });
+  const update = () => install(file);
+  await install(before ?? file);
 
   // One tab is driven at a time, so each step first goes to its own.
   const open = async () => tabOf((await session("POST", "/window/new", { type: "tab" })).handle);
@@ -101,7 +119,7 @@ export async function startFirefox({ package: file, directory }) {
     return {
       go,
       reload: inTab(() => session("POST", "/refresh", {}).catch((error) => error)),
-      click: inTab(async (name) => session("POST", `/element/${await find(`//button[normalize-space()="${name}"]`)}/click`, {})),
+      click: inTab(async (name) => session("POST", `/element/${await find(`//button[(normalize-space()="${name}" and not(@aria-label)) or @aria-label="${name}"]`)}/click`, {})),
       fill: inTab(async (label, text) => {
         const field = await find(`//input[@id=//label[normalize-space()="${label}"]/@for]`);
         await session("POST", `/element/${field}/clear`, {});
@@ -135,6 +153,22 @@ export async function startFirefox({ package: file, directory }) {
       // It has closed the extension's own pages, maybe the one that was driven last.
       const [handle] = await session("GET", "/window/handles");
       await session("POST", "/window", { handle });
+    },
+    // From the version of `before` to the one that is tested, while pages are open. Returns
+    // what the browser would ask for before it installs that.
+    async updateFrom() {
+      const permissions = () =>
+        inBrowser(async (name) => {
+          const { AddonManager } = ChromeUtils.importESModule("resource://gre/modules/AddonManager.sys.mjs");
+          return JSON.parse(JSON.stringify((await AddonManager.getAddonByID(name)).userPermissions));
+        }, id);
+      const had = await permissions();
+      await this.update();
+      return inBrowser(([one, other]) => {
+        const { ExtensionData } = ChromeUtils.importESModule("resource://gre/modules/Extension.sys.mjs");
+        const more = ExtensionData.comparePermissions(one, other);
+        return ExtensionData.formatPermissionStrings({ permissions: more, appName: "Firefox" }).msgs;
+      }, [had, await permissions()]);
     },
     // Does something with the page at `path`, which something else has opened.
     async inWindow(path, run) {
