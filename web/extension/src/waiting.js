@@ -6,16 +6,16 @@
 // something waits is said by its rule alone: that is where it leads. All of it
 // outlives this extension's background, and is gone when the browser ends.
 //
-// If two services open sign-ins that the browser cannot tell apart, neither is caught: for as
-// long as one of them may be under way, nothing at all is caught where they end. So it is too if
-// the button waits for one service, and what another has opened could be anybody's. That is on
-// the disk, as a sign-in can outlast the browser. A page can open one without a press: so none is
-// trusted to name what is its own.
+// A port belongs to one service for ten minutes. Whichever sign-in a page opens, its port is noted
+// for its service on the disk, also if this cannot wait for it. If two services have the same port
+// in that time, nothing is caught there for anybody until it is over. The button waits for any
+// port, so it counts as having each that another service has. That needs no trust in what a page
+// says of its sign-in: a page can open one without a press.
 //
 // The popup, the set-up page and the background all do this, at any time. What
 // changes something does it under a lock that they share, one after the other.
 
-import { getServices, isAllowed, LOCAL_HOSTS, MOST_SERVICES, noteLast } from "./service.js";
+import { getServices, isAllowed, isLinked, LOCAL_HOSTS, MOST_SERVICES, noteLast } from "./service.js";
 
 const MOST = 5 * 60_000;
 const ALARM = "stop-waiting";
@@ -36,20 +36,20 @@ const EXPECTING_ALARM = "stop-expecting";
 const MOST_EXPECTED = 5;
 // The numbers of their rules.
 const EXPECTED = Array.from({ length: MOST_EXPECTED * MOST_SERVICES }, (_, at) => 10 + at);
-// The numbers of the rules for ends at which nothing is caught. The last is for all others.
-const BLOCKED = Array.from({ length: 20 }, (_, at) => 200 + at);
-const ALL_ENDS = "*";
-const UNBLOCK = "unblock";
-// Of the rules. What is known exactly comes before the next page, and what is left alone before all.
-const [NEXT_FIRST, EXACT_FIRST, LEAVE_FIRST] = [1, 2, 3];
+// How many ports are noted for a service. With more it is every port.
+const MOST_PORTS = 20;
+const ANY_PORT = "*";
+// The numbers of the rules for ports at which nothing is caught.
+const BLOCKED = Array.from({ length: MOST_PORTS * MOST_SERVICES }, (_, at) => 200 + at);
+const PORT_OVER = "port-over";
+// Of the rules: what is left alone comes before what is caught.
+const [CATCH_FIRST, LEAVE_FIRST] = [1, 2];
 // More than any program uses. The browser limits what an expression may need.
 const LONGEST_END = 1024;
 const LONGEST_STATE = 4096;
 // How much of a `state` is compared, as much as the browser takes: Chromium takes less of one
 // with characters that can be written in several ways. The page compares the whole of it.
 const COMPARED_STATES = [256, 128, 96, 80, 64, 48, 32, 24, 16];
-// One that is shorter somebody could guess: as in the service's pages.
-const LEAST_STATE = 16;
 // How long the window of a sign-in may take to ask for its end.
 const MOST_CLOSING = 60_000;
 const FORGET = "forget";
@@ -61,7 +61,7 @@ const serviceOf = ({ action }) => new URL(action.redirect.regexSubstitution).ori
 const rulesFor = (service, services) => [
   {
     id: CATCH,
-    priority: NEXT_FIRST,
+    priority: CATCH_FIRST,
     condition: {
       regexFilter: LOCAL,
       resourceTypes: ["main_frame"],
@@ -93,53 +93,33 @@ function anyWay(character) {
     const digits = [...byte.toString(16).padStart(2, "0")];
     return `%${digits.map((digit) => (/[a-f]/.test(digit) ? `[${digit}${digit.toUpperCase()}]` : digit)).join("")}`;
   });
-  const isPlain = character >= "!" && character <= "~";
+  // These would end the `state`, so it is no longer the same one if they stand as they are.
+  const isPlain = character >= "!" && character <= "~" && !"&#%".includes(character);
   const others = character === " " ? ["\\+"] : isPlain ? [escaped(character)] : [];
   return `(?:${[encoded.join(""), ...others].join("|")})`;
 }
 
 // Where a sign-in ends, or null if that is nowhere that this ever looks at.
-function endOf(end, services) {
-  if (typeof end !== "string") return null;
-  let url;
+function endOf(end) {
   try {
-    url = new URL(end);
+    const url = new URL(end);
+    return url.protocol === "http:" && LOCAL_HOSTS.includes(url.hostname) ? url : null;
   } catch {
     return null;
   }
-  const isLocal = url.protocol === "http:" && LOCAL_HOSTS.includes(url.hostname);
-  return isLocal && !services.includes(url.origin) ? url : null;
 }
-
-// After a `state` of which only the beginning is compared.
-const OPEN = ".*$";
-// Whether one address could be what both look for: the same end, and a `state` that begins alike
-// as far as it is compared. The page of a service tells its own apart, but not another's.
-function isAlike(one, other) {
-  const partsOf = (regex) => {
-    const isOpen = regex.endsWith(OPEN);
-    const rest = isOpen ? OPEN : "(?:[&#].*)?$";
-    return { isOpen, compared: regex.slice(0, -rest.length) };
-  };
-  const [short, long] = [partsOf(one), partsOf(other)].sort((a, b) => a.compared.length - b.compared.length);
-  return long.compared === short.compared || (short.isOpen && long.compared.startsWith(short.compared));
-}
-
-const beginOf = (end) => `^${escaped(end)}\\?`;
-// The end in such an expression.
-const placeOf = (filter) => filter.slice(1, filter.indexOf("\\?(?:.*&)?state=")).replace(/\\(.)/g, "$1");
+const portOf = ({ port }) => port || "80";
 
 // What the browser looks for: this host, port and path, and this `state`. Null if it takes none
 // of these.
-async function expressionFor(end, state) {
-  if (state.length > LONGEST_STATE) return null;
+async function expressionFor({ origin, pathname }, state) {
   const characters = [...state];
   for (const most of COMPARED_STATES) {
     const compared = characters.slice(0, most).map(anyWay).join("");
     // Both browsers compare what is after a "#" too, and some providers add it.
     // To its end in any case: Firefox hands over only what was compared.
-    const rest = characters.length > most ? OPEN : "(?:[&#].*)?$";
-    const regex = `${beginOf(end)}(?:.*&)?state=${compared}${rest}`;
+    const rest = characters.length > most ? ".*$" : "(?:[&#].*)?$";
+    const regex = `^${escaped(origin + pathname)}\\?(?:.*&)?state=${compared}${rest}`;
     const can = { regex, isCaseSensitive: true, requireCapturing: true };
     if ((await chrome.declarativeNetRequest.isRegexSupported(can)).isSupported) return regex;
   }
@@ -160,7 +140,7 @@ async function nextOne() {
   const rules = await chrome.declarativeNetRequest.getSessionRules();
   const alarm = await chrome.alarms.get(ALARM);
   const rule = rules.find(({ id }) => id === CATCH);
-  if (!rule || !alarm || !(await getServices()).includes(serviceOf(rule))) return null;
+  if (!rule || !alarm || !(await listed()).includes(serviceOf(rule))) return null;
   // An alarm may ring a moment early. One further away than it was ever set is
   // from before the clock was changed.
   const left = alarm.scheduledTime - Date.now();
@@ -184,56 +164,86 @@ async function read(name) {
 const write = (name, list) =>
   list.length > 0 ? chrome.storage.session.set({ [name]: list }) : chrome.storage.session.remove(name);
 
-// Ends at which nothing is caught, `{ end, until }`. If the clock was set back meanwhile, it is
-// not for longer than it ever was.
-async function readBlocked() {
-  const { blocked } = await chrome.storage.local.get("blocked");
-  const now = Date.now();
-  return (blocked ?? []).filter(({ until }) => until > now).map(({ end, until }) => ({ end, until: Math.min(until, now + MOST_EXPECTING) }));
+// If the disk cannot be read or written, nobody knows whose a port is: then nothing is caught.
+async function onDisk(work) {
+  try {
+    return await work();
+  } catch (error) {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [...RULES, ...EXPECTED] });
+    throw error;
+  }
 }
-const isBlockedAt = (blocked, place) => blocked.some(({ end }) => end === place || end === ALL_ENDS);
-const blocking = ({ end }, at) => ({
+const listed = () => onDisk(getServices);
+// Whose each port is, `{ port, service, until }`. If the clock was set back meanwhile, it is not for
+// longer than it ever was.
+async function readPorts() {
+  const { ports } = await onDisk(() => chrome.storage.local.get("ports"));
+  const now = Date.now();
+  return (ports ?? []).filter(({ until }) => until > now).map((one) => ({ ...one, until: Math.min(one.until, now + MOST_EXPECTING) }));
+}
+const writePorts = (ports) => onDisk(() => (ports.length > 0 ? chrome.storage.local.set({ ports }) : chrome.storage.local.remove("ports")));
+
+const isSamePort = (one, other) => one === other || one === ANY_PORT || other === ANY_PORT;
+const isDisputed = (one, other) => one.service !== other.service && isSamePort(one.port, other.port);
+// The ports that two services have, `{ port, until }`.
+function blockedOf(ports) {
+  const isBlocked = (one) => ports.some((other) => isDisputed(one, other) && (one.port !== ANY_PORT || other.port === ANY_PORT));
+  return [...new Map(ports.filter(isBlocked).map(({ port, until }) => [port, { port, until }])).values()];
+}
+const isBlockedAt = (blocked, port) => blocked.some((one) => isSamePort(one.port, port));
+
+const blocking = ({ port }, at) => ({
   id: BLOCKED[at],
   priority: LEAVE_FIRST,
-  condition: { regexFilter: end === ALL_ENDS ? LOCAL : `^${escaped(end)}(?:[?#].*)?$`, isUrlFilterCaseSensitive: true, resourceTypes: ["main_frame"] },
+  condition: {
+    regexFilter: port === ANY_PORT ? LOCAL : LOCAL.replace("(:[0-9]+)?", port === "80" ? "(:80)?" : `:${port}`),
+    resourceTypes: ["main_frame"],
+  },
   action: { type: "allow" },
 });
-// Makes their rules and their end agree with what is stored.
+// Makes the rules of those that two services have, and when that is over, agree with the disk.
 async function block() {
-  const blocked = await readBlocked();
-  if (blocked.length > 0) await chrome.alarms.create(UNBLOCK, { when: Math.min(...blocked.map(({ until }) => until)) + 1 });
-  else await chrome.alarms.clear(UNBLOCK);
-  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: BLOCKED, addRules: blocked.map(blocking) });
-  if (blocked.length > 0) await chrome.storage.local.set({ blocked });
-  else await chrome.storage.local.remove("blocked");
+  const ports = await readPorts();
+  await writePorts(ports);
+  const blocked = blockedOf(ports);
+  const all = blocked.length > BLOCKED.length ? [{ port: ANY_PORT }] : blocked;
+  await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: BLOCKED, addRules: all.map(blocking) });
+  if (ports.length > 0) await chrome.alarms.create(PORT_OVER, { when: Math.min(...ports.map(({ until }) => until)) + 1 });
+  else await chrome.alarms.clear(PORT_OVER);
   return blocked;
 }
-// From now on nothing is caught at these ends, for as long as a sign-in may take that ends there.
-async function blockAt(places) {
-  let blocked = await readBlocked();
+
+// Notes that these ports, `{ port, service }`, are those of these services from now on, before
+// anything else happens. Returns at which nothing is caught.
+async function take(wanted) {
   const expected = await readExpected();
   const until = Date.now() + MOST_EXPECTING;
-  for (const place of places) {
-    const hasRoom = blocked.length < BLOCKED.length - 1 || blocked.some(({ end }) => end === place);
-    const mine = hasRoom && place.length <= LONGEST_END ? place : ALL_ENDS;
-    blocked = [...blocked.filter(({ end }) => end !== mine), { end: mine, until }];
+  let ports = await readPorts();
+  for (const { port, service } of wanted) {
+    const [mine, others] = [true, false].map((isMine) => ports.filter((one) => (one.service === service) === isMine));
+    const left = [...mine.filter((one) => one.port !== port), { port, service, until }];
+    const isAny = left.length > MOST_PORTS || left.some((one) => one.port === ANY_PORT);
+    ports = [...others, ...(isAny ? [{ port: ANY_PORT, service, until }] : left)];
   }
-  await chrome.storage.local.set({ blocked });
-  await tidy();
+  // One that two have is blocked until the longer time is over.
+  const longest = (one) => Math.max(one.until, ...ports.filter((other) => isDisputed(one, other)).map((other) => other.until));
+  await writePorts(ports.map((one) => ({ ...one, until: longest(one) })));
+  const { blocked } = await tidy();
   // The pages that opened them have said that it goes by itself.
-  for (const { filter, service, tab } of expected) {
-    const place = placeOf(filter);
-    if (tab === undefined || !isBlockedAt(blocked, place)) continue;
-    await chrome.tabs.sendMessage(tab, { kind: "blocked", service, end: place }, { frameId: 0 }).catch(() => {});
+  for (const { at, service, tab } of expected) {
+    const port = portOf(new URL(`http://${at}`));
+    if (tab === undefined || !isBlockedAt(blocked, port)) continue;
+    await chrome.tabs.sendMessage(tab, { kind: "blocked", service, port }, { frameId: 0 }).catch(() => {});
   }
+  return blocked;
 }
 
-// Leaves only these, of `{ rule, until, at, windows, tab, isOwn }`, and `added`, the rule of one
+// Leaves only these, of `{ rule, until, at, windows, tab }`, and `added`, the rule of one
 // that is new.
 async function expectOnly(list, added = []) {
   const left = new Set(list.map(({ rule }) => rule));
   // First what ends them.
-  await write("expected", list.map(({ rule, until, at, windows, tab, isOwn }) => ({ rule, until, at, windows, tab, isOwn })));
+  await write("expected", list.map(({ rule, until, at, windows, tab }) => ({ rule, until, at, windows, tab })));
   if (list.length > 0) await chrome.alarms.create(EXPECTING_ALARM, { when: Math.min(...list.map(({ until }) => until)) });
   else await chrome.alarms.clear(EXPECTING_ALARM);
   const replaced = added.map(({ id }) => id);
@@ -248,16 +258,16 @@ async function readExpected() {
   const now = Date.now();
   const all = await chrome.declarativeNetRequest.getSessionRules();
   const rules = new Map(all.filter(({ id }) => EXPECTED.includes(id)).map((rule) => [rule.id, rule]));
-  const [services, blocked] = [await getServices(), await readBlocked()];
+  const [services, blocked] = [await listed(), blockedOf(await readPorts())];
   const list = (await read("expected")).filter(({ rule }) => rules.has(rule)).map((one) => {
     const rule = rules.get(one.rule);
     return { ...one, service: serviceOf(rule), filter: rule.condition.regexFilter };
   });
   return list.filter(
-    ({ service, until, at, filter }) =>
+    ({ service, until, at }) =>
       services.includes(service) &&
       !services.includes(`http://${at}`) &&
-      !isBlockedAt(blocked, placeOf(filter)) &&
+      !isBlockedAt(blocked, portOf(new URL(`http://${at}`))) &&
       until > now &&
       until <= now + MOST_EXPECTING + 1000,
   );
@@ -270,7 +280,7 @@ async function tidy() {
   const waits = await nextOne();
   if (waits === null) await endNext();
   // One may have been added since.
-  else await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: LEAVE_SERVICES, addRules: leaving(await getServices()) });
+  else await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: LEAVE_SERVICES, addRules: leaving(await listed()) });
   const expected = await readExpected();
   await expectOnly(expected);
   const isWaiting = waits !== null || expected.length > 0;
@@ -296,18 +306,18 @@ async function endNext() {
   await chrome.alarms.clear(ALARM);
 }
 
-// What the button began for another service goes on: only a press ends that.
+// What the button began for another service goes on.
 async function endNextOf(service) {
   if ((await nextOne())?.service === service) await endNext();
 }
 
 export const wait = (service) =>
   alone(async () => {
-    const services = await getServices();
+    const services = await listed();
     if (!services.includes(service) || !(await isAllowed())) throw new Error("it is not set up");
-    // What other pages wait for comes before this. So it has to be theirs for sure.
-    const unsure = (await readExpected()).filter((one) => one.service !== service && !one.isOwn);
-    if (unsure.length > 0) await blockAt(unsure.map(({ filter }) => placeOf(filter)));
+    // It could be any of those that the others have opened.
+    const theirs = (await readPorts()).filter((one) => one.service !== service);
+    await take(theirs.map(({ port }) => ({ port, service })));
     // The end first: a rule without one would stay.
     await chrome.alarms.create(ALARM, { when: Date.now() + MOST });
     await chrome.alarms.create(LOOK, { periodInMinutes: 1 });
@@ -317,51 +327,43 @@ export const wait = (service) =>
   });
 
 // Waits for the one sign-in that ends at `end` with this `state`, and says whether it does:
-// `isExpected`, and `isBlocked` if nothing is caught there for a while. If somebody has pressed
-// the button for the same service before, it was for this one: what else opens on localhost is
-// left alone from now on. `service` is whose page has opened it, in this `tab`, as the browser says.
+// `isExpected`, and `isBlocked` if nothing is caught at that port for a while. If somebody has
+// pressed the button for the same service before, it was for this one: what else opens on localhost
+// is left alone from now on. `service` is whose page has opened it, in this `tab`, as the browser says.
 export const expect = (end, state, service, tab) =>
   alone(async () => {
-    const services = await getServices();
-    const url = endOf(end, services);
-    if (!url || !services.includes(service) || !(await isAllowed())) return { isExpected: false };
-    const place = url.origin + url.pathname;
-    const blockIt = async () => {
-      await blockAt([place]);
-      return { isExpected: false, isBlocked: true };
-    };
-    // This one is under way too, and so it is for longer.
-    if (isBlockedAt(await readBlocked(), place)) return blockIt();
-
-    // Without a `state`, or with one to be guessed, it could be that of any program on this computer.
-    const hasState = typeof state === "string" && state.length >= LEAST_STATE;
-    const isUsual = place.length <= LONGEST_END && !url.username && !url.password;
-    const regexFilter = hasState && isUsual ? await expressionFor(place, state) : null;
-    // Whether nobody else's can be taken for it: compared as a whole.
-    const isOwn = regexFilter !== null && !regexFilter.endsWith(OPEN);
-    const expected = await readExpected();
-    // The page opens it whatever this says. So the rule of another service could take its code
-    // there, or this one that of another's.
-    const address = typeof state === "string" ? `${place}?state=${encodeURIComponent(state.toWellFormed())}` : place;
-    const isTaken = ({ filter }) => new RegExp(filter).test(address) || (regexFilter !== null && isAlike(filter, regexFilter));
+    const url = endOf(end);
+    if (!url) return { isExpected: false };
+    // First of all, whatever becomes of it: the page opens it in any case.
+    const port = portOf(url);
     const next = await nextOne();
-    const isUnsure = next !== null && next.service !== service && !isOwn;
-    if (isUnsure || expected.some((one) => one.service !== service && isTaken(one))) return blockIt();
+    const blocked = await take([service, next?.service ?? service].map((one) => ({ port, service: one })));
+    if (isBlockedAt(blocked, port)) return { isExpected: false, isBlocked: true };
+
+    // A page that was open when the permission was taken away still speaks.
+    const services = await listed();
+    if (!services.includes(service) || services.includes(url.origin)) return { isExpected: false };
+    if (!(await isAllowed()) || !(await isLinked(service))) return { isExpected: false };
+    // Without a `state` it could be that of any program on this computer.
+    const isUsual = end.length <= LONGEST_END && !url.username && !url.password;
+    const hasState = typeof state === "string" && state.length > 0 && state.length <= LONGEST_STATE;
+    const regexFilter = isUsual && hasState ? await expressionFor(url, state) : null;
     if (!regexFilter) return { isExpected: false };
 
     const condition = { regexFilter, isUrlFilterCaseSensitive: true, resourceTypes: ["main_frame"], requestMethods: ["get"] };
     // The oldest of this service goes when there are too many.
-    const others = expected.filter(({ filter }) => filter !== regexFilter);
+    const others = (await readExpected()).filter(({ filter }) => filter !== regexFilter);
     const mine = others.filter((one) => one.service === service);
     const tooMany = mine.slice(0, Math.max(0, mine.length + 1 - MOST_EXPECTED));
     const left = others.filter((one) => !tooMany.includes(one));
     const rule = EXPECTED.find((id) => !left.some((other) => other.rule === id));
     const windows = (await chrome.windows.getAll()).map(({ id }) => id);
     await expectOnly(
-      [...left, { rule, until: Date.now() + MOST_EXPECTING, at: url.host, windows, tab, isOwn }],
-      [{ id: rule, priority: EXACT_FIRST, condition, action: redirectTo(service) }],
+      [...left, { rule, until: Date.now() + MOST_EXPECTING, at: url.host, windows, tab }],
+      [{ id: rule, priority: CATCH_FIRST, condition, action: redirectTo(service) }],
     );
-    await endNextOf(service);
+    // Only for this service: with another one's the port would be blocked.
+    await endNext();
     await tidy();
     return { isExpected: true };
   });
@@ -387,15 +389,14 @@ export const stopFor = (service, isAll) =>
 export const caught = ({ timeStamp, url, tabId }) =>
   alone(async () => {
     // It was left alone.
-    const { origin, pathname } = new URL(url);
-    if (isBlockedAt(await readBlocked(), origin + pathname)) return;
+    if (isBlockedAt(blockedOf(await readPorts()), portOf(new URL(url)))) return;
     const expected = await readExpected();
     const mine = expected.find(({ filter }) => new RegExp(filter).test(url));
     if (mine && timeStamp >= mine.until - MOST_EXPECTING) {
       await forget([{ tab: tabId, windows: mine.windows, service: mine.service, until: Date.now() + MOST_CLOSING }]);
       await expectOnly(expected.filter((one) => one !== mine));
       // Also if it was pressed after "Open": one sign-in has come.
-      await endNextOf(mine.service);
+      await endNext();
       await tidy();
       return;
     }
@@ -421,5 +422,5 @@ export const closeWindow = (tab, service) =>
 // Makes the rules, their ends and the icon agree, whatever happened before, and says
 // what it waits for: `waits` is for the next page, with until when, or null, and `expects`
 // has each sign-in that was opened, with where it ends and until when. Both have their service.
-// `blocked` has the ends at which nothing is caught, and until when.
+// `blocked` has the ports at which nothing is caught, and until when.
 export const settle = () => alone(tidy);

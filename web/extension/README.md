@@ -28,21 +28,19 @@ Nothing is published, and no address is built in.
   `localhost` is left alone, also a program of your own computer that signs in at the same port. Five can be open at
   once for each service; of more, the last ones.
 - Of a long `state` only the beginning is compared, as much as the browser takes: in Chromium 16 to 80 characters. A
-  few it refuses altogether, for example one of umlauts. A sign-in without a `state`, or with one of fewer than 16
-  characters, is not waited for either, as it could be that of any program. The page of the service then says that the
-  button is needed.
+  few it refuses altogether, for example one of umlauts. A sign-in without a `state` is not waited for either, as it
+  could be that of any program. The page of the service then says that the button is needed.
 - **It goes to the service whose page has opened it**, and never to another. Who that is says the browser, not the page.
-  Several services can wait at the same time, also for the same port: the `state` tells them apart.
-- **If it cannot tell sign-ins of two services apart, neither is taken.** Their `state` begins alike, as far as it is
-  compared. Or the button waits for one service, and the page of another opens a sign-in that has no `state`, a short
-  one, or one too long to compare as a whole. From then on nothing at all is taken where they end (host, port and
-  path), for ten minutes from the last one, also by the button and after a restart of the browser. Both pages and the
-  popup say so: copy the address and finish it by hand. Twenty such ends are kept; of more, nothing is taken on
-  `localhost` at all.
-- A service on the list can do that to the others on purpose, as its page can open sign-ins without a press. Then
-  nothing goes to a wrong place, but nothing is taken there either: remove that service.
-- It knows only of sign-ins that were opened with "Open". One that was opened in another way, and looks like one that a
-  service has opened, goes to that service.
+- **A port belongs to one service for ten minutes.** If a second service opens a sign-in that ends at the same port in
+  that time, neither is brought, and nothing else is taken there until ten minutes after the last one, also after a
+  restart of the browser. The button waits for any port: while it waits for one service, or if another has opened a
+  sign-in in the last ten minutes, that one's port is left alone too. Both pages and the popup say so: copy the address
+  and finish it by hand. Most programs, Claude too, take a port by chance, so this is rare.
+- A service on the list can bring that about on purpose, as its page can open sign-ins without a press. Then nothing
+  goes to a wrong place, but nothing is taken there either: remove that service, and wait ten minutes.
+- Twenty ports are noted for each service. One with more counts as having every port.
+- It knows only of sign-ins that were opened with "Open", in a page that it could hear. One that was opened in another
+  way, and has the port, path and `state` of one that a service has opened, goes to that service.
 - The page of the service that has opened it compares the whole `state`, and hands the address to the program. If that
   page was closed or loaded again, if the `state` has fewer than 16 characters, or if the program that asked does not
   itself wait for the sign-in (it may only have opened a link), `/finish` asks as it does after the button.
@@ -50,9 +48,8 @@ Nothing is published, and no address is built in.
 - **After its own button was pressed** it takes the next page on `localhost`, whichever program it is for, also one of
   your own computer. It waits for five minutes at most. With several services the popup says for which one, and lets
   you choose another before you press: first it is that of the tab in front, or else the one for which the button was
-  pressed last. "Open" in the same service ends this: then only that sign-in is taken. "Open" in another one does not:
-  its sign-in goes there, and the button still waits for the next. It also ends with any sign-in that has come, unless
-  that was another service's.
+  pressed last. "Open" in the same service ends this: then only that sign-in is taken. "Open" in another one does not,
+  and its sign-in is not brought. It also ends with any sign-in that has come.
 - The icon says `ON` while it waits, and the button then ends all of it. It also ends when the browser is closed. If
   the computer sleeps meanwhile, it should end within a minute after it wakes. If its clock is set back meanwhile,
   Chromium waits longer by as much, or until the popup is opened: its alarms go by the clock.
@@ -68,7 +65,7 @@ Nothing is published, and no address is built in.
   page `/finish` does. If `/finish` sent the browser on to another address, that one would get it. So an address is
   only saved if its `/finish` answers itself, see [below](#a-proxy-with-a-sign-in-of-its-own).
 - On disk it stores the addresses of the services, ten at most, and with several for which one the button was pressed
-  last. Where sign-ins could be mixed up, see above, it stores the end and until when, and nothing of the `state`. It
+  last. For ten minutes it stores the port at which a sign-in ends, its service and the time, and nothing else of it. It
   reads no page. With several services the popup looks at the address of the tab in front, to suggest that service.
   While it waits for a sign-in from "Open", the browser keeps in memory where that ends, its `state`, until when it
   waits, the number of the service's tab, and the numbers of the windows that were open before. For a minute after the

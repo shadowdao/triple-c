@@ -29,8 +29,8 @@
   const listen = (event) => void hear(event).catch(() => {});
   window.addEventListener("message", listen);
   // One that this page has opened is not brought after all.
-  const pass = ({ kind, service, end }) => {
-    if (kind === "blocked" && service === location.origin) say({ kind, end });
+  const pass = ({ kind, service, port }) => {
+    if (kind === "blocked" && service === location.origin) say({ kind, port });
   };
   chrome.runtime.onMessage.addListener(pass);
   globalThis.leavePage = () => {

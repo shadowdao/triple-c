@@ -248,13 +248,13 @@ function addOffer(mine, { href, host, isOfSystem, signIn, isLink = false, isWait
       if (isWaited) offer.signIn = signIn;
       const rest = "If it ends at a page that your browser cannot open, copy the whole address of that page and finish it here.";
       // Also if that is known only later.
-      offer.sayBlocked = (end) => {
-        if (end !== signIn.end) return;
-        tellIn(about, "Your browser extension cannot tell this sign-in from one of another service. So it does not bring it.", rest);
+      offer.sayBlocked = (port) => {
+        if (port !== (new URL(signIn.end).port || "80")) return;
+        tellIn(about, "Another service has opened a sign-in that ends at the same port. So your browser extension brings neither.", rest);
         offer.finish.className = "primary";
       };
       if (answer === "blocked") {
-        tellIn(about, "It was opened in a new tab. Your browser extension cannot tell this sign-in from one of another service. So it does not bring it.", rest);
+        tellIn(about, "It was opened in a new tab. Another service has opened a sign-in that ends at the same port. So your browser extension brings neither.", rest);
       } else if (!isBrought) {
         const canWait = canTake && theExtension.version !== null;
         const hint = "Your browser extension cannot wait for this one by itself: press “Wait for a sign-in” in it before you sign in.";

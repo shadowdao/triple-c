@@ -26,11 +26,9 @@ chrome.permissions.onRemoved.addListener(async ({ origins }) => {
 // speak in its place, and only the browser says who it is.
 async function answer({ kind, end, state }, { id, origin, frameId, tab }) {
   if (id !== chrome.runtime.id || !tab || frameId !== 0 || !(await getServices()).includes(origin)) return false;
-  // A page that was open when the permission was taken away still speaks.
-  if (!(await isLinked(origin))) return false;
   // For which service it is, the page does not say.
   if (kind === "expect") return expect(end, state, origin, tab.id);
-  if (kind === "close") await closeWindow(tab.id, origin);
+  if (kind === "close" && (await isLinked(origin))) await closeWindow(tab.id, origin);
   return false;
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {

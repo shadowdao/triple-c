@@ -3992,9 +3992,9 @@ const TESTS = {
     await reads(offer, "Your browser extension cannot wait for this one by itself: press “Wait for a sign-in” in it before you sign in.");
     await areOffered(page, "claude.example");
     await button(offer, "Dismiss").click();
-    // It cannot tell it from one of another service: then its button would not help.
+    // Another service has one at this port: then its button would not help.
     const old = "copy the whole address of that page and finish it here";
-    const alike = "Your browser extension cannot tell this sign-in from one of another service. So it does not bring it.";
+    const alike = "Another service has opened a sign-in that ends at the same port. So your browser extension brings neither.";
     await page.evaluate(() => (globalThis.extensionSays = "blocked"));
     await asksFor(page, signInAt(8250, "alike-0123456789ab"));
     await areOffered(page, "claude.example");
@@ -4015,18 +4015,18 @@ const TESTS = {
     await (await opened).close();
     await reads(offer, "Sign in in the window that has opened.");
     // Until the page has heard it: messages come one after the other.
-    const says = (end) =>
+    const says = (port) =>
       page.evaluate(
-        (end) =>
+        (port) =>
           new Promise((resolve) => {
             addEventListener("message", resolve, { once: true });
-            postMessage({ from: "triple-c-sign-in", kind: "blocked", end }, location.origin);
+            postMessage({ from: "triple-c-sign-in", kind: "blocked", port }, location.origin);
           }),
-        end,
+        port,
       );
-    await says("http://localhost:8251/callback");
+    await says("8251");
     check(!(await offer.textContent()).includes(alike), "it is another one that is meant");
-    await says("http://localhost:8250/callback");
+    await says("8250");
     await reads(offer, alike);
     await reads(offer, old);
     await areOffered(page, "claude.example");

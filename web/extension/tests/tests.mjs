@@ -41,8 +41,8 @@ const stateOf = (own) =>
   });
 const isIdle = async (own) => {
   const state = await stateOf(own);
-  // One alarm may be left, by which it forgets which window it may close.
-  const alarms = Object.keys(state.alarms).filter((name) => name !== "forget");
+  // Two alarms may be left: by them it forgets which window it may close, and whose a port was.
+  const alarms = Object.keys(state.alarms).filter((name) => !["forget", "port-over"].includes(name));
   return state.rules === 0 && state.badge === "" && alarms.length === 0;
 };
 const idle = (own) => until("it no longer waits", () => isIdle(own));
@@ -56,6 +56,12 @@ async function add(browser, own, address) {
   await own.fill("Address of the service", address);
   await press(browser, own, "Add", address.trim());
 }
+// What the button began is over, and so many rules are left.
+const idleBut = (own, rules) =>
+  until("the button waits no more", async () => {
+    const state = await stateOf(own);
+    return state.badge === "" && state.rules === rules;
+  });
 async function press(browser, own, name, address) {
   const asks = browser.answer && !address.startsWith("http://localhost") && !(await isGranted(own, address));
   await own.click(name);
@@ -120,6 +126,15 @@ const isBlocked = async (tab, end, state) => {
   const { isExpected, isBlocked } = (await says(tab, { kind: "expect", end, state }, "expected")) ?? {};
   return isExpected === false && isBlocked === true;
 };
+// As if the ten minutes were over.
+const forgetPorts = (own) =>
+  own.evaluate(async () => {
+    const { settle, stop } = await import(chrome.runtime.getURL("waiting.js"));
+    await stop();
+    await chrome.storage.local.remove("ports");
+    await settle();
+  });
+const portsOf = async (own) => ((await stateOf(own)).stored.ports ?? []).map(({ port, service }) => `${port} ${service}`).sort().join();
 // As the button does it. In a page that has just come: one that was left has nothing.
 const waitFor = (own, service) => own.evaluate(async (one) => (await import(chrome.runtime.getURL("waiting.js"))).wait(one), service);
 // Whom these reach: neither service, but what listens on this computer.
@@ -285,6 +300,7 @@ const TESTS = {
       JSON.stringify({ from: "a program", to: "http://localhost:1/x?y=z", n: "0123456789".repeat(9) }),
       "a b+c/d=".repeat(20),
       "x".repeat(300),
+      "xyz&iss=https://provider.example#50%",
     ];
     for (const state of states) {
       const address = `${local}/callback?code=1&state=${encodeURIComponent(state)}`;
@@ -298,6 +314,10 @@ const TESTS = {
     await expects(terminal, `${local}/callback`, `${"x".repeat(42)}1`);
     await tab.go(`${local}/callback?state=${"x".repeat(42)}2`);
     check((await tab.title()) === "Program", "it caught one that begins alike");
+    // What is after the `state` is not a part of it.
+    await expects(terminal, `${local}/callback`, "xyz&iss=https://provider.example");
+    await tab.go(`${local}/callback?state=xyz&iss=https%3A%2F%2Fprovider.example&code=1`);
+    check((await tab.title()) === "Program", "it caught one with another state");
   },
 
   async what_is_no_end_of_a_sign_in_is_not_expected({ browser, servers, local }) {
@@ -602,7 +622,9 @@ const TESTS = {
     await isGiven(tab, address);
     await idle(own);
     await isClean("caught");
-    check((await own.evaluate(async () => Object.keys(await chrome.storage.local.get()))).join() === "services", "it stored more");
+    const { stored } = await stateOf(own);
+    check(Object.keys(stored).sort().join() === "closing,ports,services", `it stored more: ${Object.keys(stored)}`);
+    check(stored.ports.length === 1 && Object.keys(stored.ports[0]).sort().join() === "port,service,until", "more than the port is noted");
   },
 
   async a_sign_in_that_a_provider_ends_at_localhost_goes_to_the_service({ browser, servers, address }) {
@@ -1175,268 +1197,332 @@ const TESTS = {
     check(!(await last.text()).includes("Let it take sign-ins by itself"), "it still asks");
   },
 
-  async two_services_wait_at_the_same_port_and_each_gets_its_own({ browser, servers, local }) {
+  async two_services_wait_at_two_ports_and_each_gets_its_own({ browser, servers, local, more }) {
     const own = await setUp(browser, servers, servers.service, servers.other);
     const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
-    const of = (name) => `${local}/callback?code=1&state=${name}-0123456789abc`;
-    await expects(one, of("one"), "one-0123456789abc");
-    await expects(other, of("other"), "other-0123456789abc");
-    check((await stateOf(own)).rules === 2, "only one waits");
+    const of = (place) => `${place}/callback?code=1&state=${encodeURIComponent(STATE)}`;
+    await expects(one, of(local), STATE);
+    // Its own may share a port.
+    await expects(one, of(local), "another");
+    await expects(other, of(more), STATE);
+    check((await stateOf(own)).rules === 3, "not all are waited for");
     const tab = await browser.open();
     const arrives = async (address, service) => {
       await tab.go(address);
       await isGiven(tab, address);
       check((await tab.url()) === `${service}/finish`, `it went to ${await tab.url()}`);
     };
-    await arrives(of("other"), servers.other);
-    await until("one still waits", async () => (await stateOf(own)).rules === 1);
-    await arrives(of("one"), servers.service);
+    await arrives(of(more), servers.other);
+    await until("the first two still wait", async () => (await stateOf(own)).rules === 2);
+    await arrives(of(local), servers.service);
+    await arrives(of(local).replace(encodeURIComponent(STATE), "another"), servers.service);
     await idle(own);
     // What the page says of a service changes nothing: the browser knows whose page it is.
-    const message = { kind: "expect", end: `${local}/callback`, state: "one-0123456789abc", service: servers.service, origin: servers.service };
+    const message = { kind: "expect", end: `${more}/callback`, state: STATE, service: servers.service, origin: servers.service };
     check((await says(other, message, "expected")).isExpected === true, "it does not wait");
-    await arrives(of("one"), servers.other);
+    await arrives(of(more), servers.other);
     await idle(own);
   },
 
-  async sign_ins_that_look_alike_go_to_neither_service({ browser, servers, local }) {
+  // Whatever a page says of its sign-in, and whatever became of the one before.
+  async at_a_port_that_two_services_have_nothing_is_caught({ browser, servers, local }) {
     const own = await setUp(browser, servers, servers.service, servers.other);
     const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
-    // What each page hears of the end that is blocked.
+    const end = `${local}/callback`;
+    const form = (state) => `${end}?code=SECRET&${new URLSearchParams({ state })}`;
+    const pad = "example-tool/callback/".repeat(14);
+    const json = (n) => JSON.stringify({ app: "example-tool", redirect: "/callback", nonce: n });
+    const spaced = (n) => `{"app": "example-tool", "about": "${"sign in to the example tool ".repeat(11)}", "nonce": "${n}"}`;
+    const round = (n) => `${"example(tool)/callback/".repeat(14)}${n}`;
+    const known = "state=xyz&iss=https%3A%2F%2Fprovider.example&code=SECRET";
+    const usesUp = (state) => async () => {
+      const tab = await browser.open();
+      await tab.go(form(state));
+      await until("it was brought", async () => (await tab.url()) === `${servers.service}/finish`);
+      await tab.close();
+    };
+    const inOwn = (work) => () => own.evaluate(work, servers.service);
+    const all = [
+      // The address at which the first one's ends, the `state` of the first and of the other, and
+      // what happens in between.
+      ["the same", form(STATE), STATE, STATE],
+      ["nothing alike", form(STATE), STATE, "something-else-0123"],
+      ["long ones that begin alike", form(`${pad}a`), `${pad}a`, `${pad}b`],
+      ["more parameters in it", `${end}?${known}`, "xyz", "xyz&iss=https://provider.example"],
+      ["only more parameters", `${end}?${known.replace("xyz", "")}`, "", "&iss=https://provider.example"],
+      ["a plus for a space", form(spaced("a")), spaced("a"), spaced("b").replaceAll(" ", "+")],
+      ["encoded", form(round("a")), round("a"), round("b").replaceAll("(", "%28").replaceAll(")", "%29")],
+      ["too long to wait for", form(`${pad}${"x".repeat(4096)}`), `${pad}${"x".repeat(4096)}`, `${pad}b`],
+      ["none", form(STATE), null, STATE],
+      ["another host and path", form(STATE).replace("localhost", "127.0.0.1"), STATE, STATE, null, end.replace("localhost", "127.0.0.1").replace("callback", "other")],
+      ["used up", form(json("a")), json("a"), json("b"), usesUp(json("a"))],
+      ["used up, long", form(`${pad}a`), `${pad}a`, `${pad}b`, usesUp(`${pad}junk`)],
+      ["stopped", form(STATE), STATE, STATE, inOwn(async () => (await import(chrome.runtime.getURL("waiting.js"))).stop())],
+      ["pushed out", form(STATE), STATE, STATE, async () => {
+        for (let n = 0; n < 5; n += 1) await expects(one, end.replace(servers.localPort, servers.morePort), `more-${n}`);
+      }],
+      ["removed and added", form(STATE), STATE, STATE, inOwn(async (service) => {
+        const [{ addService, removeService }, { settle }] = await Promise.all(["service.js", "waiting.js"].map((name) => import(chrome.runtime.getURL(name))));
+        await removeService(service);
+        await settle();
+        await addService(service);
+        await settle();
+      })],
+      ...(browser.stopBackground ? [["its background was ended", form(STATE), STATE, STATE, async () => {
+        const home = await own.url();
+        await own.go("about:blank");
+        await browser.stopBackground();
+        await own.go(home);
+      }]] : []),
+    ];
+    for (const [name, address, first, second, between, otherEnd = end] of all) {
+      for (const [a, b] of [[one, other], [other, one]]) {
+        await forgetPorts(own);
+        const isFirst = a === one;
+        // In the other order nothing happens in between.
+        if (!isFirst && between) continue;
+        const [of_a, of_b] = isFirst ? [[end, first], [otherEnd, second]] : [[otherEnd, second], [end, first]];
+        await isExpected(a, ...of_a);
+        await between?.();
+        check(await isBlocked(b, ...of_b), `${name}: the ${isFirst ? "other" : "first"} one is waited for`);
+        await reachNobody(browser, [address]);
+        // Nor for whoever tries again.
+        for (const tab of [a, b]) check(await isBlocked(tab, end, STATE), `${name}: it is waited for later`);
+        await reachNobody(browser, [address, form(STATE)]);
+        // The five at another port go on.
+        check((await stateOf(own)).rules === (name === "pushed out" ? 6 : 1), `${name}: something is left`);
+      }
+    }
+  },
+
+  async two_at_the_same_moment_go_to_neither({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    for (let round = 0; round < 5; round += 1) {
+      await forgetPorts(own);
+      // Each page asks by itself at the same time: the driver of Firefox does one thing at a time.
+      const at = Date.now() + 2000;
+      for (const tab of [one, other]) {
+        await tab.evaluate(
+          ([to, end, state, at]) => {
+            window.said = null;
+            const id = Math.random();
+            addEventListener("message", ({ data }) => {
+              if (data?.from === to && data.id === id) window.said = data.isExpected;
+            });
+            setTimeout(() => postMessage({ to, id, kind: "expect", end, state }, location.origin), at - Date.now());
+          },
+          [NAME, `${local}/callback`, STATE, at],
+        );
+      }
+      const both = [];
+      for (const tab of [one, other]) {
+        await until("it is answered", () => tab.evaluate(() => window.said !== null));
+        both.push(await tab.evaluate(() => window.said));
+      }
+      check(both.filter((is) => is === true).length <= 1, "both are waited for");
+      check((await portsOf(own)).split(",").length === 2 && (await stateOf(own)).rules === 1, "one still waits");
+      await reachNobody(browser, [`${local}/callback?code=1&state=${encodeURIComponent(STATE)}`]);
+    }
+  },
+
+  async both_pages_and_the_popup_say_that_a_port_is_left_alone({ browser, servers, local, more }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
     for (const tab of [one, other]) {
       await tab.evaluate(() => {
         window.told = [];
-        addEventListener("message", ({ data }) => data?.kind === "blocked" && data.from && window.told.push(data.end));
+        addEventListener("message", ({ data }) => data?.kind === "blocked" && data.from && window.told.push(data.port));
       });
     }
     const told = (tab) => tab.evaluate(() => window.told.join());
-    const at = (end, state) => `${end}?code=1&state=${encodeURIComponent(state)}`;
-    // Longer than what any browser compares, and as some programs make theirs: how much of that
-    // is compared, each browser says itself.
-    const long = (n) => `${"x".repeat(300)}${n}`;
-    const json = (n) => JSON.stringify({ provider: "example", return_to: "/settings/connections", workspace: "main", nonce: `0123456789${n}` });
-    let count = 0;
-    for (const [name, make] of [["long", long], ["json", json]]) {
-      const end = `${local}/${name}`;
-      await expects(one, end, make(1));
-      if (name === "json" && (await isExpected(other, end, make(2)))) {
-        // Compared as a whole: each gets its own.
-        const tab = await browser.open();
-        for (const [n, service] of [[1, servers.service], [2, servers.other]]) {
-          await tab.go(at(end, make(n)));
-          await isGiven(tab, at(end, make(n)));
-          check((await tab.url()) === `${service}/finish`, "it went to the other one");
-        }
-        continue;
-      }
-      if (name === "long") check(await isBlocked(other, end, make(2)), "both are waited for");
-      count += 1;
-      await until("the first page hears of it", async () => (await told(one)).endsWith(end));
-      // A third, whatever its `state`: a rule for it would be no harm, but nobody could say when it ends.
-      check(await isBlocked(one, end, STATE), "one is waited for there");
-      await reachNobody(browser, [at(end, make(1)), at(end, make(2)), at(end, STATE), end]);
-    }
+    await expects(one, `${local}/callback`, STATE);
+    await expects(one, `${more}/callback`, STATE);
+    check(await isBlocked(other, `${local}/other`, STATE), "both are waited for");
+    await until("the first page hears of it", async () => (await told(one)) === String(servers.localPort));
     check((await told(other)) === "", "the other page hears what it knows");
-    const { stored, badge } = await stateOf(own);
-    check(stored.blocked.length === count && badge === "", `${JSON.stringify(stored.blocked)}, "${badge}"`);
-    check(stored.blocked.every((all) => Object.keys(all).sort().join() === "end,until"), "more than end and time is stored");
-    check(!JSON.stringify(stored).includes("xxx"), "a state is stored");
-    check(stored.blocked[0].end === `${local}/long`, "it is another end");
-    // Not by the button either, for one or the other, and the popup says why. Other ends are.
     const popup = await browser.openOwn("popup.html");
-    await until("the popup says it", async () => (await popup.text()).includes(`nothing is taken at ${new URL(local).host}`));
+    await until("the popup says it", async () => (await popup.text()).includes(`nothing is taken at port ${servers.localPort}, as two services have a sign-in there.`));
+    // Other ports are not touched.
+    const tab = await browser.open();
+    const address = `${more}/callback?state=${encodeURIComponent(STATE)}`;
+    await tab.go(address);
+    await isGiven(tab, address);
+    // By the button nothing is brought from there either, for one or the other, and it goes on.
     for (const service of [servers.service, servers.other]) {
       await own.reload();
       await waitFor(own, service);
-      await reachNobody(browser, [at(`${local}/long`, long(1)), at(`${local}/long`, long(2))]);
+      await reachNobody(browser, [`${local}/callback?state=1`, `http://127.0.0.1:${servers.localPort}/`]);
       check((await stateOf(own)).badge === "ON", "one that was left alone has ended it");
     }
-    const tab = await browser.open();
-    await tab.go(at(`${local}/longer`, long(1)));
-    await isGiven(tab, at(`${local}/longer`, long(1)));
-    // Nor after the worker has ended, or somebody has stopped all waiting.
-    await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).stop());
-    await one.close();
-    await other.close();
-    await popup.close();
-    await own.go("about:blank");
-    await browser.stopBackground?.();
-    const again = await openTerminal(browser, servers.other);
-    check(await isBlocked(again, `${local}/long`, long(2)), "it is forgotten");
-    await reachNobody(browser, [at(`${local}/long`, long(1)), at(`${local}/long`, long(2))]);
   },
 
-  // One that ends just where the browser stops to compare the other: only the rule of the longer
-  // one would take both. Where that is, each browser knows itself.
-  async no_length_of_a_state_leads_to_the_other_service({ browser, servers, local }) {
-    await setUp(browser, servers, servers.service, servers.other);
-    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
-    let blocked = 0;
-    const lengths = [16, 24, 32, 48, 64, 80, 96, 128, 256].map((length) => [length, "x".repeat(300)]);
-    // And one with characters that cost Chromium more, so that it stops before them, after 32: the
-    // other one is longer than that, and compared as a whole.
-    lengths.push([40, `${"x".repeat(32)}${"ü".repeat(20)}`]);
-    for (const [length, long] of lengths) {
-      const at = (state) => `${local}/of-${length}-${long.length}?state=${encodeURIComponent(state)}`;
-      const short = "x".repeat(length);
-      await isExpected(one, `${local}/of-${length}-${long.length}`, short);
-      if (await isBlocked(other, `${local}/of-${length}-${long.length}`, long)) blocked += 1;
-      for (const [state, others] of [[short, servers.other], [long, servers.service]]) {
-        const tab = await browser.open();
-        // Twice, as after a reload: when its own rule is gone, that of the other one is still there.
-        for (let n = 0; n < 2; n += 1) {
-          await tab.go(at(state));
-          check(!(await tab.url()).startsWith(others), `one of ${length} went to the other service`);
-        }
-        await tab.close();
-      }
-    }
-    check(blocked > 0, "none was alike");
-  },
-
-  async what_is_blocked_stays_so_until_it_is_over({ browser, servers, local }) {
-    let own = await setUp(browser, servers, servers.service, servers.other);
-    const end = `${local}/callback`;
-    const long = (n) => `${"x".repeat(300)}${n}`;
-    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
-    const untilWhen = async () => (await stateOf(own)).stored.blocked[0].until;
-    const before = Date.now();
-    await expects(one, end, long(1));
-    check(await isBlocked(other, end, long(2)), "both are waited for");
-    const first = await untilWhen();
-    check(first >= before + 10 * 60_000 && first <= Date.now() + 10 * 60_000, `it is until ${first}`);
-    // A third may take as long, from then on.
-    await until("time goes on", () => Date.now() > first - 10 * 60_000);
-    check(await isBlocked(one, end, STATE), "a third is waited for");
-    check((await untilWhen()) > first, "it is over before the third one is");
-    if (browser.restart) {
-      const setting = (await stateOf(own)).stored.blocked;
-      await browser.restart();
-      own = await browser.openOwn("setup.html");
-      await until("its rule is back", async () => (await stateOf(own)).rules === 1);
-      check(JSON.stringify((await stateOf(own)).stored.blocked) === JSON.stringify(setting), "it is another time");
-      await waitFor(own, servers.other);
-      await reachNobody(browser, [`${end}?state=${long(1)}`]);
-      await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).stop());
-    }
-    const store = (until) =>
-      own.evaluate(async (until) => {
-        const { blocked } = await chrome.storage.local.get("blocked");
-        await chrome.storage.local.set({ blocked: blocked.map((all) => ({ ...all, until })) });
-        // The browser rings this whenever it wakes up.
-        await chrome.alarms.create("unblock", { when: Date.now() });
-      }, until);
-    // The clock was set back by a day: no longer than ten minutes from now.
-    await store(Date.now() + 24 * 60 * 60_000);
-    await until("it is no longer than that", async () => (await untilWhen()) <= Date.now() + 10 * 60_000);
-    check((await stateOf(own)).rules === 1, "it is not blocked any more");
-    // The time was over while nothing ran.
-    await store(Date.now() - 60_000);
-    await idle(own);
-    check(!("blocked" in (await stateOf(own)).stored), "it is still stored");
-    const terminal = await openTerminal(browser, servers.other);
-    await expects(terminal, end, long(2));
-    // Without the alarm too, whoever looks first.
-    await own.evaluate((end) => chrome.storage.local.set({ blocked: [{ end, until: Date.now() - 1 }] }), end);
-    const tab = await browser.open();
-    await tab.go(`${end}?state=${long(2)}`);
-    await isGiven(tab, `${end}?state=${long(2)}`);
-  },
-
-  async there_are_so_many_blocked_ends_and_then_all_are({ browser, servers, local }) {
+  async the_button_counts_as_every_port({ browser, servers, local, more }) {
     const own = await setUp(browser, servers, servers.service, servers.other);
-    const terminal = await openTerminal(browser, servers.other);
-    await own.reload();
-    await waitFor(own, servers.service);
-    const ends = Array.from({ length: 19 }, (_, at) => `${local}/end-${at}`);
-    for (const end of ends) check(await isBlocked(terminal, end, "short"), `${end} is not blocked`);
-    check((await stateOf(own)).stored.blocked.map(({ end }) => end).join() === ends.join(), "others are");
-    // One of them once more needs no other place.
-    check(await isBlocked(terminal, ends[0], "short"), "it is not blocked any more");
-    check((await stateOf(own)).stored.blocked.every(({ end }) => end !== "*"), "all are blocked too early");
-    check(await isBlocked(terminal, `${local}/more`, "short"), "it is not blocked");
-    const isAll = async () => {
-      const { blocked } = (await stateOf(own)).stored;
-      return blocked.length <= 20 && blocked.filter(({ end }) => end === "*").length === 1;
-    };
-    check(await isAll(), "not all are");
-    // Again, and one that has its own place.
-    check(await isBlocked(terminal, `${local}/again`, STATE), "it is not blocked");
-    check(await isBlocked(terminal, ends[0], STATE), "it is not blocked");
-    check(await isAll(), "not all are any more");
-    await reachNobody(browser, [`${local}/never-named?state=${STATE}`, `${ends[3]}?state=${STATE}`]);
-    const popup = await browser.openOwn("popup.html");
-    await until("the popup says it", async () => (await popup.text()).includes("nothing is taken on localhost"));
-  },
-
-  async what_a_page_opens_beside_the_button_of_another_service({ browser, servers, local }) {
-    const own = await setUp(browser, servers, servers.service, servers.other);
-    const terminal = await openTerminal(browser, servers.other);
-    const tab = await browser.open();
-    await own.reload();
-    await waitFor(own, servers.service);
-    // One that nobody could take for another: it is brought to its own, and the button goes on.
-    await expects(terminal, `${local}/callback`, "of-the-other-one-01");
-    await tab.go(`${local}/callback?code=1&state=of-the-other-one-01`);
-    await until("it has come", async () => (await tab.url()) === `${servers.other}/finish`);
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    const of = (place) => `${place}/callback?state=${encodeURIComponent(STATE)}`;
     const goesOn = async () => {
       const { badge, alarms } = await stateOf(own);
       return badge === "ON" && "stop-waiting" in alarms;
     };
+    const tab = await browser.open();
+    // First the button: whatever another service opens could be what it waits for.
+    await own.reload();
+    await waitFor(own, servers.service);
+    for (const state of [STATE, null]) check(await isBlocked(other, `${local}/callback`, state), "it waits for the other one");
+    await reachNobody(browser, [of(local)]);
     check(await goesOn(), "the page ended what the button began");
-    await expects(terminal, `${local}/callback`, "of-the-other-one-02");
-    // Any other could be the one that the button waits for, or be taken for it. The page opens it
-    // all the same, and then the button must not bring it to its service.
-    const long = "x".repeat(300);
-    const unsure = [
-      ["none", null], ["empty", ""], ["number", 5], ["short", "0123456789abcde"], ["long", `${long}1`], ["longer", "x".repeat(5000)],
-    ];
-    for (const [name, state] of unsure) {
-      check(await isBlocked(terminal, `${local}/${name}`, state), `${name} is not blocked`);
-      await reachNobody(browser, [`${local}/${name}?code=1${typeof state === "string" ? `&state=${state.slice(0, 1000)}` : ""}`]);
-      check(await goesOn(), `${name} ended what the button began`);
-    }
-    // Longer than an expression may be: then it is all.
-    check(await isBlocked(terminal, `${local}/${"long".repeat(500)}`, STATE), "a long end is not blocked");
-    check((await stateOf(own)).stored.blocked.at(-1).end === "*", "not all ends are blocked");
-    await reachNobody(browser, [`${local}/${"long".repeat(500)}?state=${STATE}`]);
-    const popup = await browser.openOwn("popup.html");
-    await until("the popup says it", async () => (await popup.text()).includes("nothing is taken"));
+    await tab.go(of(more));
+    await until("the button takes one from another port", async () => (await tab.url()) === `${servers.service}/finish`);
+    // It stays so once the button waits no more.
+    await idleBut(own, 1);
+    check(await isBlocked(other, `${local}/callback`, STATE), "it is over too early");
+
+    // First the page, also if that is caught already. Its own are no matter.
+    await forgetPorts(own);
+    await expects(one, `${more}/callback`, STATE);
+    await expects(other, `${local}/callback`, STATE);
+    await tab.go(of(local));
+    await until("it has come", async () => (await tab.url()) === `${servers.other}/finish`);
+    await expects(other, `${local}/callback`, STATE);
+    const mine = async () => (await stateOf(own)).stored.ports.find(({ port }) => port === String(servers.morePort)).until;
+    const before = await mine();
+    await own.reload();
+    await waitFor(own, servers.service);
+    check((await mine()) === before, "it has its own port for longer");
+    await reachNobody(browser, [of(local), `${local}/any`]);
+    check(await goesOn(), "one that was left alone has ended it");
+    await tab.go(of(more));
+    await until("its own has come", async () => (await tab.url()) === `${servers.service}/finish`);
   },
 
-  async the_button_does_not_trust_what_another_page_waits_for({ browser, servers, local }) {
+  async a_port_stays_noted_until_its_time_is_over({ browser, servers, local }) {
+    let own = await setUp(browser, servers, servers.service, servers.other);
+    const end = `${local}/callback`;
+    const address = `${end}?state=${encodeURIComponent(STATE)}`;
+    let [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    const times = async () => (await stateOf(own)).stored.ports.map(({ until }) => until);
+    const before = Date.now();
+    await expects(one, end, STATE);
+    const [first] = await times();
+    check(first >= before + 10 * 60_000 && first <= Date.now() + 10 * 60_000, `it is until ${first}`);
+    if (browser.restart) {
+      await browser.restart();
+      own = await browser.openOwn("setup.html");
+      other = await openTerminal(browser, servers.other);
+      check((await times()).join() === String(first), "it is another time");
+    }
+    await until("time goes on", () => Date.now() > first - 10 * 60_000);
+    check(await isBlocked(other, end, STATE), "it is forgotten");
+    const both = await times();
+    check(both.length === 2 && both[0] === both[1] && both[0] > first, "it is over when the first one is");
+    if (browser.restart) {
+      await browser.restart();
+      own = await browser.openOwn("setup.html");
+      await until("its rule is back", async () => (await stateOf(own)).rules === 1);
+      check((await times()).join() === both.join(), "it is another time");
+      await waitFor(own, servers.other);
+      await reachNobody(browser, [address]);
+      await own.evaluate(async () => (await import(chrome.runtime.getURL("waiting.js"))).stop());
+    }
+    const store = (until) =>
+      own.evaluate(async (until) => {
+        const { ports } = await chrome.storage.local.get("ports");
+        await chrome.storage.local.set({ ports: ports.map((one) => ({ ...one, until })) });
+        // The browser rings this whenever it wakes up.
+        await chrome.alarms.create("port-over", { when: Date.now() });
+      }, until);
+    // The clock was set back by a day: no longer than ten minutes from now.
+    await store(Date.now() + 24 * 60 * 60_000);
+    await until("it is no longer than that", async () => (await times()).every((until) => until <= Date.now() + 10 * 60_000));
+    check((await stateOf(own)).rules === 1, "it is not blocked any more");
+    // The time was over while nothing ran.
+    await store(Date.now() - 60_000);
+    await idle(own);
+    check(!("ports" in (await stateOf(own)).stored), "it is still stored");
+    other = await openTerminal(browser, servers.other);
+    await expects(other, end, STATE);
+    // Without the alarm too, whoever looks first.
+    await own.evaluate((service) => chrome.storage.local.set({ ports: [{ port: "1", service, until: Date.now() - 1 }] }), servers.service);
+    const tab = await browser.open();
+    await tab.go(address);
+    await isGiven(tab, address);
+  },
+
+  async a_service_with_many_ports_has_all_of_them({ browser, servers, local }) {
     const own = await setUp(browser, servers, servers.service, servers.other);
     const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
-    const long = "x".repeat(300);
-    await expects(other, `${local}/long`, `${long}1`);
-    await expects(other, `${local}/exact`, STATE);
+    for (let port = 1; port <= 20; port += 1) await expects(other, `http://localhost:${port}/callback`, STATE);
+    // One of them once more needs no other place.
+    await expects(other, "http://localhost:1/callback", STATE);
+    await expects(one, `${local}/callback`, STATE);
+    check((await portsOf(own)).split(",").length === 21, await portsOf(own));
+    await expects(other, "http://localhost:21/callback", STATE);
+    check((await portsOf(own)) === [`* ${servers.other}`, `${servers.localPort} ${servers.service}`].sort().join(), await portsOf(own));
+    await reachNobody(browser, [`${local}/callback?state=${encodeURIComponent(STATE)}`]);
+    check(await isBlocked(one, "http://localhost:22/callback", STATE), "it is waited for at a port that the other may have");
+    // The button too.
     await own.reload();
-    // Its own is no matter, and one that is compared as a whole.
-    await waitFor(own, servers.other);
-    check(!("blocked" in (await stateOf(own)).stored), "its own is blocked");
-    // Nor what its page opens beside its own button.
-    await expects(other, `${local}/long`, `${long}1`);
     await waitFor(own, servers.service);
-    check((await stateOf(own)).stored.blocked.map(({ end }) => end).join() === `${local}/long`, "another end is blocked");
-    await reachNobody(browser, [`${local}/long?state=${long}2`]);
-    const tab = await browser.open();
-    await tab.go(`${local}/exact?state=${encodeURIComponent(STATE)}`);
-    await until("it has come", async () => (await tab.url()) === `${servers.other}/finish`);
-    await tab.go(`${local}/any?state=1`);
-    await until("the button takes the next", async () => (await tab.url()) === `${servers.service}/finish`);
-    await idle(await browser.openOwn("manifest.json")).catch(() => {});
-    await isHeard(one);
+    await reachNobody(browser, [`${local}/any`]);
+    const popup = await browser.openOwn("popup.html");
+    await until("the popup says it", async () => (await popup.text()).includes("nothing is taken on localhost"));
   },
 
-  async each_service_has_five_of_its_own({ browser, servers, local }) {
+  async nothing_is_caught_if_the_disk_does_not_answer({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const other = await openTerminal(browser, servers.other);
+    const state = encodeURIComponent(STATE);
+    for (const what of ["get", "set"]) {
+      await forgetPorts(own);
+      await expects(other, `${local}/callback`, STATE);
+      const said = await own.evaluate(
+        async ([what, end, service]) => {
+          const { expect } = await import(chrome.runtime.getURL("waiting.js"));
+          const real = chrome.storage.local[what];
+          chrome.storage.local[what] = () => Promise.reject(new Error("no disk"));
+          try {
+            return await expect(end, "x", service, undefined).then(() => "it answers", (error) => error.message);
+          } finally {
+            chrome.storage.local[what] = real;
+          }
+        },
+        [what, `${local}/callback`, servers.service],
+      );
+      check(said === "no disk", `${what}: ${said}`);
+      check((await stateOf(own)).rules === 0, `${what}: something is still waited for`);
+      await reachNobody(browser, [`${local}/callback?state=${state}`]);
+    }
+  },
+
+  async a_page_without_the_permission_is_noted_and_not_waited_for({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service);
+    const [third, none] = ["https://third.example", "https://removed.example"];
+    // The permission for its host is there, as another one has it.
+    const removed = `${new URL(servers.service).protocol}//${new URL(servers.service).hostname}:1`;
+    const said = await own.evaluate(
+      async ([end, state, third, none, removed]) => {
+        const { services } = await chrome.storage.local.get("services");
+        await chrome.storage.local.set({ services: [...services, third] });
+        const { expect } = await import(chrome.runtime.getURL("waiting.js"));
+        return [await expect(`${end}/1`, state, third), await expect(`${end}/2`, state, none), await expect("http://localhost:1/", state, removed)];
+      },
+      [local, STATE, third, none, removed],
+    );
+    check(said[0].isExpected === false && !said[0].isBlocked, "it is waited for");
+    check(said[1].isBlocked === true, "it was not noted");
+    check(said[2].isExpected === false && !said[2].isBlocked, "one that was removed is waited for");
+  },
+
+  async each_service_has_five_of_its_own({ browser, servers, local, more }) {
     const own = await setUp(browser, servers, servers.service, servers.other);
     const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
     const state = (n) => `number-${n}-0123456789`;
     await expects(one, `${local}/one`, STATE);
-    for (let n = 0; n < 7; n += 1) await expects(other, `${local}/other`, state(n));
+    for (let n = 0; n < 7; n += 1) await expects(other, `${more}/other`, state(n));
     check((await stateOf(own)).rules === 6, "it expects another number");
     const tab = await browser.open();
-    await tab.go(`${local}/other?state=${state(1)}`);
+    await tab.go(`${more}/other?state=${state(1)}`);
     check((await tab.title()) === "Program", "the oldest did not go");
     await tab.go(`${local}/one?state=${encodeURIComponent(STATE)}`);
     await until("it has come", async () => (await tab.url()) === `${servers.service}/finish`);
@@ -1467,36 +1553,10 @@ const TESTS = {
     await idle(own);
   },
 
-  async a_state_that_begins_like_that_of_another_service_is_not_expected({ browser, servers, local }) {
+  async one_that_is_removed_ends_only_what_is_its_own({ browser, servers, local, more, address }) {
     const own = await setUp(browser, servers, servers.service, servers.other);
     const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
-    const end = `${local}/callback`;
-    // Longer than what any browser compares.
-    const long = "x".repeat(300);
-    await expects(one, end, `${long}1`);
-    // Another end, or the same service, is no matter.
-    await expects(one, end, `${long}2`);
-    await expects(other, `${local}/other`, `${long}2`);
-    // The same one twice, compared as a whole.
-    await expects(one, `${local}/same`, STATE);
-    check(await isBlocked(other, `${local}/same`, STATE), "the same state is waited for twice");
-    // The first two are one for the browser, as they begin alike.
-    check((await stateOf(own)).stored.expected.length === 2, "one at another end is gone");
-    // One that this browser takes no rule for, but the rule of the other would take it.
-    await expects(one, `${local}/most`, "x".repeat(4000));
-    check(await isBlocked(other, `${local}/most`, "x".repeat(5000)), "the other could get it");
-    // One that is compared as a whole, and is only the beginning of the other.
-    await expects(one, `${local}/short`, "0123456789abcdef");
-    await expects(other, `${local}/short`, "0123456789abcdef0");
-    const tab = await browser.open();
-    await tab.go(`${local}/short?state=0123456789abcdef0`);
-    await until("it has come", async () => (await tab.url()) === `${servers.other}/finish`);
-  },
-
-  async one_that_is_removed_ends_only_what_is_its_own({ browser, servers, local, address }) {
-    const own = await setUp(browser, servers, servers.service, servers.other);
-    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
-    const of = (name) => `${local}/callback?code=1&state=${name}-0123456789abc`;
+    const of = (name) => `${name === "one" ? local : more}/callback?code=1&state=${name}-0123456789abc`;
     await expects(one, of("one"), "one-0123456789abc");
     await expects(other, of("other"), "other-0123456789abc");
     await remove(own, servers.service);
@@ -1515,6 +1575,7 @@ const TESTS = {
     check((await tab.url()) === `${servers.other}/finish`, "it went elsewhere");
     await idle(own);
     // The same for the button: what it began for the other goes on, and its own ends.
+    await forgetPorts(own);
     await setUp(browser, servers, servers.service);
     const wait = (service) => own.evaluate(async (one) => (await import(chrome.runtime.getURL("waiting.js"))).wait(one), service);
     await own.reload();
@@ -1529,10 +1590,10 @@ const TESTS = {
     check((await tab.title()) === "Program", "it is caught for a service that is gone");
   },
 
-  async two_services_on_one_host_are_told_apart_by_their_ports({ browser, servers, local }) {
+  async two_services_on_one_host_are_told_apart_by_their_ports({ browser, servers, local, more }) {
     const own = await setUp(browser, servers, servers.service, servers.twin);
     const [one, twin] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.twin)];
-    const of = (name) => `${local}/callback?state=${name}-0123456789abc`;
+    const of = (name) => `${name === "one" ? local : more}/callback?state=${name}-0123456789abc`;
     await expects(one, of("one"), "one-0123456789abc");
     await expects(twin, of("twin"), "twin-0123456789abc");
     await remove(own, servers.twin);
@@ -1605,6 +1666,7 @@ const TESTS = {
     await until("it is there", isThere);
     check((await chosen()) === servers.service && !("last" in (await stateOf(own)).stored), "a page has chosen it");
     // The one that somebody presses the button for.
+    await forgetPorts(own);
     await waitFor(own, servers.other);
     await until("it names it", async () => (await popup.text()).includes(`for ${other}`));
     await popup.click("Stop waiting");
@@ -1642,6 +1704,7 @@ const TESTS = {
     await idle(own);
     // With one there is nothing to choose, and nothing more is kept.
     await own.reload();
+    await until("the list is there", async () => (await own.text()).includes(servers.other));
     await remove(own, servers.other);
     await until("it asks no more", async () => (await chosen()) === "" && (await popup.text()).includes(`Service: ${servers.service}`));
     check((await own.evaluate(async () => Object.keys(await chrome.storage.local.get()))).join() === "services", "it keeps more");
@@ -1757,17 +1820,17 @@ const TWO = { allowed: ["service.example", "other.example"] };
 const NEEDS = {
   the_service_of_version_1_1_is_taken_over: { before: "1.1.0" },
   the_service_of_version_1_0_is_taken_over_and_one_press_gives_the_rest: { before: "1.0.0", ...(process.argv[3] === "firefox" ? {} : { allowed: [] }) },
-  two_services_wait_at_the_same_port_and_each_gets_its_own: TWO,
-  a_state_that_begins_like_that_of_another_service_is_not_expected: TWO,
-  sign_ins_that_look_alike_go_to_neither_service: TWO,
-  what_is_blocked_stays_so_until_it_is_over: TWO,
-  there_are_so_many_blocked_ends_and_then_all_are: TWO,
-  what_a_page_opens_beside_the_button_of_another_service: TWO,
-  the_button_does_not_trust_what_another_page_waits_for: TWO,
+  two_services_wait_at_two_ports_and_each_gets_its_own: TWO,
+  at_a_port_that_two_services_have_nothing_is_caught: TWO,
+  two_at_the_same_moment_go_to_neither: TWO,
+  both_pages_and_the_popup_say_that_a_port_is_left_alone: TWO,
+  the_button_counts_as_every_port: TWO,
+  a_port_stays_noted_until_its_time_is_over: TWO,
+  a_service_with_many_ports_has_all_of_them: TWO,
+  nothing_is_caught_if_the_disk_does_not_answer: TWO,
   each_service_has_five_of_its_own: TWO,
   a_permission_that_is_taken_away_ends_only_what_is_its_own: TWO,
   what_is_said_of_a_service_is_at_its_row: TWO,
-  no_length_of_a_state_leads_to_the_other_service: TWO,
   one_that_is_removed_ends_only_what_is_its_own: TWO,
   the_popup_says_for_which_service_and_can_be_told: TWO,
 };
@@ -1799,7 +1862,7 @@ for (const [name, test] of Object.entries(TESTS)) {
       browser = await (which === "firefox" ? startFirefox : startChromium)({ extension: source, package: file, directory: own, ...needs });
       if (done + failed + skipped === 0) console.log(`${browser.name} ${browser.version()}`);
       const local = `http://localhost:${servers.localPort}`;
-      return test({ browser, servers, local, address: `${local}${QUERY}` });
+      return test({ browser, servers, local, more: `http://localhost:${servers.morePort}`, address: `${local}${QUERY}` });
     };
     const result = await Promise.race([run(), late]);
     if (result) skipped += 1;

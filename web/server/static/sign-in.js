@@ -54,8 +54,8 @@ const theExtension = (() => {
       // It was only slow. Otherwise it would count as removed until the page is loaded again.
       else say({ kind: "hello" });
     }
-    // It has said "yes" to this one, and cannot tell it from another any more.
-    if (data.kind === "blocked") window.dispatchEvent(new CustomEvent("sign-in-blocked", { detail: String(data.end) }));
+    // It has said "yes" to one at this port, and now another service has one there too.
+    if (data.kind === "blocked") window.dispatchEvent(new CustomEvent("sign-in-blocked", { detail: String(data.port) }));
     if (data.kind !== "here") return;
     own.version = String(data.version);
     window.dispatchEvent(new Event("extension"));

@@ -39,9 +39,9 @@ function openSetup() {
   window.close();
 }
 
-const leftAlone = ({ end, until }) => {
-  const where = end === "*" ? "on localhost" : `at ${new URL(end).host}`;
-  return `Until ${timeOf(until)} nothing is taken ${where}, as sign-ins of two services could be mixed up there. Copy the address at which yours ends, and choose “Finish a sign-in” in Triple-C.`;
+const leftAlone = ({ port, until }) => {
+  const where = port === "*" ? "on localhost" : `at port ${port}`;
+  return `Until ${timeOf(until)} nothing is taken ${where}, as two services have a sign-in there. Copy the address at which yours ends, and choose “Finish a sign-in” in Triple-C.`;
 };
 
 const choice = element("for");

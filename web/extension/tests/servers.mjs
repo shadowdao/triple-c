@@ -101,13 +101,20 @@ export async function startServers(directory) {
   const localService = http.createServer(onService);
   const twin = https.createServer(tls, onService);
   const provider = https.createServer(tls, onProvider);
-  const servers = [local4, local6, service, localService, twin, provider];
+  const [more4, more6] = [http.createServer(onLocal), http.createServer(onLocal)];
+  const servers = [local4, local6, more4, more6, service, localService, twin, provider];
 
-  const localPort = await listen(local4, 0, "127.0.0.1");
-  // `localhost` is both. A machine without IPv6 has only the first.
-  await listen(local6, localPort, "::1").catch((error) => {
-    if (!["EADDRNOTAVAIL", "EAFNOSUPPORT"].includes(error.code)) throw error;
-  });
+  const onBoth = async (four, six) => {
+    const port = await listen(four, 0, "127.0.0.1");
+    // `localhost` is both. A machine without IPv6 has only the first.
+    await listen(six, port, "::1").catch((error) => {
+      if (!["EADDRNOTAVAIL", "EAFNOSUPPORT"].includes(error.code)) throw error;
+    });
+    return port;
+  };
+  const localPort = await onBoth(local4, local6);
+  // Another program of this computer.
+  const morePort = await onBoth(more4, more6);
   const servicePort = await listen(service, 0, "127.0.0.1");
   const providerPort = await listen(provider, 0, "127.0.0.1");
   const twinPort = await listen(twin, 0, "127.0.0.1");
@@ -116,6 +123,7 @@ export async function startServers(directory) {
     asked,
     way,
     localPort,
+    morePort,
     service: `https://service.example:${servicePort}`,
     other: `https://other.example:${servicePort}`,
     // Another service on the same host.
