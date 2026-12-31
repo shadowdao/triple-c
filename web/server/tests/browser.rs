@@ -769,6 +769,7 @@ calling! {
     calls_that_break_off_at_once_are_not_begun_for_ever
     a_connection_that_says_nothing_is_lost
     a_call_never_goes_on_by_itself_after_a_sleep
+    the_clock_of_a_call_runs_no_faster_for_being_asked
     a_page_that_comes_back_says_which_call_it_had
     the_bar_names_the_claude_that_listens
     a_browser_that_cannot_play_or_say_what_tabs_do_keeps_nobody_waiting

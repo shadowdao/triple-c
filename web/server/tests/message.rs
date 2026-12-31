@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::calls::allow;
 use common::terminals::Setup;
 use common::{add_user, Client, Reply};
 
@@ -101,6 +102,45 @@ async fn a_message_goes_in_the_environment_and_a_command_is_only_put_in() {
     }
     let only_put = json!({ "text": "hello", "send": false });
     assert_eq!(said(&world.send(only_put).await), "put");
+    world.setup.finish().await;
+}
+
+/// Its own route presses Enter for the one command, and nobody can give it another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_button_of_a_call_has_enter_pressed_for_a_command() {
+    let world = World::new().await;
+    let path = world.path_of(world.terminal).replace("/message", "/call");
+    let call = |body: Option<Value>| world.ann.send(Method::POST, &path, body);
+    allow(&world.setup, false).await;
+    let reply = call(None).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.text());
+    assert_eq!(world.setup.fake.tmux().commands.len(), 0);
+    allow(&world.setup, true).await;
+
+    for word in ["sent", "busy", "cannot", "put", "left", "draft", "asks"] {
+        world.setup.fake.tmux().message = Some((format!("{word}\n"), 0));
+        assert_eq!(said(&call(None).await), word);
+    }
+    world.setup.fake.tmux().message = None;
+    // What somebody sends along is not even read: the script has the command.
+    let written = json!({ "text": "/clear", "send": true });
+    for body in [None, Some(written)] {
+        assert_eq!(said(&call(body).await), "sent");
+        let tmux = world.setup.fake.tmux();
+        let (_, command) = tmux.commands.last().unwrap();
+        assert_eq!(command.last().unwrap(), "call");
+        let environment = tmux.environments.last().unwrap();
+        let mut given = command.iter().chain(environment);
+        assert!(!given.any(|one| one.contains("/clear") || one.contains("TRIPLE_C_TEXT=")));
+    }
+    // The same words as a message are only put in, as each command.
+    assert_eq!(said(&world.says("/voice call").await), "put");
+
+    let shell = Uuid::new_v4();
+    world.setup.fake.add(shell);
+    let path = world.path_of(shell).replace("/message", "/call");
+    let reply = world.ann.send(Method::POST, &path, None).await;
+    assert_eq!(said(&reply), "elsewhere");
     world.setup.finish().await;
 }
 

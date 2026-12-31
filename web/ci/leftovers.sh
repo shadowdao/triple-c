@@ -20,7 +20,14 @@ is_old() {
 docker ps -a --format '{{.Names}}' | grep -E '^(buildx_buildkit_)?tcw-ci-[a-z0-9-]+$' | while read -r name; do
   is_old container "$name" || continue
   echo "Left by an earlier job: $name"
+  # The runner could not remove the network of that job while this was in it, and does not try
+  # again. A runner has room for about thirty, and without room no job of anybody starts there.
+  networks=$(docker inspect --type container "$name" --format \
+    '{{range $network, $_ := .NetworkSettings.Networks}}{{println $network}}{{end}}' 2>/dev/null |
+    grep -E '^GITEA-ACTIONS-TASK-[0-9]+_WORKFLOW-Web-Service_JOB-[a-zA-Z0-9-]+$')
   docker rm -f -v "$name" </dev/null || continue
+  # Docker refuses it for one that something is still in.
+  for network in $networks; do docker network rm "$network" </dev/null; done
   case $name in
     # What a builder keeps is in a volume with a name.
     buildx_buildkit_*) docker volume rm "${name}_state" </dev/null ;;

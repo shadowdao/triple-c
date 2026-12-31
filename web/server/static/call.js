@@ -12,7 +12,7 @@ const CALL_LOCK = "triple-c-call";
 const CALL_RATE = 48_000;
 // Ten pieces. What would wait longer than that is not sent: it would come late, and all after it.
 const MOST_UNSENT = 10 * 1920;
-// How long Claude has to pick up, once it is asked: somebody has to press Enter for that.
+// How long Claude has to pick up, once it is asked: somebody may have to press Enter for that.
 const LONGEST_RINGING = 60 * 1000;
 // Claude opens what it needs again and again. After so long without it, it has ended the call.
 const LONGEST_GONE = 5 * 1000;
@@ -49,7 +49,7 @@ const CALL_IS_OVER = new Map([
   [4403, `The call is over. ${NO_CALLS}`],
   [4404, "The terminal has ended, and the call with it. Open another one to call again."],
   [4408, `A call can last three hours, and this one has. ${TO_CALL} to go on in a new one.`],
-  [4409, "The call goes on in another tab or on another device."],
+  [4409, `You have called from another tab or device since. ${TO_CALL} to call here.`],
   [4430, `Not called: you have changed too much in the last minute. Wait a minute, then press Call.`],
 ]);
 // The system may be back in a moment.
@@ -77,13 +77,24 @@ const NOT_INSTALLED = {
     `Something that you have installed would have to go${packages.length > 0 ? `: ${packages.join(", ")}` : ""}. So nothing was changed. If you do not need it, remove it, then try again.`,
   failed: () => "Installing the sound has failed, and it is not known why. Try again. If that does not help, restart the system.",
 };
-// What became of the command that was put into Claude's prompt.
+// What became of the command for Claude's prompt. The service presses Enter only if it is sure that
+// nothing else can come of it. For all but the first, somebody has to do something in the terminal.
 const TYPE_IT = "then type /voice call there and press Enter.";
+const PICKS_UP = "Claude picks up in a moment.";
+const LOOK_THERE = `Look at Claude's prompt in the terminal. If only /voice call stands there, press Enter. If not, clear it, ${TYPE_IT}`;
 const ASKED_CLAUDE = {
+  sent: PICKS_UP,
   put: "Press Enter in the terminal: Claude picks up then.",
+  left: LOOK_THERE,
+  busy: "Claude is working. /voice call stands in its prompt: press Enter in the terminal once it is done.",
   draft: `Something is already typed in Claude's prompt. Send or clear it, ${TYPE_IT}`,
   asks: `Claude asks something, or shows a menu. Answer it in the terminal, ${TYPE_IT}`,
 };
+// For these the command is typed, or may be, and Enter was not pressed.
+const TYPED_ONLY = ["put", "busy", "left", null];
+const STILL_TYPED = "Unless you have pressed Enter in the terminal or cleared it, /voice call still stands in Claude's prompt.";
+const OWN_COMMAND = "Not called: this project or you have a command or skill named voice, and Claude would take that for the call. Rename it, then press Call.";
+const CANNOT_CALL = "Claude says that it cannot call here: see the terminal. It needs a login with a Claude account that has a plan, not an API key, and a Claude Code that has voice calls.";
 const NOT_ASKED = "The page could not type for you. In the terminal, type /voice call and press Enter.";
 const MICROPHONE = { off: "Microphone off", on: "Microphone on", muted: "Microphone muted" };
 const IN_A_CALL = "You are in a call. End it, then dictate.";
@@ -122,7 +133,9 @@ const callClock = (() => {
   let [time, date, steady] = [0, Date.now(), performance.now()];
   return () => {
     const [newDate, newSteady] = [Date.now(), performance.now()];
-    time += Math.max(newDate - date, newSteady - steady, 0);
+    // The date is rounded, so there is always a little between them, which would add up.
+    const [byDate, bySteady] = [newDate - date, newSteady - steady];
+    time += byDate - bySteady > 1000 ? byDate : bySteady;
     [date, steady] = [newDate, newSteady];
     return time;
   };
@@ -212,13 +225,13 @@ function stopOfferingCall() {
   if (!isCalling()) hideCall();
 }
 
-const TOLD_OF_CALLS = "call-told";
+const TOLD_OF_CALLS = "call-told-enter";
 async function tellOfCalls() {
   // By whom it was read: another person can sign in here.
   if (ifItCan(() => localStorage.getItem(TOLD_OF_CALLS)) === pageOf) return true;
   const pressed = await askAloud(
     "Before your first call",
-    "The page types /voice call into the terminal for you, and you press Enter there. Your voice goes to this system, and Claude Code there sends it to Anthropic. While the microphone is on, every program on the system can listen, also other agents that work there. So do not call where a program runs that you do not trust. You need a Claude account with voice calls: they do not work with an API key. Headphones are best, or Claude may hear itself.",
+    "The page types /voice call into the terminal for you and presses Enter, but only if Claude waits there at an empty prompt. If not, it says what to do. What somebody else types or pastes there in that moment can be lost or cut. Your voice goes to this system, and Claude Code there sends it to Anthropic. While the microphone is on, every program on the system can listen, also other agents that work there. So do not call where a program runs that you do not trust. You need a Claude account with voice calls: they do not work with an API key. Headphones are best, or Claude may hear itself.",
     [
       ["", "Not now", ""],
       ["call", "Start the call", "primary"],
@@ -282,10 +295,11 @@ function newCall(mine) {
     claudes: null,
     heardBy: 0,
     terminals: [],
-    // What others of these are called.
-    names: null,
+    // What others of these are called, or null for one that is not known.
+    names: new Map(),
     shownWho: "",
     isAsked: false,
+    isTypedOnly: false,
     asked: "Waiting for Claude.",
     countUntil: Infinity,
     ringsUntil: Infinity,
@@ -329,8 +343,10 @@ function freeCall() {
 }
 
 function stopCall(words, buttons, isBrief) {
+  // Or the next call finds a prompt that is not empty, and nobody knows why.
+  const isLeft = calling?.isTypedOnly && !calling.wasIn;
   freeCall();
-  sayCallIsOver(words, buttons, isBrief);
+  sayCallIsOver(isLeft ? `${words} ${STILL_TYPED}` : words, buttons, isBrief && !isLeft);
 }
 
 // Without a word: nobody is there to read it.
@@ -588,7 +604,7 @@ function countClaude(one, now) {
     if (one.wasIn && one.shownWho === who) return;
     Object.assign(one, { wasIn: true, shownWho: who });
     showHowItGoes(one);
-    if (one.terminals.some((id) => id !== one.id)) learnNames(one);
+    learnNames(one);
   } else if (one.wasIn) one.goneAt ??= now;
   else askClaude(one);
 }
@@ -611,31 +627,33 @@ function whoHears({ heardBy, terminals, id, name, names, system, isAsked }) {
   if (isKnown) {
     const link = document.createElement("a");
     link.href = `#${partOf(system.id, only)}`;
-    link.textContent = `${(only === id ? name : names?.get(only)) ?? "another terminal"} on ${system.name}`;
+    link.textContent = `${(only === id ? name : names.get(only)) ?? "another terminal"} on ${system.name}`;
     words.push("In a call: ", link);
   } else words.push(`In a call with ${heardBy > 1 ? `${heardBy} Claudes` : "Claude"} on ${system.name}`);
   if (isAsked || terminals.includes(id)) return words;
   // It was in a call before, so nothing was typed here.
-  return [...words, `. That one was there before, so Claude in ${name} is not called. End the call there first if you want this one.`];
+  const [they, there] = heardBy > 1 ? ["They were", "their calls"] : ["That one was", "the call there"];
+  return [...words, `. ${they} there before, so Claude in ${name} is not called. End ${there} first if you want this one.`];
 }
 
-// What the other terminals of the system are called.
+// What the other terminals of the system are called. Asked again for one that is new.
 async function learnNames(one) {
-  if (one.names) return;
-  one.names = new Map();
+  const unknown = one.terminals.filter((id) => id !== one.id && !one.names.has(id));
+  if (unknown.length === 0) return;
+  for (const id of unknown) one.names.set(id, null);
   const all = await ask(`/api/systems/${encodeURIComponent(one.system.id)}/terminals`).catch(() => null);
   if (calling !== one || !Array.isArray(all)) return;
   for (const { id, name } of all) one.names.set(id, name ?? "Unnamed");
   if (one.wasIn) showHowItGoes(one);
 }
 
-// Puts the command into Claude's prompt. Somebody presses Enter there.
+// Has the service type the command into Claude's prompt, and press Enter if it can be sure.
 async function askClaude(one) {
   if (one.isAsked) return;
   one.isAsked = true;
   let said = null;
   try {
-    const answer = await change("POST", `${one.path}/message`, { text: "/voice call", pictures: [], send: true });
+    const answer = await change("POST", `${one.path}/call`);
     if (calling !== one) return;
     if (!answer) return stopCall(`Not called: ${whyNobody()}.`);
     said = answer.said;
@@ -643,12 +661,17 @@ async function askClaude(one) {
     if (calling !== one) return;
   }
   if (["elsewhere", "gone"].includes(said)) return stopCall("Claude does not run in this terminal any more. Open another one to call.");
-  one.asked = ASKED_CLAUDE[said] ?? NOT_ASKED;
+  if (said === "own") return stopCall(OWN_COMMAND, againAt(one.of));
+  one.isTypedOnly = TYPED_ONLY.includes(said);
+  // Another Claude can have come meanwhile.
+  if (said === "cannot" && !one.wasIn) return stopCall(CANNOT_CALL, againAt(one.of));
+  // Without an answer it may stand there all the same.
+  one.asked = said === null ? LOOK_THERE : (ASKED_CLAUDE[said] ?? NOT_ASKED);
   one.ringsUntil = performance.now() + LONGEST_RINGING;
   showHowItGoes(one);
-  // Where Enter is pressed, unless somebody is somewhere else by now.
+  // Where something is to be done, unless somebody is somewhere else by now.
   const { activeElement } = document;
-  if (shown?.path === one.path && !one.wasIn && (activeElement === document.body || callBar.contains(activeElement))) shown.term.focus();
+  if (one.asked !== PICKS_UP && shown?.path === one.path && !one.wasIn && (activeElement === document.body || callBar.contains(activeElement))) shown.term.focus();
 }
 
 function tick(one) {
@@ -666,7 +689,7 @@ function tick(one) {
     if (!one.wasIn) askClaude(one);
   }
   if (one.goneAt !== null && now - one.goneAt >= LONGEST_GONE) return stopCall("Claude has ended the call.", [], true);
-  if (!one.wasIn && now >= one.ringsUntil) return stopCall("Claude did not pick up. The terminal says why, if you have pressed Enter there.", againAt(one.of));
+  if (!one.wasIn && now >= one.ringsUntil) return stopCall(`Claude did not pick up. The terminal says why${one.asked === PICKS_UP ? "" : ", if you have pressed Enter there"}.`, againAt(one.of));
   if (now - one.echoAt >= ECHO_EVERY) {
     one.echoAt = now;
     one.socket.send(JSON.stringify({ type: "echo", at: now }));
@@ -688,6 +711,8 @@ function callIsCut(one, code) {
   const again = againAt(one.of);
   if (code === 4502) return stopCall(NO_SOUND.get(one.problem) ?? NO_SOUND.get("sound"), again);
   if (code === 4403) stopOfferingCall();
+  // Its prompt has gone with it.
+  if (code === 4404) one.isTypedOnly = false;
   if (CALL_IS_OVER.has(code)) return stopCall(CALL_IS_OVER.get(code), [1011, 4408].includes(code) ? again : []);
   if (isTooLate(one)) return;
   if (wasReady && lasted >= CALL_SETTLED) Object.assign(one, { tries: 0, slowTries: 0, lostAt: null });

@@ -1,11 +1,13 @@
 //! What agents can do with notes, and above all whose they can read.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use axum::http::{header, StatusCode};
 use axum::Router;
 use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use triple_c_web::notes::{self, Author};
 use triple_c_web::routes::router;
@@ -1099,6 +1101,38 @@ async fn a_persons_agents_share_60_calls_a_minute_and_20_changes() {
     common::drop_test_db(pool).await;
 }
 
+/// How many connections searches have: those that work, and those that are held without
+/// working. One that has its answer may still have to be given back when the next begins,
+/// but not for a second.
+async fn used_by_searches(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE application_name = current_setting('application_name') AND query LIKE 'WITH words%'
+             AND (state = 'active'
+                 OR state <> 'idle' AND state_change < clock_timestamp() - interval '1 second')",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_connection_that_is_held_between_two_queries_counts_as_used() {
+    let (pool, _) = service().await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("WITH words AS (SELECT 1) SELECT * FROM words")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while used_by_searches(&pool).await == 0 {
+        assert!(Instant::now() < until, "it is not seen");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    held.commit().await.unwrap();
+    assert_eq!(used_by_searches(&pool).await, 0);
+    common::drop_test_db(pool).await;
+}
+
 /// 20 terminals of four people, on notes that all match, while the pages are used.
 #[tokio::test]
 async fn twenty_terminals_at_once_leave_room_for_the_pages() {
@@ -1144,24 +1178,31 @@ async fn twenty_terminals_at_once_leave_room_for_the_pages() {
         found
     });
     let session = common::Client::signed_in(&router, &pool, people[0]).await;
+    let are_done = Cell::new(false);
     let pages = async {
-        let mut in_use = 0;
         for _ in 0..30 {
             assert_eq!(session.get("/api/me").await.status, StatusCode::OK);
-            let of_agents: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity
-                 WHERE application_name = current_setting('application_name')
-                     AND query LIKE 'WITH words%' AND state <> 'idle'",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            in_use = in_use.max(of_agents);
+        }
+    };
+    // With a connection of its own: it has to see just when all the others are taken.
+    let alone = PgPoolOptions::new().max_connections(1);
+    let alone = alone.connect_with(pool.connect_options().as_ref().clone());
+    let alone = alone.await.unwrap();
+    let looks = async {
+        let mut in_use = 0;
+        while !are_done.get() {
+            in_use = in_use.max(used_by_searches(&alone).await);
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         in_use
     };
-    let searches = futures_util::future::join_all(searches);
-    let (found, in_use) = tokio::join!(searches, pages);
+    let searches = async {
+        let found = futures_util::future::join_all(searches).await;
+        are_done.set(true);
+        found
+    };
+    let (found, in_use, ()) = tokio::join!(searches, looks, pages);
+    alone.close().await;
     assert!(found.iter().sum::<i32>() > 0);
     assert!(
         in_use <= 2,

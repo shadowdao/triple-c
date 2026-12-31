@@ -586,6 +586,9 @@ const saysOfSleeper = (path, state, problem = null) => (asked) =>
 const writeButton = (page) => page.getByRole("button", { name: "Write", exact: true });
 const message = (page) => page.getByLabel("Message to Claude");
 const messages = (way) => way.asked.filter(({ path }) => path.endsWith("/message"));
+// That the service was asked to type /voice call and press Enter.
+const calledUp = (way) => way.asked.filter(({ method, path }) => method === "POST" && /\/terminals\/[^/]+\/call$/.test(path));
+const saysOfCall = (way, answer) => (way.meddle = ({ path }) => (/\/terminals\/[^/]+\/call$/.test(path) ? answer() : undefined));
 const openBox = async (open, part) => {
   const page = await open(part);
   await isAttached(page);
@@ -873,11 +876,11 @@ const canCall = async ({ open, create, api, context }, { hasClock = false, how =
   const page = await open(part, hasClock);
   if (!hasClock) await isAttached(page);
   await callButton(page).waitFor();
-  await page.evaluate(() => localStorage.setItem("call-told", pageOf));
+  await page.evaluate(() => localStorage.setItem("call-told-enter", pageOf));
   return { page, id, part };
 };
 const picksUp = async (page, calls) => {
-  await callSays(page, "Press Enter in the terminal: Claude picks up then.", "on");
+  await callSays(page, "Claude picks up in a moment.", "on");
   calls.at(-1).says({ type: "users", claude: 1, others: 0 });
   await callSays(page, "In a call: talk on box");
 };
@@ -16546,13 +16549,15 @@ const TESTS = {
       new MutationObserver(() => saidInTurn.push(callSays.textContent)).observe(callSays, { childList: true });
     });
     await callButton(page).click();
-    await callSays(page, "Press Enter in the terminal: Claude picks up then.", "on");
-    const inTurn = ["Looking whether this system has what a call needs.", "Allow the microphone, if the browser asks.", "Connecting.", "Waiting for Claude.", "Press Enter in the terminal: Claude picks up then."];
+    await callSays(page, "Claude picks up in a moment.", "on");
+    const inTurn = ["Looking whether this system has what a call needs.", "Allow the microphone, if the browser asks.", "Connecting.", "Waiting for Claude.", "Claude picks up in a moment."];
     const said = await page.evaluate(() => saidInTurn);
     check(JSON.stringify(said) === JSON.stringify(inTurn), `it said ${JSON.stringify(said)}`);
-    check(messages(world.way).map(({ body }) => JSON.parse(body).text).join() === "/voice call", "something else was put there");
-    // Where that key goes.
-    await until("the terminal has the focus", () => page.evaluate(() => document.activeElement.matches(".xterm-helper-textarea")));
+    // By its own route, which has nothing to say but this. A command that is written gets no Enter.
+    const asked = calledUp(world.way);
+    check(asked.length === 1 && !asked[0].body && messages(world.way).length === 0, `it asked ${JSON.stringify(asked)}`);
+    // Nothing is to be done in the terminal, and on a phone its keys would come up.
+    await hasFocus(page, "in-call");
     // It says so once it has got more than a hundred pieces.
     await callSays(page, "In a call: talk on box");
     await until("Claude is heard", () => page.evaluate(() => calling.heard.loudest > 0.01));
@@ -16579,7 +16584,7 @@ const TESTS = {
     check((await asks()) === 0, "the browser was asked for the microphone");
     check(count(way, "GET", `/api/systems/${id}/sound`) === 0, "the system was asked without a press");
     await callButton(page).click();
-    await reads(dialog(page), "The page types /voice call into the terminal for you, and you press Enter there.");
+    await reads(dialog(page), "The page types /voice call into the terminal for you and presses Enter, but only if Claude waits there at an empty prompt.");
     await reads(dialog(page), "every program on the system can listen, also other agents that work there");
     await button(dialog(page), "Not now").click();
     await hasFocus(page, "call");
@@ -16600,7 +16605,7 @@ const TESTS = {
     check((await dialog(page).count()) === 0, "it asks again");
     // But not for another person.
     await inBar(page, "End").click();
-    await page.evaluate(() => localStorage.setItem("call-told", "somebody"));
+    await page.evaluate(() => localStorage.setItem("call-told-enter", "somebody"));
     await callButton(page).click();
     await reads(dialog(page), "Before your first call");
   },
@@ -16631,7 +16636,7 @@ const TESTS = {
     way.session = mine;
     await isThere(part, false, "it is there though calls are forbidden");
     // The one that was there says so.
-    await page.evaluate(() => localStorage.setItem("call-told", pageOf));
+    await page.evaluate(() => localStorage.setItem("call-told-enter", pageOf));
     await callButton(page).click();
     await callSays(page, "Voice calls are not allowed. An admin can allow them.", "off");
     check(await callButton(page).isHidden(), "it is still there");
@@ -16711,7 +16716,7 @@ const TESTS = {
       [4401, "You are not signed in any more, so the call is over. Sign in, then call again."],
       [4404, "The terminal has ended, and the call with it."],
       [4408, "A call can last three hours, and this one has."],
-      [4409, "The call goes on in another tab or on another device."],
+      [4409, "You have called from another tab or device since. Press Call to call here."],
       [4430, "you have changed too much in the last minute. Wait a minute, then press Call."],
       [4502, "The sound programs are not on the system any more. Press Call to install them.", "missing"],
       [4502, "A folder that calls need is missing on the system. Press Call to make it again.", "folder"],
@@ -16767,7 +16772,7 @@ const TESTS = {
       await callSays(page, "In a call: talk on box", "on");
       await reads(bar(page), "2 other programs on the system can hear you too.");
     }
-    check(messages(way).length === 1, "Claude was asked to call again");
+    check(calledUp(way).length === 1, "Claude was asked to call again");
     check((await page.evaluate(() => heard.asked)) === 1, "the browser was asked for the microphone again");
     // It never comes back: the waits get longer, and then it is over. This one has lasted.
     await pause(10_500);
@@ -16926,6 +16931,33 @@ const TESTS = {
     await until("one that says nothing is seen with a clock that was set back too", () => calls.length === at + 1);
   },
 
+  // It is asked at each piece of sound, both ways.
+  async the_clock_of_a_call_runs_no_faster_for_being_asked(world) {
+    const { page } = await canCall(world);
+    const counted = await page.evaluate(() => {
+      const [day, steady] = [Date.now(), performance.now()];
+      let [gone, slept] = [0, 0];
+      // As browsers give it: whole milliseconds.
+      Date.now = () => Math.floor(day + gone + slept);
+      performance.now = () => steady + gone;
+      const begin = callClock();
+      for (let asked = 0; asked < 10_000; asked += 1) {
+        gone += 1.3;
+        callClock();
+      }
+      const awake = callClock() - begin;
+      slept += 600_000;
+      const asleep = callClock() - begin - awake;
+      slept -= 3_600_000;
+      gone += 500;
+      const setBack = callClock() - begin - awake - asleep;
+      return { awake, asleep, setBack };
+    });
+    check(Math.abs(counted.awake - 13_000) < 2, `after 13 s it counted ${counted.awake} ms`);
+    check(Math.abs(counted.asleep - 600_000) < 2, `a sleep of ten minutes counted ${counted.asleep} ms`);
+    check(Math.abs(counted.setBack - 500) < 2, `with a clock that was set back half a second counted ${counted.setBack} ms`);
+  },
+
   // By that the service knows whether somebody has pressed Call somewhere else since.
   async a_page_that_comes_back_says_which_call_it_had(world) {
     const { context } = world;
@@ -16943,7 +16975,7 @@ const TESTS = {
     check(Math.abs(again.ago - first.ago - between) < 1000, `after ${between} ms it said ${again.ago}, and ${first.ago} before`);
     // The service knows a later one.
     calls[1].closes(4409);
-    await callSays(page, "The call goes on in another tab or on another device.", "off");
+    await callSays(page, "You have called from another tab or device since. Press Call to call here.", "off");
     await pause(1200);
     check(calls.length === 2 && (await isOff(page)), "it goes on all the same");
     // Whoever presses means now.
@@ -16984,7 +17016,7 @@ const TESTS = {
     for (const [now, words, where] of [
       [{ claude: 1, terminals: [] }, `In a call with Claude on box.${before}`, ""],
       [{ claude: 1, terminals: ["10000000-0000-4000-8000-000000000001"] }, `In a call: another terminal on box.${before}`, `#terminal=${id}/10000000-0000-4000-8000-000000000001`],
-      [{ claude: 2, terminals: [other] }, `In a call with 2 Claudes on box.${before}`, ""],
+      [{ claude: 2, terminals: [other] }, "In a call with 2 Claudes on box. They were there before, so Claude in talk is not called. End their calls first if you want this one.", ""],
       [{ claude: 2, terminals: [other, own] }, "In a call with 2 Claudes on box", ""],
       [{ claude: 1, terminals: [own] }, "In a call: talk on box", `#${part.replace(/^#/, "")}`],
     ]) {
@@ -16992,12 +17024,25 @@ const TESTS = {
       await says(words);
       check((await leadsTo()) === where, `${words}: it leads to ${await leadsTo()}`);
     }
-    check(messages(way).length === 0, "something was typed");
+    check(calledUp(way).length === 0, "something was typed");
+    // One that was opened only after the page had asked for the names.
+    const lists = () => count(way, "GET", `/api/systems/${id}/terminals`);
+    const { id: late } = await api("POST", `/api/systems/${id}/terminals`, { kind: "claude", name: "late" });
+    calls[0].says({ type: "users", claude: 1, others: 0, terminals: [late] });
+    await says(`In a call: late on box.${before}`);
+    // But not again and again for one that nobody knows.
+    const listed = lists();
+    for (const terminals of [["10000000-0000-4000-8000-000000000001"], [late], ["10000000-0000-4000-8000-000000000001"], [other]]) {
+      calls[0].says({ type: "users", claude: 1, others: 0, terminals });
+      await pause(100);
+    }
+    await says(`In a call: work on box.${before}`);
+    check(lists() === listed, `the names were asked for ${lists() - listed} times more`);
     await inBar(page, "End").click();
     // This one was asked, and another one comes.
     users = { claude: 0, terminals: [] };
     await callButton(page).click();
-    await callSays(page, "Press Enter in the terminal", "on");
+    await callSays(page, "Claude picks up in a moment.", "on");
     calls[1].says({ type: "users", claude: 1, others: 0, terminals: [other] });
     await says("In a call: work on box");
   },
@@ -17090,26 +17135,72 @@ const TESTS = {
     await until("the service was told", () => calls[0].isOver);
     // What stands in the way is said.
     let said = "draft";
-    way.meddle = ({ path }) => (path.endsWith("/message") ? { status: 200, body: { said } } : undefined);
+    saysOfCall(way, () => (said ? { status: 200, body: { said } } : { status: 504, body: { error: "nobody knows whether the message was sent" } }));
+    const stands = " Unless you have pressed Enter in the terminal or cleared it, /voice call still stands in Claude's prompt.";
+    const look = "Look at Claude's prompt in the terminal. If only /voice call stands there, press Enter. If not, clear it, then type /voice call there and press Enter.";
     for (const [now, words] of [
       ["draft", "Something is already typed in Claude's prompt. Send or clear it, then type /voice call there and press Enter."],
       ["asks", "Claude asks something, or shows a menu. Answer it in the terminal, then type /voice call there and press Enter."],
       ["unknown", "The page could not type for you. In the terminal, type /voice call and press Enter."],
+      ["put", "Press Enter in the terminal: Claude picks up then."],
+      ["busy", "Claude is working. /voice call stands in its prompt: press Enter in the terminal once it is done."],
+      ["left", look],
+      [null, look],
     ]) {
       said = now;
       await callButton(page).click();
       await callSays(page, words, "on");
+      // Where that is to be done.
+      await until("the terminal has the focus", () => page.evaluate(() => document.activeElement.matches(".xterm-helper-textarea")));
       await inBar(page, "End").click();
+      // Only of what the service has typed itself, or may have.
+      const isTyped = ["put", "busy", "left", null].includes(now);
+      await callSays(page, `The call is over.${isTyped ? stands : ""}`, "off");
+      check((await bar(page).innerText()).includes(stands) === isTyped, `${now}: it does not say right what stands in the prompt`);
     }
     said = "elsewhere";
     await callButton(page).click();
     await callSays(page, "Claude does not run in this terminal any more.", "off");
+    said = "own";
+    await callButton(page).click();
+    await callSays(page, "Not called: this project or you have a command or skill named voice, and Claude would take that for the call. Rename it, then press Call.", "off");
+    check(await isOff(page), "a microphone is on");
+    // With the terminal the prompt has gone, and Claude has taken what it calls by.
+    said = "put";
+    for (const [ends, over] of [
+      [(call) => call.closes(4404), "The terminal has ended, and the call with it. Open another one to call again."],
+      [async (call) => {
+        call.says({ type: "users", claude: 1, others: 0 });
+        await callSays(page, "In a call: talk on box");
+        await inBar(page, "End").click();
+      }, "The call is over."],
+    ]) {
+      await callButton(page).click();
+      await callSays(page, "Press Enter in the terminal", "on");
+      await ends(calls.at(-1));
+      await callSays(page, over, "off");
+      check(!(await bar(page).innerText()).includes("still stands"), "it says that the command stands there");
+    }
+    said = "cannot";
+    await callButton(page).click();
+    await callSays(page, "Claude says that it cannot call here: see the terminal. It needs a login with a Claude account that has a plan, not an API key, and a Claude Code that has voice calls.", "off");
+    await inBar(page, "Try again").waitFor();
+    check(await isOff(page), "a microphone is on");
     // Nobody presses Enter.
     said = "put";
     await callButton(page).click();
     await callSays(page, "Press Enter in the terminal", "on");
-    await callSays(page, "Claude did not pick up. The terminal says why, if you have pressed Enter there.", "off");
+    // That takes a minute.
+    await until("Claude rings no more", async () => (await bar(page).innerText()).includes("did not pick up"), 90_000);
+    await callSays(page, `Claude did not pick up. The terminal says why, if you have pressed Enter there.${stands}`, "off");
     check(await isOff(page), "a microphone is on");
+    // The service has pressed it. The minute need not go by twice.
+    said = "sent";
+    await callButton(page).click();
+    await callSays(page, "Claude picks up in a moment.", "on");
+    await page.evaluate(() => (calling.ringsUntil = 0));
+    await callSays(page, "Claude did not pick up. The terminal says why. ", "off");
+    check(!(await bar(page).innerText()).includes("still stands"), "it says that the command stands there");
   },
 
   // It takes over from another device.
@@ -17124,7 +17215,7 @@ const TESTS = {
     await callSays(page, "In a call: talk on box", "on");
     await reads(bar(page), "Another program on the system can hear you too.");
     await until("some time goes by", () => calls[0].pieces.length > 200);
-    check(messages(way).length === 0, "something was typed");
+    check(calledUp(way).length === 0, "something was typed");
   },
 
   async a_muted_microphone_sends_silence_and_says_so(world) {
@@ -17167,7 +17258,7 @@ const TESTS = {
     await callSays(page, "The call is over.", "off");
     // The next one begins with an open one, as the page says.
     await callButton(page).click();
-    await callSays(page, "Press Enter in the terminal", "on");
+    await callSays(page, "Claude picks up in a moment.", "on");
     await until("the tone is sent", () => calls[1].pieces.some((piece) => !isSilence(piece)));
   },
 
@@ -17356,7 +17447,7 @@ const TESTS = {
     await callButton(second).click();
     await until("the second one is connected", () => calls.length === 2);
     calls[0].closes(4409);
-    await callSays(page, "The call goes on in another tab or on another device.", "off");
+    await callSays(page, "You have called from another tab or device since. Press Call to call here.", "off");
     await inBar(second, "End").click();
     await until("the microphone is off", () => isOff(second));
     await dictateButton(page).click();
@@ -17415,11 +17506,16 @@ const TESTS = {
       await page.emulateMedia({ colorScheme: null });
     };
     const path = `/api/systems/${id}/sound`;
+    let said = "busy";
     let sound = { state: "none", reason: null, packages: [], goes: null, own: [] };
     way.meddle = ({ method, path: asked }) =>
-      asked === path ? { status: method === "POST" ? 202 : 200, body: { allowed: true, reason: null, sound } } : undefined;
+      asked === path
+        ? { status: method === "POST" ? 202 : 200, body: { allowed: true, reason: null, sound } }
+        : asked.endsWith("/call") && said
+          ? { status: 200, body: { said } }
+          : undefined;
     await shoot("01-the-button");
-    await page.evaluate(() => localStorage.removeItem("call-told"));
+    await page.evaluate(() => localStorage.removeItem("call-told-enter"));
     await callButton(page).click();
     await dialog(page).waitFor();
     await shoot("02-before-the-first-call");
@@ -17440,11 +17536,24 @@ const TESTS = {
     await callSays(page, "The sound is installed on box.");
     await shoot("06-installed");
     await inBar(page, "Call").click();
-    await callSays(page, "Press Enter in the terminal");
-    await shoot("07-press-enter");
+    await callSays(page, "Claude is working. /voice call stands in its prompt");
+    await shoot("07-claude-works");
+    for (const [word, words, what] of [["left", "Look at Claude's prompt", "16-look-there"], ["cannot", "Claude says that it cannot call here", "17-claude-cannot"], ["own", "Not called: this project or you", "19-own-command"]]) {
+      // The one before is over by itself, or not.
+      if (await inBar(page, "End").isVisible()) await inBar(page, "End").click();
+      if (word === "left") await shoot("20-ended-while-typed");
+      said = word;
+      await callButton(page).click();
+      await callSays(page, words);
+      await shoot(what);
+    }
+    said = null;
+    await callButton(page).click();
+    await callSays(page, "Claude picks up in a moment.");
+    await shoot("18-picks-up");
     await picksUp(page, calls);
     await shoot("08-in-a-call");
-    calls[0].says({ type: "users", claude: 1, others: 2 });
+    calls.at(-1).says({ type: "users", claude: 1, others: 2 });
     await reads(bar(page), "2 other programs");
     await page.locator("#call-details summary").click();
     await reads(bar(page), "To the system and back:");
@@ -17460,14 +17569,14 @@ const TESTS = {
     await page.goBack();
     await isAt(page, "talk");
     await writeButton(page).waitFor();
-    calls[0].closes(4429);
+    calls.at(-1).closes(4429);
     await callSays(page, "Another call of yours has not ended yet. Trying again in");
     await shoot("12-trying-again");
     await inBar(page, "End").click();
     await callButton(page).click();
     await picksUp(page, calls);
     calls.at(-1).closes(4409);
-    await callSays(page, "The call goes on in another tab");
+    await callSays(page, "You have called from another tab");
     await shoot("13-goes-on-elsewhere");
     begins = (call) => {
       call.says({ type: "ready", claude: null });

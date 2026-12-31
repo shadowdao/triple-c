@@ -1,5 +1,7 @@
 # Puts a message into the prompt of a terminal of Claude and, if $2 is "send",
-# presses Enter. It presses nothing else, ever. The answer is one word:
+# presses Enter. It presses nothing else, ever. If $2 is "call", the message is
+# "/voice call", whatever is given: the only command that gets an Enter, and only
+# if Claude waits at an empty prompt. The answer is one word:
 #
 # sent     Claude Code has taken it
 # put      it stands in the prompt, as asked
@@ -8,6 +10,11 @@
 # asks     Claude Code asks something, or shows a menu: nothing was done
 # gone     there is no such terminal, or it ended just now
 # elsewhere, unknown, no-picture: nothing was done
+# busy     for a call: it stands in the prompt, and Claude works. Enter would only
+#          put it behind that
+# own      for a call: somebody has made a command /voice, which would get it: nothing
+#          was done
+# cannot   for a call: Claude Code has taken it and says that it cannot call
 #
 # $1 is the terminal. TRIPLE_C_PICTURES are paths, one in each line. The message
 # is in no argument of any program: everybody on the system can read those.
@@ -115,6 +122,86 @@ has_text() {
 is_there() { t has-session; }
 is_taken() { ! is_there || is_empty || [ "$(state)" = waiting ]; }
 
+# For a call. Nobody has written that command, so nobody may find it sent together
+# with what they were typing. So nothing that is typed or pasted reaches the prompt
+# from before the command is put in until Enter. What came earlier, Claude Code has
+# read earlier: once it shows the command alone, there is nothing else on its way.
+# Of a paste that is cut by this, the rest can arrive as if it were typed.
+#
+# This script can end at any moment, and then nobody but tmux can let anything in again.
+# So only `shut` may shut it, in one go with the order to open it 5 s later, and nothing
+# may shut it once that can have happened. One that is shut already is not ours.
+shut() {
+    [ "$(t if-shell -F -t "$pane" '#{pane_input_off}' 'display-message -p not' \
+        "run-shell -b -d 5 -C 'select-pane -e -t $pane' ; select-pane -d -t $pane ; display-message -p shut")" = shut ]
+}
+open() { t select-pane -e -t "$pane"; }
+# tmux does each of these in one go: nothing gets in between.
+paste_shut() {
+    printf '%s' "$1" | t load-buffer -b triple-c - || return 1
+    [ "$(t if-shell -F -t "$pane" '#{pane_input_off}' \
+        "select-pane -e -t $pane ; paste-buffer -p -r -d -b triple-c -t $pane ; select-pane -d -t $pane ; display-message -p pasted" \
+        'display-message -p not')" = pasted ]
+}
+# Not if the 5 s are over, or the cursor is not where it was at the last look.
+press_shut() {
+    t if-shell -F -t "$pane" "#{&&:#{pane_input_off},#{==:#{cursor_x}.#{cursor_y},$column.$row}}" \
+        "select-pane -e -t $pane ; send-keys -t $pane Enter ; display-message -p pressed" \
+        "select-pane -e -t $pane ; display-message -p not"
+}
+# What stands around the prompt, in pieces, since hints there go when something is typed.
+pieces() {
+    rows | awk -v prompt="$((row + 1))" 'NR != prompt && !/^─+$/ { gsub(/ · |   */, "\n"); print }' | grep -v '^ *$'
+}
+# The pieces that were not there before.
+news() {
+    { echo "$before"; echo; pieces; } |
+        awk '/^$/ { is_now = 1; next } !is_now { had[$0]++; next } had[$0]-- < 1'
+}
+# With a list of commands on the screen, Enter could take another one from it. How a
+# list looks can change, so there has to be nothing new at all.
+has_command() { look && [ "$part" = all ] && [ "$typed" = "$text" ] && [ -z "$(news)" ]; }
+# As 2.1.358 says it without a login that has calls, and one that does not know them.
+# Only beginnings: on a phone the rest is in other rows.
+cannot() { news | grep -Eq "^([^ ]+ )?(/voice needs a |/voice isn.t available |Args from /voice: call|Unknown mode: \"call\")"; }
+# Somebody may type on at once.
+is_off() { ! is_there || { look && [ "${typed#"$text"}" = "$typed" ]; } || [ "$(state)" = waiting ]; }
+# A command or a skill of that name gets the text instead of Claude Code's own /voice: of
+# the folder or one above it, or of the person. 2.1.358 takes none from a plugin.
+has_own() {
+    folder=$(t display-message -p -t "$pane" '#{pane_current_path}')
+    case $folder in /*) ;; *) end unknown ;; esac
+    is_own "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" && return
+    while :; do
+        is_own "$folder/.claude" && return
+        [ -n "$folder" ] || return 1
+        folder=${folder%/*}
+    done
+}
+is_own() {
+    [ -e "$1/commands/voice.md" ] || [ -e "$1/skills/voice/SKILL.md" ] ||
+        timeout 2 grep -qsE "^name:[[:space:]]*[\"']?voice[\"']?[[:space:]]*$" "$1"/skills/*/SKILL.md
+}
+call() {
+    ! has_own || end own
+    shut || end unknown
+    # Somebody can have typed since the first look.
+    is_empty || { open; end draft; }
+    before=$(pieces)
+    paste_shut "$text" && wait_for has_command 3 || { open; end left; }
+    case $(state) in
+    idle) ;;
+    busy) open; end busy ;;
+    *) open; end left ;;
+    esac
+    has_command && [ "$(now)" -lt "$until" ] || { open; end left; }
+    case $(press_shut) in
+    pressed) ;;
+    not) end put ;;
+    *) end left ;;
+    esac
+}
+
 # The first pane is the one that the terminal was opened with.
 first=$(t list-panes -s -F '#{pane_id} #{pane_pid} #{session_name} #{pane_current_command}' | head -n 1)
 [ -n "$first" ] || end gone
@@ -128,6 +215,16 @@ waiting) end asks ;;
 *) end unknown ;;
 esac
 is_empty || end draft
+
+if [ "$how" = call ]; then
+    text='/voice call'
+    call
+    wait_for is_off 3 || end left
+    # It says at once that it cannot, if it knows that by itself.
+    ! wait_for cannot 2 || end cannot
+    is_there || end gone
+    end sent
+fi
 
 if [ -n "$pictures" ]; then
     count=0
