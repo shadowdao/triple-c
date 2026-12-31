@@ -290,6 +290,13 @@ async fn a_choice_with_something_that_the_page_did_not_show_as_ticked_is_refused
     let yes = |one: &mut FolderChoice| one.runs = strings(&["shop/.envrc"]);
     assert_eq!(check(with(&|_| {})).await.unwrap().runs.len(), 1);
     assert!(check(with(&yes)).await.unwrap().runs.is_empty());
+    // Nobody was asked about the second one.
+    let unasked = |one: &mut FolderChoice| one.runs = strings(&["shop/.envrc", "shop/.mcp.json"]);
+    let error = check(with(&unasked)).await.unwrap_err();
+    assert!(
+        error.starts_with("shop/.mcp.json would come too"),
+        "{error}"
+    );
     // The yes was for these ticks. With one more it is asked anew.
     let more = |one: &mut FolderChoice| one.keys = strings(&["shop/.env"]);
     let both = |one: &mut FolderChoice| {
