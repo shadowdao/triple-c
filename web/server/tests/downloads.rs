@@ -1102,7 +1102,9 @@ time.sleep(0.5)
 os._exit({code})"
         ));
         let said = world.get(&link, &[]).await.pieces().await;
-        assert_eq!(said, (b"something".to_vec(), is_whole), "{code}");
+        assert_eq!(said.1, is_whole, "{code}");
+        // The end of one that breaks off can overtake what came before it.
+        assert!(!is_whole || said.0 == b"something", "{said:?}");
     }
     let all = world.recorded_folders(3).await;
     let results: Vec<_> = all.iter().map(|(result, _)| &result[..]).collect();
@@ -1151,7 +1153,8 @@ async fn more_than_a_folder_can_give_is_not_the_whole() {
     let said = world.weighed("shop").await;
     let mut answer = world.get(said["url"].as_str().unwrap(), &[]).await;
     let (came, is_whole) = answer.pieces().await;
-    assert_eq!((came.len(), is_whole), (100_000, false));
+    // The end of one that breaks off can overtake what came before it.
+    assert!(came.len() <= 100_000 && !is_whole, "{} bytes", came.len());
     world.has_ended(Duration::from_secs(5)).await;
     world.setup.finish().await;
 }
