@@ -263,7 +263,7 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          ./scripts/ci-apt-update.sh
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
             --no-upgrade build-essential pkg-config curl python3
 
@@ -309,7 +309,7 @@ jobs:
       # Nothing that is there already is touched: some runners are the machine.
       - name: Install what the tests need
         run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          ./scripts/ci-apt-update.sh
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
             --no-upgrade python3 python3-jmespath shellcheck systemd e2fsprogs util-linux diffutils gpg jq openssh-client
 
@@ -341,7 +341,7 @@ jobs:
 
       - name: Install what the tests need
         run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          ./scripts/ci-apt-update.sh
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
             --no-upgrade python3 shellcheck systemd openssh-client tzdata
 

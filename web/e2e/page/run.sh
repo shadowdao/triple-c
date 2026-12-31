@@ -27,6 +27,7 @@ playwright=node_modules/playwright-core/cli.js
 node "$playwright" install chromium
 mapfile -t browsers < <(find "$PLAYWRIGHT_BROWSERS_PATH" \( -name chrome-headless-shell -o -name chrome \) -type f)
 if ldd "${browsers[@]}" | grep 'not found'; then
+    ../../../scripts/ci-apt-update.sh
     echo 'APT::Get::Upgrade "false"; DPkg::Lock::Timeout "600";' > "$directory/apt.conf"
     sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive \
         APT_CONFIG="$directory/apt.conf" "$(command -v node)" "$playwright" install-deps chromium
