@@ -117,7 +117,8 @@ async fn a_deletion_waits_for_aws_and_says_so() {
         .contains("if AWS does not answer for 10 minutes"));
     age(cloud.pool(), system, 11 * MINUTE).await;
     let before = cloud.count("TerminateInstances");
-    cloud.asked("TerminateInstances", before + 2).await;
+    // One may have begun before that, and the next has not yet said how it ended.
+    cloud.asked("TerminateInstances", before + 3).await;
     let error = cloud.shown(system).await["error"].to_string();
     assert!(
         error.contains("an administrator has to look at AWS"),
