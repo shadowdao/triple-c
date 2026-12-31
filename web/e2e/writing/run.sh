@@ -18,7 +18,7 @@ clean_up() {
 trap clean_up EXIT
 
 docker run -d --name "$name" --memory 4g --pids-limit 1024 --user claude --workdir /tmp \
-    --entrypoint timeout "$image" 900 sleep infinity > /dev/null
+    --entrypoint timeout "$image" 1200 sleep infinity > /dev/null
 if [ -n "$version" ]; then
     docker exec "$name" bash -lc 'timeout 300 claude install "$1"' install "$version"
 fi
@@ -29,4 +29,4 @@ docker exec "$name" mkdir /tmp/try
 # Not mounted: Docker may be on another machine than these files.
 tar -c check.py -C ../reports api.py -C ../../server/src/message say.sh |
     docker exec -i "$name" tar -x -C /tmp/try
-docker exec "$name" bash -lc 'exec timeout 800 python3 /tmp/try/check.py'
+docker exec "$name" bash -lc 'exec timeout 1100 python3 /tmp/try/check.py'

@@ -194,7 +194,10 @@ This is how it goes:
 
 1. Press **Call** above the terminal. The first time on a system the page offers to install the sound there. That mostly takes a minute, and you can go on working.
 2. Allow the microphone, if the browser asks.
-3. The page types `/voice call` for you. **Press Enter in the terminal.** Claude picks up, and you can talk.
+3. The page types `/voice call` into the terminal for you and presses Enter. Claude picks up, and you can talk.
+
+The page presses Enter only if Claude waits at an empty prompt. If something is typed there, or Claude asks something, the page types nothing. While Claude works, it
+types the command and leaves Enter to you. The bar says each time what to do. If Claude says that it cannot call, the bar says that too.
 
 The bar at the top says all the time whether the microphone is on, muted or off, and the tab has a dot in its title. **Mute** switches it to silence, and you still hear Claude.
 You can go to other terminals and parts of the page meanwhile, and answer Claude's questions in the terminal. The call goes on.
@@ -206,6 +209,7 @@ Good to know:
 - While the microphone is on, **every program on that system can listen**, also other agents. The bar says how many do.
 - **Files wait for your voice.** Uploads, downloads and copies of that system go on during a call, but slowly. They get faster again after it.
 - You cannot dictate or have something read aloud during a call.
+- Do not type into that terminal while the call begins, on another device either: for less than a second it takes nothing in, and what is typed then is lost.
 - You have one call at a time. If you call from another device, the call goes on there.
 - If the connection breaks off, the page tries again for half a minute. After a longer sleep of the computer the call is over: press **Call** again.
 - The bar names the Claude that you talk with. If one in another terminal was in a call already, it is that one: end the call there first to call another.

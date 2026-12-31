@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 mod common;
 
+use common::calls::allow;
 use common::machine::{soon, until};
 use common::terminals::Setup;
 
@@ -28,6 +29,7 @@ fn spec(command: &[&str]) -> ExecSpec {
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_gets_in_while_it_is_closed() {
     let setup = Setup::new().await;
+    allow(&setup, true).await;
     let terminal = setup.terminal().await;
     let ann = setup.ann().await;
     let of = format!("/api/systems/{}", setup.system.0);
@@ -43,6 +45,11 @@ async fn nobody_gets_in_while_it_is_closed() {
             Method::POST,
             format!("{of}/terminals/{terminal}/message"),
             Some(json!({ "text": "hi", "pictures": [], "send": true })),
+        ),
+        (
+            Method::POST,
+            format!("{of}/terminals/{terminal}/call"),
+            None,
         ),
         (
             Method::POST,

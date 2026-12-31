@@ -56,7 +56,7 @@ use crate::systems::{self, SystemId};
 use crate::terminals::{self, TerminalId};
 use crate::{machines, voice, AppState};
 
-const FORBIDDEN: &str = "voice calls are not allowed: an admin can allow them";
+pub(super) const FORBIDDEN: &str = "voice calls are not allowed: an admin can allow them";
 /// 48,000 samples a second. Others may come.
 const RATE: &str = "48000";
 /// The largest message from a browser: a piece of sound, or a word.

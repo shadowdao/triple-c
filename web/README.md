@@ -1844,7 +1844,7 @@ dot there, and a picture that is pasted into the terminal or dropped on it opens
 - A message can have **40,000 bytes**: as many English letters, or about 13,000 Japanese characters. Signs that only say in which direction
   a text runs, as copied text can have, are left out: Claude Code would not take the message with them.
 - **A command is only put in**: what begins with `/` or `!`, and `exit`, `quit`, `:q`, `:q!`, `:wq` and `:wq!`, which end Claude.
-  Claude Code may run another command than you wrote, so look at it and press Enter in the terminal.
+  Claude Code may run another command than you wrote, so look at it and press Enter in the terminal. The button [Call](#voice-calls) has its own way for its one command.
 - **Pictures** come with Ctrl+V, by dropping them on the box or the terminal, or with **Add pictures**: up to 6 with a
   message. If the clipboard has text too, the text is taken. Your browser
   makes a large one smaller, 2000 pixels at most, and leaves out what else is in the file, such as where a photo was taken.
@@ -2172,6 +2172,11 @@ Where it is forbidden again, calls that are on end within seconds.
 - **A connection that breaks off** is tried again by the page for half a minute, by the clock: after a longer sleep of the computer the call is over, and the microphone stays closed until somebody presses **Call**. A page that comes back never takes the call from one where **Call** was pressed later. While the service or a former call of the person has no room for it, it tries twice, after 15 seconds and more. After too many changes in a minute (code 4430) it never does.
 - **Delay:** if more than 60 ms of Claude's voice have been waiting in the browser for three seconds, the page takes pieces out where the sound goes on without a break. **Details** in the bar has the numbers.
 - **It does not mix with dictation or reading aloud**, in any tab of the browser: during a call neither begins, and a call does not begin while somebody dictates. What is being read aloud stops for it.
+- **The page types `/voice call`** and presses Enter, only this command, and only if Claude Code waits at an empty prompt. The system looks at that itself. For the moment between
+  typing and Enter, mostly less than a fifth of a second, the terminal takes in nothing that anybody types or pastes, on any device: so nothing of theirs can be sent with it, and what they type then is lost. After 5 seconds it takes
+  everything in again, whatever happens. Enter is not pressed while Claude works, asks something or shows a menu, if anything else is typed, or if anything new
+  comes up on the screen with the command, such as a list of commands. If Claude Code looks other than the service knows, somebody has to press Enter themselves. The bar says so each time.
+- **If Claude Code says that it cannot call**, the bar says it too, for what 2.1.358 says without a Claude account, with Amazon Bedrock, and where it has no calls. For other reasons, the bar says after a minute that Claude did not pick up, and the terminal says why.
 - **Which Claude listens** can be another one than that of the terminal where **Call** was pressed, if it was in a call already. The bar names its terminal, and nothing is typed then. It names none for a Claude in the editor, or in a tmux that somebody has started in a terminal.
 - **The browser** has to be a new one. Tried in Chromium, so Chrome and Edge should do. Firefox is expected to work from version 148 on. Safari has not been tried.
 
@@ -4213,8 +4218,9 @@ service is told right how it is doing. It is run by hand: when a script in `serv
 for a new version of Claude Code.
 
 `e2e/writing/run.sh` does the same for the box under a terminal: messages and pictures of many kinds have to arrive as they
-were written, and no question may get what was meant for the prompt. Run it when `server/src/message/say.sh` changes,
-and for each new version of Claude Code. It takes about 5 minutes.
+were written, and no question may get what was meant for the prompt. It also has Claude called as the button **Call** does, where somebody
+types at the same time, too. Run it when `server/src/message/say.sh` changes,
+and for each new version of Claude Code. It takes about 8 minutes.
 
 `e2e/memory/service.sh` tries the shared memory with the real Claude Code: a note is written in one system and
 read in another. It is run by hand too, when `server/src/notes/start.rs` changes or what `/mcp` answers, and for a new version

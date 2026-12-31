@@ -123,6 +123,7 @@ async fn fixture_for(
         | "/api/systems/{id}/sign-in"
         | "/api/systems/{id}/backend/wake"
         | "/api/systems/{id}/terminals/{terminal}/message"
+        | "/api/systems/{id}/terminals/{terminal}/call"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
         | "/api/systems/{id}/terminals/{terminal}/reading"
         | SOUND

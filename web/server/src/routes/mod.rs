@@ -1600,6 +1600,15 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/terminals/{terminal}/call",
+                Access::SignedIn,
+                post(message::call),
+            )
+        },
+        Route {
+            object: true,
             body_limit: PICTURE_BODY,
             ..route(
                 Method::POST,

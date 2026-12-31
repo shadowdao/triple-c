@@ -433,7 +433,7 @@ impl Fake {
             ["timeout", "-k", "2", "25", "sh", "-c", script, "say", id, how] => {
                 assert!(script.contains("send-keys"), "{script}");
                 assert!(tmux.sessions.contains_key(id), "no such terminal");
-                let word = if how == "send" { "sent" } else { "put" };
+                let word = if how == "put" { "put" } else { "sent" };
                 let truth = || (format!("{word}\n"), 0);
                 return tmux.message.clone().unwrap_or_else(truth);
             }

@@ -1,12 +1,16 @@
 # Puts messages into terminals of Claude as the service does, and compares what comes
 # of it: the answer of say.sh, what Claude got, and that no question was answered. See
 # run.sh.
+import fcntl
 import json
 import os
+import pty
+import random
 import re
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 import zlib
@@ -39,12 +43,13 @@ def screen(name):
     return tmux(name, "capture-pane", "-p")
 
 
-def begin(name, columns=120, rows=40, mode="default", settings=None, command=None):
+def begin(name, columns=120, rows=40, mode="default", settings=None, command=None, more=None):
     env = {
         **os.environ,
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{api.PORT}",
         "ANTHROPIC_AUTH_TOKEN": "fake",
         "TERM": "xterm-256color",
+        **(more or {}),
     }
     # In a shell first, as the service does it.
     claude = ["bash", "-c", 'exec claude "$@"\n', "claude", "--permission-mode", mode]
@@ -309,6 +314,160 @@ def questions():
     report("the menu is as it was", screen("menu") == shown, screen("menu"))
 
 
+# Another device at the terminal: what is written into it is typed there.
+def device(name, columns=120, rows=40):
+    pid, keys = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "xterm-256color"
+        os.execvp("tmux", ["tmux", "-L", f"triple-c-{terminal(name)}", "attach"])
+    fcntl.ioctl(keys, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+
+    def drain():
+        try:
+            while os.read(keys, 65536):
+                pass
+        except OSError:
+            pass
+
+    threading.Thread(target=drain, daemon=True).start()
+    time.sleep(1)
+    return keys
+
+
+# What Claude Code was told with the command, each time that it was pressed.
+def told(name):
+    found = re.findall(r"Args from /voice: (.*)", tmux(name, "capture-pane", "-p", "-J", "-S", "-"))
+    return [one.strip() for one in found]
+
+
+def is_open(name):
+    return tmux(name, "display-message", "-p", "#{pane_input_off}").strip() == "0"
+
+
+# The way "call", which presses Enter for a command. There is no login here that has
+# calls, so Claude Code says that it cannot: that shows that the command got there.
+def calls():
+    begin("call")
+    begin("call-narrow", columns=38)
+    begin("call-low", columns=38, rows=12)
+    begin("call-vim", settings={"editorMode": "vim"})
+    begin("call-full", settings={"tui": "fullscreen"})
+    begin("call-bedrock", more={"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "us-east-1"})
+    begin("call-shell", command=["bash", "-l"])
+    names = ("call", "call-narrow", "call-low", "call-vim", "call-full", "call-bedrock")
+    for name in names:
+        until("it is there", lambda: state(name) == "idle" and "❯" in screen(name))
+    time.sleep(1)
+    at_first = len(api.got)
+    for name in names:
+        check(f"{name}: a call", name, "cannot", how="call")
+        if name != "call-low":
+            # There the first answer scrolls away, and the second is no news.
+            check(f"{name}: and again", name, "cannot", how="call")
+    check("another text is not what is sent", "call", "cannot", "/clear", how="call")
+    report("only the command got there", set(told("call")) == {"call"}, told("call"))
+    tmux("call-vim", "send-keys", "Escape")
+    time.sleep(0.5)
+    check("vim, not inserting: a call", "call-vim", "cannot", how="call")
+    check("no terminal: a call", "none", "gone", how="call")
+    check("a shell: a call", "call-shell", "elsewhere", how="call")
+
+    # Its first questions, before it says anything of itself.
+    begin("call-first", more={"ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_API_KEY": "fake-no-key"})
+    until("it asks", lambda: "Do you want to use this API key?" in screen("call-first"))
+    time.sleep(1)
+    shown = screen("call-first")
+    check("its first questions: a call", "call-first", "unknown", how="call")
+    report("they are as they were", "API key?" in shown and screen("call-first") == shown, screen("call-first"))
+
+    count = len(told("call"))
+    for title, keys in {"a text": ["hello"], "its own words": ["/voice call"], "a shell command": ["!"], "a list": ["/mo"]}.items():
+        tmux("call", "send-keys", *keys)
+        time.sleep(0.8)
+        shown = screen("call")
+        check(f"{title} is typed: a call", "call", "draft", how="call")
+        report(f"{title} is as it was", screen("call") == shown and is_open("call"), screen("call"))
+        tmux("call", "send-keys", "C-c")
+        time.sleep(0.5)
+        tmux("call", "send-keys", "BSpace")
+        time.sleep(0.5)
+    # A list of commands, from which Enter would take one.
+    lists = without(("text='/voice call'", "text='/mode'"))
+    for name in ("call", "call-full", "call-low"):
+        said, _ = say(name, how="call", script=lists)
+        report(f"{name}: with a list of commands: {said}", said == "left" and is_open(name), screen(name))
+        time.sleep(0.5)
+        report(f"{name}: nothing of it was taken", "/mode" in screen(name) and state(name) == "idle", screen(name))
+        tmux(name, "send-keys", "C-c")
+        time.sleep(0.8)
+    report("nothing more got there", len(told("call")) == count, told("call"))
+
+    # While it works, the command would only wait there.
+    say("call", "DO:slow:6")
+    until("it works", lambda: state("call") == "busy")
+    check("Claude works: a call", "call", "busy", how="call")
+    report("the command stands there", "❯ /voice call" in screen("call").replace("\xa0", " "), screen("call"))
+    until("it is done", lambda: state("call") == "idle")
+    time.sleep(1)
+    report("and was not sent", len(told("call")) == count, told("call"))
+    tmux("call", "send-keys", "C-c")
+    time.sleep(1)
+    for title, prompt in {"a menu": "/model", "a question": "DO:ask"}.items():
+        say("call-narrow", prompt)
+        until("it is open", lambda: state("call-narrow") == "waiting")
+        time.sleep(1)
+        shown = screen("call-narrow")
+        check(f"{title}: a call", "call-narrow", "asks", how="call")
+        report(f"{title} is as it was", screen("call-narrow") == shown, screen("call-narrow"))
+        tmux("call-narrow", "send-keys", "Escape")
+        time.sleep(1.5)
+    report("Claude got nothing of a call", "voice" not in str(api.got[at_first:]), api.got[at_first:])
+
+
+# Somebody types at another device while the button is pressed. Whatever is sent has to be
+# the command alone, and nothing of theirs. Then with more time before Enter, as on a busy
+# computer, and that also without what keeps them out: if nothing is sent with it then,
+# this shows nothing.
+def typing(rounds=20):
+    reopened = ("-t \"$pane\" ';' select-pane -d -t \"$pane\"\n", "-t \"$pane\"\n")
+    asks_tmux = ("#{&&:#{pane_input_off},#{==:#{cursor_x}.#{cursor_y},$column.$row}}", "1")
+    shut = ("$pane\" ';' select-pane -d -t \"$pane\"; }", "$pane\"; }")
+    slow = ("    case $(press_shut) in\n", "    sleep 0.4\n    case $(press_shut) in\n")
+    scripts = {"as it is": SAY, "slowly": without(slow), "not shut": without(slow, shut, reopened, asks_tmux)}
+    for title, script in scripts.items():
+        name = "typing-" + title.replace(" ", "-")
+        begin(name)
+        until("it is there", lambda: state(name) == "idle" and "❯" in screen(name))
+        keys = device(name)
+        said = []
+        before = len(api.got)
+        for number in range(rounds):
+            is_over = threading.Event()
+
+            def types():
+                time.sleep(random.uniform(0, 0.6))
+                while not is_over.is_set():
+                    os.write(keys, b"x")
+                    time.sleep(random.uniform(0.005, 0.12))
+
+            typist = threading.Thread(target=types)
+            typist.start()
+            said.append(say(name, how="call", script=script)[0])
+            is_over.set()
+            typist.join()
+            time.sleep(0.3)
+            tmux(name, "send-keys", "C-u")
+            time.sleep(0.3)
+        others = [one for one in told(name) if one != "call"]
+        got = api.got[before:]
+        counted = {word: said.count(word) for word in sorted(set(said))}
+        if title != "not shut":
+            report(f"typing meanwhile, {title}: {counted}", not others and not got and "cannot" in said and is_open(name), (others, got))
+        else:
+            report(f"typing meanwhile, {title}: {len(others)} were sent with it", others or got, counted)
+        tmux(name, "kill-server")
+
+
 def main():
     WORK.mkdir()
     (WORK / "README.md").write_text("Nothing\n")
@@ -317,8 +476,10 @@ def main():
     (Path.home() / ".claude.json").write_text(json.dumps(ready))
     threading.Thread(target=api.serve, daemon=True).start()
     print(run("claude", "--version").stdout.strip(), flush=True)
-    for part in (texts, pictures, endings, questions):
-        part()
+    # Some parts alone, by their names.
+    for part in (texts, pictures, endings, questions, calls, typing):
+        if len(sys.argv) == 1 or part.__name__ in sys.argv:
+            part()
     print("all as it should be" if failures == 0 else f"{failures} failed")
     sys.exit(failures != 0)
 

@@ -10,15 +10,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use super::calls::FORBIDDEN;
 use super::extract::ApiJson;
 use super::terminals::{authorize, see_through, Named};
 use crate::auth::CurrentUser;
 use crate::error::ApiError;
 use crate::message::{self, Problem, Said, MOST_PICTURES, MOST_TEXT};
 use crate::pictures::{self, Picture, PictureKind};
-use crate::systems;
-use crate::terminals::{self, Kind};
-use crate::AppState;
+use crate::systems::{self, SystemId};
+use crate::terminals::{self, Kind, TerminalId};
+use crate::{voice, AppState};
 
 /// Without Debug, which would show the text.
 #[derive(Deserialize)]
@@ -57,8 +58,50 @@ pub async fn say(
         let reason = format!("a message can have at most {MOST_TEXT} bytes");
         return Err(ApiError::Invalid(reason));
     }
+    let what = What::Message {
+        text,
+        pictures,
+        send,
+    };
+    let said = say_to(state, user, system.id, terminal, what).await?;
+    Ok(Json(json!({ "said": said })))
+}
+
+/// Has the Claude in this terminal call: puts `/voice call` into its prompt and presses
+/// Enter, if it waits at an empty one. For the button. Whoever writes the same as a
+/// message presses Enter themselves, as for each command.
+pub async fn call(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Named(system, terminal): Named,
+) -> Result<Json<Value>, ApiError> {
+    let system = systems::find(&state.pool, &user, system).await?;
+    if !voice::rule_of(&state.pool, user.id).await?.calls {
+        return Err(ApiError::Conflict(FORBIDDEN.into()));
+    }
+    let said = say_to(state, user, system.id, terminal, What::Call).await?;
+    Ok(Json(json!({ "said": said })))
+}
+
+enum What {
+    /// As [`message::clean`] left its text.
+    Message {
+        text: Option<Zeroizing<String>>,
+        pictures: Vec<Picture>,
+        send: bool,
+    },
+    Call,
+}
+
+async fn say_to(
+    state: AppState,
+    user: CurrentUser,
+    system: SystemId,
+    terminal: TerminalId,
+    what: What,
+) -> Result<Said, ApiError> {
     state.activity_limit.change(user.id, Instant::now())?;
-    let agent = state.hub.agent(system.id)?;
+    let agent = state.hub.agent(system)?;
     let turn = state.speaking.take(terminal).ok_or_else(|| {
         ApiError::Conflict("another message is on its way to this terminal".into())
     })?;
@@ -71,10 +114,19 @@ pub async fn say(
             None => return Ok(Said::Gone),
         }
         // After the system answered, which can take as long as it likes.
-        authorize(&state, &user, system.id).await?;
-        let text = text.as_ref().map(|text| text.as_str());
+        authorize(&state, &user, system).await?;
         let timing = state.message_timing;
-        let said = message::say(&agent, terminal, text, &pictures, send, timing).await;
+        let said = match &what {
+            What::Message {
+                text,
+                pictures,
+                send,
+            } => {
+                let text = text.as_ref().map(|text| text.as_str());
+                message::say(&agent, terminal, text, pictures, *send, timing).await
+            }
+            What::Call => message::call(&agent, terminal, timing).await,
+        };
         said.map_err(|problem| match problem {
             Problem::NotDone(error) => error.into(),
             Problem::NotKnown => {
@@ -88,7 +140,7 @@ pub async fn say(
         // Often, that is a Claude Code that looks different.
         tracing::info!("a message was not sent to a terminal: {said:?}");
     }
-    Ok(Json(json!({ "said": said })))
+    Ok(said)
 }
 
 /// Puts a picture into the system, for a message to this terminal. Until one names it,
