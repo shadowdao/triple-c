@@ -33,6 +33,11 @@ const WHO: &[(&str, &str)] = &[
     ("GIT_AUTHOR_EMAIL", "gardener@example.invalid"),
     ("GIT_COMMITTER_NAME", "Gardener"),
     ("GIT_COMMITTER_EMAIL", "gardener@example.invalid"),
+    // Else a commit goes on in the background, and newer ones prune worktrees that are not whole
+    // there, while a test makes one.
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "maintenance.auto"),
+    ("GIT_CONFIG_VALUE_0", "false"),
 ];
 
 /// Real git in a folder, with nothing of whoever runs the tests.

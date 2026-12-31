@@ -13400,7 +13400,13 @@ const TESTS = {
       const found = page.locator(".copy");
       await until(`${shot}: "${title}" with "${wanted}"`, async () =>
         (await found.count()) === 1 && (await found.locator(".copy-title").textContent()) === title && (await buttons()) === wanted);
-      const all = await found.textContent();
+      // Two states after each other can have the same title and buttons.
+      let all = "";
+      const isSaid = async () => {
+        all = await found.textContent();
+        return texts.every((text) => all.includes(text));
+      };
+      await until(`${shot}: ${JSON.stringify(texts)}`, isSaid).catch(() => {});
       for (const text of texts) check(all.includes(text), `${shot}: "${text}" is not in "${all}"`);
       check(!/undefined|null|NaN|\bmove\b/i.test(all), `${shot}: ${all}`);
       const isBad = await found.locator(".copy-title").evaluate((one) => one.classList.contains("is-bad"));
@@ -18200,11 +18206,17 @@ const TESTS = {
 
       const other = await world.open();
       await knowsOfWaking(other);
+      await other.evaluate(() => {
+        const open = window.open;
+        window.open = (...how) => (window.opened = open.apply(window, how));
+      });
       await button(other, "New terminal").click();
       await nameField(other).fill("unwanted");
       const [tab] = await Promise.all([context.waitForEvent("page"), button(other, "Create terminal").click()]);
       await until("it is looked", () => held.length === 2 * at + 2);
       await tab.close();
+      // The page hears of it from the browser, a moment later on a busy computer.
+      await until("the page can know it", () => other.evaluate(() => window.opened.closed));
       // Before the page looks whether the tab is there.
       held.at(-1)(answer);
       await sees(other, "The terminal was not created: its tab was closed.");

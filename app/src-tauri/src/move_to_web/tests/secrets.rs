@@ -447,6 +447,8 @@ fn git(folder: &Path, arguments: &[&str]) {
             "user.email=t@example.com",
             "-c",
             "init.defaultBranch=main",
+            "-c",
+            "maintenance.auto=false",
             "-C",
         ])
         .arg(folder)
