@@ -35,10 +35,10 @@ import { overText } from "./webCopyFilesText";
 import { STOPPED_PROJECT, several, size, stageText, timeLeft } from "./webCopyText";
 
 /**
- * Whether the dialog offers the files of the project. Off until the service can take them:
- * then it is as it was, and Rust makes a copy as before.
+ * Whether the dialog offers the files of the project. Without them Rust makes a copy as
+ * before. A service that cannot take them says so after the sign-in, and the rest can go.
  */
-export const COPIES_FILES: boolean = false;
+export const COPIES_FILES: boolean = true;
 
 interface Props {
   project: { id: string; name: string };

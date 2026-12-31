@@ -163,6 +163,7 @@ Setting both is an error, and an empty value counts as unset.
 | `TCW_PUSH_HOSTS` | empty | Up to 4 more names of hosts, separated by commas, that [notifications](#an-app-and-notifications) may be sent to, for browsers with a push service of their own. |
 | `TCW_PORTS_DOMAIN` | empty | The name, such as `triple-c.example.com`, below which programs that listen on ports of systems get [addresses of their own](#web-ports). It needs a DNS name, a certificate, a rule in the proxy and more memory: see [Set up web ports](#set-up-web-ports) first. With it set, each name that a port could have (26 random characters, one level below) is one for ports, and the service answers 404 at all others below it, but for the public URL's, and `/connect` and `/mcp` for systems. |
 | `TCW_EDITOR_URL` | `https://github.com/coder/code-server/releases/download` | Where systems download the editor from, for systems that do not reach GitHub: an `https` address with nothing secret in it, below which the files are as there, such as `v4.151.0/code-server-4.151.0-linux-amd64.tar.gz`. Whatever is there, a system unpacks only what has the SHA-256 that this service knows. If the mirror cannot go on with a file that broke off (byte ranges), it is asked for all of it again. |
+| `TCW_COPY_FILES` | `true` | `true` or `false`, and the service does not start with anything else. `false`: [copies from the desktop app](#copies-from-the-desktop-app) bring no [files of a project](#files-of-the-project), only what Claude knows of it. |
 | `TCW_DICTATION_URL` | empty | Where the container is that writes down what people say, such as `http://stt:9876`: see [Dictation](#dictation). `http` only for an address of a private network. Without it nobody can dictate. |
 | `TCW_DICTATION_TOKEN` | empty | The secret that this container asks for, if it asks for one, `STT_TOKEN` in its environment: at least 16 letters, digits or signs, such as from `openssl rand -hex 32`. |
 | `TCW_SPEECH_URL` | empty | Where the container is that reads aloud with [this server's own voice](#this-servers-own-voice), such as `http://tts:9877`. `http` only for an address of a private network. Without it the devices of people read, or voice services. |
@@ -2969,7 +2970,7 @@ everything into its place. **The service keeps nothing of it**: neither on its d
 **Nothing in the system is overwritten.** The program comes with each call from the service. Nothing has to be installed in the system,
 which only needs the Python that every workspace image has.
 
-**The files of the project** come too if the service offers it, with the history of Git. Somebody chooses folders in the app, and they are put
+**The files of the project** come too, with the history of Git. Somebody chooses folders in the app, and they are put
 into `/workspace` of the system. What is different then is under [Files of the project](#files-of-the-project).
 
 **What is copied can run something in the system.** Skills, agents and commands can bring programs, commands and hooks, set up MCP
@@ -3022,6 +3023,10 @@ does not send it, and that page removes it from the address at once. It may stil
 for 10 minutes.
 
 ### Files of the project
+
+An app from before this has no step for them, and copies the rest as ever. **To switch it off**, set `TCW_COPY_FILES=false` in `.env`, and
+run `docker compose up -d`. A `compose.yml` from before this needs the line for it from `compose.example.yml`. The app says then that this service
+cannot take files, and offers to copy the rest. A copy with files that has begun is brought to its end all the same.
 
 - **A folder that is there already stays as it is.** The one from the computer is put beside it, as `NAME-desktop`, after a question in the
   app. Nothing is merged. A single file whose name is taken is not copied.
@@ -3104,7 +3109,9 @@ page without a sign-in.
 - **A web application firewall has to leave the bodies of these alone.** They are packed files, in which its rules find by chance what
   looks like an attack. At AWS, the rule `SizeRestrictions_BODY` of the *Core rule set* refuses every body over 8 KB. Put a rule with
   the action *Allow* for paths that begin with `/api/move/bundles/` before the managed rules, or count that rule and those
-  that look into the body for this path only. A limit on requests for each address has to allow 600 a minute.
+  that look into the body for this path only. A limit on requests for each address has to allow 2400 a minute
+  for `/api/move`, and more if several people copy from behind one address. If it answers 429, the copy only gets slower; if it
+  answers 403, the copy stops after a few tries, and goes on with *Continue* once that is changed.
 - **A 401 with `"code": "copy_pass_ended"`** comes only from these routes: the pass or the code that the app sent is good for nothing.
   Whether it is unknown, used up or ended is not said. A 401 without it means that neither arrived as the app sends it.
 - What a proxy itself refuses has no code of the service's, so the app can only say that something in between did not let it through.
@@ -3836,10 +3843,13 @@ it does not start on a database that the newer version has changed. What was sav
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
 **To go back to the version whose copies from the desktop app could not bring the files of a project**, no backup is needed, as
-long as no later version has changed the database. (No app offers these files yet, so there is nothing else to look after.) Stop
+long as no later version has changed the database. **First finish, cancel or take back every copy that brings files**, with
+its system running, and wait until its page says that this is done: the older
+version cannot go on with one or take it back, and what it left in a system stays there, in `/workspace/.triple-c-moves`, and can be as
+large as the project. So set `TCW_COPY_FILES=false` before that, and no new one begins. Then stop
 the service (`docker compose stop web`), and in the database run
 `ALTER TABLE moves DROP COLUMN format, DROP COLUMN plan_largest, DROP COLUMN ahead_from, DROP COLUMN ahead_to, DROP COLUMN steps, DROP COLUMN steps_seen, DROP COLUMN starts; DELETE FROM _sqlx_migrations WHERE description = 'move files';`.
-Then get the older source and run `docker compose up -d --build`. Copies that are under way go on.
+Then get the older source and run `docker compose up -d --build`. Copies without files that are under way go on.
 
 **To go back to the version from before SSH keys**, no backup is needed, as long as no later version has changed the
 database, or what it changed is taken back: first what copies of files need, as above. Stop the service (`docker compose stop web`), and in the database run
