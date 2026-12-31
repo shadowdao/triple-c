@@ -1056,6 +1056,55 @@ async fn an_admin_switches_reading_aloud_off_and_an_old_page_does_not_undo_it() 
     world.finish().await;
 }
 
+/// Nobody may at first. Off wins among groups, a new rule begins as it is for everybody, and a
+/// page from before there were calls changes nothing of them.
+#[tokio::test]
+async fn an_admin_allows_voice_calls_and_an_old_page_does_not_undo_it() {
+    let world = World::new().await;
+    let root = add_user(&world.pool, "root", true, &[]).await;
+    let root = Client::signed_in(&world.router(), &world.pool, root).await;
+    let mut people = Vec::new();
+    for groups in [&[][..], &["a"], &["b"], &["a", "b"]] {
+        people.push(add_user(&world.pool, &groups.join("-"), false, groups).await);
+    }
+    let change = async |path: &str, body: Value| {
+        let path = format!("{ADMIN}{path}");
+        let reply = root.send(Method::PUT, &path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.text());
+    };
+    let may = async || {
+        let mut may = Vec::new();
+        for person in &people {
+            may.push(voice::rule_of(&world.pool, *person).await.unwrap().calls);
+        }
+        may
+    };
+    let rule = |calls: bool| json!({ "dictation": true, "calls": calls });
+    let old = || json!({ "dictation": true });
+    assert_eq!(may().await, [false; 4]);
+    change("/groups?group=a", rule(true)).await;
+    assert_eq!(may().await, [false, true, false, true]);
+    // Of another part of the rule.
+    change("/groups?group=b", old()).await;
+    assert_eq!(may().await, [false, true, false, false]);
+    change("/everybody", rule(true)).await;
+    assert_eq!(may().await, [true, true, false, false]);
+    change("/everybody", old()).await;
+    change("/groups?group=a", old()).await;
+    change("/groups?group=b", old()).await;
+    assert_eq!(may().await, [true, true, false, false]);
+    assert_eq!(
+        root.get(ADMIN).await.json()["groups"][1]["calls"],
+        json!(false)
+    );
+    let path = format!("{ADMIN}/groups?group=b");
+    let reply = root.send(Method::DELETE, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    change("/groups?group=b", old()).await;
+    assert_eq!(may().await, [true; 4]);
+    world.finish().await;
+}
+
 #[tokio::test]
 #[ignore = "needs the real container: TCW_LIVE_DICTATION_URL, a recording of speech in _SOUND, and _TOKEN and _CA if it has them"]
 async fn the_real_container_takes_a_recording() {

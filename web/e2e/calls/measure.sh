@@ -12,8 +12,6 @@
 #                 and back, or 5 Mbit/s with 80 ms
 #   CALL_LOADS    nothing,download,upload: what else goes over that line
 #   CALL_SECONDS  how long each lasts, without the beginnings, which are looked at by themselves
-#   CALL_HOLDS_BACK  no: downloads and uploads are as quick as beside the trial. During a call the
-#                 service is to slow them down, and without that slow lines lose much of the sound
 #   IMAGE         of the workspace
 #
 # All of it runs in one container and a database beside it, with a network that only the two
@@ -32,6 +30,9 @@ export npm_config_cache=$browsers/npm PLAYWRIGHT_BROWSERS_PATH=$browsers
 shell=$(find "$browsers" -name chrome-headless-shell -type f | head -n 1)
 harness=$(cd ../../server && cargo test --locked --release --test live_calls --no-run --message-format json |
     jq -r 'select(.executable and .target.name == "live_calls").executable')
+# For the service on this machine it may do without TLS.
+connector=$(cd ../../connector && cargo build --locked --release --features insecure-test --message-format json |
+    jq -r 'select(.executable and .target.name == "triple-c-connector").executable')
 
 clean_up() {
     docker stop -t 1 "$name-database" "$name" > /dev/null 2>&1 || true
@@ -49,9 +50,9 @@ there=/tmp/calls
 docker exec "$name" mkdir -p "$there/trial"
 put() { tar -c -C "$1" "${@:3}" | docker exec -i "$name" tar -x -C "$2"; }
 put . "$there" call-echo listen.mjs page.html probe.js worklet.js
-put ../../server/src/calls "$there" triple-c-voice install.sh
 put ../page "$there" node_modules
 put "$(dirname "$harness")" "$there" "$(basename "$harness")"
+put "$(dirname "$connector")" "$there" triple-c-connector
 put "$(dirname "$shell")" "$there" .
 docker exec "$name" bash -c "cd $there && python3 -I call-echo file signal.wav"
 
@@ -66,10 +67,10 @@ docker exec -d --user root --env "TRIPLEC_AGENT_TOKEN=$token" "$name" /usr/local
 
 measure() {
     docker exec --workdir "$there" --env "CALLS=$there" --env "CHROMIUM=$there/chrome-headless-shell" \
-        --env TRIAL_PORT=8790 --env TCW_LIVE_AGENT=127.0.0.1:47900 \
+        --env "AGENT_TOKEN=$token" --env TRIAL_PORT=8790 --env TCW_LIVE_AGENT=127.0.0.1:47900 \
         --env TCW_TEST_DATABASE_URL=postgres://postgres:stand-in@127.0.0.1/postgres \
         --env "CALL_WHICH=$1" --env "CALL_LINES=${CALL_LINES:-same,20,5}" \
-        --env "CALL_HOLDS_BACK=${CALL_HOLDS_BACK:-yes}" --env "CALL_LOADS=${CALL_LOADS:-nothing,download,upload}" --env "CALL_SECONDS=${CALL_SECONDS:-25}" \
+        --env "CALL_LOADS=${CALL_LOADS:-nothing,download,upload}" --env "CALL_SECONDS=${CALL_SECONDS:-25}" \
         "$name" timeout 7000 "./$(basename "$harness")" --ignored --nocapture
 }
 if [ -n "$trial" ]; then

@@ -266,6 +266,20 @@ async fn a_call_ends_with_its_system() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_system_that_is_still_starting_says_so() {
+    let mut setup = Setup::empty(|_| {}).await;
+    allow(&setup, true).await;
+    let folder = tempfile::tempdir().unwrap();
+    setup.fake.tmux().absent = Some(folder.path().into());
+    let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;
+    (setup.system, setup.machine) = (system, Some(machine));
+    let mut browser = call(&setup, &setup.ann().await, Uuid::new_v4()).await;
+    assert_eq!(browser.over().await.1, 4425);
+    assert_eq!(log(&setup).await, []);
+    setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_service_that_stops_says_so() {
     let (mut setup, terminal) = world(|_| {}).await;
     let mut browser = on_call(&setup, terminal).await;

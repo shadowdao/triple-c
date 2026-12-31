@@ -1,15 +1,12 @@
 //! How long the sound of a call takes, from the microphone's worklet in a real browser to a program
 //! in the system that listens as Claude does, and from that to the speaker's worklet; and what of
-//! it is lost. Through the service, a connector's connection, the real agent, and the real sound
+//! it is lost. Through the service, the real connector, the real agent, and the real sound
 //! programs. For `triple-c-voice`, and for the trial that it is measured against, which goes
 //! through the address of a port. `web/e2e/calls/measure.sh` sees to all that it needs:
 //!
 //! ```sh
 //! web/e2e/calls/measure.sh       # says how to choose what is measured
 //! ```
-//!
-//! For `triple-c-voice` the WebSocket of the page ends in this test, not in the service, which has
-//! no route for it yet. What it then does is what the route will do.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -19,32 +16,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::header;
-use axum::response::Html;
-use axum::routing::get;
-use axum::serve::ListenerExt;
-use axum::Router;
-use bytes::{Buf, Bytes, BytesMut};
+use axum::http::{Method, StatusCode};
 use serde::Deserialize;
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::task::JoinHandle;
-use tokio::time::{interval, sleep, timeout};
-use triple_c_web::agent::{AgentClient, Attached, ExecSpec, Output, TerminalInput};
+use tokio::time::{sleep, timeout};
+use triple_c_web::agent::{AgentClient, ExecSpec};
 use triple_c_web::updates::door::Leaf;
 
 mod common;
 
-use common::enrol::{enrol, with_credential};
-use common::machine::{agent, Machine};
+use common::enrol::new_token;
 use common::ports::World;
-use common::slow_line::{at, dial, download, echo, upload, Line, Typist};
-use common::Client;
+use common::slow_line::{at, download, echo, upload, Line, Typist};
+use common::{Client, COOKIE, ORIGIN};
 
-const STARTER: &str =
-    r#"import os; exec(compile(os.environ.pop("VOICE"), "triple-c-voice", "exec"))"#;
 /// From click to click, in samples and in milliseconds.
 const EVERY: i64 = 47 * 510;
 const PER_MS: f64 = 48.0;
@@ -327,18 +316,18 @@ enum Which {
     Ours,
 }
 
-/// The page of the trial for a browser that has the way in already: only the heads of its
-/// requests are made to what the browser would say at the address of the port.
-async fn trial(world: &World, service: SocketAddr) -> SocketAddr {
-    let port = std::env::var("TRIAL_PORT").unwrap().parse().unwrap();
-    let name = world.open(port).await;
-    let browser = world.let_in(&name).await;
-    let cookie = format!("__Host-tcw-port={}", browser.token());
+/// The page for a browser that is let in already: only the heads of its requests are made to
+/// what the browser would say at the real address. `head` does that, or answers by itself.
+async fn page(
+    service: SocketAddr,
+    head: impl Fn(&str) -> Result<String, Vec<u8>> + Send + Sync + 'static,
+) -> SocketAddr {
+    let change = Arc::new(head);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut near, _)) = listener.accept().await {
-            let (name, cookie) = (name.clone(), cookie.clone());
+            let change = change.clone();
             tokio::spawn(async move {
                 near.set_nodelay(true).unwrap();
                 let mut head = Vec::new();
@@ -348,20 +337,10 @@ async fn trial(world: &World, service: SocketAddr) -> SocketAddr {
                         Err(_) => return,
                     }
                 }
-                let head = String::from_utf8(head).unwrap();
-                let is_socket = head.to_lowercase().contains("\r\nupgrade: websocket");
-                let mut sent = String::new();
-                for line in head.trim_end().split("\r\n") {
-                    let what = line.split(':').next().unwrap().to_lowercase();
-                    match &*what {
-                        "host" => sent += &format!("Host: {name}.example.com\r\n"),
-                        "origin" => sent += &format!("Origin: https://{name}.example.com\r\n"),
-                        // Or the next request would come without being changed.
-                        "connection" if !is_socket => sent += "Connection: close\r\n",
-                        _ => sent += &format!("{line}\r\n"),
-                    }
-                }
-                sent += &format!("Cookie: {cookie}\r\n\r\n");
+                let sent = match change(&String::from_utf8(head).unwrap()) {
+                    Ok(sent) => sent,
+                    Err(answer) => return near.write_all(&answer).await.unwrap(),
+                };
                 let mut far = TcpStream::connect(service).await.unwrap();
                 far.set_nodelay(true).unwrap();
                 far.write_all(sent.as_bytes()).await.unwrap();
@@ -372,116 +351,100 @@ async fn trial(world: &World, service: SocketAddr) -> SocketAddr {
     address
 }
 
-/// A page with a route that starts `triple-c-voice` in the system.
-async fn ours(client: AgentClient) -> SocketAddr {
-    let page = async || Html(std::fs::read_to_string(calls("page.html")).unwrap());
-    let worklet = async || {
-        let text = std::fs::read_to_string(calls("worklet.js")).unwrap();
-        ([(header::CONTENT_TYPE, "text/javascript")], text)
-    };
-    let sound = async move |upgrade: WebSocketUpgrade| {
-        upgrade.on_upgrade(async move |socket| call(socket, client).await)
-    };
-    let routes = Router::new()
-        .route("/", get(page))
-        .route("/worklet.js", get(worklet))
-        .route("/sound", get(sound));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let listener = listener.tap_io(|stream| stream.set_nodelay(true).unwrap());
-    tokio::spawn(async move { axum::serve(listener, routes).await });
-    address
-}
-
-fn record(kind: u8, data: &[u8]) -> Bytes {
-    let size = u16::try_from(data.len()).unwrap().to_be_bytes();
-    [&[kind], &size[..], data].concat().into()
-}
-
-/// Whether downloads and uploads are slower during a call, as they are while somebody types. Without
-/// it one sees what the sound itself bears, at the speed that they have beside the trial.
-fn holds_back() -> bool {
-    std::env::var("CALL_HOLDS_BACK").as_deref() != Ok("no")
-}
-
-/// Somebody at a terminal, for which everything else goes slowly.
-async fn typing(client: &AgentClient) -> (TerminalInput, JoinHandle<()>) {
-    let terminal = client.attach(&spec(&["cat"], Vec::new()), 80, 24).await;
-    let Attached {
-        input, mut output, ..
-    } = terminal.unwrap();
-    let reads = tokio::spawn(async move { while output.next().await.is_ok() {} });
-    (input, reads)
-}
-
-async fn call(mut socket: WebSocket, client: AgentClient) {
-    let command = [
-        "timeout",
-        "-k",
-        "1",
-        "10800",
-        "/usr/bin/python3",
-        "-I",
-        "-c",
-        STARTER,
-    ];
-    let text = std::fs::read_to_string(calls("triple-c-voice")).unwrap();
-    let spec = spec(&command, vec![format!("VOICE={text}")]);
-    let (mut typed, reads) = typing(&client).await;
-    let room = client.terminal_room().unwrap();
-    let mut program = client.pipe_in(room, &spec).await.unwrap();
-    let mut renews = interval(Duration::from_secs(4));
-    let mut said = BytesMut::new();
-    // How long the page sent nothing, if that is more than two pieces: so one can tell a gap that
-    // the browser made from one of what comes after it.
-    let (mut came, mut waits) = (None, Vec::new());
-    'call: loop {
-        tokio::select! {
-            _ = renews.tick(), if holds_back() => typed.send(Bytes::new()).await.unwrap(),
-            from_page = socket.recv() => {
-                let record = match from_page {
-                    Some(Ok(Message::Binary(piece))) => {
-                        let before = came.replace(std::time::Instant::now());
-                        let waited = before.map_or(0, |one| one.elapsed().as_millis());
-                        waits.extend((waited > 45).then_some(waited));
-                        record(1, &piece)
-                    }
-                    Some(Ok(Message::Text(text))) => record(2, text.as_bytes()),
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    _ => break,
-                };
-                if program.send(record).await.is_err() {
-                    break;
-                }
-            }
-            printed = program.next() => {
-                let Ok(Output::Data(data)) = printed else { break };
-                said.extend_from_slice(&data);
-                while said.len() >= 3 {
-                    let size = usize::from(u16::from_be_bytes([said[1], said[2]]));
-                    if said.len() < 3 + size {
-                        break;
-                    }
-                    let kind = said.get_u8();
-                    said.advance(2);
-                    let data = said.split_to(size).freeze();
-                    let message = match kind {
-                        1 => Message::Binary(data),
-                        _ => Message::Text(String::from_utf8(data.to_vec()).unwrap().into()),
-                    };
-                    if socket.send(message).await.is_err() {
-                        break 'call;
-                    }
-                }
-            }
+/// The head as the browser would say it at `host` with this cookie.
+fn at_host(head: &str, host: &str, cookie: &str) -> String {
+    let is_socket = head.to_lowercase().contains("\r\nupgrade: websocket");
+    let mut sent = String::new();
+    for line in head.trim_end().split("\r\n") {
+        let what = line.split(':').next().unwrap().to_lowercase();
+        match &*what {
+            "host" => sent += &format!("Host: {host}\r\n"),
+            "origin" => sent += &format!("Origin: https://{host}\r\n"),
+            // Or the next request would come without being changed.
+            "connection" if !is_socket => sent += "Connection: close\r\n",
+            _ => sent += &format!("{line}\r\n"),
         }
     }
-    reads.abort();
-    if let Some(longest) = waits.iter().max() {
-        println!(
-            "| Ours | the page sent nothing for over 45 ms {} times, {longest} ms at most",
-            waits.len()
-        );
+    sent + &format!("Cookie: {cookie}\r\n\r\n")
+}
+
+/// The trial, at the address of its port.
+async fn trial(world: &World, service: SocketAddr) -> SocketAddr {
+    let port = std::env::var("TRIAL_PORT").unwrap().parse().unwrap();
+    let name = world.open(port).await;
+    let browser = world.let_in(&name).await;
+    let cookie = format!("__Host-tcw-port={}", browser.token());
+    let host = format!("{name}.example.com");
+    page(service, move |head| Ok(at_host(head, &host, &cookie))).await
+}
+
+/// The service's route, with a page of its own as long as the terminal's has no calls.
+async fn ours(world: &World, service: SocketAddr) -> SocketAddr {
+    sqlx::query("UPDATE voice_rules SET calls = true")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let terminals = format!("/api/systems/{}/terminals", world.system.0);
+    let body = json!({ "kind": "bash", "name": "call" });
+    let made = world
+        .client
+        .send(Method::POST, &terminals, Some(body))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let terminal = made.json()["id"].as_str().unwrap().to_owned();
+    let cookie = format!("{COOKIE}={}", world.client.token.as_ref().unwrap());
+    let host = ORIGIN.strip_prefix("https://").unwrap();
+    page(service, move |head| {
+        let file = |name, kind| {
+            let text = std::fs::read_to_string(calls(name)).unwrap();
+            let size = text.len();
+            Err(format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{text}").into_bytes())
+        };
+        match head.split(' ').nth(1).unwrap() {
+            "/" => file("page.html", "text/html"),
+            "/worklet.js" => file("worklet.js", "text/javascript"),
+            "/sound" => {
+                let route = format!("GET {terminals}/{terminal}/sound ");
+                Ok(at_host(&head.replacen("GET /sound ", &route, 1), host, &cookie))
+            }
+            _ => Err(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()),
+        }
+    })
+    .await
+}
+
+/// The connector's program, as on a system.
+struct Connector {
+    _program: Child,
+    _folder: tempfile::TempDir,
+}
+
+impl Connector {
+    async fn new(world: &World, service: SocketAddr) -> Connector {
+        let folder = tempfile::tempdir().unwrap();
+        let put = |name: &str, text: String| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = folder.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let agent = std::env::var("TCW_LIVE_AGENT").unwrap();
+        let config = json!({ "url": format!("ws://{service}/connect"), "agent": agent });
+        put("config.json", config.to_string());
+        put("agent-token", std::env::var("AGENT_TOKEN").unwrap());
+        put("token", new_token(&world.pool, world.system).await);
+        let program = Command::new(calls("triple-c-connector"))
+            .arg("--state-dir")
+            .arg(folder.path())
+            .arg("--run-dir")
+            .arg(folder.path())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Connector {
+            _program: program,
+            _folder: folder,
+        }
     }
 }
 
@@ -525,7 +488,7 @@ async fn the_sound_of_a_call_is_quick() {
 struct Place {
     world: World,
     _served: common::ports::Served,
-    _machine: Machine,
+    _connector: Connector,
     client: AgentClient,
     page: SocketAddr,
     service: SocketAddr,
@@ -538,18 +501,10 @@ async fn place(which: Which, line: &str) -> Place {
         "5" => (80, 5.0),
         _ => panic!("same, 20 or 5"),
     };
-    let to: SocketAddr = std::env::var("TCW_LIVE_AGENT").unwrap().parse().unwrap();
     let world = World::new().await;
     let served = world.serves(|_| {}).await;
-    let (credential, ..) = enrol(&world.pool, world.system).await;
-    let connector = agent(move |mut stream| async move {
-        let mut agent = TcpStream::connect(to).await.unwrap();
-        agent.set_nodelay(true).unwrap();
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut agent).await;
-    });
     let service = Line::new(delay, mbit).to(served.address).await;
-    let socket = dial(service, &with_credential(&credential)).await;
-    let machine = Machine::on(socket, connector).await;
+    let connector = Connector::new(&world, service).await;
     world.state.hub.move_door(world.system, Leaf::Open);
     let client = loop {
         match world.state.hub.agent(world.system) {
@@ -559,13 +514,13 @@ async fn place(which: Which, line: &str) -> Place {
     };
     let page = match which {
         Which::Trial => trial(&world, served.address).await,
-        Which::Ours => ours(client.clone()).await,
+        Which::Ours => ours(&world, served.address).await,
     };
     Place {
         service: served.address,
         world,
         _served: served,
-        _machine: machine,
+        _connector: connector,
         client,
         page,
     }
@@ -574,8 +529,8 @@ async fn place(which: Which, line: &str) -> Place {
 async fn measure(which: Which, line: &str, load: Load, seconds: u64) {
     let place = place(which, line).await;
     let name = format!("| {which:?} | {line} | {load:?}");
-    // Somebody who types slows everything else down, which nothing does for the trial.
-    let types = load == Load::Nothing || (which == Which::Ours && holds_back());
+    // Somebody who types slows everything else down. That is to be the call alone.
+    let types = load == Load::Nothing;
     let besides = Besides::begin(&place, load, types).await;
     // PulseAudio of ours runs once a page has been there, and Claude comes after that.
     let mut first = Browser::new(place.page, 1, 1);
@@ -652,7 +607,7 @@ async fn measure(which: Which, line: &str, load: Load, seconds: u64) {
     }
     besides.end(&name).await;
     drop(place.client);
-    drop(place._machine);
+    drop(place._connector);
     drop(place._served);
     place.world.finish().await;
 }
@@ -699,7 +654,7 @@ impl Besides {
                     ann,
                     to,
                     place.service,
-                    [512, 32],
+                    [992, 32],
                     come.clone(),
                 )));
             }
