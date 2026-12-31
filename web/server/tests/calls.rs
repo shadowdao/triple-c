@@ -239,10 +239,8 @@ async fn a_phone_has_half_of_the_data() {
         browser.send(Message::binary(vec![9; size])).await;
         assert_eq!(browser.next().await, Some(Message::binary(vec![9; size])));
         let voice = voice(&setup);
-        let program = voice.lock();
-        let run = program.runs.last().unwrap();
-        assert_eq!((run.rate, run.pieces), (rate, 1), "{query}");
-        drop(program);
+        let ran = voice.lock().runs.last().map(|run| (run.rate, run.pieces));
+        assert_eq!(ran, Some((rate, 1)), "{query}");
         browser.says(json!({ "type": "end" })).await;
         assert_eq!(browser.over().await.1, 1000);
     }
