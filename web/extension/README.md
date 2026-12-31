@@ -33,9 +33,10 @@ Nothing is published, and no address is built in.
 - **It goes to the service whose page has opened it**, and never to another. Who that is says the browser, not the page.
 - **A port belongs to one service for ten minutes.** If a second service opens a sign-in that ends at the same port in
   that time, neither is brought. Nothing else is taken there either, until only one of the two has opened one there in the
-  last ten minutes. That holds after a restart of the browser too. The button waits for any port: while it waits for one service, or if another has opened a
-  sign-in in the last ten minutes, that one's port is left alone too. Both pages and the popup say so: copy the address
-  and finish it by hand. Most programs, Claude too, take a port by chance, so this is rare.
+  last ten minutes. That holds after a restart of the browser too. The button waits for any port: while it waits for one
+  service, or if another has opened a sign-in in the last ten minutes, that one's port is left alone too. Both pages and
+  the popup say so: copy the address and finish it by hand. Most programs, Claude too, take a port by chance, so this is
+  rare.
 - A service on the list can bring that about on purpose, as its page can open sign-ins without a press. Then nothing
   goes to a wrong place, but nothing is taken there either: remove that service, and wait ten minutes.
 - Twenty ports are noted for each service. One with more counts as having every port.
