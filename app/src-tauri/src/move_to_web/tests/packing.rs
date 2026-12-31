@@ -830,3 +830,50 @@ pub fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
+
+/// `tar` fills up with zeros what it could not read, warns, and ends as if all were well.
+#[tokio::test]
+async fn what_cannot_be_read_to_its_end_never_counts_as_copied() {
+    let note = format!("{FOLDER}/memory/beans.md");
+    let part = "skills/peel/scripts/peel.sh".to_string();
+    let conversation = format!("{FOLDER}/{FIRST}.jsonl");
+    for words in [
+        "tar: Warning: Read error at byte 0, while reading 9 bytes: Input/output error",
+        "tar: something new",
+        "",
+    ] {
+        for path in [&note, &part, &conversation] {
+            let world = World::filled();
+            let mut copying = world.begin().await;
+            let from = "input \"$3\"\n";
+            let own = super::super::inside::PACK.replacen(
+                from,
+                &format!(
+                    "{from}S=$(mktemp -d \"$H/half.XXXXXX\"); cp -a . \"$S\"; s=$(stat -c %s '{path}')
+                     truncate -s 0 \"$S/{path}\"; truncate -s \"$s\" \"$S/{path}\"
+                     touch -r '{path}' \"$S/{path}\"; cd \"$S\"; echo '{words}' >&2\n"
+                ),
+                1,
+            );
+            assert_ne!(own, super::super::inside::PACK);
+            world.instead("--hard-dereference", &own);
+            let all = world.all(&mut copying).await;
+            let files = all.iter().flat_map(|(_, files)| files);
+            let files: Vec<&Packed> = files.collect();
+            assert!(!files.is_empty(), "{path}");
+            let zeros = files.iter().filter(|file| file.data.contains(&0));
+            assert_eq!(zeros.count(), 0, "{path} {words}");
+            assert!(!files.iter().any(|file| file.path.ends_with(path.as_str())));
+            // A skill comes as a whole or not at all.
+            let of_skill = files.iter().any(|file| file.path.contains("skills/peel"));
+            assert_eq!(of_skill, *path != part);
+            assert!(
+                copying
+                    .lacking()
+                    .any(|one| one.path.ends_with(path.as_str())),
+                "{path}: {:?}",
+                copying.stayed().collect::<Vec<_>>()
+            );
+        }
+    }
+}

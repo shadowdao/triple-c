@@ -7,7 +7,9 @@ use std::sync::{Arc, OnceLock};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::move_to_web::copies::View;
+use crate::move_to_web::copies::{Checked, View};
+use crate::move_to_web::folders::choose::Choice as FolderChoice;
+use crate::move_to_web::folders::shown::Shown;
 use crate::move_to_web::inventory::{Inventory, Known};
 use crate::move_to_web::plan::Choice;
 use crate::move_to_web::run::{Notes, Source};
@@ -103,19 +105,44 @@ pub async fn web_copy_stop_looking(
     Ok(())
 }
 
-/// `line` is address and code, as copied from the service.
+/// The folders of the project, and what in them needs a yes. What was found is kept for the
+/// next two, until somebody stops looking.
+#[tauri::command]
+pub async fn web_copy_look_files(
+    project_id: String,
+    state: State<'_, AppState>,
+) -> Result<Shown, String> {
+    let source = stored(&state, &project_id)?;
+    state.web_copies.look_files(&project_id, source).await
+}
+
+/// How much these ticks are, and which of the files need a yes since they can run something.
+#[tauri::command]
+pub async fn web_copy_check_files(
+    project_id: String,
+    files: FolderChoice,
+    state: State<'_, AppState>,
+) -> Result<Checked, String> {
+    let source = stored(&state, &project_id)?;
+    let copies = &state.web_copies;
+    copies.check_files(&project_id, source, &files).await
+}
+
+/// `line` is address and code, as copied from the service. `files`: ticks among what
+/// [`web_copy_look_files`] has shown.
 #[tauri::command]
 pub async fn web_copy_sign_in(
     project_id: String,
     line: String,
     choice: Choice,
+    files: Option<FolderChoice>,
     state: State<'_, AppState>,
 ) -> Result<View, String> {
     let line = zeroize::Zeroizing::new(line);
     let source = stored(&state, &project_id)?;
     state
         .web_copies
-        .sign_in(&project_id, source, &line, &choice)
+        .sign_in(&project_id, source, &line, &choice, files.as_ref())
         .await
 }
 
@@ -137,6 +164,16 @@ pub async fn web_copy_start(
 ) -> Result<View, String> {
     let source = stored(&state, &project_id)?;
     state.web_copies.start(&project_id, source, notes).await
+}
+
+/// The service cannot take files of the project yet: the rest is copied without them.
+#[tauri::command]
+pub async fn web_copy_without_files(
+    project_id: String,
+    state: State<'_, AppState>,
+) -> Result<View, String> {
+    let source = stored(&state, &project_id)?;
+    state.web_copies.without_files(&project_id, source).await
 }
 
 /// `without` is how many files are missing, if somebody was shown that and wants the rest.

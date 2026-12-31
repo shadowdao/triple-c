@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  BackupOutcome, Project, ProjectPath, NewProjectHost, RemoveProjectOptions, WipChoice, UnsavedWork, WorkspaceStatus, ProjectRemovalReport, ProjectResetOutcome, ContainerInfo, AppSettings, SettingsImportPreview, SettingsImportOutcome, UpdateInfo, ImageUpdateInfo, FileEntry, FileContents, WebTerminalInfo, SttStatus, GatewayStatus, InstallOptions, DockerStatus, ResourceLimitDefaults, ClaudeSession, ContainerCapabilities, ScheduledTask, ScheduledTaskInput, SchedulerNotification, AuthBridgeStatus, BrowserViewStatus, BrowserViewPopoutState, BrowserPageState, PlaywrightDetection, BrowserSetupOutcome, BrowserInstallTarget, ContainerStaleness, MigrationOptions, MigrationReport, MigrationState, ClearTokenOutcome, CaCertInfo, UploadOutcome, Note, ViewerFile, ViewerPoll, ViewerSaved, ViewerState, FileDiff, InstallScope, ItemUpdate, Marketplace, MarketplaceAccount, MarketplaceItemRef, MarketplaceSnapshot, PluginComponent, ProjectSyncResult, SyncReport, HostConnection, CallerIdentity, PermissionReport, PolicyFile, HourlyEstimate, AwsWorkspaceConfig, Tier, EnvironmentScan, NetworkChoice, ModuleKind, Ec2Choice, Ec2Compute, Ec2InstanceTable, Ec2Capacity, SavedBundle, OpenedTerminal, WorkspaceTerminal, ReattachOutcome, OrphanVolumeReport, VolumeSizes, ProjectDiskUsage, CacheClearReport, WebCopyChoice, WebCopyInventory, WebCopyNotes, WebCopyView } from "./types";
+  BackupOutcome, Project, ProjectPath, NewProjectHost, RemoveProjectOptions, WipChoice, UnsavedWork, WorkspaceStatus, ProjectRemovalReport, ProjectResetOutcome, ContainerInfo, AppSettings, SettingsImportPreview, SettingsImportOutcome, UpdateInfo, ImageUpdateInfo, FileEntry, FileContents, WebTerminalInfo, SttStatus, GatewayStatus, InstallOptions, DockerStatus, ResourceLimitDefaults, ClaudeSession, ContainerCapabilities, ScheduledTask, ScheduledTaskInput, SchedulerNotification, AuthBridgeStatus, BrowserViewStatus, BrowserViewPopoutState, BrowserPageState, PlaywrightDetection, BrowserSetupOutcome, BrowserInstallTarget, ContainerStaleness, MigrationOptions, MigrationReport, MigrationState, ClearTokenOutcome, CaCertInfo, UploadOutcome, Note, ViewerFile, ViewerPoll, ViewerSaved, ViewerState, FileDiff, InstallScope, ItemUpdate, Marketplace, MarketplaceAccount, MarketplaceItemRef, MarketplaceSnapshot, PluginComponent, ProjectSyncResult, SyncReport, HostConnection, CallerIdentity, PermissionReport, PolicyFile, HourlyEstimate, AwsWorkspaceConfig, Tier, EnvironmentScan, NetworkChoice, ModuleKind, Ec2Choice, Ec2Compute, Ec2InstanceTable, Ec2Capacity, SavedBundle, OpenedTerminal, WorkspaceTerminal, ReattachOutcome, OrphanVolumeReport, VolumeSizes, ProjectDiskUsage, CacheClearReport, WebCopyChecked, WebCopyChoice, WebCopyFolderChoice, WebCopyFolders, WebCopyInventory, WebCopyNotes, WebCopyView } from "./types";
 
 // Docker
 export const checkDocker = () => invoke<boolean>("check_docker");
@@ -591,8 +591,21 @@ export const webCopyLook = (projectId: string) =>
   invoke<WebCopyInventory>("web_copy_look", { projectId });
 export const webCopyStopLooking = (projectId: string) =>
   invoke<void>("web_copy_stop_looking", { projectId });
-export const webCopySignIn = (projectId: string, line: string, choice: WebCopyChoice) =>
-  invoke<WebCopyView>("web_copy_sign_in", { projectId, line, choice });
+/** Looks through `/workspace`. What was found is kept in Rust for the two calls below. */
+export const webCopyLookFiles = (projectId: string) =>
+  invoke<WebCopyFolders>("web_copy_look_files", { projectId });
+/** What comes of these ticks, and what still needs a yes. */
+export const webCopyCheckFiles = (projectId: string, files: WebCopyFolderChoice) =>
+  invoke<WebCopyChecked>("web_copy_check_files", { projectId, files });
+export const webCopySignIn = (
+  projectId: string,
+  line: string,
+  choice: WebCopyChoice,
+  files: WebCopyFolderChoice | null = null,
+) => invoke<WebCopyView>("web_copy_sign_in", { projectId, line, choice, files });
+/** The service cannot take files of the project: the rest is copied without them. */
+export const webCopyWithoutFiles = (projectId: string) =>
+  invoke<WebCopyView>("web_copy_without_files", { projectId });
 export const webCopyAskRoom = (projectId: string) =>
   invoke<WebCopyView>("web_copy_ask_room", { projectId });
 export const webCopyStart = (projectId: string, notes: WebCopyNotes) =>

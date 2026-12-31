@@ -148,10 +148,14 @@ impl log::Log for Log {
 
 static LOG: Log = Log(std::sync::Mutex::new(String::new()));
 
-fn listen_to_the_log() {
+pub(super) fn listen_to_the_log() {
     if log::set_logger(&LOG).is_ok() {
         log::set_max_level(log::LevelFilter::Trace);
     }
+}
+
+pub(super) fn log_so_far() -> String {
+    LOG.0.lock().unwrap().clone()
 }
 
 /// On AWS the agent is in the container, and somebody may have replaced it.
@@ -443,6 +447,8 @@ fn git(folder: &Path, arguments: &[&str]) {
             "user.email=t@example.com",
             "-c",
             "init.defaultBranch=main",
+            "-c",
+            "maintenance.auto=false",
             "-C",
         ])
         .arg(folder)

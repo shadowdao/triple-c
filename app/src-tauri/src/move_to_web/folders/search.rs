@@ -14,7 +14,7 @@ use crate::move_to_web::{doubt, keys};
 const AT_ONCE: usize = 10_000;
 const BYTES_AT_ONCE: u64 = 256 << 20;
 /// A text up to this size is looked through as a whole, piece by piece.
-const MOST_WHOLE: u64 = 16 << 20;
+pub const MOST_WHOLE: u64 = 16 << 20;
 /// In all files together, so much is read to look for keys.
 pub const MOST_LOOKED: u64 = 2 << 30;
 
@@ -57,7 +57,7 @@ pub async fn read<T: Send + 'static>(
         let go_through = move |from: &mut dyn Read| {
             let mut found = Vec::new();
             let mut beginning = Vec::new();
-            inside::read_archive(from, wanted.len(), |head, content| {
+            let came = inside::read_files(from, wanted.len(), |head, content| {
                 let path = head.path.strip_prefix("./").unwrap_or(&head.path);
                 // One that was not asked for, or came before.
                 let id = wanted.remove(path).ok_or(MoveError::Unexpected)?;
@@ -69,10 +69,18 @@ pub async fn read<T: Send + 'static>(
                 found.push((id, look(id, &beginning, head.size)));
                 Ok(())
             })?;
-            Ok(found)
+            let came = came.iter().map(|one| one.ends_with_zero);
+            Ok(came.zip(found).collect::<Vec<_>>())
         };
         let run = inside.run(inside::PACK_PROJECT, &arguments, input, go_through);
-        found.extend(run.await?.0);
+        let (now, said) = run.await?;
+        // Where something could not be read to its end there are zeros instead, and nobody knows
+        // of which it was said.
+        let is_unsure = said.is_odd || said.shrank;
+        let now = now
+            .into_iter()
+            .filter(|(has_zero, _)| !(is_unsure && *has_zero));
+        found.extend(now.map(|(_, one)| one));
     }
     Ok(found)
 }
@@ -156,12 +164,30 @@ fn marks_of(data: &[u8], size: u64, named: Named) -> u16 {
         }
     } else if is_binary {
         marks |= mark::NOT_SEARCHED | mark::NO_WORDS;
-    } else if size != data.len() as u64 || is_wide && data.len() > keys::MOST_READ {
+    } else if is_wide && data.len() > keys::MOST_READ {
         marks |= mark::NOT_SEARCHED;
     } else if secrets::in_long_text(data) {
         marks |= mark::HAS_KEY;
+    } else if size != data.len() as u64 {
+        marks |= mark::NOT_SEARCHED;
     }
     marks
+}
+
+/// So much is read of one with such a name. Of a larger one nobody can say that it has no key.
+pub fn until(named: Named) -> u64 {
+    match named {
+        Named::Doubtful | Named::AboutKeys => keys::MOST_READ as u64,
+        _ => MOST_WHOLE,
+    }
+}
+
+/// The same question about bytes that are about to go. The second answer is whether it can be
+/// a text of which not all was searched.
+pub fn has_key(data: &[u8], size: u64, named: Named) -> (bool, bool) {
+    let marks = marks_of(data, size, named);
+    let is_open = marks & (mark::NOT_SEARCHED | mark::NO_WORDS) == mark::NOT_SEARCHED;
+    (marks & mark::HAS_KEY != 0, is_open)
 }
 
 /// Looks into these and marks them in the tree. The second of each is what its name says.
@@ -173,25 +199,24 @@ pub async fn look_into(
     let (mut plain, mut doubtful, mut about) = (Vec::new(), Vec::new(), Vec::new());
     let mut size = 0;
     for (id, named) in those {
-        let whole = keys::MOST_READ as u64;
-        let (list, until_read, most) = match named {
-            Named::Doubtful => (&mut doubtful, mark::HAS_KEY, whole),
-            Named::AboutKeys => (&mut about, mark::HAS_KEY, whole),
-            _ => (&mut plain, mark::NOT_SEARCHED, MOST_WHOLE),
+        let (list, until_read) = match named {
+            Named::Doubtful => (&mut doubtful, mark::HAS_KEY),
+            Named::AboutKeys => (&mut about, mark::HAS_KEY),
+            _ => (&mut plain, mark::NOT_SEARCHED),
         };
         tree[id].marks |= mark::SEARCHED | until_read;
-        if tree[id].size > most || size + tree[id].size > MOST_LOOKED {
+        if tree[id].size > until(named) || size + tree[id].size > MOST_LOOKED {
             continue;
         }
         size += tree[id].size;
         list.push(id);
     }
-    let whole = keys::MOST_READ as u64;
-    for (ids, named, most) in [
-        (plain, Named::Fine, MOST_WHOLE),
-        (doubtful, Named::Doubtful, whole),
-        (about, Named::AboutKeys, whole),
+    for (ids, named) in [
+        (plain, Named::Fine),
+        (doubtful, Named::Doubtful),
+        (about, Named::AboutKeys),
     ] {
+        let most = until(named);
         let look = move |_, data: &[u8], size| marks_of(data, size, named);
         for (id, marks) in read(inside, tree, ids, most, look).await? {
             tree[id].marks &= !(mark::HAS_KEY | mark::NOT_SEARCHED);

@@ -72,7 +72,7 @@ You do this once for each system. You can skip it if you use a backend, or if a 
 ![An offer above a terminal: a program wants to open a page, with the buttons Open and Dismiss](pictures/offer.png)
 
 If your service offers the extension, the menu under your name has **Get the browser extension**. It is for
-Chrome, Edge and Firefox on a computer.
+Chrome, Edge and Firefox on a computer. If you use several services, add each of them in it: press its icon, then **Change or add a service**.
 
 ### 5. Get a repository
 

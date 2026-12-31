@@ -1,13 +1,13 @@
 //! A repository that somebody works in while it is looked at, or between two looks.
 
-use super::super::super::folders::again::compare;
+use super::super::super::folders::again::{compare, Was};
 use super::super::super::folders::ask;
+use super::super::super::folders::choose::File;
 use super::super::super::folders::repositories::Obstacle;
-use super::super::super::folders::tree::Seen;
 use super::*;
 
 /// Runs this in `shop` whenever git was asked and before it is looked at again.
-fn meanwhile(world: &World, what: &str) {
+pub(in super::super) fn meanwhile(world: &World, what: &str) {
     let script = ask::ASK.replace(
         "  part after seen\n",
         &format!("  (unset GIT_DIR GIT_WORK_TREE GIT_CONFIG_COUNT GIT_OPTIONAL_LOCKS; cd '{}/shop' && {what}) >/dev/null 2>&1\n  part after seen\n", world.workspace.display()),
@@ -18,6 +18,33 @@ fn meanwhile(world: &World, what: &str) {
 
 const COMMIT: &str =
     "git -c user.name=G -c user.email=g@example.invalid commit -q --allow-empty -m meanwhile";
+
+#[tokio::test]
+async fn other_rights_alone_are_a_reason_to_send_a_file_again() {
+    let world = World::new();
+    world.work("shed/a.txt", "a\n");
+    let chosen = world.chosen(&only(&["shed"])).await;
+    let file = &chosen.files[0];
+    for (run, private, is_new) in [
+        (file.run, file.private, false),
+        (!file.run, file.private, true),
+        (file.run, !file.private, true),
+    ] {
+        let was = crate::move_to_web::folders::again::Was {
+            seen: Some(file.seen),
+            size: file.size,
+            run,
+            private,
+        };
+        let sent = [(file.path.clone(), was)].into_iter().collect();
+        assert_eq!(
+            !crate::move_to_web::folders::again::compare(&sent, &chosen)
+                .anew
+                .is_empty(),
+            is_new
+        );
+    }
+}
 
 #[tokio::test]
 async fn one_that_changes_meanwhile_is_looked_at_again() {
@@ -53,12 +80,15 @@ async fn one_that_never_rests_comes_without_its_history() {
     assert!(chosen.repositories.is_empty() && files_of(&chosen).contains(&"shop/a.txt"));
 }
 
-fn seen(chosen: &Chosen) -> BTreeMap<String, Seen> {
-    chosen
-        .files
-        .iter()
-        .map(|file| (file.path.clone(), file.seen))
-        .collect()
+fn seen(chosen: &Chosen) -> BTreeMap<String, Was> {
+    let was = |file: &File| Was {
+        seen: Some(file.seen),
+        size: file.size,
+        run: file.run,
+        private: file.private,
+    };
+    let files = chosen.files.iter();
+    files.map(|file| (file.path.clone(), was(file))).collect()
 }
 
 /// What was sent before and what the second look adds are together what is there now.

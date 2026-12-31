@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use super::keys;
 
 pub const FORMAT: u32 = 1;
+/// With files of the project. A copy without any stays one of format 1.
+pub const FORMAT_OF_FILES: u32 = 2;
 /// The largest that a `ustar` head can say.
 pub const MOST_FILE: u64 = (8 << 30) - 1;
 pub const MOST_FILES: usize = 200_000;

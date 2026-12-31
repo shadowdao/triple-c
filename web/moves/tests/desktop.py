@@ -14,7 +14,10 @@ ENVIRONMENT = {
     "GIT_AUTHOR_NAME": "Gardener", "GIT_AUTHOR_EMAIL": "gardener@example.invalid", "GIT_AUTHOR_DATE": "1796083200 +0000",
     "GIT_COMMITTER_NAME": "Gardener", "GIT_COMMITTER_EMAIL": "gardener@example.invalid", "GIT_COMMITTER_DATE": "1796083200 +0000",
 }  # fmt: skip
-CONFIG = ("core.hooksPath=/dev/null", "core.fsmonitor=false", "core.excludesFile=/dev/null", "core.attributesFile=/dev/null")
+CONFIG = (
+    "core.hooksPath=/dev/null", "core.fsmonitor=false", "core.excludesFile=/dev/null", "core.attributesFile=/dev/null",
+    "maintenance.auto=false",
+)  # fmt: skip
 DIGITS = r"([0-9a-f]{40}|[0-9a-f]{64})"
 COMES = re.compile(
     rf"(HEAD|index|sharedindex\.{DIGITS}|logs/HEAD|packed-refs|shallow|info/exclude|(logs/)?refs/.+"

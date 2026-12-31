@@ -28,6 +28,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::copying::{Bundle, Piece};
+use super::plan::Announced;
 use super::rules;
 
 const CODE: &str = "tcwc_";
@@ -183,10 +184,21 @@ pub struct Said {
     pub received: Option<u64>,
     pub needed: Option<u64>,
     pub free: Option<u64>,
+    /// Where there is no room: only for a copy with files of the project.
+    pub disk: Option<Disk>,
     /// A word of the program in the system.
     pub reason: Option<String>,
     /// A text of the system: a stranger's, cut and cleaned.
     pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Disk {
+    Home,
+    Workspace,
+    #[serde(other)]
+    Other,
 }
 
 impl Refusal {
@@ -265,6 +277,8 @@ pub struct Shown {
     pub back: Option<serde::de::IgnoredAny>,
     /// Why nothing goes on just now.
     pub trouble: Option<Trouble>,
+    /// How much of its work it has done: a number that grows, and nobody knows how far.
+    pub steps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -284,6 +298,7 @@ pub struct Failure {
     pub why: Option<String>,
     pub needed: Option<u64>,
     pub free: Option<u64>,
+    pub disk: Option<Disk>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -306,6 +321,8 @@ pub struct Placed {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Room {
     pub free: Option<u64>,
+    /// Of the disk that the project is on.
+    pub workspace_free: Option<u64>,
     pub conversations: Option<u64>,
     #[serde(default)]
     pub memory: bool,
@@ -329,6 +346,33 @@ pub struct Item {
     pub to: Option<String>,
     pub pointer: Option<bool>,
     pub about: Option<Told>,
+    /// The rest is only of folders and files of the project.
+    pub files: Option<u64>,
+    pub bytes: Option<u64>,
+    pub links: Option<u64>,
+    pub repositories: Option<u64>,
+    /// The files came without the history.
+    pub history: Option<Lost>,
+    /// What is other in the system than it was here.
+    #[serde(default)]
+    pub differs: Vec<Differs>,
+    pub differs_more: Option<u64>,
+    /// Changed files that nobody could count.
+    pub filtered: Option<u64>,
+}
+
+/// The first repository of a folder whose history could not be put in its place.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Lost {
+    pub repository: String,
+    /// `index`, `replace`, `git`, `memory`, `time` or `no-repository`.
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Differs {
+    pub repository: String,
+    pub what: Vec<String>,
 }
 
 /// Of a conversation.
@@ -344,6 +388,7 @@ struct Received {
     pace: Option<u64>,
     #[serde(default)]
     typing: bool,
+    at_once: Option<u32>,
 }
 
 /// The milliseconds that are kept between two requests, for what the service says.
@@ -357,6 +402,13 @@ pub struct There {
     pub received: u64,
     /// Somebody types in the same system, and feels it if the line is full.
     pub is_typing: bool,
+    /// Two pieces may be on their way.
+    pub takes_two: bool,
+}
+
+#[derive(Deserialize)]
+struct Looked {
+    places: Vec<Option<u32>>,
 }
 
 pub struct Client {
@@ -424,18 +476,36 @@ impl Client {
     pub async fn plan(
         &self,
         project: &str,
-        (files, bytes): (u64, u64),
+        size: Announced,
         memory: &str,
     ) -> Result<Shown, Refusal> {
-        let plan = json!({
+        let mut plan = json!({
             "format": rules::FORMAT,
             "project": project,
-            "files": files,
-            "bytes": bytes,
+            "files": size.files,
+            "bytes": size.bytes,
             "memory": memory,
         });
+        if let Some(more) = size.of_project {
+            plan["format"] = rules::FORMAT_OF_FILES.into();
+            plan["workspace_files"] = more.files.into();
+            plan["workspace_bytes"] = more.bytes.into();
+            plan["largest"] = more.largest.into();
+        }
         let request = self.request(Method::PUT, "/plan").json(&plan);
         self.ask(request.timeout(ANSWER)).await
+    }
+
+    /// For each of these names in `/workspace` how many are in the way before one is free, and
+    /// None if none is. It changes nothing.
+    pub async fn look(&self, names: &[&str]) -> Result<Vec<Option<u32>>, Refusal> {
+        let request = self.request(Method::POST, "/look");
+        let request = request.json(&json!({ "names": names })).timeout(ANSWER);
+        let looked: Looked = self.ask(request).await?;
+        match looked.places.len() == names.len() {
+            true => Ok(looked.places),
+            false => Err(Refusal::Strange),
+        }
     }
 
     /// Says how much of the bundle is there already.
@@ -446,21 +516,25 @@ impl Client {
         Ok(self.there(self.ask(request.timeout(ANSWER)).await?))
     }
 
-    /// Says how much of the bundle is there then.
+    /// Says how much of the bundle is there then, without a gap. `is_ahead`: the piece in
+    /// front of it is still on its way.
     pub async fn piece(
         &self,
         bundle: &Bundle,
         offset: u64,
         piece: Piece,
+        is_ahead: bool,
     ) -> Result<There, Refusal> {
         let path = format!("/bundles/{}/{offset}", bundle.number);
         let sums = [
             ("bundle", bundle.sha256.as_str()),
             ("sha256", piece.sha256.as_str()),
         ];
+        let ahead: &[_] = if is_ahead { &[("ahead", "yes")] } else { &[] };
         let request = self
             .request(Method::PUT, &path)
             .query(&sums)
+            .query(ahead)
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(piece.data);
         Ok(self.there(self.ask(request.timeout(PIECE)).await?))
@@ -471,6 +545,8 @@ impl Client {
         There {
             received: said.received,
             is_typing: said.typing,
+            // A service that does not say so takes one after another.
+            takes_two: said.at_once.is_some_and(|count| count >= 2),
         }
     }
 
@@ -555,6 +631,7 @@ impl Client {
             said.received = more.received;
             said.needed = more.needed;
             said.free = more.free;
+            said.disk = more.disk;
             said.reason = more.reason.map(|reason| word(&reason));
             said.why = more.why.map(|why| rules::shown(&why, 300));
         }
@@ -577,6 +654,7 @@ struct More {
     received: Option<u64>,
     needed: Option<u64>,
     free: Option<u64>,
+    disk: Option<Disk>,
     reason: Option<String>,
     why: Option<String>,
 }

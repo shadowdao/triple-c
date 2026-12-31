@@ -152,6 +152,7 @@ async fn whatever_the_order_of_a_disk_the_same_is_said() {
         let at = |path| asked.iter().position(|place| place == path).unwrap();
         assert!(at("shop") < at("shop/-first"), "{asked:?}");
         let mut parts = vec![format!("{:#?}", folders.repositories)];
+        parts.push(format!("{:#?}", folders.told(&chosen, &choice)));
         parts.push(serde_json::to_string_pretty(&shown).unwrap());
         parts.push(format!("{chosen:#?}"));
         if let Some((first, before)) = said.first() {

@@ -1,5 +1,5 @@
 import { formatBytes } from "../../lib/formatBytes";
-import type { WebCopyBrings, WebCopyProgress, WebCopyThing } from "../../lib/types";
+import type { WebCopyBehindWhy, WebCopyBrings, WebCopyProgress, WebCopyThing } from "../../lib/types";
 
 /** The words of "Copy to Triple-C Web". Those for problems come from `move_to_web/problem.rs`. */
 
@@ -81,7 +81,32 @@ const STAYED: Record<string, string> = {
   "has-key": "has a key or a token in it now",
 };
 
-export const stayedText = (why: string) => STAYED[why] ?? STAYED.gone;
+/** Only of files of the project: `move_to_web::copying::StayedWhy`. */
+const STAYED_OF_PROJECT: Record<string, string> = {
+  removed: "was removed after you chose it",
+  off: "is new, and of a kind that is only copied if you tick it",
+  runs: "can run something by itself, and is new since you chose",
+  "of-git": "is a part of Git that has no place in the system",
+  "history-has-key": "came without its history: something in it looks like a key",
+  "history-unsure": "came without its history: not all of it could be looked through any more",
+  "off-now": "is ignored by Git now, or can be made again, so it was not copied",
+  "not-chosen": "was left out when you chose, so it stays left out",
+  unlisted:
+    "could not be looked through, so what is new or changed in it, its links and its Git history are not copied. Files that had come before stay there",
+  "no-room":
+    "was changed after it had been sent, or is new, and there is no room to send it. If an older copy of it had come, it is taken out of the system again",
+  unsearched:
+    "is new or has grown since you chose, and could not be searched for keys, mostly because it is too large",
+  "key-sent":
+    "has a key or a token in it. An earlier version of it had been sent, which was too large to be searched, so the key may have been in it. That is taken out of the system again, but change the key to be safe",
+  "history-key-sent":
+    "came without its history: something in it looks like a key, which was found only after a part of the history had been sent, so it may have been sent with it. That is taken out of the system again, but if it is a key, change it to be safe",
+};
+
+export function stayedText(why: WebCopyBehindWhy): string {
+  if (typeof why === "string") return STAYED[why] ?? STAYED_OF_PROJECT[why] ?? "was not copied";
+  return "history" in why ? "came without its history" : "cannot be copied";
+}
 
 /** One, and several. */
 const THINGS: [string, string, string][] = [

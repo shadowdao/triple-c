@@ -11,14 +11,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::client::{Client, Failure, Item, Placed, Refusal, Shown, Work};
 use super::copying::{Bundle, Copying, Missing, Stayed, StayedWhy, MOST_PIECE};
 use super::error::MoveError;
+use super::folders;
 use super::inside::Inside;
 use super::inventory::Known;
+use super::lanes::Lanes;
 use super::problem::Problem;
 use super::rules;
 
@@ -40,6 +43,9 @@ pub struct Timing {
     pub longest: Duration,
     /// A piece that takes longer than this is felt by somebody who types.
     pub felt: Duration,
+    /// So many bytes are sent to see how fast one piece after another is, and as many to see
+    /// how fast two at once are.
+    pub measure: u64,
 }
 
 impl Default for Timing {
@@ -49,6 +55,7 @@ impl Default for Timing {
             again: Duration::from_secs(2),
             longest: Duration::from_secs(60),
             felt: Duration::from_millis(200),
+            measure: 8 << 20,
         }
     }
 }
@@ -108,6 +115,10 @@ pub struct Progress {
     pub done: u64,
     pub all: u64,
     pub seconds_left: Option<u64>,
+    /// While the system works: a number that grows, and nobody knows how far. So it only says
+    /// that it goes on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u64>,
     pub waiting: Option<Problem>,
 }
 
@@ -126,6 +137,37 @@ pub struct Outcome {
     pub stayed: Vec<Behind>,
     /// More than are listed.
     pub more: u64,
+    /// Of the project: folders and loose files, whatever became of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Came>,
+}
+
+/// A folder of the project in the system, or a loose file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Came {
+    pub kind: String,
+    pub name: String,
+    /// `placed`, `same`, `kept` or `failed`.
+    pub status: String,
+    /// The name that it got, if it is another one.
+    pub to: Option<String>,
+    pub why: Option<String>,
+    pub files: Option<u64>,
+    pub bytes: Option<u64>,
+    pub links: Option<u64>,
+    pub repositories: Option<u64>,
+    /// Its files came, but not their history: for which repository first, and why.
+    pub history: Option<Lost>,
+    /// Repositories in which git finds something else than here, and what.
+    pub differs: Vec<(String, Vec<String>)>,
+    pub differs_more: u64,
+    pub filtered: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    pub repository: String,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +186,9 @@ pub struct Thing {
 pub struct Behind {
     pub name: String,
     pub why: StayedWhy,
+    /// It is of the project, and `name` a path below `/workspace`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_of_project: bool,
 }
 
 /// What was agreed and is not there any more.
@@ -239,17 +284,26 @@ pub struct Run<S> {
     best: Option<(u32, bool)>,
     /// Bytes that the system has unpacked.
     unpacked: u64,
+    lanes: Lanes,
+    /// Files of the project come too.
+    has_project: bool,
+    /// How often in a row somebody had to make room first.
+    waited: u32,
 }
 
 impl<S: Source> Run<S> {
     pub fn new(job: Job<S>) -> Self {
         Run {
+            lanes: Lanes::new(job.timing.measure),
+            has_project: false,
+            waited: 0,
             job,
             now: Progress {
                 stage: Stage::Beginning,
                 done: 0,
                 all: 0,
                 seconds_left: None,
+                steps: None,
                 waiting: None,
             },
             told: None,
@@ -269,6 +323,7 @@ impl<S: Source> Run<S> {
     /// Before anything was asked.
     pub fn progress(&self, copying: &Copying) -> Progress {
         Progress {
+            // What is sent twice comes to it as it is known: "330 MB of 301 MB" says nothing.
             all: copying.plan().seen(),
             ..self.now.clone()
         }
@@ -277,6 +332,7 @@ impl<S: Source> Run<S> {
     /// To the end, or to where somebody has to do something. Can be dropped at any time.
     pub async fn go(&mut self, copying: Copying) -> Result<Outcome, Halt> {
         self.now = self.progress(&copying);
+        self.has_project = copying.plan().has_project();
         let mut copying = Some(copying);
         let client = self.job.client.clone();
         loop {
@@ -289,7 +345,7 @@ impl<S: Source> Run<S> {
                 .is_none_or(|(unpacked, is_placing)| is_at.0 > unpacked || is_at.1 && !is_placing)
             {
                 self.best = Some(is_at);
-                (self.in_vain, self.failures) = (0, 0);
+                (self.in_vain, self.failures, self.waited) = (0, 0, 0);
             }
             let next = self.turn(&mut copying, shown).await?;
             self.is_first = false;
@@ -325,12 +381,21 @@ impl<S: Source> Run<S> {
                 Work::Place => Stage::Placing,
                 _ => Stage::Unpacking,
             };
+            self.now.steps = shown.steps;
             self.report(waiting);
             return Ok(Next::Wait);
         }
+        self.now.steps = None;
+        if let Some(failure) = &shown.failure {
+            if !self.is_first && self.passes(&failure.error) {
+                self.wait_for_room(failure).await;
+            }
+        }
+        let failure = shown.failure;
+        let failure = failure.filter(|failure| !self.passes(&failure.error));
         if shown.is_placing {
             // Too late to cancel: it only goes forward.
-            if let Some(failure) = shown.failure.filter(|_| !self.is_first) {
+            if let Some(failure) = failure.filter(|_| !self.is_first) {
                 return Err(Halt::Placing(Problem::failed(&failure).while_placing()));
             }
             return self.place(shown.unpacked).await;
@@ -342,7 +407,7 @@ impl<S: Source> Run<S> {
             return self.plan(copying).await;
         }
 
-        if let Some(failure) = shown.failure.filter(|_| !self.is_first) {
+        if let Some(failure) = failure.filter(|_| !self.is_first) {
             self.failures += 1;
             // Something was lost on the way. The rest would fail in the same way again.
             let is_worth_it = matches!(failure.error.as_str(), "incomplete" | "damaged");
@@ -361,8 +426,15 @@ impl<S: Source> Run<S> {
             open.has_arrived(number)?;
         }
         self.now.done = open.bytes_of(shown.unpacked);
+        self.now.all = self.now.all.max(self.now.done);
         self.unpacked = self.now.done;
-        if open.bundles() == Some(shown.unpacked) {
+        // Whoever goes on may have brought back what was missing.
+        let looks_again = self.is_first
+            && self.job.without.is_none()
+            && open.bundles() == Some(shown.unpacked)
+            && open.missing().files > 0
+            && open.look_again()?;
+        if !looks_again && open.bundles() == Some(shown.unpacked) {
             return self.place_all(open, shown.unpacked).await;
         }
 
@@ -390,6 +462,7 @@ impl<S: Source> Run<S> {
                     return Ok(made);
                 }
                 Err(MoveError::WrongBundle) => return Err(lost_track()),
+                Err(error @ MoveError::Outgrown) => return Err(Halt::Stuck(error.into())),
                 // The line to a container that still runs, such as one at AWS.
                 Err(MoveError::Interrupted) if self.interrupted < 3 => {
                     self.interrupted += 1;
@@ -398,6 +471,26 @@ impl<S: Source> Run<S> {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// What somebody can do in the system, or what only takes longer. With files of the
+    /// project a copy can be so large that nobody sits beside it.
+    fn passes(&self, error: &str) -> bool {
+        self.has_project && matches!(error, "no-room" | "time")
+    }
+
+    async fn wait_for_room(&mut self, failure: &Failure) {
+        let problem = match failure.error.as_str() {
+            "no-room" => {
+                let needed = Some(self.room(failure.needed.unwrap_or(0)));
+                Problem::no_room(needed, failure.free, failure.disk)
+            }
+            _ => Problem::of_trouble("no_answer"),
+        };
+        self.waited += 1;
+        self.report(Some(problem));
+        (self.since, self.in_vain) = (None, 0);
+        tokio::time::sleep(self.usual(self.waited)).await;
     }
 
     /// The system knows nothing of the copy: it hears what is to come, and gets
@@ -423,46 +516,108 @@ impl<S: Source> Run<S> {
                 plan,
             )?);
         }
-        let plan = copying.as_ref().ok_or_else(lost_track)?.plan();
-        let size = (plan.files, plan.bytes);
+        let size = copying.as_ref().ok_or_else(lost_track)?.plan().announced();
+        if self.has_project {
+            let room = self.patiently(u32::MAX, || client.room()).await;
+            let room = room.map_err(|refusal| self.halt(&refusal))?;
+            if !room.formats.contains(&rules::FORMAT_OF_FILES) {
+                return Err(stop(Problem::no_files()));
+            }
+        }
         let (project, memory) = (self.job.project.clone(), self.job.notes.word());
         self.now.done = 0;
         let planned = self
             .patiently(u32::MAX, || client.plan(&project, size, memory))
             .await;
+        // It was switched off just now.
+        if let (true, Err(refusal)) = (self.has_project, &planned) {
+            if refusal.code() == Some("other_format") {
+                return Err(stop(Problem::no_files()));
+            }
+        }
         self.or_look(planned.map(drop))
     }
 
     async fn send(&mut self, copying: &Copying, bundle: &Bundle) -> Result<Next, Halt> {
         let client = self.job.client.clone();
         let before = self.now.done;
+        self.now.all = self.now.all.max(before + bundle.bytes);
         self.now.stage = Stage::Sending;
         self.report(None);
-        let mut there = match self.patiently(u32::MAX, || client.announce(bundle)).await {
-            Ok(there) => there.received,
-            Err(refusal) => return self.or_look(Err(refusal)),
-        };
+        let (mut there, mut takes_two) =
+            match self.patiently(u32::MAX, || client.announce(bundle)).await {
+                Ok(there) => (there.received, there.takes_two),
+                Err(refusal) => return self.or_look(Err(refusal)),
+            };
         self.since.get_or_insert((Instant::now(), before));
+        self.lanes.broke();
         let (mut stuck, mut most) = (0, there);
-        while there < bundle.size {
+        // What is on its way, by where it begins and ends, and where the last of them ends.
+        let mut flights = FuturesUnordered::new();
+        let mut on_way: Vec<(u64, u64)> = Vec::new();
+        let mut next = there;
+        while there < bundle.size || !on_way.is_empty() {
             self.now.done = before + part(bundle, there);
             self.report(None);
-            let size = match self.is_quiet {
-                true => self.piece.min(QUIET_PIECE),
-                false => self.piece,
+            loop {
+                let is_ahead = match on_way[..] {
+                    [] => {
+                        next = there;
+                        false
+                    }
+                    // The second goes behind the one that comes next, and never a third: one
+                    // that waits behind a gap is all that the service keeps.
+                    [(from, to)] if from == there && to == next => {
+                        takes_two && !self.is_quiet && self.lanes.count() == 2
+                    }
+                    _ => false,
+                };
+                if next >= bundle.size || !on_way.is_empty() && !is_ahead {
+                    break;
+                }
+                let size = match self.is_quiet {
+                    true => self.piece.min(QUIET_PIECE),
+                    false => self.piece,
+                };
+                let piece = copying.piece(bundle.number, next, size).await?;
+                let (from, length) = (next, piece.data.len() as u64);
+                on_way.push((from, from + length));
+                next += length;
+                self.lanes.goes(Instant::now());
+                let client = &client;
+                flights.push(async move {
+                    let begun = Instant::now();
+                    let sent = client.piece(bundle, from, piece, is_ahead).await;
+                    (from, length, size, begun.elapsed(), sent)
+                });
+            }
+            let Some((from, length, size, took, sent)) = flights.next().await else {
+                return Err(stop(Problem::lasting(&Refusal::Strange)));
             };
-            let piece = copying.piece(bundle.number, there, size).await?;
-            let begun = Instant::now();
-            let sent = client.piece(bundle, there, piece).await;
+            on_way.retain(|(start, _)| *start != from);
             let now = match sent {
                 Ok(now) => {
                     // How long a small one takes says nothing: so until nobody types any more.
-                    let is_felt = self.is_quiet || begun.elapsed() > self.job.timing.felt;
+                    let is_felt = self.is_quiet || took > self.job.timing.felt;
                     self.is_quiet = now.is_typing && is_felt;
+                    takes_two = now.takes_two;
+                    match self.is_quiet {
+                        true => self.lanes.broke(),
+                        false => self.lanes.came(length, Instant::now()),
+                    }
                     now.received
                 }
                 Err(refusal) => {
-                    if refusal.code() == Some("wrong_offset") {
+                    // Whatever comes next has to wait for the other one.
+                    let had_more = !on_way.is_empty();
+                    while let Some((.., other)) = flights.next().await {
+                        if let Ok(other) = other {
+                            there = there.max(other.received.min(bundle.size));
+                        }
+                    }
+                    on_way.clear();
+                    self.lanes.broke();
+                    if refusal.code() == Some("wrong_offset") && !had_more {
                         stuck += 1;
                         there = match &refusal {
                             Refusal::Said(said) => said.received.unwrap_or(0).min(bundle.size),
@@ -481,29 +636,40 @@ impl<S: Source> Run<S> {
                         continue;
                     }
                     stuck += 1;
+                    // What was said of one while the other was on its way may be wrong by now.
+                    let is_stale = refusal.code() == Some("wrong_offset") && stuck <= TRIES;
                     let is_damaged = refusal.code() == Some("wrong_checksum") && stuck > 2 * TRIES;
-                    let Some(wait) = self.wait_for(&refusal, stuck).filter(|_| !is_damaged) else {
+                    let wait = match is_stale {
+                        true => Some(self.job.timing.again / 2),
+                        false => self.wait_for(&refusal, stuck),
+                    };
+                    let Some(wait) = wait.filter(|_| !is_damaged) else {
                         return self.or_look(Err(refusal));
                     };
                     self.pause(&refusal, wait, stuck).await;
                     // Only the system knows what arrived.
                     match self.patiently(u32::MAX, || client.announce(bundle)).await {
-                        Ok(now) => there = now.received.min(bundle.size),
+                        Ok(now) => {
+                            there = now.received.min(bundle.size);
+                            takes_two = now.takes_two;
+                        }
                         Err(refusal) => return self.or_look(Err(refusal)),
                     }
                     continue;
                 }
             };
-            if now > bundle.size || now <= most {
+            if now <= bundle.size && now > most {
+                (stuck, most) = (0, now);
+            } else if on_way.is_empty() {
+                // Of one that waits for the other, the service says nothing yet.
                 stuck += 1;
                 if stuck > TRIES {
                     return Err(stop(Problem::lasting(&Refusal::Strange)));
                 }
-            } else {
-                (stuck, most) = (0, now);
             }
-            there = now.min(bundle.size);
+            there = there.max(now.min(bundle.size));
         }
+        drop(flights);
         self.now.done = before + bundle.bytes;
         self.now.stage = Stage::Unpacking;
         self.report(None);
@@ -658,10 +824,14 @@ impl<S: Source> Run<S> {
         }
     }
 
+    fn usual(&self, tries: u32) -> Duration {
+        let usual = self.job.timing.again * 2u32.pow(tries.saturating_sub(1).min(6));
+        usual.min(self.job.timing.longest)
+    }
+
     /// How long until it makes sense to ask again. None: waiting does not help.
     fn wait_for(&self, refusal: &Refusal, tries: u32) -> Option<Duration> {
-        let usual = self.job.timing.again * 2u32.pow(tries.saturating_sub(1).min(6));
-        let usual = usual.min(self.job.timing.longest);
+        let usual = self.usual(tries);
         match refusal {
             Refusal::NotLetIn => None,
             Refusal::Said(said) => {
@@ -671,6 +841,7 @@ impl<S: Source> Run<S> {
                         | "one_at_a_time" | "other_copy" | "no_answer" | "unexpected"
                         | "wrong_checksum",
                     ) => true,
+                    Some("no_room") => self.has_project,
                     Some("failed") => {
                         let is_lasting = matches!(
                             said.reason.as_deref(),
@@ -700,10 +871,18 @@ impl<S: Source> Run<S> {
         }
         // Somebody else had their turn; that is not worth a word.
         if refusal.code() != Some("one_at_a_time") || tries > 3 {
-            self.report(Some(Problem::waiting(refusal)));
+            let problem = match refusal {
+                Refusal::Said(said) if refusal.code() == Some("no_room") => {
+                    let needed = said.needed.map(|needed| self.room(needed));
+                    Problem::no_room(needed, said.free, said.disk)
+                }
+                _ => Problem::waiting(refusal),
+            };
+            self.report(Some(problem));
         }
         // The time that this took says nothing about the rest.
         self.since = None;
+        self.lanes.broke();
         tokio::time::sleep(wait).await;
     }
 
@@ -730,9 +909,14 @@ impl<S: Source> Run<S> {
 
 impl Behind {
     fn of(one: &Stayed) -> Behind {
+        let of_project = one.path.strip_prefix(folders::names::IN_WORKSPACE);
         Behind {
-            name: rules::shown(&one.path, 300),
+            name: match of_project {
+                Some(path) => folders::shown::name(path),
+                None => rules::shown(&one.path, 300),
+            },
             why: one.why,
+            is_of_project: of_project.is_some(),
         }
     }
 }
@@ -751,6 +935,10 @@ fn put<T>(list: &mut Vec<T>, one: T, more: &mut u64) {
 }
 
 fn sort_in(outcome: &mut Outcome, item: Item) {
+    if matches!(item.kind.as_str(), "folder" | "file") {
+        let came = Came::of(item);
+        return put(&mut outcome.folders, came, &mut outcome.more);
+    }
     let list = match item.status.as_str() {
         "kept" => &mut outcome.kept,
         "failed" => &mut outcome.failed,
@@ -769,4 +957,35 @@ fn sort_in(outcome: &mut Outcome, item: Item) {
         pointer: item.pointer,
     };
     put(list, thing, &mut outcome.more);
+}
+
+impl Came {
+    pub(super) fn of(item: Item) -> Came {
+        const MOST_DIFFERS: usize = 5;
+        let word = |text: String| rules::shown(&text, 80);
+        let all = item.differs.len();
+        let differs = item.differs.into_iter().take(MOST_DIFFERS);
+        let differs = differs.map(|one| {
+            let what = one.what.into_iter().take(16).map(word);
+            (folders::shown::name(&one.repository), what.collect())
+        });
+        Came {
+            kind: rules::shown(&item.kind, 40),
+            name: folders::shown::name(&item.name),
+            status: rules::shown(&item.status, 40),
+            to: item.to.map(|to| folders::shown::name(&to)),
+            why: item.why.map(word),
+            files: item.files,
+            bytes: item.bytes,
+            links: item.links,
+            repositories: item.repositories,
+            history: item.history.map(|lost| Lost {
+                repository: folders::shown::name(&lost.repository),
+                why: word(lost.why),
+            }),
+            differs: differs.collect(),
+            differs_more: item.differs_more.unwrap_or(0) + all.saturating_sub(MOST_DIFFERS) as u64,
+            filtered: item.filtered.unwrap_or(0),
+        }
+    }
 }
