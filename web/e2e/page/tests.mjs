@@ -17165,8 +17165,16 @@ const TESTS = {
     said = "put";
     await callButton(page).click();
     await callSays(page, "Press Enter in the terminal", "on");
+    // That takes a minute.
+    await until("Claude rings no more", async () => (await bar(page).innerText()).includes("did not pick up"), 90_000);
     await callSays(page, "Claude did not pick up. The terminal says why, if you have pressed Enter there.", "off");
     check(await isOff(page), "a microphone is on");
+    // The service has pressed it. The minute need not go by twice.
+    said = "sent";
+    await callButton(page).click();
+    await callSays(page, "Claude picks up in a moment.", "on");
+    await page.evaluate(() => (calling.ringsUntil = 0));
+    await callSays(page, "Claude did not pick up. The terminal says why. ", "off");
   },
 
   // It takes over from another device.
