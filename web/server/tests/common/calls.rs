@@ -23,6 +23,8 @@ pub struct Run {
     pub pieces: usize,
     /// Nothing more comes.
     pub is_over: bool,
+    /// How many samples a second it was started for.
+    pub rate: usize,
 }
 
 #[derive(Default)]
@@ -77,11 +79,15 @@ impl Voice {
         (was_told, run.is_over)
     }
 
-    pub async fn run(&self, mut socket: WebSocket) {
+    pub async fn run(&self, mut socket: WebSocket, command: &[String]) {
+        let rate: usize = command.last().unwrap().parse().unwrap();
         let (to, mut prints) = mpsc::unbounded_channel();
         let begins = {
             let mut program = self.lock();
-            program.runs.push(Run::default());
+            program.runs.push(Run {
+                rate,
+                ..Run::default()
+            });
             program.prints = Some(to);
             program.begins_with.clone()
         };
@@ -118,7 +124,7 @@ impl Voice {
                         let whole = std::mem::replace(&mut came, rest);
                         let is_quiet = self.lock().is_quiet;
                         if whole[0] == 1 {
-                            assert_eq!(size, PIECE);
+                            assert_eq!(size, 2 * rate / 50);
                             self.lock().runs[number].pieces += 1;
                         } else {
                             let told: Value = serde_json::from_slice(&whole[3..]).unwrap();

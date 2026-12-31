@@ -2,15 +2,16 @@
 """Carries the sound of a call between the service and Claude Code, which finds in this system a
 microphone and a speaker that are not real. Runs as the user of the system, for one page.
 
-  triple-c-voice [FOLDER]
+  triple-c-voice [FOLDER [RATE]]
 
-FOLDER is /run/triple-c-voice, which install.sh makes. Standard library only: its text goes along
-with each start.
+FOLDER is /run/triple-c-voice, which install.sh makes. RATE is 48000, or 24000 for a phone, which
+saves half of its data. Claude finds the same microphone and speaker with both. Standard library
+only: its text goes along with each start.
 
 Both ways there are records: a byte that says what it is, two for the size with the larger one
 first, and that much data.
 
-  1  a piece of 20 ms: 48000 samples a second, one channel, 16 bits, the smaller byte first
+  1  a piece of 20 ms: RATE samples a second, one channel, 16 bits, the smaller byte first
   2  JSON. To this program:
        {"type": "echo", "at": NUMBER}     is sent back
        {"type": "end"}                    ends the call: the microphone and the speaker go
@@ -56,16 +57,14 @@ import sys
 import time
 
 SOUND, TEXT = 1, 2
-PIECE = 1920
+RATES = (48000, 24000)
 LASTS = 0.02
-# So many pieces may wait for a sound program that takes none.
-MOST_WAITING = 3
 # A piece that was never needed for this long keeps nothing from breaking off, and only makes all
 # that comes later. A connection that stood still for a moment leaves that behind.
 STANDS = 10
 # So many records may wait for a page that reads none, before echoes are left out.
 MOST_RECORDS = 50
-# What a pipe holds: two pieces. A smaller one there cannot be.
+# What a pipe holds: two pieces, or four of a phone. A smaller one there cannot be.
 PIPE = 4096
 SET_PIPE_SIZE, COUNT_UNREAD = 1031, 0x541B
 # How long PulseAudio stays without a page, and how long it stays idle if even the keeper is gone.
@@ -78,7 +77,7 @@ MOST_ANSWER = 1 << 20
 # So many terminals are named. More would not fit into a record, and nobody reads them.
 MOST_NAMED = 8
 
-FORMAT = ["--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=20", "--process-time-msec=10"]
+FORMAT = ["--format=s16le", "--channels=1", "--latency-msec=20", "--process-time-msec=10"]
 PROGRAMS = ("pulseaudio", "pacat", "parec", "pactl")
 # Without `norewinds` such a sink works two seconds ahead: then all is lost that comes in the first
 # two seconds after somebody opens it.
@@ -351,8 +350,13 @@ def take(file, most):
 
 
 class Voice:
-    def __init__(self, folder):
+    def __init__(self, folder, rate=RATES[0]):
         self.folder = folder
+        self.format = [*FORMAT, f"--rate={rate}"]
+        self.piece = 2 * rate // 50
+        # So many pieces may wait for a sound program that takes none. With those in the pipe that is
+        # about as long at both rates.
+        self.most_waiting = 3 if rate == RATES[0] else 1
         self.env = None
         self.files = selectors.DefaultSelector()
         self.input = bytearray()
@@ -435,7 +439,7 @@ class Voice:
         del self.input[:at]
 
     def take(self, kind, data):
-        if kind == SOUND and len(data) == PIECE and self.is_ready:
+        if kind == SOUND and len(data) == self.piece and self.is_ready:
             self.fills = False
             if not self.is_needless():
                 self.put(data)
@@ -482,7 +486,7 @@ class Voice:
             self.watch(self.mic.stdin, selectors.EVENT_WRITE, self.feed)
         self.waiting.append(piece)
         # The oldest goes: it is the one that comes too late.
-        while len(self.waiting) > MOST_WAITING:
+        while len(self.waiting) > self.most_waiting:
             self.waiting.popleft()
 
     def is_needless(self):
@@ -490,7 +494,7 @@ class Voice:
         self.least = min(self.least, self.unread())
         if now() < self.least_since + STANDS:
             return False
-        is_so = self.least >= PIECE
+        is_so = self.least >= self.piece
         self.least, self.least_since = self.unread(), now()
         return is_so
 
@@ -513,10 +517,10 @@ class Voice:
             raise Problem("sound")
         self.has_heard = True
         self.heard += data
-        while len(self.heard) >= PIECE:
-            piece = bytes(self.heard[:PIECE])
-            del self.heard[:PIECE]
-            if self.is_ready and len(self.output) < MOST_WAITING:
+        while len(self.heard) >= self.piece:
+            piece = bytes(self.heard[: self.piece])
+            del self.heard[: self.piece]
+            if self.is_ready and len(self.output) < self.most_waiting:
                 self.send(record(SOUND, piece))
 
     def unread(self):
@@ -571,8 +575,8 @@ class Voice:
             waits(LASTS)
 
     def begin_pipes(self):
-        self.mic = self.start(["pacat", "--playback", "-d", "mic_in", *FORMAT], stdin=subprocess.PIPE)
-        self.ear = self.start(["parec", "-d", "speaker.monitor", *FORMAT], stdout=subprocess.PIPE)
+        self.mic = self.start(["pacat", "--playback", "-d", "mic_in", *self.format], stdin=subprocess.PIPE)
+        self.ear = self.start(["parec", "-d", "speaker.monitor", *self.format], stdout=subprocess.PIPE)
         for file in (self.mic.stdin, self.ear.stdout):
             fcntl.fcntl(file.fileno(), SET_PIPE_SIZE, PIPE)
             os.set_blocking(file.fileno(), False)
@@ -593,7 +597,7 @@ class Voice:
                 # Only once the piece before is taken: what waits here now would do so for good,
                 # since all is taken as quickly as it comes, and no quicker. And not much more than
                 # is played, whoever takes it.
-                self.put(bytes(PIECE))
+                self.put(bytes(self.piece))
                 given_at = now()
             if self.is_ready:
                 self.users.step()
@@ -613,7 +617,7 @@ class Voice:
             os.set_blocking(file, False)
         try:
             # What waits after this is out of its sight.
-            fcntl.fcntl(1, SET_PIPE_SIZE, 2 * PIPE)
+            fcntl.fcntl(1, SET_PIPE_SIZE, 2 * PIPE if self.most_waiting > 1 else PIPE)
         except OSError:
             pass
         self.watch(0, selectors.EVENT_READ, self.read)
@@ -634,7 +638,10 @@ class Voice:
 
 def main():
     folder = sys.argv[1] if len(sys.argv) > 1 else "/run/triple-c-voice"
-    voice = Voice(folder)
+    rate = int(sys.argv[2]) if len(sys.argv) > 2 else RATES[0]
+    if rate not in RATES:
+        sys.exit(f"{rate} is no rate of this")
+    voice = Voice(folder, rate)
 
     def taken(*_):
         voice.is_taken = True

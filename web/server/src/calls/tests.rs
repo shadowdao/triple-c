@@ -6,7 +6,7 @@ fn text(value: &str) -> Vec<u8> {
 
 /// All that comes out of what is printed in pieces of this size.
 fn read(printed: &[u8], size: usize) -> Result<Vec<String>, NoRecord> {
-    let mut records = Records::default();
+    let mut records = Records::new(Rate::Full);
     let mut found = Vec::new();
     for part in printed.chunks(size) {
         let mut part = Bytes::copy_from_slice(part);
@@ -97,11 +97,23 @@ fn only_what_is_known_is_told_on() {
 
 #[test]
 fn only_a_whole_piece_is_sound() {
-    let whole = sound(&[7; PIECE]).unwrap();
-    assert_eq!(whole[..HEAD], [SOUND, 0x07, 0x80]);
-    assert_eq!(whole.len(), HEAD + PIECE);
-    for size in [0, PIECE - 1, PIECE + 1, 2 * PIECE] {
-        assert!(sound(&vec![7; size]).is_none(), "{size}");
+    for (rate, head) in [
+        (Rate::Full, [SOUND, 0x07, 0x80]),
+        (Rate::Half, [SOUND, 0x03, 0xc0]),
+    ] {
+        let piece = rate.piece();
+        let whole = sound(&vec![7; piece], rate).unwrap();
+        assert_eq!(whole[..HEAD], head);
+        assert_eq!(whole.len(), HEAD + piece);
+        for size in [0, piece / 2, piece - 1, piece + 1, 2 * piece] {
+            assert!(sound(&vec![7; size], rate).is_none(), "{size}");
+        }
+        // Nor may the program print another one.
+        for (size, is_good) in [(piece, true), (PIECE + PIECE / 2 - piece, false)] {
+            let printed = record(SOUND, &vec![7; size]);
+            let next = Records::new(rate).next(&mut printed.clone());
+            assert_eq!(matches!(next, Ok(Some(Record::Sound(_)))), is_good);
+        }
     }
 }
 

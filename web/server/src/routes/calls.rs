@@ -45,8 +45,8 @@ use crate::agent::{AgentClient, Output, PipedInput, PipedOutput};
 use crate::auth::CurrentUser;
 use crate::calls::on_system::{self, Do};
 use crate::calls::{
-    self, Call, CallTiming, FromPage, Next, Press, Problem, Record, Records, Said, Way, MOST_TEXT,
-    SOCKET,
+    self, Call, CallTiming, FromPage, Next, Press, Problem, Rate, Record, Records, Said, Way,
+    MOST_TEXT, SOCKET,
 };
 use crate::error::ApiError;
 use crate::hub::TerminalRoom;
@@ -57,8 +57,6 @@ use crate::terminals::{self, TerminalId};
 use crate::{machines, voice, AppState};
 
 pub(super) const FORBIDDEN: &str = "voice calls are not allowed: an admin can allow them";
-/// 48,000 samples a second. Others may come.
-const RATE: &str = "48000";
 /// The largest message from a browser: a piece of sound, or a word.
 const MAX_MESSAGE: usize = 4 * 1024;
 const _: () = assert!(MAX_MESSAGE >= calls::PIECE && MAX_MESSAGE >= MOST_TEXT);
@@ -165,9 +163,8 @@ pub async fn sound(
     let system = systems::find(&state.pool, &user, system).await?.id;
     let mut asked = parameters(query);
     let rate = asked.remove("rate");
-    if rate.is_some_and(|rate| rate != RATE) {
-        return Err(ApiError::Invalid(format!("rate must be {RATE}")));
-    }
+    let rate = rate.map_or(Some(Rate::Full), |rate| Rate::read(&rate));
+    let rate = rate.ok_or_else(|| ApiError::Invalid("rate must be 48000 or 24000".into()))?;
     let press = press(&state, asked.remove("call"), asked.remove("ago"))?;
     let upgrade = upgrade.map_err(|_| ApiError::Invalid("this is not a WebSocket".into()))?;
     let place = place.map(|Extension(place)| place).unwrap_or_default();
@@ -189,6 +186,7 @@ pub async fn sound(
             right,
             terminal,
             press,
+            rate,
         };
         let (mut sink, mut stream) = socket.split();
         let count = |room| place.becomes(room);
@@ -212,6 +210,7 @@ struct Wanted<'a> {
     right: Right<'a>,
     terminal: TerminalId,
     press: Press,
+    rate: Rate,
 }
 
 /// What a call has before anything of it is in the system.
@@ -458,13 +457,13 @@ impl Wanted<'_> {
         // Once the page has ended it.
         let hangs_up = CancellationToken::new();
         let on_system = async {
-            let (input, output) = match calls::start(agent, room, timing.longest).await {
+            let (input, output) = match calls::start(agent, room, timing.longest, self.rate).await {
                 Ok(piped) => piped.split(),
                 Err(error) => return self.why(error.into()).await,
             };
             let input = known.input.insert(input);
             let end = tokio::select! {
-                end = hear(output, &to_page, may_begin, &mut known.facts) => end,
+                end = hear((output, Records::new(self.rate)), &to_page, may_begin, &mut known.facts) => end,
                 never = speak(input, &to_system) => match never {},
             };
             match end {
@@ -482,7 +481,7 @@ impl Wanted<'_> {
         let on_page = async {
             tokio::select! {
                 () = give(sink, &to_page, timing) => {}
-                () = receive(stream, &to_system, heard, used, &hangs_up) => {}
+                () = receive(stream, (&to_system, self.rate), heard, used, &hangs_up) => {}
                 () = silence(last, timing.silent) => {}
             }
             // One that has hung up may be gone before the system has heard of it.
@@ -583,12 +582,11 @@ enum End {
 /// Takes what comes from the system, as quickly as it does: nothing may wait there. Sound counts
 /// once the page was told that it begins, and that is not before `may_begin`.
 async fn hear(
-    mut output: PipedOutput,
+    (mut output, mut records): (PipedOutput, Records),
     to_page: &Way,
     may_begin: Instant,
     facts: &mut Facts,
 ) -> End {
-    let mut records = Records::default();
     let mut ready = None;
     loop {
         let printed = tokio::select! {
@@ -671,7 +669,7 @@ async fn give(sink: &mut SplitSink<WebSocket, Message>, to_page: &Way, timing: C
 /// Takes what the browser sends, until it is gone.
 async fn receive(
     stream: &mut SplitStream<WebSocket>,
-    to_system: &Way,
+    (to_system, rate): (&Way, Rate),
     heard: watch::Sender<Instant>,
     used: &Used,
     hangs_up: &CancellationToken,
@@ -681,7 +679,7 @@ async fn receive(
         heard.send_replace(Instant::now());
         match message {
             Message::Binary(data) => {
-                if let Some(piece) = calls::sound(&data) {
+                if let Some(piece) = calls::sound(&data, rate) {
                     to_system.put_sound(piece);
                 }
             }

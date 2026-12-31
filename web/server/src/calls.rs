@@ -32,9 +32,44 @@ const STARTER: &str =
     r#"import os; exec(compile(os.environ.pop("VOICE"), "triple-c-voice", "exec"))"#;
 // The kernel takes no longer text for a variable.
 const _: () = assert!(PROGRAM.len() + 6 < 128 * 1024);
+/// Of install.sh.
+const FOLDER: &str = "/run/triple-c-voice";
 
-/// 20 ms of sound: 48,000 samples a second, one channel, 16 bits.
+/// The largest piece: 20 ms of sound, 48,000 samples a second, one channel, 16 bits.
 pub const PIECE: usize = 1920;
+
+/// How many samples a second go both ways in a call. It is the same in both directions, and for
+/// as long as a connection lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rate {
+    /// 48,000, for computers.
+    Full,
+    /// 24,000, which is ample for a voice, for phones: they pay for what goes over the air.
+    Half,
+}
+
+impl Rate {
+    pub fn read(text: &str) -> Option<Rate> {
+        [Rate::Full, Rate::Half]
+            .into_iter()
+            .find(|rate| rate.as_str() == text)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Rate::Full => "48000",
+            Rate::Half => "24000",
+        }
+    }
+
+    /// The size of 20 ms.
+    pub const fn piece(self) -> usize {
+        match self {
+            Rate::Full => PIECE,
+            Rate::Half => PIECE / 2,
+        }
+    }
+}
 /// How many pieces wait at most on their way through the service, in each direction: 100 ms.
 pub const MOST_PIECES: usize = 5;
 /// How many short texts do. The oldest goes: none but the last one matters for long.
@@ -186,8 +221,8 @@ fn record(kind: u8, data: &[u8]) -> Bytes {
 }
 
 /// A piece of the page's sound for the program. `None` if it is none.
-pub fn sound(piece: &[u8]) -> Option<Bytes> {
-    (piece.len() == PIECE).then(|| record(SOUND, piece))
+pub fn sound(piece: &[u8], rate: Rate) -> Option<Bytes> {
+    (piece.len() == rate.piece()).then(|| record(SOUND, piece))
 }
 
 pub fn echo(at: f64) -> Bytes {
@@ -210,10 +245,19 @@ pub enum Record {
 pub struct NoRecord;
 
 /// Puts together what the program prints, wherever that is cut.
-#[derive(Default)]
-pub struct Records(Vec<u8>);
+pub struct Records {
+    part: Vec<u8>,
+    piece: usize,
+}
 
 impl Records {
+    pub fn new(rate: Rate) -> Records {
+        Records {
+            part: Vec::new(),
+            piece: rate.piece(),
+        }
+    }
+
     /// The next one of what is in `data`, which gets shorter by it. `None` once all of it is
     /// read.
     pub fn next(&mut self, data: &mut Bytes) -> Result<Option<Record>, NoRecord> {
@@ -221,9 +265,9 @@ impl Records {
             if !self.fill(HEAD, data) {
                 return Ok(None);
             }
-            let size = usize::from(u16::from_be_bytes([self.0[1], self.0[2]]));
-            let is_good = match self.0[0] {
-                SOUND => size == PIECE,
+            let size = usize::from(u16::from_be_bytes([self.part[1], self.part[2]]));
+            let is_good = match self.part[0] {
+                SOUND => size == self.piece,
                 TEXT => size <= MOST_TEXT,
                 _ => false,
             };
@@ -234,7 +278,7 @@ impl Records {
                 return Ok(None);
             }
             // Of its own, so that a piece that waits holds nothing of what came with it.
-            let whole = Bytes::from(std::mem::take(&mut self.0));
+            let whole = Bytes::from(std::mem::take(&mut self.part));
             if whole[0] == SOUND {
                 return Ok(Some(Record::Sound(whole.slice(HEAD..))));
             }
@@ -246,11 +290,11 @@ impl Records {
 
     /// Takes as much as is there, and says whether that is all of `size`.
     fn fill(&mut self, size: usize, data: &mut Bytes) -> bool {
-        let missing = size.saturating_sub(self.0.len());
-        self.0.reserve_exact(missing);
+        let missing = size.saturating_sub(self.part.len());
+        self.part.reserve_exact(missing);
         let part = data.split_to(missing.min(data.len()));
-        self.0.extend_from_slice(&part);
-        self.0.len() >= size
+        self.part.extend_from_slice(&part);
+        self.part.len() >= size
     }
 }
 
@@ -314,6 +358,7 @@ pub async fn start(
     agent: &AgentClient,
     room: TerminalRoom,
     longest: Duration,
+    rate: Rate,
 ) -> Result<Piped, AgentError> {
     let lasts = longest.as_secs() + 60;
     let command = [
@@ -325,6 +370,8 @@ pub async fn start(
         "-I",
         "-c",
         STARTER,
+        FOLDER,
+        rate.as_str(),
     ];
     let spec = ExecSpec {
         cmd: command.map(String::from).into(),
