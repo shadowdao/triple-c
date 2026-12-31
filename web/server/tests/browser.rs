@@ -238,6 +238,7 @@ in_a_browser! {
     signing_out_or_leaving_the_page_is_a_stop
     what_comes_while_a_voice_is_tried_is_said_after_it
     without_locks_the_tab_in_front_speaks
+    a_browser_that_keeps_nothing_is_not_switched_on
     one_device_speaks
     stop_is_at_once
     stopped_before_there_are_voices_it_stays_silent
@@ -1380,6 +1381,7 @@ with_files! {
     the_path_is_short_and_says_what_is_at_the_top
     pieces_are_small_while_somebody_types
     pieces_are_small_on_a_slow_line
+    pieces_are_large_on_a_quick_line_only
     a_file_that_is_there_is_asked_about
     the_same_answer_goes_for_the_others
     an_upload_goes_on_after_a_cut
@@ -1392,6 +1394,12 @@ with_files! {
     a_system_that_is_off_is_started_from_there
     only_what_the_settings_allow_is_offered
     the_files_of_a_system_are_found
+    files_are_beside_a_terminal
+    a_tab_of_its_own_knows_nothing_of_the_uploads_of_another
+    nobody_types_into_a_terminal_that_is_covered
+    what_becomes_of_uploads_is_said_while_their_place_is_closed
+    paths_go_into_a_message_that_is_open
+    files_beside_a_terminal_say_what_is_wrong
     a_phone_has_all_of_it
 }
 

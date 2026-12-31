@@ -309,6 +309,20 @@ Press **Files** at a system, or beside a terminal (on a phone it is the sign of 
 - On a very narrow screen there may be no room for **Files** beside a terminal. It is always at the system.
 - The system has to run. If it is off, the page says so, and has the button to start it.
 
+### Beside a terminal
+
+On a wide screen, **Files** above a terminal opens the list beside it, and the terminal gets a little narrower. **Close** puts it away.
+
+- **Put the path into the terminal** is there after an upload, and under **...** at each file and folder. The path is typed where the
+  cursor is, with quotes if it needs them and without Enter: so you can name a file to Claude or in a command. After an upload only the
+  paths are put there that you have not put there yet. While the box **Write** is open, the path goes into your message.
+- Drop files on the list to upload them. A picture that you drop on Claude's terminal goes into a message to Claude, as before.
+- Uploads go on while the list is closed, and the button says so. It also says when all is done, or that a file is
+  missing after you have loaded the page again. If you leave the terminal, you are asked first.
+- **In a tab of its own** opens the page with the files, where uploads go on whatever you do in the terminal. Those that you have begun
+  beside the terminal go on there, and only there you see them.
+- On a narrow screen, or if the text is made much larger, **Files** opens that page at once.
+
 ### Upload
 
 Press **Upload files**, or drop files on the page. On a phone you can choose from your pictures and files.
@@ -316,7 +330,7 @@ Press **Upload files**, or drop files on the page. On a phone you can choose fro
 - **Keep the page open until all is there.** On a phone keep the screen on too: the page asks for that by itself, but not every phone allows it.
 - If your network is away, it goes on by itself. If the page was closed, it says which files are missing, also those that had not begun. Press **Choose them again** and choose the same
   files, all at once if you like. Within a day each goes on where it was.
-- On a phone the files are shown in place of the terminal, so **going back to the terminal ends an upload**. You are asked before. On a computer they have a tab of their own.
+- On a phone the files are shown in place of the terminal, so **going back to the terminal ends an upload**. You are asked before. On a computer they are beside it, or in a tab of their own.
 - If you press **Cancel** when a file has just arrived, the page says that it was uploaded already. The file is there then.
 - **If a file is there already, you are asked**, with the size and the time of both: *Replace*, *Keep both* or *Skip*. Nothing is replaced without that.
 - What takes the place of a file is a new file: a program that has the old one open, such as one that writes a log, goes on writing into the old one, and

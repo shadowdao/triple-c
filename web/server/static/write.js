@@ -135,7 +135,11 @@ function startWriting(mine, kind) {
   const line = mine.term.options.fontSize * 1.25;
   const fitField = () => {
     // It can be open without being seen: see app.css.
-    toggle.ariaExpanded = String(place.clientHeight > 0);
+    const isSeen = String(place.clientHeight > 0);
+    if (toggle.ariaExpanded !== isSeen) {
+      toggle.ariaExpanded = isSeen;
+      window.dispatchEvent(new Event("writing"));
+    }
     if (place.hidden) return;
     field.rows = LEAST_LINES;
     while (field.rows < MOST_LINES && field.scrollHeight > field.clientHeight) field.rows += 1;
@@ -385,6 +389,11 @@ function startWriting(mine, kind) {
     keep,
     fit: fitField,
     focus: () => field.focus(),
+    // Where the cursor is, also once a message that is on its way is out.
+    putIn: (text) => {
+      field.focus();
+      holdPlace()(text);
+    },
     addPictures,
   };
   startDictating(forDictation, {

@@ -2557,7 +2557,7 @@ comes can be mixed from old and new.
 - A browser has to take about 5 KB a second, or the download ends. So does a backup that makes hard links to the file, or
   a `chown -R` over it: for the service that is a file that changes.
 
-**Uploads.** A page cuts a file into pieces of 512 KiB at most and sends each with `PUT /api/systems/ID/files/uploads`: a line of
+**Uploads.** A page cuts a file into pieces of 992 KiB at most and sends each with `PUT /api/systems/ID/files/uploads`: a line of
 JSON, and behind it the bytes. The last one gives the file its name, so **nobody ever sees a part of a file under its
 name**, whatever goes away in the middle. Before it, all waits in `.triple-c-uploads` in the same one of the three places,
 or beside its folder as `.triple-c-upload-...` if that is on another disk.
@@ -2566,6 +2566,9 @@ or beside its folder as `.triple-c-upload-...` if that is on another disk.
   how much is `received`. Whoever chooses the same file for the same folder within a day goes on; it can have another name there.
   What waits for longer than a day is removed by the next upload into that system, and `POST .../uploads/give-up` does it
   at once. What waits beside a folder on another disk goes only with an upload into that same folder.
+- **The page keeps a note of what is not finished in the storage of its tab**, for when it is loaded again. A tab that is opened from
+  another one gets a copy of that storage, so each note names the page that sends the file. As long as that page is open, which a Web Lock
+  with its name says, the note is dropped in other tabs: they neither show the file as missing nor can they throw it away.
 - **If the answer to the last piece is lost, send that piece again**: the answer is `done` if just this file has the name by then. `POST`
   alone cannot tell: it says that nothing is `received` any more, and what is `there`. For that the system reads the whole file,
   which with 4 GB on a disk that reads less than about 100 MB a second can take longer than the 40 seconds that there are.
@@ -2585,11 +2588,15 @@ or beside its folder as `.triple-c-upload-...` if that is on another disk.
   that keys stay quick, also over a narrow line.
 - The activity log has them as `upload_file`, without a name: for each person and system one entry a minute, with the number of whole
   `files`, their `bytes`, and how many of them were `replaced`.
-- A proxy in front of the service has to let bodies of 528 KiB pass. nginx does by itself.
+- A proxy in front of the service should let bodies of 1008 KiB pass. nginx does by itself. If it lets only less pass, the page sends pieces of
+  512 KiB, for which it has to be 528 KiB.
+- **A piece on its way takes nothing from the room that a person has for other requests**, and all pieces together leave a quarter of the room for
+  bodies to everybody else.
 
 What the page does with this:
 
-- It begins with pieces of 128 KiB, takes 512 KiB if they are quick, and 32 KiB if one took more than 5 seconds or while the person types.
+- It begins with pieces of 128 KiB, takes 512 KiB if they are quick, and 32 KiB if one took more than 5 seconds or while the person types. It takes
+  992 KiB once one of 512 KiB took less than a quarter of a second, as in one's own network: on a narrow line a key would have to wait for them.
 - A file that goes in one piece is sent without a question before it, so many small ones do not use up the 120 questions a minute.
 - Before the last piece it reads all that it has sent of the file once more, and compares the sums: **a file that changed meanwhile is given up**, and never
   put together from old and new.

@@ -970,7 +970,7 @@ class Uploading(Test):
         a_sum, large = NOTHING.hex(), (4 << 30) + 1
         for size, start, length, first in (
             (large, 0, BLOCK, a_sum),
-            (BLOCK * 99, 0, BLOCK * 17, a_sum),
+            (BLOCK * 99, 0, BLOCK * 32, a_sum),
             (BLOCK, 0, BLOCK * 2, a_sum),
             (BLOCK * 9, 1, BLOCK, a_sum),
             (BLOCK * 9, 0, BLOCK - 1, a_sum),

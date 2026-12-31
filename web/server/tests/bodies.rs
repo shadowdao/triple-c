@@ -15,6 +15,7 @@ use serde_json::json;
 use tokio::task::JoinSet;
 use triple_c_web::auth::{terminal, Access};
 use triple_c_web::dictation::MOST_BYTES;
+use triple_c_web::files::MOST_UPLOADS;
 use triple_c_web::memory::MOVE_PIECE;
 use triple_c_web::routes::{
     router, table, FILES_BODY, JSON_BODY, NO_BODY, PICTURE_BODY, SECRET_BODY, SET_UP_BODY,
@@ -398,6 +399,48 @@ async fn bodies_of_all_users_together_are_limited_too() {
     }
     let reply = last.unwrap().get("/api/me").await;
     assert_eq!(reply.status, StatusCode::OK);
+
+    drop(requests);
+    common::drop_test_db(pool).await;
+}
+
+#[tokio::test]
+async fn pieces_of_uploads_leave_room_for_all_else() {
+    let pool = common::test_db().await;
+    let router = router(common::state(pool.clone()));
+    let mut requests = JoinSet::new();
+    let path = format!("/api/systems/{}/files/uploads", Uuid::new_v4());
+    let mut users = Vec::new();
+    for n in 0..=MOST_UPLOADS {
+        let user = add_user(&pool, &format!("user-{n}"), false, &[]).await;
+        users.push(Client::signed_in(&router, &pool, user).await);
+    }
+    let begin = |requests: &mut JoinSet<Reply>, user: &Client| {
+        let request = stalled(Method::PUT, &path, user.token.as_deref());
+        let router = router.clone();
+        requests.spawn(async move { send(&router, request).await });
+    };
+    for user in &users[..MOST_UPLOADS] {
+        begin(&mut requests, user);
+    }
+    assert!(refused(&mut requests, MOST_UPLOADS).await.is_empty());
+
+    // One person has one, and there are no more for all together.
+    begin(&mut requests, &users[0]);
+    let second = refused(&mut requests, MOST_UPLOADS).await.remove(0);
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    begin(&mut requests, &users[MOST_UPLOADS]);
+    let more = refused(&mut requests, MOST_UPLOADS).await.remove(0);
+    assert_eq!(more.json()["code"], "all_running");
+    // Their other requests go on, also the largest, two at once for each of them.
+    for user in &users[..2] {
+        for _ in 0..2 {
+            let request = stalled(Method::POST, "/api/secrets", user.token.as_deref());
+            let router = router.clone();
+            requests.spawn(async move { send(&router, request).await });
+        }
+    }
+    assert!(refused(&mut requests, MOST_UPLOADS + 4).await.is_empty());
 
     drop(requests);
     common::drop_test_db(pool).await;

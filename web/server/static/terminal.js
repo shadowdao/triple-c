@@ -449,6 +449,7 @@ function leave() {
   element("soon").hidden = true;
   element("finish").hidden = true;
   element("files").hidden = true;
+  globalThis.dropBeside?.();
   box.hidden = true;
 }
 
@@ -635,6 +636,8 @@ function sayTerminal({ name, kind, backend, system }) {
   element("place").textContent = `${what}${system.name}`;
   setTitle(name ?? "Unnamed");
   leadToFiles(element("files"), system);
+  // Or what `files.js` says there would be gone.
+  if (element("files-beside").hidden) element("files-beside").ariaLabel = `Files of ${system.name}`;
 }
 
 // `find` gives what is not known yet, once the system is there.
@@ -648,7 +651,7 @@ function openTerminal(terminal, find = null) {
   element("list").textContent = "All systems";
   element("new").hidden = true;
   element("finish").hidden = false;
-  element("files").hidden = false;
+  element("files").hidden = element("files-beside").hidden = false;
   element("systems").replaceChildren();
   box.hidden = false;
   say("Attaching.", "busy");
@@ -658,6 +661,7 @@ function openTerminal(terminal, find = null) {
   shown.backend = terminal.backend;
   shown.find = find;
   startWriting(shown, terminal.kind);
+  globalThis.noteMissing?.(shown);
   showAgents();
   attach(shown);
   globalThis.warnOfUpdate?.(shown);
@@ -972,8 +976,8 @@ function openEmptyTab(name) {
 // reason: it works all the same. In the tab's own storage it outlasts reloading. It is
 // only noted once it is shown.
 const memorySaid = (system, why) => `memory-said:${system}:${why}`;
-const isNewsOfMemory = (system, why) => !sessionStorage.getItem(memorySaid(system, why));
-const noteMemorySaid = (system, why) => sessionStorage.setItem(memorySaid(system, why), "yes");
+const isNewsOfMemory = (system, why) => !ifItCan(() => sessionStorage.getItem(memorySaid(system, why)));
+const noteMemorySaid = (system, why) => ifItCan(() => sessionStorage.setItem(memorySaid(system, why), "yes"));
 // What is still to be said where terminals of a system are created, once somebody
 // comes back from the one that is shown here.
 const toSay = new Map();

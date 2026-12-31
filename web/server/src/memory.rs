@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::aws::{CALL, MOST_CALLS};
 use crate::bedrock::{MOST_OF_SESSIONS, REFUSALS};
 use crate::dictation::{MOST_BYTES, PIECE};
+use crate::files::MOST_UPLOADS;
 use crate::hub::{MOST_CONNECTIONS, MOST_STREAMS, MOST_TERMINALS};
 use crate::push::{MOST_SENT, SENT, WAITING};
 use crate::reports::{JUST_OPENED, KEPT, LOOK, MOST_KEPT, MOST_LOOKS};
@@ -430,6 +431,8 @@ pub struct Bodies {
     of_users: Places,
     /// Of the owner of moves, for all of them together.
     of_movers: Each<Uuid>,
+    /// Of pieces of uploads, for everybody.
+    of_uploads: Places,
     of_nobody: Arc<Semaphore>,
 }
 
@@ -438,6 +441,7 @@ impl Default for Bodies {
         Bodies {
             of_users: Places::new(MOST_OF_BODIES / KIB, MOST_OF_BODIES_PER_USER / KIB),
             of_movers: Each::new(2 * MOST_OF_BODIES_PER_USER / KIB),
+            of_uploads: Places::new(MOST_UPLOADS, 1),
             of_nobody: Arc::new(Semaphore::new(MOST_OF_BODIES_OF_NOBODY / KIB)),
         }
     }
@@ -458,6 +462,21 @@ impl Bodies {
         let of_owner = of_owner.map_err(|_| NoPlace::OfUser)?;
         let mut taken = self.take(Some(of), most)?;
         taken.push(of_owner);
+        Ok(taken)
+    }
+
+    /// The same for a piece of an upload, which is nearly as large as all that a user may have.
+    /// It has room apart from that, or all else that they do meanwhile would be refused. Each
+    /// has one, and together they leave room for others.
+    pub(crate) fn take_of_upload(
+        &self,
+        user: Uuid,
+        most: usize,
+    ) -> Result<Vec<OwnedSemaphorePermit>, NoPlace> {
+        let count = u32::try_from(most.div_ceil(KIB)).unwrap_or(u32::MAX);
+        let mut taken = Vec::from(self.of_uploads.of(user).take(1)?);
+        let of_all = self.of_users.of_all.clone().try_acquire_many_owned(count);
+        taken.push(of_all.map_err(|_| NoPlace::AtAll)?);
         Ok(taken)
     }
 

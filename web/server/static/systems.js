@@ -770,11 +770,11 @@ element("sign-in").addEventListener("click", (event) => {
   const { currentTarget } = event;
   const isTyping = hasDraft() || element("systems").querySelector(".new-terminal:not([hidden])");
   currentTarget.target = isTyping ? "_blank" : "";
-  if (!isTyping) sessionStorage.setItem(BACK, location.hash);
+  if (!isTyping) ifItCan(() => sessionStorage.setItem(BACK, location.hash));
 });
 function takeBack() {
-  const back = sessionStorage.getItem(BACK);
-  sessionStorage.removeItem(BACK);
+  const back = ifItCan(() => sessionStorage.getItem(BACK));
+  ifItCan(() => sessionStorage.removeItem(BACK));
   if (back && !location.hash) history.replaceState(null, "", back);
 }
 element("reload").addEventListener("click", () => location.reload());

@@ -76,7 +76,7 @@ UPLOADS = b".triple-c-uploads"
 # In front of the name of what waits elsewhere.
 BESIDE = b".triple-c-upload-"
 MOST_UPLOAD = 4 << 30
-MOST_ADDED = 512 << 10
+MOST_ADDED = 992 << 10
 BLOCK = 32 << 10
 NOTHING = bytes(32)
 # So much stays free, or the system itself could not go on.
