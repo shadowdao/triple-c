@@ -131,6 +131,8 @@ pub enum Said {
     /// Only for a call.
     Busy,
     /// Only for a call.
+    Own,
+    /// Only for a call.
     Cannot,
 }
 
@@ -147,6 +149,7 @@ impl Said {
             b"unknown\n" => Said::Unknown,
             b"no-picture\n" => Said::NoPicture,
             b"busy\n" => Said::Busy,
+            b"own\n" => Said::Own,
             b"cannot\n" => Said::Cannot,
             _ => return None,
         })

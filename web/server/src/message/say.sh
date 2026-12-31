@@ -12,6 +12,8 @@
 # elsewhere, unknown, no-picture: nothing was done
 # busy     for a call: it stands in the prompt, and Claude works. Enter would only
 #          put it behind that
+# own      for a call: somebody has made a command /voice, which would get it: nothing
+#          was done
 # cannot   for a call: Claude Code has taken it and says that it cannot call
 #
 # $1 is the terminal. TRIPLE_C_PICTURES are paths, one in each line. The message
@@ -124,13 +126,22 @@ is_taken() { ! is_there || is_empty || [ "$(state)" = waiting ]; }
 # with what they were typing. So nothing that is typed or pasted reaches the prompt
 # from before the command is put in until Enter. What came earlier, Claude Code has
 # read earlier: once it shows the command alone, there is nothing else on its way.
-# tmux lets everything in again after 5 s, also if this script is not there any more.
-shut() { t run-shell -b -d 5 -C "select-pane -e -t $pane" ';' select-pane -d -t "$pane"; }
+# Of a paste that is cut by this, the rest can arrive as if it were typed.
+#
+# This script can end at any moment, and then nobody but tmux can let anything in again.
+# So only `shut` may shut it, in one go with the order to open it 5 s later, and nothing
+# may shut it once that can have happened. One that is shut already is not ours.
+shut() {
+    [ "$(t if-shell -F -t "$pane" '#{pane_input_off}' 'display-message -p not' \
+        "run-shell -b -d 5 -C 'select-pane -e -t $pane' ; select-pane -d -t $pane ; display-message -p shut")" = shut ]
+}
 open() { t select-pane -e -t "$pane"; }
 # tmux does each of these in one go: nothing gets in between.
 paste_shut() {
-    printf '%s' "$1" | t load-buffer -b triple-c - &&
-        t select-pane -e -t "$pane" ';' paste-buffer -p -r -d -b triple-c -t "$pane" ';' select-pane -d -t "$pane"
+    printf '%s' "$1" | t load-buffer -b triple-c - || return 1
+    [ "$(t if-shell -F -t "$pane" '#{pane_input_off}' \
+        "select-pane -e -t $pane ; paste-buffer -p -r -d -b triple-c -t $pane ; select-pane -d -t $pane ; display-message -p pasted" \
+        'display-message -p not')" = pasted ]
 }
 # Not if the 5 s are over, or the cursor is not where it was at the last look.
 press_shut() {
@@ -155,7 +166,24 @@ has_command() { look && [ "$part" = all ] && [ "$typed" = "$text" ] && [ -z "$(n
 cannot() { news | grep -Eq "^([^ ]+ )?(/voice needs a |/voice isn.t available |Args from /voice: call|Unknown mode: \"call\")"; }
 # Somebody may type on at once.
 is_off() { ! is_there || { look && [ "${typed#"$text"}" = "$typed" ]; } || [ "$(state)" = waiting ]; }
+# A command or a skill of that name gets the text instead of Claude Code's own /voice: of
+# the folder or one above it, or of the person. 2.1.358 takes none from a plugin.
+has_own() {
+    folder=$(t display-message -p -t "$pane" '#{pane_current_path}')
+    case $folder in /*) ;; *) end unknown ;; esac
+    is_own "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" && return
+    while :; do
+        is_own "$folder/.claude" && return
+        [ -n "$folder" ] || return 1
+        folder=${folder%/*}
+    done
+}
+is_own() {
+    [ -e "$1/commands/voice.md" ] || [ -e "$1/skills/voice/SKILL.md" ] ||
+        timeout 2 grep -qsE "^name:[[:space:]]*[\"']?voice[\"']?[[:space:]]*$" "$1"/skills/*/SKILL.md
+}
 call() {
+    ! has_own || end own
     shut || end unknown
     # Somebody can have typed since the first look.
     is_empty || { open; end draft; }

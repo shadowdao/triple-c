@@ -17136,6 +17136,7 @@ const TESTS = {
     // What stands in the way is said.
     let said = "draft";
     saysOfCall(way, () => (said ? { status: 200, body: { said } } : { status: 504, body: { error: "nobody knows whether the message was sent" } }));
+    const stands = " Unless you have pressed Enter in the terminal or cleared it, /voice call still stands in Claude's prompt.";
     const look = "Look at Claude's prompt in the terminal. If only /voice call stands there, press Enter. If not, clear it, then type /voice call there and press Enter.";
     for (const [now, words] of [
       ["draft", "Something is already typed in Claude's prompt. Send or clear it, then type /voice call there and press Enter."],
@@ -17152,10 +17153,34 @@ const TESTS = {
       // Where that is to be done.
       await until("the terminal has the focus", () => page.evaluate(() => document.activeElement.matches(".xterm-helper-textarea")));
       await inBar(page, "End").click();
+      // Only of what the service has typed itself, or may have.
+      const isTyped = ["put", "busy", "left", null].includes(now);
+      await callSays(page, `The call is over.${isTyped ? stands : ""}`, "off");
+      check((await bar(page).innerText()).includes(stands) === isTyped, `${now}: it does not say right what stands in the prompt`);
     }
     said = "elsewhere";
     await callButton(page).click();
     await callSays(page, "Claude does not run in this terminal any more.", "off");
+    said = "own";
+    await callButton(page).click();
+    await callSays(page, "Not called: this project or you have a command or skill named voice, and Claude would take that for the call. Rename it, then press Call.", "off");
+    check(await isOff(page), "a microphone is on");
+    // With the terminal the prompt has gone, and Claude has taken what it calls by.
+    said = "put";
+    for (const [ends, over] of [
+      [(call) => call.closes(4404), "The terminal has ended, and the call with it. Open another one to call again."],
+      [async (call) => {
+        call.says({ type: "users", claude: 1, others: 0 });
+        await callSays(page, "In a call: talk on box");
+        await inBar(page, "End").click();
+      }, "The call is over."],
+    ]) {
+      await callButton(page).click();
+      await callSays(page, "Press Enter in the terminal", "on");
+      await ends(calls.at(-1));
+      await callSays(page, over, "off");
+      check(!(await bar(page).innerText()).includes("still stands"), "it says that the command stands there");
+    }
     said = "cannot";
     await callButton(page).click();
     await callSays(page, "Claude says that it cannot call here: see the terminal. It needs a login with a Claude account that has a plan, not an API key, and a Claude Code that has voice calls.", "off");
@@ -17167,7 +17192,7 @@ const TESTS = {
     await callSays(page, "Press Enter in the terminal", "on");
     // That takes a minute.
     await until("Claude rings no more", async () => (await bar(page).innerText()).includes("did not pick up"), 90_000);
-    await callSays(page, "Claude did not pick up. The terminal says why, if you have pressed Enter there.", "off");
+    await callSays(page, `Claude did not pick up. The terminal says why, if you have pressed Enter there.${stands}`, "off");
     check(await isOff(page), "a microphone is on");
     // The service has pressed it. The minute need not go by twice.
     said = "sent";
@@ -17175,6 +17200,7 @@ const TESTS = {
     await callSays(page, "Claude picks up in a moment.", "on");
     await page.evaluate(() => (calling.ringsUntil = 0));
     await callSays(page, "Claude did not pick up. The terminal says why. ", "off");
+    check(!(await bar(page).innerText()).includes("still stands"), "it says that the command stands there");
   },
 
   // It takes over from another device.
@@ -17512,8 +17538,10 @@ const TESTS = {
     await inBar(page, "Call").click();
     await callSays(page, "Claude is working. /voice call stands in its prompt");
     await shoot("07-claude-works");
-    for (const [word, words, what] of [["left", "Look at Claude's prompt", "16-look-there"], ["cannot", "Claude says that it cannot call here", "17-claude-cannot"]]) {
-      await inBar(page, "End").click();
+    for (const [word, words, what] of [["left", "Look at Claude's prompt", "16-look-there"], ["cannot", "Claude says that it cannot call here", "17-claude-cannot"], ["own", "Not called: this project or you", "19-own-command"]]) {
+      // The one before is over by itself, or not.
+      if (await inBar(page, "End").isVisible()) await inBar(page, "End").click();
+      if (word === "left") await shoot("20-ended-while-typed");
       said = word;
       await callButton(page).click();
       await callSays(page, words);

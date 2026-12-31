@@ -2173,9 +2173,11 @@ Where it is forbidden again, calls that are on end within seconds.
 - **Delay:** if more than 60 ms of Claude's voice have been waiting in the browser for three seconds, the page takes pieces out where the sound goes on without a break. **Details** in the bar has the numbers.
 - **It does not mix with dictation or reading aloud**, in any tab of the browser: during a call neither begins, and a call does not begin while somebody dictates. What is being read aloud stops for it.
 - **The page types `/voice call`** and presses Enter, only this command, and only if Claude Code waits at an empty prompt. The system looks at that itself. For the moment between
-  typing and Enter, mostly less than a fifth of a second, the terminal takes in nothing that anybody types or pastes, on any device: so nothing of theirs can be sent with it, and what they type then is lost. After 5 seconds it takes
-  everything in again, whatever happens. Enter is not pressed while Claude works, asks something or shows a menu, if anything else is typed, or if anything new
+  typing and Enter, mostly less than a fifth of a second, the terminal takes in nothing that anybody types or pastes, on any device: so nothing of theirs can be sent with it. What they type then is lost, and a paste can be cut: if only its beginning is lost, Claude Code
+  can take the rest for typed text, and its line ends for Enter. After 5 seconds at most tmux takes everything in again by itself, also if the connection or the script is gone. Enter is not pressed while Claude works, asks something or shows a menu, if anything else is typed, or if anything new
   comes up on the screen with the command, such as a list of commands. If Claude Code looks other than the service knows, somebody has to press Enter themselves. The bar says so each time.
+- **A command or skill of your own named `voice`** would get the call instead, so then nothing is typed and the bar says so. The system looks for one in `.claude/commands` and `.claude/skills` of the
+  folder of the terminal and of those above it, and in `~/.claude`. One that Claude Code finds elsewhere, such as in a folder given with `--add-dir`, is not seen: Claude would get its text, as if you had typed `/voice call`.
 - **If Claude Code says that it cannot call**, the bar says it too, for what 2.1.358 says without a Claude account, with Amazon Bedrock, and where it has no calls. For other reasons, the bar says after a minute that Claude did not pick up, and the terminal says why.
 - **Which Claude listens** can be another one than that of the terminal where **Call** was pressed, if it was in a call already. The bar names its terminal, and nothing is typed then. It names none for a Claude in the editor, or in a tmux that somebody has started in a terminal.
 - **The browser** has to be a new one. Tried in Chromium, so Chrome and Edge should do. Firefox is expected to work from version 148 on. Safari has not been tried.
@@ -4220,7 +4222,7 @@ for a new version of Claude Code.
 `e2e/writing/run.sh` does the same for the box under a terminal: messages and pictures of many kinds have to arrive as they
 were written, and no question may get what was meant for the prompt. It also has Claude called as the button **Call** does, where somebody
 types at the same time, too. Run it when `server/src/message/say.sh` changes,
-and for each new version of Claude Code. It takes about 8 minutes.
+and for each new version of Claude Code. It takes about 12 minutes.
 
 `e2e/memory/service.sh` tries the shared memory with the real Claude Code: a note is written in one system and
 read in another. It is run by hand too, when `server/src/notes/start.rs` changes or what `/mcp` answers, and for a new version

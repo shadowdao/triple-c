@@ -90,6 +90,10 @@ const ASKED_CLAUDE = {
   draft: `Something is already typed in Claude's prompt. Send or clear it, ${TYPE_IT}`,
   asks: `Claude asks something, or shows a menu. Answer it in the terminal, ${TYPE_IT}`,
 };
+// For these the command is typed, or may be, and Enter was not pressed.
+const TYPED_ONLY = ["put", "busy", "left", null];
+const STILL_TYPED = "Unless you have pressed Enter in the terminal or cleared it, /voice call still stands in Claude's prompt.";
+const OWN_COMMAND = "Not called: this project or you have a command or skill named voice, and Claude would take that for the call. Rename it, then press Call.";
 const CANNOT_CALL = "Claude says that it cannot call here: see the terminal. It needs a login with a Claude account that has a plan, not an API key, and a Claude Code that has voice calls.";
 const NOT_ASKED = "The page could not type for you. In the terminal, type /voice call and press Enter.";
 const MICROPHONE = { off: "Microphone off", on: "Microphone on", muted: "Microphone muted" };
@@ -227,7 +231,7 @@ async function tellOfCalls() {
   if (ifItCan(() => localStorage.getItem(TOLD_OF_CALLS)) === pageOf) return true;
   const pressed = await askAloud(
     "Before your first call",
-    "The page types /voice call into the terminal for you and presses Enter, but only if Claude waits there at an empty prompt. If not, it says what to do. What somebody else types there in that moment is lost. Your voice goes to this system, and Claude Code there sends it to Anthropic. While the microphone is on, every program on the system can listen, also other agents that work there. So do not call where a program runs that you do not trust. You need a Claude account with voice calls: they do not work with an API key. Headphones are best, or Claude may hear itself.",
+    "The page types /voice call into the terminal for you and presses Enter, but only if Claude waits there at an empty prompt. If not, it says what to do. What somebody else types or pastes there in that moment can be lost or cut. Your voice goes to this system, and Claude Code there sends it to Anthropic. While the microphone is on, every program on the system can listen, also other agents that work there. So do not call where a program runs that you do not trust. You need a Claude account with voice calls: they do not work with an API key. Headphones are best, or Claude may hear itself.",
     [
       ["", "Not now", ""],
       ["call", "Start the call", "primary"],
@@ -295,6 +299,7 @@ function newCall(mine) {
     names: new Map(),
     shownWho: "",
     isAsked: false,
+    isTypedOnly: false,
     asked: "Waiting for Claude.",
     countUntil: Infinity,
     ringsUntil: Infinity,
@@ -338,8 +343,10 @@ function freeCall() {
 }
 
 function stopCall(words, buttons, isBrief) {
+  // Or the next call finds a prompt that is not empty, and nobody knows why.
+  const isLeft = calling?.isTypedOnly && !calling.wasIn;
   freeCall();
-  sayCallIsOver(words, buttons, isBrief);
+  sayCallIsOver(isLeft ? `${words} ${STILL_TYPED}` : words, buttons, isBrief && !isLeft);
 }
 
 // Without a word: nobody is there to read it.
@@ -654,6 +661,8 @@ async function askClaude(one) {
     if (calling !== one) return;
   }
   if (["elsewhere", "gone"].includes(said)) return stopCall("Claude does not run in this terminal any more. Open another one to call.");
+  if (said === "own") return stopCall(OWN_COMMAND, againAt(one.of));
+  one.isTypedOnly = TYPED_ONLY.includes(said);
   // Another Claude can have come meanwhile.
   if (said === "cannot" && !one.wasIn) return stopCall(CANNOT_CALL, againAt(one.of));
   // Without an answer it may stand there all the same.
@@ -702,6 +711,8 @@ function callIsCut(one, code) {
   const again = againAt(one.of);
   if (code === 4502) return stopCall(NO_SOUND.get(one.problem) ?? NO_SOUND.get("sound"), again);
   if (code === 4403) stopOfferingCall();
+  // Its prompt has gone with it.
+  if (code === 4404) one.isTypedOnly = false;
   if (CALL_IS_OVER.has(code)) return stopCall(CALL_IS_OVER.get(code), [1011, 4408].includes(code) ? again : []);
   if (isTooLate(one)) return;
   if (wasReady && lasted >= CALL_SETTLED) Object.assign(one, { tries: 0, slowTries: 0, lostAt: null });

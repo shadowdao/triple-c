@@ -429,11 +429,12 @@ def calls():
 # computer, and that also without what keeps them out: if nothing is sent with it then,
 # this shows nothing.
 def typing(rounds=20):
-    reopened = ("-t \"$pane\" ';' select-pane -d -t \"$pane\"\n", "-t \"$pane\"\n")
+    reopened = ("-t $pane ; select-pane -d -t $pane ; display-message -p pasted", "-t $pane ; display-message -p pasted")
+    looks = ("""'#{pane_input_off}' \\\n        "select-pane""", """1 \\\n        "select-pane""")
     asks_tmux = ("#{&&:#{pane_input_off},#{==:#{cursor_x}.#{cursor_y},$column.$row}}", "1")
-    shut = ("$pane\" ';' select-pane -d -t \"$pane\"; }", "$pane\"; }")
+    shut = (" ; select-pane -d -t $pane ; display-message -p shut", " ; display-message -p shut")
     slow = ("    case $(press_shut) in\n", "    sleep 0.4\n    case $(press_shut) in\n")
-    scripts = {"as it is": SAY, "slowly": without(slow), "not shut": without(slow, shut, reopened, asks_tmux)}
+    scripts = {"as it is": SAY, "slowly": without(slow), "not shut": without(slow, shut, reopened, looks, asks_tmux)}
     for title, script in scripts.items():
         name = "typing-" + title.replace(" ", "-")
         begin(name)
@@ -468,6 +469,70 @@ def typing(rounds=20):
         tmux(name, "kill-server")
 
 
+# Wherever the script ends, and however long it took until there, one has to be able to
+# type in the terminal again soon. At last that with an order that shuts it anew without
+# a look: if it stays shut then, this shows something.
+def ends():
+    name = "ends"
+    begin(name)
+    until("it is there", lambda: state(name) == "idle" and "❯" in screen(name))
+    keys = device(name)
+    paste = '    paste_shut "$text" && wait_for has_command 3 || { open; end left; }\n'
+    press = "    case $(press_shut) in\n"
+    end = "    kill -KILL $$\n"
+    late = "    sleep 6\n"
+    never = "    sleep 60\n"
+    blind = ("""'#{pane_input_off}' \\\n        "select-pane""", """1 \\\n        "select-pane""")
+    trials = {
+        "killed once it is shut": [(paste, end + paste)],
+        "killed once it is pasted": [(paste, paste + end)],
+        "killed before Enter": [(press, end + press)],
+        "5 s are over before the paste": [(paste, late + paste)],
+        "5 s are over before the paste, and killed after it": [(paste, late + '    paste_shut "$text"\n' + end)],
+        "5 s are over before Enter": [(press, late + press)],
+        "5 s are over before Enter, and killed then": [(press, late + end + press)],
+        "never done once it is shut": [(paste, never + paste)],
+        "never done once it is pasted": [(paste, paste + never)],
+        "late, and never done": [(paste, late + '    paste_shut "$text"\n' + never)],
+        "shut anew without a look": [blind, (paste, late + '    paste_shut "$text"\n' + end)],
+    }
+    for title, changes in trials.items():
+        said, took = say(name, how="call", script=without(*changes))
+        time.sleep(5.5)
+        os.write(keys, b"x")
+        time.sleep(0.6)
+        is_typed = "x" in "".join(line for line in screen(name).split("\n") if line.startswith("❯"))
+        is_so = is_open(name) and is_typed
+        if title == "shut anew without a look":
+            is_so = not is_so
+            tmux(name, "select-pane", "-e")
+        report(f"{title}: {said} after {took:.0f} s", is_so and not told(name), screen(name))
+        tmux(name, "send-keys", "C-u")
+        time.sleep(0.5)
+    tmux(name, "select-pane", "-d")
+    check("somebody has shut it on purpose: a call", name, "unknown", how="call")
+    report("and it is still shut", not is_open(name), screen(name))
+    tmux(name, "select-pane", "-e")
+
+    # Such a command would get the call. That it does is looked at first.
+    folder = WORK / ".claude" / "commands"
+    folder.mkdir(parents=True, exist_ok=True)
+    mine = folder / "voice.md"
+    mine.write_text("OWNWORDS $ARGUMENTS\n")
+    begin("own")
+    until("it is there", lambda: state("own") == "idle" and "❯" in screen("own"))
+    time.sleep(1)
+    check("a command of that name: a call", "own", "own", how="call")
+    before = len(api.got)
+    say("own", how="call", script=without(("    ! has_own || end own\n", "")))
+    is_so = until("it gets it", lambda: "OWNWORDS" in str(api.got[before:]), 10)
+    report("it would have got it", is_so, screen("own"))
+    mine.rename(folder / "other.md")
+    until("it is done", lambda: state("own") == "idle")
+    time.sleep(2)
+    check("renamed: a call", "own", "cannot", how="call")
+
+
 def main():
     WORK.mkdir()
     (WORK / "README.md").write_text("Nothing\n")
@@ -477,7 +542,7 @@ def main():
     threading.Thread(target=api.serve, daemon=True).start()
     print(run("claude", "--version").stdout.strip(), flush=True)
     # Some parts alone, by their names.
-    for part in (texts, pictures, endings, questions, calls, typing):
+    for part in (texts, pictures, endings, questions, calls, typing, ends):
         if len(sys.argv) == 1 or part.__name__ in sys.argv:
             part()
     print("all as it should be" if failures == 0 else f"{failures} failed")

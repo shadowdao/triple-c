@@ -113,6 +113,7 @@ fn only_one_word_is_an_answer() {
         "unknown",
         "no-picture",
         "busy",
+        "own",
         "cannot",
     ] {
         let said = Said::parse(format!("{word}\n").as_bytes()).unwrap();
@@ -138,14 +139,53 @@ struct Machine(PathBuf);
 /// What is typed, and what the prompt looks like.
 const TMUX: &str = r#"
 shift 2
-what=$1
-case "$*" in
-# As one order: it lets in, pastes, and shuts again.
-*' ; paste-buffer '*' ; select-pane -d '*) what=paste-buffer ;;
+fires() { [ ! -e "$D/timer" ] || { mv "$D/timer" "$D/timer-fired"; echo open > "$D/input"; }; }
+# Each command of an order, in one go, and only what tmux would do.
+does() {
+    printf '%s\n' "$1" | sed 's/ ; /\n/g' | while read -r name rest; do
+        case $name in
+run-shell) [ "$rest" = "-b -d 5 -C 'select-pane -e -t %0'" ] && : > "$D/timer" || echo "what is $rest" ;;
+select-pane)
+    case $rest in
+    '-e -t %0') echo open > "$D/input" ;;
+    '-d -t %0') echo shut > "$D/input" ;;
+    *) echo "what is $rest" ;;
+    esac
+    ;;
+display-message) echo "${rest#-p }" ;;
+paste-buffer)
+    [ "$(cat "$D/input")" = open ] || continue
+    # Of paths, Claude Code makes pictures.
+    sed "s|^$D/.*png$|[Image #1]|" "$D/buffer" > "$D/shown"
+    [ -e "$D/deaf" ] || { cat "$D/shown" && echo; } >> "$D/prompt"
+    [ ! -e "$D/also" ] || cat "$D/also" >> "$D/prompt"
+    [ ! -e "$D/late" ] || echo 9999999999 > "$D/clock"
+    ;;
+send-keys)
+    [ "$(cat "$D/input")" = open ] || continue
+    [ -e "$D/stays" ] || : > "$D/prompt"
+    [ ! -e "$D/ends" ] || touch "$D/gone"
+    [ ! -e "$D/answer" ] || cat "$D/answer" >> "$D/above"
+    [ ! -e "$D/types-on" ] || echo xx > "$D/prompt"
+    ;;
+*) echo "what is $name" ;;
+        esac
+    done
+}
+case $1 in
+load-buffer | paste-buffer | if-shell | select-pane | send-keys)
+    echo >> "$D/orders"
+    number=$(grep -c '' "$D/orders")
+    # The 5 s are over before this one.
+    [ "$number" != "$(cat "$D/over-at" 2> /dev/null)" ] || fires
+    # The script is not there any more: this one and all after it are never given.
+    [ "$number" -lt "$(cat "$D/dies-at" 2> /dev/null || echo 99)" ] || exit 9
+    ;;
 esac
-case $what in
+case $1 in
 list-panes) cat "$D/panes" ;;
 display-message)
+    case "$*" in *pane_current_path*) cat "$D/folder"; exit ;; esac
     [ ! -e "$D/hangs" ] || sleep 10
     rows=$(grep -c '' "$D/prompt")
     [ ! -e "$D/high" ] || rows=$((rows - 1))
@@ -166,34 +206,20 @@ capture-pane)
     case "$*" in *' -E '*) exit 0 ;; esac
     if [ -s "$D/prompt" ]; then cat "$D/below-typed" 2> /dev/null; else cat "$D/below" 2> /dev/null; fi
     ;;
-run-shell)
-    # In one order with what lets everybody in again, or that would never happen.
-    case "$*" in *'-d 5 -C select-pane -e -t %0 ; select-pane -d -t %0') echo shut > "$D/input" ;; *) exit 9 ;; esac
-    ;;
-select-pane)
-    case "$*" in 'select-pane -e -t %0') echo open > "$D/input" ;; *) exit 9 ;; esac
-    ;;
 if-shell)
-    [ ! -e "$D/moves" ] || { echo open > "$D/input"; echo not; exit 0; }
-    [ "$(cat "$D/input")" = shut ] || { echo not; exit 0; }
-    echo open > "$D/input"
-    [ -e "$D/stays" ] || : > "$D/prompt"
-    [ ! -e "$D/answer" ] || cat "$D/answer" >> "$D/above"
-    [ ! -e "$D/types-on" ] || echo xx > "$D/prompt"
-    echo pressed
+    [ "$2 $3 $4" = '-F -t %0' ] || exit 9
+    is_so=$(cat "$D/input")
+    case $5 in
+    '#{pane_input_off}') ;;
+    # Without a look, so that a test notices it.
+    '') is_so=open ;;
+    1) is_so=shut ;;
+    *) [ ! -e "$D/moves" ] || is_so=moved ;;
+    esac
+    if [ "$is_so" = shut ]; then does "$6"; else does "$7"; fi
     ;;
 load-buffer) cat > "$D/buffer" ;;
-paste-buffer)
-    # Of paths, Claude Code makes pictures.
-    sed "s|^$D/.*png$|[Image #1]|" "$D/buffer" > "$D/shown"
-    [ -e "$D/deaf" ] || { cat "$D/shown" && echo; } >> "$D/prompt"
-    [ ! -e "$D/also" ] || cat "$D/also" >> "$D/prompt"
-    [ ! -e "$D/late" ] || echo 9999999999 > "$D/clock"
-    ;;
-send-keys)
-    [ -e "$D/stays" ] || : > "$D/prompt"
-    [ ! -e "$D/ends" ] || touch "$D/gone"
-    ;;
+paste-buffer | select-pane | send-keys) does "$*" ;;
 has-session) [ ! -e "$D/gone" ] ;;
 *) exit 9 ;;
 esac
@@ -235,6 +261,9 @@ impl Machine {
         machine.write("states", states);
         machine.write("prompt", "");
         machine.write("input", "open\n");
+        let folder = machine.0.join("work/project");
+        fs::create_dir_all(&folder).unwrap();
+        machine.write("folder", folder.to_str().unwrap());
         Some(machine)
     }
 
@@ -256,6 +285,8 @@ impl Machine {
             .args(["-c", SCRIPT, "say", "an-id", how])
             .env("PATH", path)
             .env("D", &self.0)
+            .env("HOME", self.0.join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env("TRIPLE_C_TEXT", text)
             .env("TRIPLE_C_PICTURES", picture)
             .output()
@@ -270,7 +301,19 @@ impl Machine {
     fn done(&self) -> Vec<String> {
         let calls = self.read("calls");
         let calls = calls.lines().filter_map(|call| call.strip_prefix("tmux|"));
-        let calls = calls.map(|call| call.split('|').nth(2).unwrap().to_owned());
+        let calls = calls.map(|call| {
+            // What an order that looks first is for.
+            let order = [
+                ("run-shell", "shut"),
+                ("paste-buffer -p -r -d", "paste"),
+                ("send-keys -t %0", "press"),
+            ];
+            let of = |(part, name): &(&str, &str)| call.contains(part).then(|| name.to_string());
+            match call.split('|').nth(2).unwrap() {
+                "if-shell" => order.iter().find_map(of).unwrap(),
+                other => other.to_owned(),
+            }
+        });
         let looks = [
             "list-panes",
             "display-message",
@@ -481,9 +524,9 @@ fn pictures_have_to_stand_in_the_prompt_alone() {
     }
 }
 
-const SHUT: [&str; 4] = ["run-shell", "load-buffer", "select-pane", "if-shell"];
+const SHUT: [&str; 4] = ["shut", "load-buffer", "paste", "press"];
 /// Everybody is let in again, and nothing is pressed.
-const LEFT: [&str; 4] = ["run-shell", "load-buffer", "select-pane", "select-pane"];
+const LEFT: [&str; 4] = ["shut", "load-buffer", "paste", "select-pane"];
 
 /// For a call. Whatever is given, it is this one command.
 #[test]
@@ -544,7 +587,7 @@ fn nothing_is_typed_for_a_call_where_claude_does_not_wait_at_an_empty_prompt() {
 fn at(machine: &Machine, order: &str, also: &str) {
     let tmux = machine.read("bin/tmux");
     assert_eq!(tmux.matches(&format!("\n{order})")).count(), 1, "{order}");
-    let changed = tmux.replace(&format!("\n{order})"), &format!("\n{order})\n{also}"));
+    let changed = tmux.replace(&format!("\n{order})"), &format!("\n{order})\n{also}\n"));
     machine.write("bin/tmux", &changed);
 }
 
@@ -556,7 +599,7 @@ fn what_somebody_types_at_the_same_time_is_never_sent_with_a_call() {
     };
     at(&machine, "run-shell", "echo mine > \"$D/prompt\"");
     assert_eq!(machine.say("", "call"), "draft\n");
-    assert_eq!(machine.done(), ["run-shell", "select-pane"]);
+    assert_eq!(machine.done(), ["shut", "select-pane"]);
     assert_eq!(machine.read("prompt"), "mine\n");
     assert_eq!(machine.read("input"), "open\n");
     // On its way since before, and drawn together with the command.
@@ -687,5 +730,112 @@ fn claude_says_itself_that_it_cannot_call() {
         machine.write("bin/tmux", &tmux);
         assert_eq!(machine.say("", "call"), word, "{before}{answer}");
         assert_eq!(machine.done(), SHUT);
+    }
+}
+
+/// Nobody can work in a terminal that stays shut. So tmux has to have the order to open it
+/// whenever it is, wherever the script ends, and however long it took until there.
+#[test]
+fn a_terminal_never_stays_shut() {
+    for over in 1..=5 {
+        for dies in 1..=6 {
+            let Some(machine) = Machine::new("idle\n") else {
+                return;
+            };
+            machine.write("over-at", &over.to_string());
+            machine.write("dies-at", &dies.to_string());
+            let said = machine.say("", "call");
+            let about = format!("over before {over}, gone at {dies}: {said}");
+            let is_shut = machine.read("input") == "shut\n";
+            assert!(!is_shut || machine.0.join("timer").exists(), "{about}");
+            // Not one that lived until the end, either.
+            assert!(!is_shut || dies < 5, "{about}");
+            if dies < 5 {
+                continue;
+            }
+            // Nothing is put in, or it stands there and nobody pressed Enter.
+            let (word, prompt) = match over {
+                2 | 3 => ("left\n", ""),
+                4 => ("put\n", "/voice call\n"),
+                _ => ("sent\n", ""),
+            };
+            assert_eq!(
+                (said.as_str(), machine.read("prompt").as_str()),
+                (word, prompt),
+                "{about}"
+            );
+        }
+    }
+}
+
+/// Somebody can have done that on purpose, or it is that of another call.
+#[test]
+fn a_terminal_that_is_shut_already_is_left_so() {
+    let Some(machine) = Machine::new("idle\n") else {
+        return;
+    };
+    machine.write("input", "shut\n");
+    assert_eq!(machine.say("", "call"), "unknown\n");
+    assert_eq!(machine.done(), ["shut"]);
+    assert_eq!(machine.read("input"), "shut\n");
+    assert!(!machine.0.join("timer").exists());
+}
+
+/// It would get the text of the call, and a project can bring one along.
+#[test]
+fn a_command_of_that_name_does_not_get_the_call() {
+    let skill = |name| format!("---\ndescription: x\nname: {name}\n---\nDo it.\n");
+    for (path, text, word) in [
+        (
+            "work/project/.claude/commands/voice.md",
+            "x".into(),
+            "own\n",
+        ),
+        ("work/.claude/commands/voice.md", "x".into(), "own\n"),
+        ("home/.claude/commands/voice.md", "x".into(), "own\n"),
+        (
+            "work/project/.claude/skills/voice/SKILL.md",
+            "x".into(),
+            "own\n",
+        ),
+        (
+            "work/project/.claude/skills/other/SKILL.md",
+            skill("voice"),
+            "own\n",
+        ),
+        (
+            "home/.claude/skills/other/SKILL.md",
+            skill("\"voice\""),
+            "own\n",
+        ),
+        (
+            "work/project/.claude/skills/other/SKILL.md",
+            skill("voices"),
+            "sent\n",
+        ),
+        (
+            "work/project/.claude/commands/other.md",
+            "x".into(),
+            "sent\n",
+        ),
+        ("work/else/.claude/commands/voice.md", "x".into(), "sent\n"),
+    ] {
+        let Some(machine) = Machine::new("idle\n") else {
+            return;
+        };
+        let file = machine.0.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+        assert_eq!(machine.say("", "call"), word, "{path}");
+        assert_eq!(machine.done().is_empty(), word == "own\n", "{path}");
+    }
+    // Nobody knows where to look.
+    for folder in ["", "project"] {
+        let Some(machine) = Machine::new("idle\n") else {
+            return;
+        };
+        machine.write("folder", folder);
+        assert_eq!(machine.say("", "call"), "unknown\n");
+        assert_eq!(machine.done(), [""; 0]);
     }
 }
