@@ -1,13 +1,15 @@
 // Goes before the worklets of a page: says when a click of call-echo's signal enters the one for
-// the microphone and leaves the one for the speaker, and where the hum breaks. They call
+// the microphone and leaves the one for the speaker, where the hum breaks, and for how many samples
+// there is none: as call-echo's own ear does, which has tests. They call
 // this, and not what the browser has by that name: a module's own names come first.
 const registerProcessor = (() => {
-  const HUM = 47, WIDTH = 96, LOUD = 0.5;
+  const HUM = 47, WIDTH = 96, LOUD = 0.5, HUMS = 3000 / 32768, SAID = 24000;
   const waiting = [];
   let port;
   const say = (what) => (port ? port.postMessage(what) : waiting.push(what));
   class Ear {
-    constructor(name) { this.name = name; this.count = 0; this.last = new Float32Array(HUM); this.begin = this.high = -1e6; this.isWhole = true; this.same = 0; }
+    constructor(name) { this.name = name; this.count = 0; this.last = new Float32Array(HUM); this.begin = this.high = -1e6; this.isWhole = true; this.same = 0; this.hummed = 0; this.since = 0; }
+    goesOn(until, at) { if (until > this.since) say({ name: this.name, silent: until - this.since, at }); }
     hear(samples) {
       const at = Date.now();
       for (const value of samples) {
@@ -18,11 +20,16 @@ const registerProcessor = (() => {
           if (here - this.high > 1000) { this.begin = here; this.at = at; }
           this.high = here;
         } else if (here - this.high === 64) say({ name: this.name, click: Math.round((this.high - this.begin + 1) / WIDTH) - 1, at: this.at, sample: this.begin });
-        if (here - this.high <= HUM + 8) { this.isWhole = true; this.same = 0; }
-        else if (Math.abs(value - before) > 0.002) {
-          if (this.isWhole) say({ name: this.name, broken: here, at });
+        if (Math.abs(value) > HUMS) this.hummed = here;
+        const isSilent = this.hummed > 0 && here - this.hummed > HUM;
+        if (here - this.high <= HUM + 8) {
+          if (!this.isWhole) this.goesOn(this.begin, at);
+          this.isWhole = true; this.same = 0;
+        } else if (Math.abs(value - before) > 0.002 || isSilent) {
+          if (this.isWhole) { say({ name: this.name, broken: here, at }); this.since = isSilent ? this.hummed + 1 : here; }
           this.isWhole = false; this.same = 0;
-        } else if (++this.same > HUM) this.isWhole = true;
+          if (here - this.since >= SAID) { this.goesOn(here, at); this.since = here; }
+        } else if (++this.same > HUM && !this.isWhole) { this.goesOn(here - 2 * HUM, at); this.isWhole = true; }
       }
     }
   }

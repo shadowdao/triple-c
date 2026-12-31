@@ -78,25 +78,36 @@ struct Heard {
     clicks: Vec<Click>,
     /// When the hum broke.
     breaks: Vec<f64>,
+    /// For how many samples there was none, and when that was over.
+    silent: Vec<(f64, i64)>,
 }
 
 impl Heard {
-    /// Milliseconds that are missing, and that were put in.
+    /// Milliseconds of the sound that never came, and those in which there was silence: in place
+    /// of what is lost, or put in between.
     fn lost(&self) -> (f64, f64) {
-        let (mut less, mut more) = (0, 0);
+        let silent: i64 = self.silent.iter().map(|one| one.1).sum();
+        // By how much what comes later is later than it was, or earlier.
+        let mut later = 0;
         for two in self.clicks.windows(2) {
-            let steps = (two[1].which - two[0].which + 3) % 4 + 1;
-            let mut off = two[1].sample - two[0].sample - steps * EVERY;
-            // A long time without any click looks like a shorter one.
-            while off > 3 * EVERY {
-                off -= 4 * EVERY;
+            let mut steps = (two[1].which - two[0].which + 3) % 4 + 1;
+            // Of a long time without any click this is only a part.
+            let went_by = (two[1].at - two[0].at) * PER_MS / EVERY as f64;
+            while (steps + 2) as f64 <= went_by {
+                steps += 4;
             }
-            match off {
-                0.. => more += off,
-                _ => less -= off,
-            }
+            later += two[1].sample - two[0].sample - steps * EVERY;
         }
-        (less as f64 / PER_MS, more as f64 / PER_MS)
+        let lost = (silent - later).max(0);
+        (lost as f64 / PER_MS, silent as f64 / PER_MS)
+    }
+
+    /// Without the silence before that: there was no sound yet, and it is said only when some comes.
+    fn since(mut self, from: f64) -> Heard {
+        for (at, count) in &mut self.silent {
+            *count = (*count).min(((*at - from) * PER_MS).max(0.0) as i64);
+        }
+        self
     }
 
     fn between(&self, from: f64, to: f64) -> Heard {
@@ -105,8 +116,60 @@ impl Heard {
         Heard {
             clicks: self.clicks.iter().filter(is_in).copied().collect(),
             breaks: self.breaks.iter().filter(is_in_too).copied().collect(),
+            silent: self
+                .silent
+                .iter()
+                .filter(|one| is_in_too(&&one.0))
+                .copied()
+                .collect(),
         }
     }
+}
+
+#[test]
+fn silence_in_place_of_sound_is_lost_and_what_is_put_in_is_not() {
+    let piece = 960;
+    let heard = |later: i64, silent: i64, gone_by: i64| {
+        let click = |n: i64, sample| Click {
+            which: n % 4,
+            at: (n * EVERY) as f64 / PER_MS,
+            sample,
+        };
+        let after = |n: i64| click(n, n * EVERY + later);
+        Heard {
+            clicks: vec![
+                click(0, 0),
+                click(1, EVERY),
+                after(2 + gone_by),
+                after(3 + gone_by),
+            ],
+            silent: vec![(600.0, silent)],
+            ..Heard::default()
+        }
+    };
+    for (later, silent, gone_by, found) in [
+        (0, 0, 0, (0.0, 0.0)),
+        // Gone, replaced, put in, and put in where as much is gone.
+        (-piece, 0, 0, (20.0, 0.0)),
+        (0, piece, 0, (20.0, 20.0)),
+        (piece, piece, 0, (0.0, 20.0)),
+        (0, 5 * piece, 0, (100.0, 100.0)),
+        // Two seconds that are gone, and two of silence.
+        (-4 * EVERY, 0, 4, (1997.5, 0.0)),
+        (0, 4 * EVERY, 4, (1997.5, 1997.5)),
+    ] {
+        assert_eq!(heard(later, silent, gone_by).lost(), found);
+    }
+}
+
+#[test]
+fn silence_before_a_call_is_not_lost() {
+    // Of a second of silence that ends at 600, a tenth lies in the call.
+    let heard = Heard {
+        silent: vec![(600.0, 48_000), (400.0, 4_800), (900.0, 960)],
+        ..Heard::default()
+    };
+    assert_eq!(heard.since(500.0).lost(), (120.0, 120.0));
 }
 
 /// How long each click of `from` took to `to`, the shortest first, and how many never came.
@@ -140,6 +203,7 @@ struct Said {
     played: Option<i64>,
     click: Option<i64>,
     broken: Option<i64>,
+    silent: Option<i64>,
     #[serde(default)]
     at: f64,
     #[serde(default)]
@@ -177,6 +241,7 @@ impl Claude {
                     all.1.clicks.push(Click { which, at, sample });
                 }
                 all.0.breaks.extend(said.broken.map(|_| at));
+                all.0.silent.extend(said.silent.map(|count| (at, count)));
                 if said.listens.is_some() {
                     listens.take().map(|told| told.send(()));
                 }
@@ -244,6 +309,7 @@ impl Browser {
                 _ => &mut speaker,
             };
             heard.breaks.extend(one.broken.map(|_| one.at));
+            heard.silent.extend(one.silent.map(|count| (one.at, count)));
             if let Some(which) = one.click {
                 let (at, sample) = (one.at, one.sample);
                 heard.clicks.push(Click { which, at, sample });
@@ -366,12 +432,20 @@ async fn call(mut socket: WebSocket, client: AgentClient) {
     let mut program = client.pipe_in(room, &spec).await.unwrap();
     let mut renews = interval(Duration::from_secs(4));
     let mut said = BytesMut::new();
-    loop {
+    // How long the page sent nothing, if that is more than two pieces: so one can tell a gap that
+    // the browser made from one of what comes after it.
+    let (mut came, mut waits) = (None, Vec::new());
+    'call: loop {
         tokio::select! {
             _ = renews.tick(), if holds_back() => typed.send(Bytes::new()).await.unwrap(),
             from_page = socket.recv() => {
                 let record = match from_page {
-                    Some(Ok(Message::Binary(piece))) => record(1, &piece),
+                    Some(Ok(Message::Binary(piece))) => {
+                        let before = came.replace(std::time::Instant::now());
+                        let waited = before.map_or(0, |one| one.elapsed().as_millis());
+                        waits.extend((waited > 45).then_some(waited));
+                        record(1, &piece)
+                    }
                     Some(Ok(Message::Text(text))) => record(2, text.as_bytes()),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     _ => break,
@@ -396,14 +470,19 @@ async fn call(mut socket: WebSocket, client: AgentClient) {
                         _ => Message::Text(String::from_utf8(data.to_vec()).unwrap().into()),
                     };
                     if socket.send(message).await.is_err() {
-                        reads.abort();
-                        return;
+                        break 'call;
                     }
                 }
             }
         }
     }
     reads.abort();
+    if let Some(longest) = waits.iter().max() {
+        println!(
+            "| Ours | the page sent nothing for over 45 ms {} times, {longest} ms at most",
+            waits.len()
+        );
+    }
 }
 
 /// What goes on besides the call.
@@ -424,7 +503,7 @@ fn chosen(name: &str, others: &str) -> Vec<String> {
 #[ignore = "needs a real agent, a browser and the sound programs: see above"]
 async fn the_sound_of_a_call_is_quick() {
     let seconds: u64 = chosen("CALL_SECONDS", "25")[0].parse().unwrap();
-    println!("| what | line | besides | from | n | middle | 95 % | longest | clicks lost | ms lost | ms put in | breaks |");
+    println!("| what | line | besides | from | n | middle | 95 % | longest | clicks lost | ms lost | ms of silence | breaks |");
     for line in chosen("CALL_LINES", "same,20,5") {
         for which in chosen("CALL_WHICH", "trial,ours") {
             let which = match &*which {
@@ -520,22 +599,29 @@ async fn measure(which: Which, line: &str, load: Load, seconds: u64) {
         let (heard, played) = claude.ends().await;
         browser.program.wait().await.unwrap();
         if sessions > 1 {
-            let mut begins = [(0, 0.0, 0.0); 2];
-            let mut sum = |which: usize, from: Heard, to: &Heard, till: f64| {
-                let to = to.between(
-                    from.clicks.first().map_or(till, |one| one.at),
-                    till + 1500.0,
+            let mut begins = [(0, 0.0, 0.0, 0); 2];
+            let mut sum = |which: usize, from: Heard, to: &Heard, on: f64| {
+                let till = on + 5000.0;
+                let first = from.clicks.first().map_or(till, |one| one.at);
+                let (took, missing) = ways(&from, &to.between(first, till + 1500.0));
+                // What came in when the sound was just on is heard that much later, and not before.
+                // Some time after the end the page is gone, and all is silence.
+                let begin = on + took.first().copied().unwrap_or(0.0);
+                let to = to.between(on, till + 500.0).since(begin);
+                let ((lost, silent), one) = (to.lost(), &mut begins[which]);
+                *one = (
+                    one.0 + missing,
+                    one.1 + lost,
+                    one.2 + silent,
+                    one.3 + to.breaks.len(),
                 );
-                let ((_, missing), (less, more)) = (ways(&from, &to), to.lost());
-                let one = &mut begins[which];
-                *one = (one.0 + missing, one.1 + less, one.2 + more);
             };
             for (on, mic, speaker, _) in &all {
-                sum(0, mic.between(*on, on + 5000.0), &heard, on + 5000.0);
-                sum(1, played.between(*on, on + 5000.0), speaker, on + 5000.0);
+                sum(0, mic.between(*on, on + 5000.0), &heard, *on);
+                sum(1, played.between(*on, on + 5000.0), speaker, *on);
             }
-            for (from, (clicks, less, more)) in ["in", "back"].iter().zip(begins) {
-                println!("{name} | {from}, first 5 s of {sessions} | | | | | {clicks} | {less:.1} | {more:.1} | |");
+            for (from, (clicks, less, more, broken)) in ["in", "back"].iter().zip(begins) {
+                println!("{name} | {from}, first 5 s of {sessions} | | | | | {clicks} | {less:.1} | {more:.1} | {broken} |");
             }
             continue;
         }

@@ -9,7 +9,8 @@ ALSA's `plug:default`. Standard library only.
 The signal is a quiet hum of 47 samples, which 20 ms are no multiple of: so a piece that is
 missing breaks it. Every 499 ms there is a loud click in it, 2, 4, 6 or 8 ms long, by which it can
 be told from the one before. probe.js finds the same in the browser. What is said are lines of
-JSON: `at` in milliseconds, `sample` counts what was heard.
+JSON: `at` in milliseconds, `sample` counts what was heard. `broken` says that the hum has broken
+off, and `silent` for how many samples there was none.
 """
 
 import array
@@ -28,6 +29,10 @@ WIDTH = 96
 CLICKS = 4
 BLOCK = 480
 LOUD = 16384
+# The hum is louder than this at least once in its 47 samples, and silence never.
+HUMS = 3000
+# As often as this it is said how long there has been none.
+SAID = 24000
 # How much ALSA may hold, in microseconds.
 LATENCY = 40000
 
@@ -99,11 +104,21 @@ class Ear:
         self.begin = self.high = -EVERY
         self.is_whole = True
         self.same = 0
+        self.hummed = 0
+        self.since = 0
+
+    def goes_on(self, until, at):
+        """The hum is back, or it is said by now that it is not."""
+        # Where it only jumps there is no silence.
+        if until > self.since:
+            say(silent=until - self.since, at=at)
 
     def hear(self, block, at):
         both = self.last + block
         is_quiet = self.count - self.high > 2 * HUM + 100
-        if is_quiet and self.is_whole and both[HUM:] == both[:-HUM]:
+        if is_quiet and self.is_whole and both[HUM:] == both[:-HUM] and (max(both[-HUM:]) > HUMS or not self.hummed):
+            if self.hummed:
+                self.hummed = self.count + len(block) - 1
             self.count += len(block)
             self.last = both[-HUM:]
             return
@@ -116,15 +131,26 @@ class Ear:
             elif here - self.high == 64 and here > 1000:
                 size = (self.high - self.begin + 1) / WIDTH
                 say(heard=round(size) - 1, at=self.at, sample=self.begin)
+            if abs(value) > HUMS:
+                self.hummed = here
+            is_silent = here - self.hummed > HUM
             if here - self.high <= HUM + 8:
+                if not self.is_whole:
+                    self.goes_on(self.begin, at)
                 self.is_whole, self.same = True, 0
-            elif abs(value - before) > 60:
+            elif abs(value - before) > 60 or (is_silent and self.hummed):
                 if self.is_whole:
                     say(broken=here, at=at)
+                    self.since = self.hummed + 1 if is_silent else here
                 self.is_whole, self.same = False, 0
+                if here - self.since >= SAID:
+                    self.goes_on(here, at)
+                    self.since = here
             else:
                 self.same += 1
-                self.is_whole = self.is_whole or self.same > HUM
+                if not self.is_whole and self.same > HUM:
+                    self.goes_on(here - 2 * HUM, at)
+                    self.is_whole = True
         self.count += len(block)
         self.last = both[-HUM:]
 
@@ -187,4 +213,5 @@ def main():
         sys.exit(__doc__)
 
 
-main()
+if __name__ == "__main__":
+    main()

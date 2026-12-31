@@ -2,6 +2,7 @@
 # Checks what a system needs for voice calls, in web/server/src/calls: triple-c-voice, which carries
 # the sound, with the Python that is here, and in containers without a network with the oldest one
 # that it knows and with that of the workspace; and install.sh, in a container of its own.
+# And the ear by which web/e2e/calls/measure.sh finds what is lost.
 # Without a sound card, and without the sound programs.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -44,6 +45,7 @@ named() {
 RUNS=()
 named here python3 -I -B web/calls/tests/test_voice.py &
 RUNS+=($!)
+python3 -I -B web/calls/tests/test_echo.py
 for part in "${!IMAGES[@]}"; do
   named "container $part" voice "$part" &
   RUNS+=($!)
