@@ -829,6 +829,28 @@ fn a_command_of_that_name_does_not_get_the_call() {
         assert_eq!(machine.say("", "call"), word, "{path}");
         assert_eq!(machine.done().is_empty(), word == "own\n", "{path}");
     }
+    // As YAML can have the name, and names that are others.
+    for (named, word) in [
+        ("name: voice # a remark", "own\n"),
+        ("name:   'voice'\t# a remark", "own\n"),
+        ("\"name\" : voice  ", "own\n"),
+        ("  name: voice\r", "own\n"),
+        ("name:\n  voice", "own\n"),
+        ("name: >-\n  voice", "own\n"),
+        ("{name: voice, description: x}", "own\n"),
+        ("name: voice#1", "sent\n"),
+        ("name: my voice", "sent\n"),
+        ("nickname: voice", "sent\n"),
+        ("description: say its name: voice", "sent\n"),
+    ] {
+        let Some(machine) = Machine::new("idle\n") else {
+            return;
+        };
+        let folder = machine.0.join("work/project/.claude/skills/other");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), format!("---\n{named}\n---\nx\n")).unwrap();
+        assert_eq!(machine.say("", "call"), word, "{named:?}");
+    }
     // Nobody knows where to look.
     for folder in ["", "project"] {
         let Some(machine) = Machine::new("idle\n") else {
@@ -837,5 +859,32 @@ fn a_command_of_that_name_does_not_get_the_call() {
         machine.write("folder", folder);
         assert_eq!(machine.say("", "call"), "unknown\n");
         assert_eq!(machine.done(), [""; 0]);
+    }
+}
+
+/// Only a look that has seen all of them can say that there is none.
+#[test]
+fn a_look_for_that_command_that_fails_does_not_make_the_call() {
+    for (what, word) in [("slow", "own\n"), ("fault", "own\n"), ("nowhere", "sent\n")] {
+        let Some(machine) = Machine::new("idle\n") else {
+            return;
+        };
+        let skills = machine.0.join("work/project/.claude/skills");
+        for name in ["one", "other"] {
+            fs::create_dir_all(skills.join(name)).unwrap();
+        }
+        fs::write(skills.join("one/SKILL.md"), "name: one\n").unwrap();
+        let other = skills.join("other/SKILL.md");
+        match what {
+            // As a folder of the network that does not answer.
+            "slow" => {
+                let made = std::process::Command::new("mkfifo").arg(&other).status();
+                assert!(made.unwrap().success());
+            }
+            "fault" => fs::create_dir(&other).unwrap(),
+            _ => std::os::unix::fs::symlink("nothing", &other).unwrap(),
+        }
+        assert_eq!(machine.say("", "call"), word, "{what}");
+        assert_eq!(machine.done().is_empty(), word == "own\n", "{what}");
     }
 }

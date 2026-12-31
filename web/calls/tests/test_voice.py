@@ -34,6 +34,7 @@ sys.dont_write_bytecode = True
 # real ones: whoever has it open ends when PulseAudio does.
 STAND_IN = r'''
 import json, os, signal, socket, sys, time
+rate = int(([one[7:] for one in sys.argv if one.startswith("--rate=")] or ["48000"])[0])
 me, here = os.path.basename(sys.argv[0]), os.path.dirname(os.path.abspath(sys.argv[0]))
 place = os.environ["PULSE_SERVER"].partition(":")[2]
 def is_so(name):
@@ -74,7 +75,7 @@ elif me == "pacat":
         time.sleep(0.02)
     with open(os.path.join(here, "mic"), "ab", buffering=0) as file:
         while True:
-            data = os.read(0, 1920)
+            data = os.read(0, rate // 25)
             if not data:
                 break
             file.write(data)
@@ -92,7 +93,7 @@ elif me == "parec":
         except BlockingIOError:
             pass
         count += 1
-        os.write(1, count.to_bytes(4, "big") * 480)
+        os.write(1, count.to_bytes(4, "big") * (rate // 100))
         time.sleep(0.02)
 '''
 
@@ -119,21 +120,21 @@ def text(**what):
     return record(TEXT, json.dumps(what).encode())
 
 
-def piece(number):
+def piece(number, size=PIECE):
     """No silence, and no other one."""
-    return (number + 1).to_bytes(4, "big") * (PIECE // 4)
+    return (number + 1).to_bytes(4, "big") * (size // 4)
 
 
 class Page:
     """The program, and what a page does with it."""
 
-    def __init__(self, world, changes=()):
+    def __init__(self, world, changes=(), more=()):
         source = PROGRAM.read_text()
         for before, after in changes:
             assert source.count(before) == 1, before
             source = source.replace(before, after)
         self.program = subprocess.Popen(
-            [sys.executable, "-I", "-c", STARTER, str(world.folder)],
+            [sys.executable, "-I", "-c", STARTER, str(world.folder), *more],
             env={**world.env, "VOICE": source},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -273,6 +274,56 @@ class Carrying(Case):
         numbers = [int.from_bytes(one[:4], "big") for one in page.pieces]
         self.assertTrue(all(one == number.to_bytes(4, "big") * 480 for one, number in zip(page.pieces, numbers)))
         self.assertEqual(numbers, sorted(set(numbers)))
+
+    def test_a_phone_has_half_of_the_data(self):
+        page = Page(self, more=["24000"]).ready()
+        size = PIECE // 2
+        # Of the other size there is nothing.
+        page.sends(record(SOUND, piece(50)))
+        for number in range(12):
+            page.sends(record(SOUND, piece(number, size)))
+            # Or the next ones could be late, and left out.
+            until(lambda: piece(number, size) in (self.bin / "mic").read_bytes(), "the piece")
+        until(lambda: self.heard_of_12(size), "all of them")
+        until(lambda: len(page.pieces) > 5, "sound from Claude")
+        self.assertEqual({len(one) for one in page.pieces}, {size})
+        for name in ("pacat", "parec"):
+            self.assertIn("--rate=24000", self.calls(name)[0][1])
+        # Claude finds the same as ever.
+        given = " ".join(self.calls("pulseaudio")[0][1])
+        self.assertEqual((given.count("rate=48000"), given.count("24000")), (2, 0))
+
+    def heard_of_12(self, size):
+        """Whether the microphone had these pieces, each once and in their order."""
+        data = (self.bin / "mic").read_bytes()
+        pieces = [data[at : at + size] for at in range(0, len(data) // size * size, size)]
+        return [one for one in pieces if any(one)] == [piece(number, size) for number in range(12)]
+
+    def test_no_more_waits_for_a_phone_than_for_a_computer(self):
+        held = {}
+        for rate, size in ((48000, PIECE), (24000, PIECE // 2)):
+            page = Page(self, more=[str(rate)]).ready()
+            page.sends(record(SOUND, piece(0, size)))
+            until(lambda: any((self.bin / "mic").read_bytes()), "the first piece")
+            pid = self.stops("pacat")
+            for number in range(60):
+                page.sends(record(SOUND, piece(number, size)))
+            page.sends(text(type="echo", at=1))
+            until(lambda: page.of("echo"), "all is read")
+            before = (self.bin / "mic").stat().st_size
+            os.kill(pid, signal.SIGCONT)
+            last = piece(59, size)
+            until(lambda: (self.bin / "mic").read_bytes().endswith(last), "the last piece")
+            held[rate] = ((self.bin / "mic").stat().st_size - before) / (2 * rate)
+            page.close()
+            (self.bin / "mic").unlink()
+        self.assertLess(held[24000], 0.12)
+        self.assertLess(held[24000], held[48000] + 0.02)
+
+    def test_no_other_rate(self):
+        page = Page(self, more=["8000"])
+        self.assertNotEqual(page.program.wait(HANGS), 0)
+        self.assertEqual(self.calls("pulseaudio"), [])
 
     def test_two_records_at_once_are_two(self):
         page = Page(self).ready()

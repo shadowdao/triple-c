@@ -166,6 +166,9 @@ has_command() { look && [ "$part" = all ] && [ "$typed" = "$text" ] && [ -z "$(n
 cannot() { news | grep -Eq "^([^ ]+ )?(/voice needs a |/voice isn.t available |Args from /voice: call|Unknown mode: \"call\")"; }
 # Somebody may type on at once.
 is_off() { ! is_there || { look && [ "${typed#"$text"}" = "$typed" ]; } || [ "$(state)" = waiting ]; }
+# `name: voice` as YAML can have it: in quotes, with spaces or a remark, in the next line, or in
+# braces. A line of the text below that looks the same counts too.
+NAMED_VOICE='(?:^|\n)[ \t{]*(["'\'']?)name\1[ \t]*:\s*(?:!!str\s+)?(?:[|>][-+0-9]*\s+)?(["'\'']?)voice\2[ \t\r]*(?:\n|\z|[,}]|(?<=\s)#)'
 # A command or a skill of that name gets the text instead of Claude Code's own /voice: of
 # the folder or one above it, or of the person. 2.1.358 takes none from a plugin.
 has_own() {
@@ -179,8 +182,14 @@ has_own() {
     done
 }
 is_own() {
-    [ -e "$1/commands/voice.md" ] || [ -e "$1/skills/voice/SKILL.md" ] ||
-        timeout 2 grep -qsE "^name:[[:space:]]*[\"']?voice[\"']?[[:space:]]*$" "$1"/skills/*/SKILL.md
+    [ ! -e "$1/commands/voice.md" ] && [ ! -e "$1/skills/voice/SKILL.md" ] || return 0
+    # A link that leads nowhere is no skill, and would be a fault below.
+    for skill in "$1"/skills/*/SKILL.md; do [ ! -e "$skill" ] || set -- "$@" "$skill"; done
+    shift
+    [ $# -gt 0 ] || return 1
+    timeout 2 grep -qszP "$NAMED_VOICE" "$@"
+    # Only that none has it is sure. If the look takes too long or fails, one can be there.
+    [ $? -ne 1 ]
 }
 call() {
     ! has_own || end own

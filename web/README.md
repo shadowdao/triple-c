@@ -2169,6 +2169,13 @@ Where it is forbidden again, calls that are on end within seconds.
 - **Files wait for it:** while a call is on, uploads, downloads and copies of that system are slow, whoever does them, so that they do not hold the sound up. Those of other systems go on as they do.
 - **Updates** of the system wait until the call is over, as they do for work in a terminal.
 - **The microphone** is asked for after a press of the button, and is open only while the bar of the call says so. It closes when the call ends, the page is closed or the person signs out. A call goes on while another part of the same page is shown.
+- **On a phone** (Android, iPhone and iPad) the call needs the page in front. A browser there may stop a page in the background at any time, or let it listen on where nobody sees the bar.
+  So it is always the same: once the phone is locked, or another app or tab is in front, the microphone closes. The same if the phone gives the page no sound for more than 4 seconds, as when somebody phones, or if the microphone is gone.
+  Claude hears silence for half a minute, and **Go on** in the bar leads back into the same call. After that its call has ended, and **Go on** calls again. Nothing opens the microphone without that press. The screen stays on during a call, if the phone allows it. If not, the bar says so.
+  An Android tablet that asks for pages as for a computer **and** has a mouse or a trackpad cannot be told from a computer: there a call goes on in the background, and the bar says that the microphone is on.
+- **Data:** a computer sends and gets 48,000 samples a second, about 700 MB an hour. A phone has half of that, about 350 MB an hour: the page asks for it with `rate=24000`, and the sound programs in the system convert it.
+- **Echo:** the page asks the browser to keep Claude's voice out of the microphone. Chrome on a computer does that for all that it plays. On Android the phone does it, if it can. If not, Chrome does it only for calls of its own kind (WebRTC), which these are not, and Claude hears
+  itself without earphones. **Details** in the bar says who does it.
 - **A connection that breaks off** is tried again by the page for half a minute, by the clock: after a longer sleep of the computer the call is over, and the microphone stays closed until somebody presses **Call**. A page that comes back never takes the call from one where **Call** was pressed later. While the service or a former call of the person has no room for it, it tries twice, after 15 seconds and more. After too many changes in a minute (code 4430) it never does.
 - **Delay:** if more than 60 ms of Claude's voice have been waiting in the browser for three seconds, the page takes pieces out where the sound goes on without a break. **Details** in the bar has the numbers.
 - **It does not mix with dictation or reading aloud**, in any tab of the browser: during a call neither begins, and a call does not begin while somebody dictates. What is being read aloud stops for it.
@@ -2178,9 +2185,10 @@ Where it is forbidden again, calls that are on end within seconds.
   comes up on the screen with the command, such as a list of commands. If Claude Code looks other than the service knows, somebody has to press Enter themselves. The bar says so each time.
 - **A command or skill of your own named `voice`** would get the call instead, so then nothing is typed and the bar says so. The system looks for one in `.claude/commands` and `.claude/skills` of the
   folder of the terminal and of those above it, and in `~/.claude`. One that Claude Code finds elsewhere, such as in a folder given with `--add-dir`, is not seen: Claude would get its text, as if you had typed `/voice call`.
+  If the system cannot read all skills within 2 seconds in one of these folders, that counts as if there were one.
 - **If Claude Code says that it cannot call**, the bar says it too, for what 2.1.358 says without a Claude account, with Amazon Bedrock, and where it has no calls. For other reasons, the bar says after a minute that Claude did not pick up, and the terminal says why.
 - **Which Claude listens** can be another one than that of the terminal where **Call** was pressed, if it was in a call already. The bar names its terminal, and nothing is typed then. It names none for a Claude in the editor, or in a tmux that somebody has started in a terminal.
-- **The browser** has to be a new one. Tried in Chromium, so Chrome and Edge should do. Firefox is expected to work from version 148 on. Safari has not been tried.
+- **The browser** has to be a new one. Tried in Chromium, so Chrome and Edge should do. Firefox is expected to work from version 148 on. Phones have only been tried as Chromium shows them on a computer, and Safari has not been tried at all.
 
 To go back to a version without voice calls see [Backups](#backups).
 

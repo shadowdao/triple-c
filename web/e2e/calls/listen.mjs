@@ -70,7 +70,7 @@ try {
     else {
       const press = page.locator("#call");
       await press.waitFor();
-      await page.evaluate(() => localStorage.setItem("call-told", pageOf));
+      await page.evaluate(() => localStorage.setItem("call-told-enter", pageOf));
       // A press that comes at once does not count.
       await page.waitForTimeout(1000);
       await press.click();

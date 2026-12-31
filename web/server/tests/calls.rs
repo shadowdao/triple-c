@@ -198,7 +198,7 @@ async fn only_the_owner_calls_and_only_from_the_page() {
     }
     for query in [
         "?rate=44100",
-        "?rate=24000",
+        "?rate=24000.0",
         "?rate=",
         "?call=mine",
         "?ago=-1",
@@ -213,6 +213,37 @@ async fn only_the_owner_calls_and_only_from_the_page() {
     assert!(voice(&setup).lock().runs.is_empty());
     let mut browser = setup.open(&ann, &format!("{path}?rate=48000")).await;
     browser.as_mut().ok().unwrap().is_ready().await;
+    setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_has_half_of_the_data() {
+    let (setup, terminal) = world(|_| {}).await;
+    let ann = setup.ann().await;
+    let path = sound_path(&setup, terminal);
+    for (query, rate) in [
+        ("?rate=24000", 24_000),
+        ("?rate=48000", 48_000),
+        ("", 48_000),
+    ] {
+        let mut browser = setup.open(&ann, &format!("{path}{query}")).await.unwrap();
+        browser.is_ready().await;
+        let size = 2 * rate / 50;
+        // One of the other size is none.
+        browser
+            .send(Message::binary(vec![
+                8;
+                if rate == 48_000 { 960 } else { 1920 }
+            ]))
+            .await;
+        browser.send(Message::binary(vec![9; size])).await;
+        assert_eq!(browser.next().await, Some(Message::binary(vec![9; size])));
+        let voice = voice(&setup);
+        let ran = voice.lock().runs.last().map(|run| (run.rate, run.pieces));
+        assert_eq!(ran, Some((rate, 1)), "{query}");
+        browser.says(json!({ "type": "end" })).await;
+        assert_eq!(browser.over().await.1, 1000);
+    }
     setup.finish().await;
 }
 

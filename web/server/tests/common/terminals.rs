@@ -826,7 +826,7 @@ async fn attach(State(fake): State<Fake>, upgrade: WebSocketUpgrade) -> Response
                 (&json!("claude"), &json!(false))
             );
             let voice = fake.tmux().voice.clone();
-            return voice.run(socket).await;
+            return voice.run(socket, &command).await;
         }
         let key = command[2].strip_prefix("triple-c-").unwrap().to_owned();
         assert_eq!(command.last().unwrap(), "attach-session");

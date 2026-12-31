@@ -120,9 +120,8 @@ class Test(kit.Case):
         shim.write_text(SHIM.format(directory=self.directory, docker=real))
         shim.chmod(0o755)
         self.old = f"{kit.NAME}:{version}"
-        (self.directory / "compose.yml").write_text(COMPOSE.format(name=self.name, image=self.old, size=size, subnet=subnet()))
         self.addCleanup(self.stop)
-        self.compose("up", "-d", "--wait", "db")
+        self.first_up(size)
         self.sql(TABLES)
         self.compose("up", "-d", "web")
         kit.config(self.directory, self.forge, self.key)
@@ -132,6 +131,17 @@ class Test(kit.Case):
         self.forge.releases.clear()
         self.fill = self.short = self.damage = False
         self.wait_for_work("1.0.0")
+
+    def first_up(self, size):
+        """Another test may have the same addresses, on this computer, by chance: then others."""
+        for tries_left in reversed(range(5)):
+            words = COMPOSE.format(name=self.name, image=self.old, size=size, subnet=subnet())
+            (self.directory / "compose.yml").write_text(words)
+            try:
+                return self.compose("up", "-d", "--wait", "db")
+            except subprocess.CalledProcessError as error:
+                if not tries_left or "Pool overlaps with other one" not in error.stderr:
+                    raise
 
     def stop(self):
         with contextlib.suppress(subprocess.CalledProcessError):

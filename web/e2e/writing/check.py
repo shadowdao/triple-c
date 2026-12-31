@@ -531,6 +531,20 @@ def ends():
     until("it is done", lambda: state("own") == "idle")
     time.sleep(2)
     check("renamed: a call", "own", "cannot", how="call")
+    # A skill is called what it says, in all the ways that YAML has for it. Each is looked at with
+    # Claude too, which knows only what was there when it began.
+    skill = WORK / ".claude" / "skills" / "other" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    for i, written in enumerate(["voice", "voice # a remark", "'voice'", '"voice"  # a remark', ">-\n  voice"]):
+        skill.write_text(f"---\nname: {written}\ndescription: x\n---\nOWNSKILL{i}\n")
+        name = f"skill{i}"
+        begin(name)
+        until("it is there", lambda: state(name) == "idle" and "❯" in screen(name))
+        time.sleep(1)
+        check(f"a skill named {written!r}: a call", name, "own", how="call")
+        before = len(api.got)
+        say(name, how="call", script=without(("    ! has_own || end own\n", "")))
+        report("it would have got it", until("it gets it", lambda: f"OWNSKILL{i}" in str(api.got[before:]), 10), screen(name))
 
 
 def main():
