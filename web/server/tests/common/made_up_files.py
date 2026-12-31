@@ -57,7 +57,8 @@ def shop():
     os.symlink("docs/plant.md", "shop/latest")
     git("shop", "init", "-q")
     for number in range(1, 9):
-        write("shop/picture.bin", noise(WHOLE // 200))
+        # A history with a file of more than 16 MiB is asked about, whatever is in it.
+        write("shop/picture.bin", noise(min(WHOLE // 200, 12 << 20)))
         write(f"shop/src/part{number}.txt", f"part {number}\n" * 200)
         git("shop", "add", "-A")
         git("shop", "commit", "-q", "-m", f"Part {number}")
