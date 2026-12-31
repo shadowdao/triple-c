@@ -1,5 +1,6 @@
 import { formatBytes } from "../../lib/formatBytes";
 import type { WebCopyBehindWhy, WebCopyBrings, WebCopyProgress, WebCopyThing } from "../../lib/types";
+import { cannotComeText, obstacleText } from "./webCopyFilesText";
 
 /** The words of "Copy to Triple-C Web". Those for problems come from `move_to_web/problem.rs`. */
 
@@ -85,7 +86,7 @@ const STAYED: Record<string, string> = {
 const STAYED_OF_PROJECT: Record<string, string> = {
   removed: "was removed after you chose it",
   off: "is new, and of a kind that is only copied if you tick it",
-  runs: "can run something by itself, and is new since you chose",
+  runs: "is new, and can run something by itself. Nobody has agreed to it",
   "of-git": "is a part of Git that has no place in the system",
   "history-has-key": "came without its history: something in it looks like a key",
   "history-unsure": "came without its history: not all of it could be looked through any more",
@@ -105,11 +106,15 @@ const STAYED_OF_PROJECT: Record<string, string> = {
 
 export function stayedText(why: WebCopyBehindWhy): string {
   if (typeof why === "string") return STAYED[why] ?? STAYED_OF_PROJECT[why] ?? "was not copied";
-  return "history" in why ? "came without its history" : "cannot be copied";
+  return "history" in why
+    ? `came without its history: ${obstacleText(why.history)}`
+    : `cannot be copied: ${cannotComeText(why["cannot-come"])}`;
 }
 
 /** One, and several. */
 const THINGS: [string, string, string][] = [
+  ["folder", "folder of the project", "folders of the project"],
+  ["file", "file beside the folders", "files beside the folders"],
   ["conversation", "conversation", "conversations"],
   ["memory", "folder with Claude's notes", "folders with Claude's notes"],
   ["plan", "plan", "plans"],
@@ -165,7 +170,9 @@ export function stageText(progress: WebCopyProgress): string {
     case "unpacking":
       return "The system unpacks and checks what came…";
     case "placing":
-      return "The system puts everything into its place…";
+      return progress.steps === undefined
+        ? "The system puts everything into its place…"
+        : "The system puts everything into its place, and Git checks it. This can take long with a large repository.";
     default:
       return "Almost done…";
   }

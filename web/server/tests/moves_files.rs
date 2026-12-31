@@ -70,6 +70,15 @@ async fn take_back(world: &World) -> StatusCode {
     world.client.send(Method::POST, &path, None).await.status
 }
 
+/// What the page is told.
+async fn listed(world: &World) -> Value {
+    ok(world.client.get(&world.path("")).await)
+}
+
+async fn can_go_back(world: &World) -> Value {
+    listed(world).await["moves"][0]["can_take_back_again"].clone()
+}
+
 fn projects(world: &World) -> Vec<String> {
     let mut found = world.mover.projects();
     found.retain(|path| path == "shop/.git/HEAD" || !path.starts_with("shop/.git/"));
@@ -93,6 +102,7 @@ async fn files_of_a_project_come_and_are_taken_back() {
     let system = ok(app.send(Method::GET, "/api/move/system").await);
     assert_eq!(system["formats"], json!([1, 2]));
     assert!(system["workspace_free"].as_u64().unwrap() > 0);
+    assert_eq!(listed(&world).await["with_files"], true);
 
     // Before anything is sent: which folders are there already.
     let there = world.mover.workspace().join("shop");
@@ -269,6 +279,7 @@ async fn a_service_that_does_not_offer_files_knows_nothing_of_them() {
     let system = ok(app.send(Method::GET, "/api/move/system").await);
     assert_eq!(system["formats"], json!([1]));
     assert!(system.get("workspace_free").is_none());
+    assert!(listed(&world).await.get("with_files").is_none());
     for reply in [app.plan_files().await, look(&app, &json!(["shop"])).await] {
         refused(&reply, 409, "other_format");
         assert_eq!(reply.json()["formats"], json!([1]));
@@ -1061,11 +1072,13 @@ async fn what_stayed_of_a_copy_that_was_only_half_placed_can_be_taken_back_again
     assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
     world.until("back IS NOT NULL").await;
     assert_eq!(world.one("back->'stayed'").await, 1);
+    assert_eq!(can_go_back(&world).await, true);
     std::fs::rename(&new, world.mover.workspace().join("elsewhere")).unwrap();
     assert_eq!(take_back(&world).await, StatusCode::ACCEPTED);
     world.until("back->'stayed' = '0'").await;
     assert_eq!(world.mover.projects(), ["elsewhere"]);
     // Now there is nothing more to do.
+    assert_eq!(can_go_back(&world).await, Value::Null);
     assert_eq!(take_back(&world).await, StatusCode::CONFLICT);
     world.finish().await;
 }

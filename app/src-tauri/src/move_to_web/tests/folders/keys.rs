@@ -319,11 +319,10 @@ async fn the_same_folders_can_be_chosen_from_again_and_again() {
         ..only(&["shop"])
     };
     for _ in 0..2 {
-        let answer = folders.choose(&world.inside(), &choice).await.unwrap();
-        let Answer::Ask(open) = answer else {
-            panic!("{answer:?}")
-        };
-        choice.runs = open.into_iter().map(|(_, path)| path).collect();
+        let open = folders.choose(&world.inside(), &choice).await.unwrap();
+        assert_eq!(open.open_runs.len(), 2);
+        assert!(!files_of(&open).iter().any(|path| path.ends_with(".envrc")));
+        choice.runs = open.open_runs.into_iter().map(|(_, path)| path).collect();
         let chosen = ready(folders.choose(&world.inside(), &choice).await);
         let sent = files_of(&chosen);
         for path in [

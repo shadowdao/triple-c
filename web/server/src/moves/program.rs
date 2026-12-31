@@ -187,6 +187,18 @@ pub(super) enum Differs {
     Time,
 }
 
+/// Why a history did not come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum WhyLost {
+    Index,
+    Replace,
+    Git,
+    Memory,
+    Time,
+    NoRepository,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Brings {
     #[serde(rename = "hooks")]
@@ -335,7 +347,7 @@ struct Item {
     differs_more: Option<u64>,
     /// Why the files came without their history.
     #[serde(skip_serializing_if = "Option::is_none")]
-    history: Option<String>,
+    history: Option<Lost>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     runs: Vec<Runs>,
 }
@@ -353,6 +365,13 @@ struct Git {
     changed: u64,
     #[serde(default)]
     new: u64,
+}
+
+/// The first repository that could not come, for which its folder has none.
+#[derive(Debug, Serialize, Deserialize)]
+struct Lost {
+    repository: String,
+    why: WhyLost,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -395,7 +414,9 @@ impl Items {
             cleaned(&mut item.to, NAME);
             cleaned(&mut item.why, TEXT);
             cleaned(&mut item.rest, NAME);
-            cleaned(&mut item.history, TEXT);
+            if let Some(lost) = &mut item.history {
+                lost.repository = clean(&lost.repository, NAME);
+            }
             item.runs.truncate(16);
             item.differs.truncate(8);
             for one in &mut item.differs {
@@ -618,6 +639,23 @@ mod tests {
             "a\u{fffd}[2Jb\u{fffd}c\u{fffd}"
         );
         assert_eq!(clean(&"é".repeat(300), 200).chars().count(), 200);
+    }
+
+    /// One item that nobody can read would hide what became of all the others.
+    #[test]
+    fn a_folder_that_came_without_its_history_can_be_told() {
+        for why in ["index", "replace", "git", "memory", "time", "no-repository"] {
+            let history = serde_json::json!({"repository": "shop", "why": why});
+            let said = serde_json::json!({"items": [
+                {"kind": "folder", "name": "shop", "status": "placed", "to": "shop-desktop",
+                 "why": "differs", "files": 2, "bytes": 4, "history": history},
+                {"kind": "folder", "name": "shed", "status": "placed", "files": 1, "bytes": 2},
+            ], "next": null});
+            let items: Items = serde_json::from_value(said).unwrap();
+            let told = serde_json::to_value(items.clean()).unwrap();
+            assert_eq!(told["items"][0]["history"], history);
+            assert_eq!(told["items"][1].get("history"), None);
+        }
     }
 
     /// The words of the service are not the system's to say.

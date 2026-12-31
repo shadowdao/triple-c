@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import * as commands from "../lib/tauri-commands";
-import type { WebCopyChoice, WebCopyNotes, WebCopyView } from "../lib/types";
+import type { WebCopyChoice, WebCopyFolderChoice, WebCopyNotes, WebCopyView } from "../lib/types";
 
 /** `CHANGED` in `commands/move_commands.rs`. */
 export const WEB_COPY_CHANGED = "web-copy-changed";
@@ -12,6 +12,8 @@ const NONE: WebCopyView = { state: "none" };
 const isElsewhere = (view: WebCopyView) =>
   view.state === "stopped" && view.problem.code === "elsewhere";
 const LOOK_EVERY = 5_000;
+/** So long without a new step of the system, and it does not only take long. */
+export const STANDS_STILL = 60 * 60 * 1000;
 
 export interface WebCopy {
   view: WebCopyView;
@@ -22,7 +24,15 @@ export interface WebCopy {
   clearError: () => void;
   /** Asks where it is once more: another window may have gone on with it. */
   refresh: () => void;
-  signIn: (line: string, choice: WebCopyChoice) => Promise<boolean>;
+  /** The system puts everything into its place, and has said nothing new for about an hour. */
+  standsStill: boolean;
+  signIn: (
+    line: string,
+    choice: WebCopyChoice,
+    files?: WebCopyFolderChoice | null,
+  ) => Promise<boolean>;
+  /** The service cannot take files: only the rest goes. */
+  withoutFiles: () => Promise<boolean>;
   askRoom: () => Promise<boolean>;
   start: (notes: WebCopyNotes) => Promise<boolean>;
   resume: (without?: number) => Promise<boolean>;
@@ -84,6 +94,16 @@ export function useWebCopy(projectId: string): WebCopy {
     return () => clearInterval(timer);
   }, [waits, refresh]);
 
+  // Here and not in the dialog, which may be closed for hours. It begins anew with the app.
+  const steps = view.state === "going" ? view.progress.steps : undefined;
+  const [standsStill, setStandsStill] = useState(false);
+  useEffect(() => {
+    setStandsStill(false);
+    if (steps === undefined) return;
+    const timer = setTimeout(() => setStandsStill(true), STANDS_STILL);
+    return () => clearTimeout(timer);
+  }, [steps, projectId]);
+
   const run = useCallback(async (command: () => Promise<WebCopyView | void>) => {
     setBusy(true);
     setError(null);
@@ -105,9 +125,15 @@ export function useWebCopy(projectId: string): WebCopy {
     busy,
     error,
     refresh,
+    standsStill,
     clearError: useCallback(() => setError(null), []),
     signIn: useCallback(
-      (line, choice) => run(() => commands.webCopySignIn(projectId, line, choice)),
+      (line, choice, files = null) =>
+        run(() => commands.webCopySignIn(projectId, line, choice, files)),
+      [run, projectId],
+    ),
+    withoutFiles: useCallback(
+      () => run(() => commands.webCopyWithoutFiles(projectId)),
       [run, projectId],
     ),
     askRoom: useCallback(() => run(() => commands.webCopyAskRoom(projectId)), [run, projectId]),

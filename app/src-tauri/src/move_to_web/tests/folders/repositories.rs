@@ -548,10 +548,11 @@ async fn what_can_run_something_needs_a_yes_by_name() {
     let mut choice = only(&["shop"]);
     choice.runs = strings(&["shop/.envrc", "shop/bare/HEAD"]);
     let answer = folders.choose(&world.inside(), &choice).await.unwrap();
-    let Answer::Ask(open) = answer else {
-        panic!("{answer:?}")
-    };
-    let open: Vec<&str> = open.iter().map(|(_, path)| path.as_str()).collect();
+    let open: Vec<&str> = answer
+        .open_runs
+        .iter()
+        .map(|(_, path)| path.as_str())
+        .collect();
     assert_eq!(
         open,
         [

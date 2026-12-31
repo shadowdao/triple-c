@@ -1,5 +1,7 @@
 //! The agents in terminals, as `/mcp` sees them.
 
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
@@ -150,8 +152,17 @@ impl Agent {
         self.ask("tools/call", params).await
     }
 
+    /// Tries again if the service is busy, as it asks for: so can a slow computer make it.
     pub async fn tool(&self, tool: &str, arguments: Value) -> Told {
-        told(&self.call(tool, arguments).await)
+        let mut reply = self.call(tool, arguments.clone()).await;
+        for _ in 0..5 {
+            if reply.status != StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            reply = self.call(tool, arguments.clone()).await;
+        }
+        told(&reply)
     }
 
     pub async fn search(&self, words: &str) -> Vec<Uuid> {

@@ -73,7 +73,7 @@ impl Problem {
 
     /// Conversations and all that could come from the app before can go there, but nothing else.
     pub fn no_files() -> Problem {
-        let text = "This service cannot take files of the project yet. An administrator can update it. The rest of what you chose can \
+        let text = "This service cannot take files of the project. An administrator can change that. The rest of what you chose can \
              be copied without them.";
         Problem::new(NO_FILES, text)
     }

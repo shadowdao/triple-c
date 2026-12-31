@@ -2943,6 +2943,9 @@ everything into its place. **The service keeps nothing of it**: neither on its d
 **Nothing in the system is overwritten.** The program comes with each call from the service. Nothing has to be installed in the system,
 which only needs the Python that every workspace image has.
 
+**The files of the project** come too if the service offers it, with the history of Git. Somebody chooses folders in the app, and they are put
+into `/workspace` of the system. What is different then is under [Files of the project](#files-of-the-project).
+
 **What is copied can run something in the system.** Skills, agents and commands can bring programs, commands and hooks, set up MCP
 servers, or allow Claude to use tools without asking. Claude in the system uses them as if they had been written there, with
 all that the system can reach. So whoever has the line can put something there that runs later: **paste it into your own app
@@ -2961,8 +2964,8 @@ guarantee: somebody who hides something can do so. Conversations, notes and plan
    conversations, with title, folder and time of the last message, notes and instructions, what was left as it was here and why, and what is not in its
    place. If there were notes for the folder already, those that came are beside them, and the list says where.
 4. **"Continue"** at a conversation goes on with it in a new terminal, as under "Continue a conversation". One that belongs to a
-   scheduled task or a program has no such button. What it says about files refers to the folders on the computer: **the files of
-   the project are not copied**.
+   scheduled task or a program has no such button. What it says about files refers to the folders on the computer. They are only
+   here if they were copied too.
 
 | At the system | What can be done |
 |---|---|
@@ -2991,6 +2994,23 @@ way: every few seconds, less often if nothing happens, and never while nobody se
 If somebody opens the line in a browser instead, they get a page that says where it belongs. The code is behind a `#`, so the browser
 does not send it, and that page removes it from the address at once. It may still be in the history of that browser, but it is good only once and
 for 10 minutes.
+
+### Files of the project
+
+- **A folder that is there already stays as it is.** The one from the computer is put beside it, as `NAME-desktop`, after a question in the
+  app. Nothing is merged. A single file whose name is taken is not copied.
+- **Each folder gets its place as a whole**, or not at all. Before that, Git in the system checks each repository, and compares it with what the app has
+  seen. If the two are not the same, the folder is put beside its place, and the list says what differs.
+- **Nothing that a repository brings is run for that**: no hooks, no filters, no settings of it. Hooks do not come, nor do sign-ins and the
+  addresses of remotes that have a password in them.
+- **What can run something** when a program opens the folder (`.envrc`, `.mcp.json`, settings of Claude Code, tasks of VS Code, …) is only copied after a yes in
+  the app, and is at the top of *Show what came*.
+- **The app looks for keys, and does not tick what it finds.** That is a help and no promise. In the history of Git it only looks at the names of files.
+- **It can take long.** Git checks everything, and nobody knows before how long that takes. The page counts the steps. If it says that nothing has
+  happened for about an hour, restart the system: what has come is kept, and it goes on by itself. The page only knows of that hour while it is
+  open.
+- **"Take back" removes a folder only if nothing in it was changed, added or removed**, and no program works in it. Otherwise it stays, and the
+  page says why. As long as something has stayed that could go, there is *Take back once more*.
 
 ### What one copy can have
 

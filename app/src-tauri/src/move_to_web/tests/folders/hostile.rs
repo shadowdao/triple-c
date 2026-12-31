@@ -597,7 +597,7 @@ async fn answers_with_mistakes_do_no_harm() {
                     .collect(),
                 ..Choice::default()
             };
-            let Ok(Answer::Ready(chosen)) = folders.choose(&world.inside(), &choice).await else {
+            let Ok(chosen) = folders.choose(&world.inside(), &choice).await else {
                 continue;
             };
             for path in chosen

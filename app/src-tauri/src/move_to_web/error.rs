@@ -42,6 +42,10 @@ pub enum MoveError {
     Changed {
         name: String,
     },
+    /// It is in the choice, and the page had no tick for it.
+    NotShown {
+        name: String,
+    },
     /// There is no copy of this project under way.
     NoCopy,
     /// The bundles have to be asked for one after another.
@@ -152,6 +156,9 @@ impl std::fmt::Display for MoveError {
             MoveError::NotAgreed => "What you have chosen can contain passwords and keys. Confirm that first.",
             MoveError::Changed { name } => {
                 return write!(f, "{} has changed since it was shown. Look through the project again.", name)
+            }
+            MoveError::NotShown { name } => {
+                return write!(f, "{} would come too, but there is no tick for it on this page, so nothing was sent. Go back, and look through the project again.", name)
             }
             MoveError::NoCopy => "No copy of this project is under way.",
             MoveError::WrongBundle => "This part of the copy cannot be made now.",
