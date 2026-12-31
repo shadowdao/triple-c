@@ -785,6 +785,7 @@ calling! {
     a_call_says_that_somebody_is_there_once_a_minute
     a_call_has_room_on_every_screen
     a_delay_of_the_sound_that_stays_is_worked_off_unheard
+    the_measurement_of_calls_takes_no_cut_click_for_another
 }
 
 #[tokio::test(flavor = "multi_thread")]

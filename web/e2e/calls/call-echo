@@ -130,7 +130,7 @@ class Ear:
                     self.begin, self.at = here, at
                     # Or its beginning may be missing, and it would be taken for a shorter one: then as
                     # much seems to be lost as is between that one and this.
-                    self.is_cut = not self.hummed or here - self.hummed > HUM
+                    self.is_cut = here - self.hummed > HUM
                 self.high = here
             elif here - self.high == 64 and here > 1000:
                 size = (self.high - self.begin + 1) / WIDTH

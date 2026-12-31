@@ -16920,6 +16920,9 @@ const TESTS = {
     }
     calls.at(-1).echoes = false;
     const at = calls.length;
+    // Not before all that was on its way is there.
+    await pause(500);
+    await page.evaluate(() => sleeps(-3_600_000));
     await until("one that says nothing is seen with a clock that was set back too", () => calls.length === at + 1);
   },
 
@@ -17478,6 +17481,43 @@ const TESTS = {
     await callButton(page).click();
     await callSays(page, "This browser does not let the page use the microphone.");
     await shoot("14-no-microphone");
+  },
+
+  // By e2e/calls/probe.js, which measures how much of the sound is lost: it knows the clicks in it by
+  // their length, so half of one would be another, and half a second between them seem to be gone.
+  the_measurement_of_calls_takes_no_cut_click_for_another() {
+    const [probe, sound] = ["../calls/probe.js", "../../server/static/call-sound.js"].map((name) => readFileSync(new URL(name, import.meta.url), "utf8"));
+    // As call-echo makes it.
+    const [hum, every, wide] = [47, 47 * 510, 96];
+    const wave = Float32Array.from({ length: 4 * every }, (_, n) => {
+      const [click, at] = [Math.floor(n / every), (n % every) - (every >> 1)];
+      const isIn = at >= 0 && at < wide * (click + 1);
+      return isIn ? (at % 8 < 4 ? 0.79 : -0.79) : 0.18 * Math.sin((2 * Math.PI * n) / hum);
+    });
+    const clicksFrom = (begin) => {
+      const [found, said] = [{}, []];
+      const port = () => ({ postMessage() {} });
+      new Function("AudioWorkletProcessor", "globalThis", `${probe}\n${sound}`)(class { port = port(); }, { registerProcessor: (name, made) => (found[name] = made) });
+      new found.probe().port.postMessage = (what) => said.push(what);
+      const speaker = new found.speaker();
+      let made = begin;
+      const give = () => speaker.port.onmessage({ data: Int16Array.from({ length: 960 }, () => 32767 * wave[made++ % wave.length]).buffer });
+      for (let n = 0; n < 3; n += 1) give();
+      for (let now = 0, next = 960; now < 1.5 * 48_000; now += 128) {
+        for (; next <= now; next += 960) give();
+        speaker.process([], [[new Float32Array(128)]]);
+      }
+      return said.filter((one) => "click" in one).map((one) => one.click);
+    };
+    for (const click of [0, 1, 2, 3]) {
+      const at = click * every + (every >> 1);
+      const next = [1, 2, 3].map((n) => (click + n) % 4).join();
+      check(clicksFrom(at - 500).join().startsWith(`${click},${next.slice(0, 3)}`), `the whole ${click} is ${clicksFrom(at - 500)}`);
+      for (let cut = 48; cut < wide * (click + 1); cut += 48) {
+        const clicks = clicksFrom(at + cut).join();
+        check(next.startsWith(clicks) && clicks.length > 2, `${click} without its first ${cut} samples: ${clicks}`);
+      }
+    }
   },
 
   // Of the worklet alone, whose time goes as fast as this can count.
