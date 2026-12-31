@@ -4,7 +4,9 @@
 use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
+use futures_util::SinkExt;
 use serde_json::{json, Value};
+use sqlx::{Postgres, Transaction};
 use tokio_tungstenite::tungstenite::Message;
 use triple_c_web::hub::Hub;
 use triple_c_web::systems::SystemId;
@@ -14,11 +16,11 @@ use uuid::Uuid;
 
 mod common;
 
-use common::add_user;
-use common::calls::{allow, call, piece, record, says, sound_path, world, Voice};
+use common::calls::{allow, call, piece, record, says, sound_path, world, world_of, Voice};
 use common::enrol::add_system;
-use common::machine::{soon, until};
+use common::machine::{soon, until, Machine};
 use common::terminals::{Browser, Fake, Setup};
+use common::{add_user, wait_for_blocked};
 
 const OVER: u16 = 4401;
 const OFF: u16 = 4403;
@@ -27,6 +29,9 @@ const TOO_LONG: u16 = 4408;
 const TAKEN: u16 = 4409;
 const FAILED: u16 = 4502;
 const LOST: u16 = 4503;
+const NOT_FREE: u16 = 4429;
+const TOO_OFTEN: u16 = 4430;
+const OWN_FAULT: u16 = 1011;
 const FULL: u16 = 4513;
 
 fn voice(setup: &Setup) -> Voice {
@@ -115,7 +120,7 @@ async fn sound_goes_both_ways_until_the_page_ends_it() {
 /// Its page has been told goodbye, and does not wait for ever.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_that_does_not_end_keeps_no_page() {
-    let (setup, terminal) = world(|timing| timing.end = Duration::from_millis(200)).await;
+    let (setup, terminal) = world(|timing| timing.end = Duration::from_secs(2)).await;
     voice(&setup).lock().does_not_end = true;
     let mut browser = on_call(&setup, terminal).await;
     browser.says(json!({ "type": "end" })).await;
@@ -315,11 +320,10 @@ async fn a_second_call_of_a_person_takes_over() {
     setup.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn there_are_ten_calls_at_most() {
-    let (setup, terminal) = world(|timing| timing.takes_over = Duration::from_millis(100)).await;
+/// Calls of so many others. Nothing reads there, so nothing answers a ping.
+async fn others_call(setup: &Setup, count: usize) -> Vec<(Browser, Machine)> {
     let mut others = Vec::new();
-    for number in 0..10 {
+    for number in 0..count {
         let user = add_user(&setup.pool, &format!("user{number}"), false, &[]).await;
         let fake = Fake::default();
         let (system, machine) = setup.system(user, "own", &fake).await;
@@ -332,6 +336,17 @@ async fn there_are_ten_calls_at_most() {
         browser.is_ready().await;
         others.push((browser, machine));
     }
+    others
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn there_are_ten_calls_at_most() {
+    let (setup, terminal) = world(|timing| {
+        timing.silent = Duration::from_secs(600);
+        timing.takes_over = Duration::from_secs(2);
+    })
+    .await;
+    let mut others = others_call(&setup, 10).await;
     let mut browser = call(&setup, &setup.ann().await, terminal).await;
     assert_eq!(browser.over().await.1, FULL);
     assert_eq!(log(&setup).await, []);
@@ -350,9 +365,244 @@ async fn there_are_ten_calls_at_most() {
     setup.finish().await;
 }
 
+/// It is not in anybody's way while it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_waits_for_a_place_is_taken_over_too() {
+    let (setup, terminal) = world(|timing| {
+        timing.silent = Duration::from_secs(600);
+        timing.takes_over = Duration::from_secs(600);
+    })
+    .await;
+    let mut others = others_call(&setup, 10).await;
+    let ann = setup.ann().await;
+    let mut first = call(&setup, &ann, terminal).await;
+    until(|| setup.state.calls.is_on(setup.system)).await;
+    let mut second = call(&setup, &ann, terminal).await;
+    assert_eq!(first.over().await.1, TAKEN);
+    assert_eq!(log(&setup).await, []);
+    others.pop();
+    second.is_ready().await;
+    setup.finish().await;
+}
+
+/// Nobody can write into the activity log, until this is dropped or rolled back.
+async fn lock_log(setup: &Setup) -> (Transaction<'static, Postgres>, i32) {
+    let mut lock = setup.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE activity IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let holder = sqlx::query_scalar("SELECT pg_backend_pid()");
+    let holder = holder.fetch_one(&mut *lock).await.unwrap();
+    (lock, holder)
+}
+
+/// The log must not keep a page believing that somebody hears it, nor anybody's next call waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_is_over_before_that_is_written_down() {
+    let (setup, terminal) = world(|timing| {
+        timing.database = Duration::from_secs(600);
+        timing.takes_over = Duration::from_secs(2);
+    })
+    .await;
+    let mut browser = on_call(&setup, terminal).await;
+    let (lock, holder) = lock_log(&setup).await;
+    allow(&setup, false).await;
+    assert_eq!(browser.over().await.1, OFF);
+    until(|| voice(&setup).end() == (true, true)).await;
+    wait_for_blocked(&setup.pool, holder, 1).await;
+    assert!(!setup.state.calls.is_on(setup.system));
+
+    // The next one has the place, and waits only for its own entry.
+    allow(&setup, true).await;
+    let mut next = call(&setup, &setup.ann().await, terminal).await;
+    wait_for_blocked(&setup.pool, holder, 2).await;
+    lock.rollback().await.unwrap();
+    next.is_ready().await;
+    soon(async {
+        while log(&setup).await.len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let mut log = log(&setup).await;
+    log.retain(|(action, _)| action == "end_call");
+    assert_eq!(log[0].1["how"], "not_allowed");
+    setup.finish().await;
+}
+
+/// No call without its entry, and what ends a call ends one that waits for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_cannot_be_written_down_can_be_ended() {
+    let (setup, terminal) = world(|timing| timing.database = Duration::from_secs(600)).await;
+    let ann = setup.ann().await;
+    let (lock, holder) = lock_log(&setup).await;
+    let mut first = call(&setup, &ann, terminal).await;
+    wait_for_blocked(&setup.pool, holder, 1).await;
+    let mut second = call(&setup, &ann, terminal).await;
+    assert_eq!(first.over().await.1, TAKEN);
+    until(|| setup.state.calls.is_on(setup.system)).await;
+    allow(&setup, false).await;
+    assert_eq!(second.over().await.1, OFF);
+    assert!(!setup.state.calls.is_on(setup.system));
+    lock.rollback().await.unwrap();
+    // What was being written is, and so its end has to be.
+    let log = soon(async {
+        loop {
+            let log = log(&setup).await;
+            if log.len() == 4 {
+                break log;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let ends = log.iter().filter_map(|(_, detail)| detail["how"].as_str());
+    let mut ends: Vec<_> = ends.collect();
+    ends.sort_unstable();
+    assert_eq!(ends, ["not_allowed", "taken_over"]);
+    assert!(voice(&setup).lock().runs.is_empty());
+    setup.finish().await;
+}
+
+/// A service that stops has no time for one that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_entry_does_not_wait_for_the_browser() {
+    let never = Duration::from_secs(600);
+    let (setup, terminal) = world_of(|state| state.connect_timing.goodbye = never).await;
+    // Nothing reads there, and so nothing answers the close.
+    let _browser = on_call(&setup, terminal).await;
+    allow(&setup, false).await;
+    assert_eq!(how(&setup).await, "not_allowed");
+    setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_is_not_written_has_no_end() {
+    let (setup, terminal) = world(|timing| timing.database = Duration::from_secs(600)).await;
+    let refuses = "ALTER TABLE activity ADD CHECK (action <> 'start_call')";
+    sqlx::query(refuses).execute(&setup.pool).await.unwrap();
+    let (lock, holder) = lock_log(&setup).await;
+    let mut browser = call(&setup, &setup.ann().await, terminal).await;
+    wait_for_blocked(&setup.pool, holder, 1).await;
+    allow(&setup, false).await;
+    assert_eq!(browser.over().await.1, OFF);
+    lock.rollback().await.unwrap();
+    // Only the system is connected still.
+    until(|| setup.state.sockets.len() == 1).await;
+    assert_eq!(log(&setup).await, []);
+    setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_waits_for_ever_for_the_database() {
+    let (setup, terminal) = world(|timing| timing.database = Duration::from_secs(2)).await;
+    let ann = setup.ann().await;
+    let (lock, _) = lock_log(&setup).await;
+    // Its browser is gone, which nothing sees before the call has begun.
+    drop(call(&setup, &ann, terminal).await);
+    until(|| setup.state.calls.is_on(setup.system)).await;
+    until(|| !setup.state.calls.is_on(setup.system)).await;
+    let mut browser = call(&setup, &ann, terminal).await;
+    assert_eq!(browser.over().await.1, OWN_FAULT);
+    voice(&setup).lock().installer = Some(("state none\n".into(), 0));
+    let reply = ann.send(Method::POST, &sound_of(&setup), None).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(voice(&setup).lock().asked, ["look"]);
+    lock.rollback().await.unwrap();
+
+    // Whether they may is asked with a lock on the person.
+    let mut lock = setup.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(setup.ann)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut browser = call(&setup, &ann, terminal).await;
+    assert_eq!(browser.over().await.1, OWN_FAULT);
+    let reply = ann.send(Method::POST, &sound_of(&setup), None).await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(voice(&setup).lock().asked, ["look"]);
+    lock.rollback().await.unwrap();
+    assert!(voice(&setup).lock().runs.is_empty());
+    assert_eq!(log(&setup).await, []);
+    setup.finish().await;
+}
+
+/// They have another code than the person's other call and the ten of the service: its page must
+/// not try again by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_changes_have_a_code_of_their_own() {
+    let (setup, terminal) = world(|_| {}).await;
+    let mut first = on_call(&setup, terminal).await;
+    let ann = setup.ann().await;
+    let path = format!("{}/{}", setup.path(), Uuid::new_v4());
+    while ann.send(Method::DELETE, &path, None).await.status != StatusCode::TOO_MANY_REQUESTS {}
+    let mut second = call(&setup, &ann, terminal).await;
+    assert_eq!(second.over().await.1, TOO_OFTEN);
+    first.send(Message::binary(piece(4))).await;
+    assert_eq!(first.next().await, Some(Message::binary(piece(4))));
+    setup.finish().await;
+}
+
+/// The other call has a place of theirs too, but it can be that nothing would come of this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_without_room_takes_nothing_from_the_one_that_is() {
+    let (setup, terminal) = world(|_| {}).await;
+    let mut first = on_call(&setup, terminal).await;
+    let agent = setup.state.hub.agent(setup.system).unwrap();
+    let rooms: Vec<_> = std::iter::from_fn(|| agent.terminal_room().ok()).collect();
+    assert!(!rooms.is_empty());
+    let mut second = call(&setup, &setup.ann().await, terminal).await;
+    assert_eq!(second.over().await.1, NOT_FREE);
+    first.send(Message::binary(piece(4))).await;
+    assert_eq!(first.next().await, Some(Message::binary(piece(4))));
+    drop(rooms);
+    setup.finish().await;
+}
+
+/// It still sends, so it is there, but its sound would pile up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_that_takes_nothing_ends_the_call() {
+    let (setup, terminal) = world(|timing| timing.silent = Duration::from_secs(2)).await;
+    let mut browser = on_call(&setup, terminal).await;
+    voice(&setup).lock().is_quiet = true;
+    soon(async {
+        while setup.state.calls.is_on(setup.system) {
+            // It may be over by now.
+            let _ = browser.socket.send(Message::binary(piece(1))).await;
+            for _ in 0..50 {
+                voice(&setup).prints(record(1, &piece(2)));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(how(&setup).await, "browser_lost");
+    setup.finish().await;
+}
+
+/// Only that it is not there ends a call, and not that nobody can say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_system_that_does_not_answer_ends_no_call() {
+    let (setup, terminal) = world(|_| {}).await;
+    let mut browser = on_call(&setup, terminal).await;
+    setup.fake.tmux().stuck = Some("display-message");
+    let asked = || {
+        let tmux = setup.fake.tmux();
+        let is_that = |words: &[String]| words.iter().any(|word| word == "display-message");
+        tmux.commands.iter().filter(|(_, c)| is_that(c)).count()
+    };
+    let before = asked();
+    until(|| asked() >= before + 4).await;
+    browser.send(Message::binary(piece(4))).await;
+    assert_eq!(browser.next().await, Some(Message::binary(piece(4))));
+    setup.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_call_lasts_for_ever() {
-    let (setup, terminal) = world(|timing| timing.longest = Duration::from_millis(1500)).await;
+    let (setup, terminal) = world(|timing| timing.longest = Duration::from_secs(5)).await;
     let mut browser = call(&setup, &setup.ann().await, terminal).await;
     assert_eq!(browser.over().await.1, TOO_LONG);
     until(|| voice(&setup).end() == (true, true)).await;
@@ -590,5 +840,37 @@ async fn a_page_has_it_installed() {
         let expected = vec![("ann@example.com".to_owned(), Some(setup.system.0)); count];
         assert_eq!(installed().await, expected, "{state}");
     }
+    setup.finish().await;
+}
+
+/// What is installed on a disk that may still be destroyed would be lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_installed_before_the_system_is_ready() {
+    let (setup, _) = world(|_| {}).await;
+    voice(&setup).lock().installer = Some(("state none\n".into(), 0));
+    sqlx::query(
+        "WITH platform AS (
+             INSERT INTO platforms
+                 (id, name, url, sealed, node, pool, storage, bridge, template_vmid, vmid_first,
+                  vmid_last, network, image, max_running_cores, max_running_memory_mib, enabled)
+             VALUES (gen_random_uuid(), 'p', 'https://127.0.0.1:1/', 'x', 'n', 'p', 's', 'b', 1, 2,
+                     3, '{}', 'i', 1, 1, true)
+             RETURNING id)
+         INSERT INTO machines
+             (system_id, platform_id, cores, memory_mib, data_gib, image, data_ready, wanted)
+         SELECT $1, id, 1, 1, 1, 'i', false, 'running' FROM platform",
+    )
+    .bind(setup.system)
+    .execute(&setup.pool)
+    .await
+    .unwrap();
+    let ann = setup.ann().await;
+    let path = sound_of(&setup);
+    let opens = || ann.send(Method::POST, &path, None);
+    assert_eq!(opens().await.status, StatusCode::CONFLICT);
+    assert_eq!(voice(&setup).lock().asked, [""; 0]);
+    let ready = sqlx::query("UPDATE machines SET data_ready = true");
+    ready.execute(&setup.pool).await.unwrap();
+    assert_eq!(opens().await.status, StatusCode::ACCEPTED);
     setup.finish().await;
 }

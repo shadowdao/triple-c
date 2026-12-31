@@ -14,6 +14,7 @@ use std::convert::Infallible;
 use std::future::{pending, Future};
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, RawQuery, State};
@@ -26,6 +27,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::{
     interval_at, sleep, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior,
 };
@@ -70,6 +72,9 @@ const TOO_LONG: Close = (4408, "this call has lasted as long as one may");
 const FAILED: Close = (4502, "the sound does not work on the system");
 /// The person's call before this one does not end.
 const NOT_FREE: Close = (4429, "another call of yours has not ended yet");
+/// Calls count among the changes that a person makes, of which there are only so many a minute.
+/// A page that tries again by itself would use them up for all else that they do.
+const TOO_OFTEN: Close = (4430, "too many changes: wait a minute");
 
 /// Whether the person may call from this system, and if so whether it has what that needs.
 pub async fn show(
@@ -108,8 +113,9 @@ pub async fn open(
     let now = std::time::Instant::now();
     state.activity_limit.change(user.id, now)?;
     let agent = state.hub.agent(system.id)?;
+    let limit = state.call_timing.database;
     see_through(async move {
-        let (actor, system) = authorize(&state, &user, system.id).await?;
+        let (actor, system) = in_time(limit, authorize(&state, &user, system.id)).await?;
         // Before it is done, as it goes on by itself: the log must know of all that is installed.
         // Mostly all is there, and then nothing is done.
         let look = on_system::see_to(&agent, Do::Look).await?;
@@ -124,7 +130,8 @@ pub async fn open(
                 result: Outcome::Ok,
                 detail: json!({}),
             };
-            record(&state, entry).await?;
+            // Nor may it begin when nobody remembers any more that they asked for it.
+            in_time(limit, record(&state, entry)).await?;
         }
         let look = on_system::see_to(&agent, Do::Open).await?;
         Ok((StatusCode::ACCEPTED, Json(json!({ "sound": look }))))
@@ -166,10 +173,17 @@ pub async fn sound(
         let wanted = Wanted { right, terminal };
         let (mut sink, mut stream) = socket.split();
         let count = |room| place.becomes(room);
-        let close = wanted.keep(&mut sink, &mut stream, count).await;
-        if let (Some(close), Ok(socket)) = (close, sink.reunite(stream)) {
-            goodbye(socket, close, state.connect_timing.goodbye, || {}).await;
-        }
+        let mut start = None;
+        let ways = (&mut sink, &mut stream);
+        let (close, end) = wanted.keep(ways, count, &mut start).await;
+        let closing = async {
+            if let (Some(close), Ok(socket)) = (close, sink.reunite(stream)) {
+                goodbye(socket, close, state.connect_timing.goodbye, || {}).await;
+            }
+        };
+        // The page must know at once that nobody hears it any more, whatever becomes of the entry.
+        // And that does not wait for a browser: the service may be stopping.
+        tokio::join!(closing, wanted.record_end(start, end));
         drop(open);
     }))
 }
@@ -186,8 +200,37 @@ struct Admitted {
     room: TerminalRoom,
     /// Until it is dropped the person has no other call, and there is one less for others.
     call: (Call, Taken),
-    actor: Actor,
-    target: Target,
+    who: Who,
+}
+
+/// Who calls, and on what, for the activity log.
+type Who = (Actor, Target);
+
+/// The entry of a call's start while it is being written. That goes on when nobody waits for it
+/// any more: it could be there already, and then the one of the end has to be too.
+struct Start {
+    who: Who,
+    written: JoinHandle<Result<(), ApiError>>,
+}
+
+fn entry(action: &'static str, (actor, target): Who, detail: Value) -> Entry {
+    Entry {
+        actor,
+        action,
+        target: Some(target),
+        result: Outcome::Ok,
+        detail,
+    }
+}
+
+/// Does something with the database, but not for ever: it can be that a table is locked, and
+/// nothing else would end that.
+async fn in_time<T>(
+    limit: Duration,
+    what: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let done = timeout(limit, what).await;
+    done.context("the database does not answer in time")?
 }
 
 /// What is known of a call at its end.
@@ -200,39 +243,32 @@ struct Known {
 
 impl Wanted<'_> {
     /// Sees a call through. Returns how to close the browser's connection, or `None` if that is
-    /// lost. Once there is room for a call the connection counts as `count` says.
+    /// lost, and what there is to record of its end. Once there is room for a call the connection
+    /// counts as `count` says. `start` is left if it ends while that is being written.
     async fn keep(
         &self,
-        sink: &mut SplitSink<WebSocket, Message>,
-        stream: &mut SplitStream<WebSocket>,
+        (sink, stream): (
+            &mut SplitSink<WebSocket, Message>,
+            &mut SplitStream<WebSocket>,
+        ),
         count: impl FnOnce(TerminalRoom),
-    ) -> Option<Close> {
+        start: &mut Option<Start>,
+    ) -> (Option<Close>, Option<Entry>) {
         let used = watch::Sender::new(None);
-        let admitted = async { self.admit(count).await.map_err(Some) };
+        let admitted = async { self.admit(count, start).await.map_err(Some) };
         let admitted = match self.unless_over(&used, admitted).await {
             Ok(admitted) => admitted,
-            Err(close) => return close,
+            Err(close) => {
+                let who = start.as_ref().map(|start| start.who.clone());
+                return (close, who.map(|who| self.end(who, Duration::ZERO, close)));
+            }
         };
         let Admitted {
             agent,
             room,
             call: (call, seat),
-            actor,
-            target,
+            who,
         } = admitted;
-        let entry = |action, detail| Entry {
-            actor: actor.clone(),
-            action,
-            target: Some(target.clone()),
-            result: Outcome::Ok,
-            detail,
-        };
-        // Nothing ends this halfway: no call without its two entries.
-        let start = entry("start_call", json!({ "terminal": self.terminal }));
-        if let Err(error) = record(self.right.state, start).await {
-            return Some(close_for(error));
-        }
-
         let begun = Instant::now();
         let mut known = Known::default();
         let ways = (&mut *sink, stream);
@@ -246,21 +282,37 @@ impl Wanted<'_> {
         self.finish(&mut known, close).await;
         // Another call of the person waits for that, and nothing of this one is there any more.
         drop((known, seat, call));
-        let end = json!({
+        (close, Some(self.end(who, begun.elapsed(), close)))
+    }
+
+    fn end(&self, who: Who, lasted: Duration, close: Option<Close>) -> Entry {
+        let detail = json!({
             "terminal": self.terminal,
-            "seconds": begun.elapsed().as_secs(),
+            "seconds": lasted.as_secs(),
             "how": in_words(close),
         });
-        if record(self.right.state, entry("end_call", end))
-            .await
-            .is_err()
-        {
+        entry("end_call", who, detail)
+    }
+
+    /// Records the end of a call whose start is recorded.
+    async fn record_end(&self, start: Option<Start>, end: Option<Entry>) {
+        let Some(end) = end else { return };
+        if let Some(start) = start {
+            if !matches!(start.written.await, Ok(Ok(()))) {
+                return;
+            }
+        }
+        if self.record(end).await.is_err() {
             tracing::error!(
                 "the end of a call on {} is not recorded",
                 self.right.system.0
             );
         }
-        close
+    }
+
+    fn record(&self, entry: Entry) -> impl Future<Output = Result<(), ApiError>> + Send + 'static {
+        let state = self.right.state.clone();
+        async move { in_time(state.call_timing.database, record(&state, entry)).await }
     }
 
     /// Does `what` as long as the person may, and the service goes on.
@@ -278,8 +330,13 @@ impl Wanted<'_> {
     }
 
     /// Whether they may have a call here now. If so it takes over from another one of theirs,
-    /// and not before: a call that cannot be must not end one that is.
-    async fn admit(&self, count: impl FnOnce(TerminalRoom)) -> Result<Admitted, Close> {
+    /// and not before: a call that cannot be must not end one that is. Its start is recorded
+    /// then, before anything of it is in the system.
+    async fn admit(
+        &self,
+        count: impl FnOnce(TerminalRoom),
+        start: &mut Option<Start>,
+    ) -> Result<Admitted, Close> {
         let Right { state, user, .. } = self.right;
         let admitted = async {
             // The rule too. What else could have changed since the request is asked below.
@@ -287,40 +344,53 @@ impl Wanted<'_> {
             let agent = state.hub.agent(self.right.system)?;
             let found = terminals::find(&agent, self.terminal).await?;
             found.ok_or(ApiError::NotFound)?;
-            let (actor, system) = authorize(state, user, self.right.system).await?;
+            let limit = state.call_timing.database;
+            let (actor, system) = in_time(limit, authorize(state, user, self.right.system)).await?;
             let now = std::time::Instant::now();
             state.activity_limit.change(user.id, now)?;
-            Ok((agent, actor, system.target()))
+            let room = agent.terminal_room()?;
+            Ok((agent, room, (actor, system.target())))
         };
-        let (agent, actor, target) = match admitted.await {
+        let (agent, room, who) = match admitted.await {
             Ok(admitted) => admitted,
             Err(error) => return Err(self.why(error).await),
         };
         let call = state.calls.begin(user.id, self.right.system);
+        let begins = async {
+            let seat = match call.place(state.call_timing.takes_over).await {
+                Ok(seat) => seat,
+                Err(NoPlace::OfUser) => return Err(NOT_FREE),
+                Err(NoPlace::AtAll) => {
+                    state.hub.full().note("calls");
+                    return Err(FULL);
+                }
+            };
+            count(room.clone());
+            let terminal = json!({ "terminal": self.terminal });
+            let record = self.record(entry("start_call", who.clone(), terminal));
+            let who = who.clone();
+            let written = tokio::spawn(record);
+            let written = &mut start.insert(Start { who, written }).written;
+            let done = written.await;
+            *start = None;
+            match done
+                .context("an entry was not written")
+                .map_err(ApiError::from)
+            {
+                Ok(Ok(())) => Ok(seat),
+                Ok(Err(error)) | Err(error) => Err(self.why(error).await),
+            }
+        };
         let seat = tokio::select! {
             biased;
             () = call.is_taken() => return Err(TAKEN),
-            seat = call.place(state.call_timing.takes_over) => seat,
+            seat = begins => seat?,
         };
-        let seat = match seat {
-            Ok(seat) => seat,
-            Err(NoPlace::OfUser) => return Err(NOT_FREE),
-            Err(NoPlace::AtAll) => {
-                state.hub.full().note("calls");
-                return Err(FULL);
-            }
-        };
-        let room = match agent.terminal_room() {
-            Ok(room) => room,
-            Err(error) => return Err(self.why(error.into()).await),
-        };
-        count(room.clone());
         Ok(Admitted {
             agent,
             room,
             call: (call, seat),
-            actor,
-            target,
+            who,
         })
     }
 
@@ -334,6 +404,8 @@ impl Wanted<'_> {
                 LOST => NOT_YET,
                 close => close,
             },
+            ApiError::Forbidden => OFF,
+            ApiError::TooMany(_) => TOO_OFTEN,
             error => close_for(error),
         }
     }

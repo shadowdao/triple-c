@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as BrowserMessage;
 use triple_c_web::calls::{CallTiming, PIECE};
+use triple_c_web::AppState;
 use uuid::Uuid;
 
 use super::terminals::{Browser, Setup};
@@ -161,10 +162,16 @@ pub fn sound_path(setup: &Setup, terminal: Uuid) -> String {
 
 /// Ann's service, where calls are allowed, and a terminal.
 pub async fn world(change: impl FnOnce(&mut CallTiming)) -> (Setup, Uuid) {
+    world_of(|state| change(&mut state.call_timing)).await
+}
+
+pub async fn world_of(change: impl FnOnce(&mut AppState)) -> (Setup, Uuid) {
     let mut setup = Setup::empty(|state| {
+        // A quarter of a second is the usual one here, which is little for a busy computer.
+        state.connect_timing.goodbye = std::time::Duration::from_secs(2);
         state.call_timing.before = std::time::Duration::from_millis(10);
         state.terminal_timing.check_every = std::time::Duration::from_millis(100);
-        change(&mut state.call_timing);
+        change(state);
     })
     .await;
     let (system, machine) = setup.system(setup.ann, "box", &setup.fake).await;

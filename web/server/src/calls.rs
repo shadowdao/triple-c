@@ -81,6 +81,9 @@ pub struct CallTiming {
     pub takes_over: Duration,
     /// After how long without Claude a call was not picked up.
     pub unanswered: Duration,
+    /// How long the database has to answer when a call begins, and for each entry in the
+    /// activity log.
+    pub database: Duration,
 }
 
 impl Default for CallTiming {
@@ -94,6 +97,7 @@ impl Default for CallTiming {
             end: Duration::from_secs(5),
             takes_over: Duration::from_secs(10),
             unanswered: Duration::from_secs(25),
+            database: Duration::from_secs(5),
         }
     }
 }

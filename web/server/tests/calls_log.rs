@@ -24,8 +24,13 @@ fn piece(of: &[u8]) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_said_in_a_call_is_nowhere() {
     let log = Log::capture(Level::TRACE);
-    let (setup, terminal) = world(|timing| timing.unanswered = Duration::ZERO).await;
+    let (setup, terminal) = world(|timing| {
+        timing.unanswered = Duration::ZERO;
+        timing.database = Duration::from_secs(3);
+    })
+    .await;
     let voice = setup.fake.tmux().voice.clone();
+    let system = setup.system.0;
     voice.lock().is_quiet = true;
     for number in 0..3 {
         let mut browser = call(&setup, &setup.ann().await, terminal).await;
@@ -49,9 +54,22 @@ async fn what_is_said_in_a_call_is_nowhere() {
         }
         browser.over().await;
     }
+    // One whose end cannot be written down.
+    let mut browser = call(&setup, &setup.ann().await, terminal).await;
+    browser.is_ready().await;
+    let mut lock = setup.pool.begin().await.unwrap();
+    let table = sqlx::query("LOCK TABLE activity IN ACCESS EXCLUSIVE MODE");
+    table.execute(&mut *lock).await.unwrap();
+    browser.says(json!({ "type": "end" })).await;
+    browser.over().await;
+    // Only the system is connected still.
+    until(|| setup.state.sockets.len() == 1).await;
+    lock.rollback().await.unwrap();
     setup.finish().await;
 
     let log = log.take();
+    let unwritten = format!("the end of a call on {system} is not recorded");
+    assert_eq!(log.matches(&unwritten).count(), 1, "{log}");
     // Claude has never come. Once in a minute is enough.
     let missed = "a call was not picked up, Claude Code 2.1.300";
     assert_eq!(log.matches(missed).count(), 1, "{log}");

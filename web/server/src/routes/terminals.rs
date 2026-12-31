@@ -757,7 +757,6 @@ pub(super) fn close_for(error: ApiError) -> Close {
     match error {
         ApiError::Unauthenticated => OVER,
         ApiError::NotFound => GONE,
-        ApiError::Forbidden => OFF,
         ApiError::Unavailable(_) | ApiError::Absent(_) => LOST,
         ApiError::Starting(_) => NOT_YET,
         ApiError::Shut(_) => SHUT,

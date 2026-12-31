@@ -801,6 +801,58 @@ async fn an_empty_file_that_is_empty_no_more_is_another_one() {
     world.setup.finish().await;
 }
 
+/// How much comes in two seconds.
+async fn takes(answer: &mut Answer) -> usize {
+    let (begin, mut size) = (Instant::now(), 0);
+    let mut piece = vec![0; 1 << 16];
+    while begin.elapsed() < Duration::from_secs(2) {
+        size += answer.stream.read(&mut piece).await.unwrap();
+    }
+    size
+}
+
+/// Whoever calls on one system loads from another as fast as ever, also while they load from both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_costs_a_download_from_another_system_nothing() {
+    let world = World::new().await;
+    let tree = Tree::new();
+    let (other, _machine) = connect(&world.setup, world.setup.ann, "other", &tree).await;
+    // So much that neither comes to its end here.
+    for tree in [&world.tree, &tree] {
+        let large = fs::File::create(tree.path("workspace/large")).unwrap();
+        large.set_len(8 << 30).unwrap();
+    }
+    let path = tree.path("workspace/large");
+    let body = json!({ "path": path.to_str().unwrap() });
+    let prepare = format!("/api/systems/{}/files/download", other.0);
+    let reply = world.ann.send(Method::POST, &prepare, Some(body)).await;
+    let link = reply.json()["url"].as_str().unwrap().to_owned();
+    let mut free = world.get(&link, &[]).await;
+    assert_eq!(free.status, 200);
+    let mut held = world.begun().await;
+
+    let hub = world.setup.state.hub.clone();
+    let system = world.system;
+    let calls = async {
+        loop {
+            hub.agent(system).unwrap().is_called();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let loads = async {
+        // What was on its way by then still comes.
+        tokio::join!(takes(&mut held), takes(&mut free));
+        tokio::join!(takes(&mut held), takes(&mut free))
+    };
+    let (held, free) = tokio::select! {
+        () = calls => unreachable!(),
+        both = loads => both,
+    };
+    assert!(held < 2 << 20, "{held}");
+    assert!(free > 4 << 20, "{free}");
+    world.setup.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_makes_room_for_whoever_types() {
     let world = World::new().await;
@@ -812,11 +864,7 @@ async fn a_download_makes_room_for_whoever_types() {
     large.unwrap().set_len(8 << 30).unwrap();
     let mut answer = world.begun().await;
     let mut speed = async || {
-        let (begin, mut size) = (Instant::now(), 0);
-        let mut piece = vec![0; 1 << 16];
-        while begin.elapsed() < Duration::from_secs(2) {
-            size += answer.stream.read(&mut piece).await.unwrap();
-        }
+        let size = takes(&mut answer).await;
         assert_eq!(world.tree.knobs().sending, 1);
         size
     };
