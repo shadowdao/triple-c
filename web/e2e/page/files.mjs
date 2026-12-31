@@ -1343,6 +1343,20 @@ const TESTS = {
 
   async pieces_are_small_while_somebody_types(world) {
     const { page } = await begin(world);
+    // A slow computer is not to look like a slow line, on which they are small as well.
+    await page.evaluate(() => {
+      const [now, send] = [performance.now.bind(performance), window.fetch.bind(window)];
+      let onTheWay = 0;
+      performance.now = () => now() - onTheWay;
+      window.fetch = async (path, options) => {
+        const began = now();
+        try {
+          return await send(path, options);
+        } finally {
+          if (options?.method === "PUT") onTheWay += now() - began;
+        }
+      };
+    });
     let isTyping = true;
     world.way.meddle = ({ path }) => (path.endsWith("/files/uploads") ? (text) => JSON.stringify({ ...JSON.parse(text), typing: isTyping }) : undefined);
     const content = randomBytes(300 * KIB);

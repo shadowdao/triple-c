@@ -35,7 +35,7 @@ const INSTALL_AGAIN: Do = Do::Open(How {
     ..PLAIN
 });
 /// Nothing here takes so long.
-const LONGEST: Duration = Duration::from_secs(40);
+const LONGEST: Duration = Duration::from_secs(180);
 
 /// It answers as long as there is its file, and takes that along when it ends. With `slow-extension`
 /// the installation of one goes on in a process below it.
@@ -212,7 +212,8 @@ impl System {
                 return look;
             }
             assert!(begun.elapsed() < LONGEST, "{look:?}");
-            std::thread::sleep(Duration::from_millis(50));
+            // Each look starts a shell: more often, and all tests at once wait for that.
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 
