@@ -3,7 +3,7 @@
 // own: see ../../server/tests/browser.rs.
 
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 
 import { devices } from "playwright-core";
 
@@ -1039,11 +1039,11 @@ const TESTS = {
     // One question before what may be a secret, also behind a link with another name.
     const before = asks(world.way, "download");
     await view("notes");
-    await sees(page, "Its name looks as if there were a key or a password in it.");
+    await sees(page, "By its name or folder, there may be a key or a password in it.");
     check(asks(world.way, "download") === before, "it was got without a question");
     await close();
     const secret = await view(".env");
-    await sees(page, "Its name looks as if there were a key or a password in it.");
+    await sees(page, "By its name or folder, there may be a key or a password in it.");
     check(asks(world.way, "download") === before, "it was got without a question");
     await until("somebody has read it", async () => {
       const again = secret.getByRole("button", { name: "View all the same" });
@@ -1079,6 +1079,158 @@ const TESTS = {
     const again = page.waitForEvent("download");
     await button(other, "Download").click();
     await again;
+  },
+
+  async a_folder_is_downloaded_as_a_zip(world) {
+    const { page } = await begin(world, () => {
+      mkdirSync(at("workspace/shop/src"), { recursive: true });
+      put("workspace/shop/a.txt", "hello");
+      symlinkSync("a.txt", at("workspace/shop/link"));
+      symlinkSync("shop", at("workspace/current"));
+      put("workspace/file");
+    });
+    const packs = "Download as .zip";
+    // As a download comes, without a proxy that waits for all of it.
+    world.way.pipes = ({ method, url }) => method === "GET" && url.includes("/files/zip");
+    const get = async (name, before = () => {}) => {
+      const asked = await menu(page, name);
+      const coming = page.waitForEvent("download");
+      await before(asked);
+      await button(asked, packs).click();
+      return coming;
+    };
+    const download = await get("shop");
+    check(download.suggestedFilename() === "shop.zip", `it is called ${download.suggestedFilename()}`);
+    check((await download.failure()) === null, "it failed");
+    const zip = readFileSync(await download.path());
+    check(zip.includes("shop/a.txt") && zip.includes("What is not in this zip.txt") && zip.includes("PK\x05\x06"), "it is no zip of it");
+    await closed(page);
+    await sees(page, "Your browser downloads shop.zip now: 2 files and folders with 5 bytes, which are packed on the way.");
+    await sees(page, "What is left out, such as links, is named in a list in the zip.");
+    await shoot(page, "zip-comes");
+    // Of a link the folder where it leads, with the name of the link.
+    check((await get("current")).suggestedFilename() === "current.zip", "a link gives something else");
+    const single = await menu(page, "file");
+    check(!(await single.getByRole("button", { name: packs }).isVisible()), "a file can be packed");
+    await button(single, "Close").click();
+
+    // One that breaks off is shown as failed, and not as done.
+    put("workspace/shop/z");
+    world.way.meddle = ({ method, path }) =>
+      method === "POST" && path.endsWith("/files/zip")
+        ? (text) => {
+            truncateSync(at("workspace/shop/z"), 5 * 1024 ** 3);
+            return text;
+          }
+        : undefined;
+    const broken = await get("shop");
+    check((await broken.failure()) !== null, "nobody sees that it is not whole");
+    await sees(page, "If your browser says that it failed, nothing of it can be used: download it anew.");
+
+    // By now it is too large.
+    const large = await menu(page, "shop");
+    await button(large, packs).click();
+    await sees(
+      page,
+      "It cannot be downloaded: this folder is too large: at most 4 GB can be downloaded as a zip; choose a folder inside it. The largest in it is the file z, which can be downloaded by itself.",
+    );
+    truncateSync(at("workspace/shop/z"), 17 * 1024 ** 3);
+    await button(large, packs).click();
+    await sees(page, "The largest in it is the file z, which is too large to be downloaded here.");
+    world.way.meddle = ({ path }) =>
+      path.endsWith("/files/zip") ? { status: 409, body: { error: "this folder has too much in it", code: "too_many", largest: "node_modules" } } : undefined;
+    await button(large, packs).click();
+    await sees(page, "It cannot be downloaded: this folder has too much in it. Most of it is in node_modules.");
+    await shoot(page, "zip-too-large");
+    await button(large, "Close").click();
+  },
+
+  async keys_in_a_folder_are_asked_about_before_it_is_packed(world) {
+    const { page } = await begin(world, () => {
+      mkdirSync(at("workspace/shop/certs"), { recursive: true });
+      put("workspace/shop/.env", "KEY=x");
+      put("workspace/shop/certs/server.pem", "x");
+      put("workspace/shop/a.txt");
+      mkdirSync(at("workspace/late"));
+      put("workspace/late/a.txt");
+      mkdirSync(at("workspace/one"));
+      for (let number = 10; number < 33; number += 1) put(`workspace/one/${number}.key`);
+      mkdirSync(at("workspace/single"));
+      put("workspace/single/id_rsa");
+    });
+    const gets = () => world.way.asked.filter(({ method, path }) => method === "GET" && path.includes("/files/zip")).length;
+    const got = async (asked, answer) => {
+      const coming = page.waitForEvent("download");
+      await until("somebody has read it", async () => {
+        const one = asked.getByRole("button", { name: answer });
+        if (await one.isVisible()) await one.click();
+        await pause(TOO_SOON);
+        return !(await asked.isVisible());
+      });
+      return readFileSync(await (await coming).path());
+    };
+    // Nobody was asked about one that is written only after the count.
+    world.way.meddle = ({ method, path }) =>
+      method === "POST" && path.endsWith("/files/zip")
+        ? (text) => {
+            put("workspace/late/.env", "KEY=x");
+            return text;
+          }
+        : undefined;
+    const late = await menu(page, "late");
+    const lateComes = page.waitForEvent("download");
+    await button(late, "Download as .zip").click();
+    const zip = readFileSync(await (await lateComes).path());
+    check(zip.includes("late/a.txt") && !zip.includes("late/.env") && zip.includes("What is not in this zip.txt"), "a key came without a question");
+    world.way.meddle = () => undefined;
+    await closed(page);
+
+    const asked = await menu(page, "shop");
+    // The second press of a double click comes just when the question does.
+    await page.evaluate(() => {
+      new MutationObserver((_, observer) => {
+        const button = [...document.querySelectorAll("dialog button")].find((one) => one.textContent === "Leave them out");
+        if (!button) return;
+        observer.disconnect();
+        button.click();
+        window.wasPressed = true;
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+    await button(asked, "Download as .zip").click();
+    await sees(page, "By their names or folders, 2 files in it may have a key or a password in them. A download leaves a copy on this device.");
+    const names = await asked.getByRole("listitem").allTextContents();
+    check(names.join() === ".env,certs/server.pem", names.join());
+    await hasFocus(page, "Leave them out");
+    check(await page.evaluate(() => window.wasPressed), "nothing was pressed");
+    check((await asked.isVisible()) && gets() === 1, "it came without an answer");
+    await shoot(page, "zip-keys");
+    const without = await got(asked, "Leave them out");
+    check(without.includes("shop/a.txt") && !without.includes("shop/.env") && !without.includes("server.pem"), "a key is in it");
+    await sees(page, "is named in a list in the zip");
+    const again = await menu(page, "shop");
+    await button(again, "Download as .zip").click();
+    const all = await got(again, "Download all of it");
+    check(all.includes("shop/.env") && all.includes("shop/certs/server.pem"), "it is not all of it");
+    check(gets() === 3, `${gets()} were asked for`);
+
+    const many = await menu(page, "one");
+    await button(many, "Download as .zip").click();
+    await sees(page, "By their names or folders, 23 files");
+    check((await many.getByRole("listitem").count()) === 21, "too many names are said");
+    await sees(page, "and 3 more");
+    await button(many, "Close").click();
+    const single = await menu(page, "single");
+    await button(single, "Download as .zip").click();
+    await sees(page, "By its name or folder, one file in it may have a key or a password in it.");
+    await button(single, "Close").click();
+    check(gets() === 3, "one came although it was closed");
+
+    world.way.meddle = ({ path }) => (path.endsWith("/files/list") ? (text) => JSON.stringify({ ...JSON.parse(text), allowed: "upload" }) : undefined);
+    await button(page, "Refresh").click();
+    await sees(page, "The settings let files be uploaded here, and nothing be viewed or downloaded.");
+    const upload = await menu(page, "shop");
+    await sees(page, "The settings do not let it be downloaded here.");
+    check(!(await upload.getByRole("button", { name: "Download as .zip" }).isVisible()), "it offers what cannot be done");
   },
 
   async files_are_uploaded_in_pieces(world) {
@@ -1191,6 +1343,20 @@ const TESTS = {
 
   async pieces_are_small_while_somebody_types(world) {
     const { page } = await begin(world);
+    // A slow computer is not to look like a slow line, on which they are small as well.
+    await page.evaluate(() => {
+      const [now, send] = [performance.now.bind(performance), window.fetch.bind(window)];
+      let onTheWay = 0;
+      performance.now = () => now() - onTheWay;
+      window.fetch = async (path, options) => {
+        const began = now();
+        try {
+          return await send(path, options);
+        } finally {
+          if (options?.method === "PUT") onTheWay += now() - began;
+        }
+      };
+    });
     let isTyping = true;
     world.way.meddle = ({ path }) => (path.endsWith("/files/uploads") ? (text) => JSON.stringify({ ...JSON.parse(text), typing: isTyping }) : undefined);
     const content = randomBytes(300 * KIB);

@@ -364,19 +364,19 @@ async fn hold_stuck(
     id: MoveId,
 ) -> Result<Stuck, ApiError> {
     systems::lock(tx, system.id).await?;
-    let found: Option<Stuck> = sqlx::query_as(
+    let query = format!(
         "SELECT is_placing, placed IS NOT NULL AS is_placed, back IS NOT NULL AS is_back,
-             format = 2 AND coalesce((back->>'stayed')::bigint > 0, false) AS can_go_back, work,
-             failure IS NOT NULL AS has_failed
+             {CAN_GO_BACK} AS can_go_back, work, failure IS NOT NULL AS has_failed
          FROM moves WHERE id = $1 AND system_id = $2 AND owner_id = $3 AND state <> 'waiting'
-         FOR UPDATE",
-    )
-    .bind(id)
-    .bind(system.id)
-    .bind(user.id)
-    .fetch_optional(&mut **tx)
-    .await
-    .context("cannot look up a move")?;
+         FOR UPDATE"
+    );
+    let found: Option<Stuck> = sqlx::query_as(sql(query))
+        .bind(id)
+        .bind(system.id)
+        .bind(user.id)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("cannot look up a move")?;
     found.ok_or(ApiError::NotFound)
 }
 
@@ -486,6 +486,9 @@ pub struct Listed {
     #[sqlx(flatten)]
     #[serde(flatten)]
     pub progress: Progress,
+    /// Something of the project stayed when it was taken back, and that can be tried again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_take_back_again: bool,
 }
 
 /// How far a move is, for its app and for its owner. Whatever is a word in it is one that
@@ -518,6 +521,9 @@ pub struct Progress {
 /// The same in a query.
 const STEPS: &str = "CASE WHEN work IN ('place', 'take-back') THEN steps_seen END AS steps";
 
+/// Whether taking back can be asked for once more.
+const CAN_GO_BACK: &str = "(format = 2 AND coalesce((back->>'stayed')::bigint > 0, false))";
+
 /// The moves into a system of `user`, the newest first, without codes that were not used in
 /// time.
 pub async fn list(
@@ -528,7 +534,8 @@ pub async fn list(
 ) -> Result<Vec<Listed>> {
     let query = format!(
         "SELECT id, state, created_at, started_at, used_at, ended_at, plan_files, plan_bytes,
-             unpacked, work, failure, is_placing, placed, back, sent + received AS arrived, {STEPS}
+             unpacked, work, failure, is_placing, placed, back, sent + received AS arrived, {STEPS},
+             {CAN_GO_BACK} AS can_take_back_again
          FROM moves
          WHERE system_id = $1 AND owner_id = $2 AND (state <> 'waiting' OR created_at > $3)
          ORDER BY created_at DESC, id LIMIT $4"

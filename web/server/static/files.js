@@ -23,10 +23,8 @@ const MOST_PIXELS = 50_000_000;
 const PICTURES = /\.(png|jpe?g|gif|webp)$/i;
 // The longest side of a picture as it is drawn, in pixels.
 const LONGEST_DRAWN = 4096;
-// Names behind which a key or a password may be.
-const SECRETS = /^\.env|^\.netrc$|^\.git-credentials$|^\.?credentials|^id_(?!.*\.pub$)|\.(pem|key|p12|pfx|kdbx)$/i;
 const LOOKS_SECRET =
-  "Its name looks as if there were a key or a password in it. Whoever sees your screen would see it, and a download leaves a copy on this device.";
+  "By its name or folder, there may be a key or a password in it. Whoever sees your screen would see it, and a download leaves a copy on this device.";
 // After a list was drawn, the second half of a double click opens nothing in it.
 const DRAWN = 500;
 let filesDrawnAt = -Infinity;
@@ -725,6 +723,33 @@ function addFiles(place, first, base, beside = null) {
     });
   };
 
+  const startDownload = ({ url, name }) => {
+    const link = added(document.body, "a", "");
+    link.href = url;
+    link.download = name;
+    link.click();
+    link.remove();
+  };
+
+  // Of a zip only the browser knows how far it is, and whether it broke off.
+  const whatComes = ({ name, count, size, left }, isWithout) => {
+    const out = Object.values(left).reduce((sum, one) => sum + one, 0);
+    const parts = [
+      `Your browser downloads ${name} now: ${count.toLocaleString("en")} ${count === 1 ? "file or folder" : "files and folders"} with ${sizeOf(size)}, which are packed on the way.`,
+      left.not_allowed ? `${left.not_allowed.toLocaleString("en")} of what is in it you may not read.` : "",
+      out > 0 || isWithout ? `What is left out, such as links, is named in a list in the zip.` : "",
+      "If your browser says that it failed, nothing of it can be used: download it anew.",
+    ];
+    return parts.filter(Boolean).join(" ");
+  };
+
+  // Of a folder that is too large for a zip. The last is null if the most is in a folder.
+  const whereMost = ({ largest, largest_can_come_alone: canComeAlone }) => {
+    if (typeof canComeAlone !== "boolean") return `Most of it is in ${largest}`;
+    const rest = canComeAlone ? "can be downloaded by itself" : "is too large to be downloaded here";
+    return `The largest in it is the file ${largest}, which ${rest}`;
+  };
+
   // What can be done with one of them.
   const showEntry = (entry) => {
     const { kind, shown, size, changed: at, to, path, from } = entry;
@@ -738,22 +763,23 @@ function addFiles(place, first, base, beside = null) {
       at ? `Changed ${moment(at)}.` : "",
     ];
     added(form, "p", about.filter(Boolean).join(" "), "seen");
-    // A link can have a harmless name.
-    const looksSecret = [shown, to?.split("/").at(-1) ?? ""].some((one) => SECRETS.test(one));
     const isAllowed = from.allowed === "allowed" || from.allowed === "download";
     const isPicture = PICTURES.test(shown);
     const most = isPicture ? MOST_PICTURE : MOST_TEXT;
     const isShowable = kind !== "file" || size === null || size <= most;
     const warning = added(form, "p", "", "why");
     warning.role = "status";
-    if (isFile && !isAllowed) added(form, "p", "The settings do not let it be viewed or downloaded here.", "hint");
+    const isFolder = (kind === "link" ? leads : kind) === "folder";
+    if ((isFile || isFolder) && !isAllowed) {
+      added(form, "p", `The settings do not let it be ${isFolder ? "" : "viewed or "}downloaded here.`, "hint");
+    }
     const trouble = addProblem(form);
     const actions = added(form, "div", "", "actions");
     let askedAt = -Infinity;
     // One question before the first of the two.
     const isMeant = (button) => {
       if (isTooSoon(button, askedAt)) return false;
-      if (!looksSecret || warning.textContent) return true;
+      if (!entry.looks_secret || warning.textContent) return true;
       warning.textContent = LOOKS_SECRET;
       for (const one of [view, get]) one.textContent = `${one.textContent} all the same`;
       askedAt = performance.now();
@@ -786,13 +812,50 @@ function addFiles(place, first, base, beside = null) {
       const run = async () => (found = await plainly(change("POST", `${files}/download`, { path }), true));
       if (!(await once(get, "Preparing", trouble, "It cannot be downloaded", run)) || !dialog.open) return;
       dialog.close();
-      const link = added(document.body, "a", "");
-      link.href = found.url;
-      link.download = found.name;
-      link.click();
-      link.remove();
+      startDownload(found);
       setText(said, `Your browser downloads ${shown} now. You can go on here meanwhile.`);
     });
+    const pack = addedButton(actions, "Download as .zip", "primary", async () => {
+      let found = null;
+      const run = async () => {
+        try {
+          return (found = await plainly(change("POST", `${files}/zip`, { path }), true));
+        } catch (error) {
+          if (error.largest) error.message += `. ${whereMost(error)}`;
+          throw error;
+        }
+      };
+      if (!(await once(pack, "Counting", trouble, "It cannot be downloaded", run)) || !dialog.open) return;
+      const starts = (url, isWithout) => {
+        dialog.close();
+        startDownload({ url, name: found.name });
+        setText(said, whatComes(found, isWithout));
+      };
+      const count = found.secrets.length + found.more_secrets;
+      // Without what is written there only now: nobody was asked about that.
+      if (count === 0) return starts(found.url_without_secrets, false);
+      warning.textContent =
+        `${count === 1 ? "By its name or folder, one file" : `By their names or folders, ${count.toLocaleString("en")} files`} in it may have a key or a password in ` +
+        `${count === 1 ? "it" : "them"}. A download leaves a copy on this device.`;
+      const names = document.createElement("ul");
+      names.className = "secret-names";
+      for (const name of found.secrets) added(names, "li", name);
+      if (found.more_secrets) added(names, "li", `and ${found.more_secrets.toLocaleString("en")} more`);
+      warning.after(names);
+      const askedAt = performance.now();
+      const choices = [
+        ["Leave them out", "primary", () => starts(found.url_without_secrets, true)],
+        ["Download all of it", "", () => starts(found.url, false)],
+      ].map(([text, className, act]) => {
+        const button = addedButton(actions, text, className, () => isTooSoon(button, askedAt) || act());
+        return button;
+      });
+      pack.hidden = true;
+      rename.hidden = true;
+      actions.prepend(...choices);
+      choices[0].focus();
+    });
+    pack.hidden = !(isFolder && isAllowed);
     view.hidden = !(isFile && isAllowed && isShowable);
     get.hidden = !(isFile && isAllowed);
     if (isFile && isAllowed && !isShowable) {

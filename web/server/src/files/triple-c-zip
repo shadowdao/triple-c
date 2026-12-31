@@ -1,0 +1,427 @@
+"""Packs a folder of a system for the pages of Triple-C Web. It is sent along behind
+triple-c-browse, for these calls only, and uses what is in there.
+
+  weigh FOLDER             how much is in a folder, and what of it would not come along
+  zip FOLDER WHICH         the folder as a zip file. WHICH is `all`, or `careful`: without files
+                           that often hold a key
+
+`zip` goes on after its line as `send` does: it sends as much as it was granted, and ends when
+nobody listens. Nothing of it is written to a disk or kept: each piece of a file is packed and
+sent. It ends with 0 only if all of it was sent. Else the directory is missing with which a zip
+ends, so that no program takes what has come for the whole.
+
+What must hold, whatever is there and whatever changes meanwhile:
+- No link is followed: each folder is opened from the one that it is in, and each file too.
+- What the kernel makes up, such as /proc, is not read. It has no end.
+- Whatever is not in the zip is named in a file in it.
+- No name in it leads out of the folder in which somebody unpacks it.
+"""
+
+import struct
+import zipfile
+import zlib
+
+MOST_PACKED = 50_000
+MOST_PACKED_BYTES = 4 << 30
+MOST_DEPTH = 100
+# How far it is counted, with what is left out, and for how many seconds, to say what has the most.
+MOST_COUNTED = 500_000
+COUNTS = 7
+# Of names in one answer, or of each kind in the zip.
+MOST_NAMED = 20
+MOST_NAMED_BYTES = 200
+MOST_LISTED = 1_000
+# Of a name, in bytes: no longer one can be given to a file on Linux.
+MOST_NAME = 255
+
+# As for a single download: see `to_save_as` in names.rs.
+ODD = re.compile(
+    "[\0-\x1f\x7f-\x9f\\\\<>:\"/|?*\ufffd\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f"
+    "\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0e\ufeff\uffa0\ufff0-\ufffb\U0001bca0-\U0001bca3"
+    "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
+DEVICE = re.compile("(CON|PRN|AUX|NUL|(COM|LPT)[0-9¹²³])", re.IGNORECASE)
+MADE_UP = {
+    b"autofs", b"binfmt_misc", b"bpf", b"cgroup", b"cgroup2", b"configfs", b"debugfs", b"devpts", b"fusectl",
+    b"mqueue", b"nsfs", b"proc", b"pstore", b"securityfs", b"sysfs", b"tracefs",
+}
+
+NOT_HERE = "What is not in this zip.txt"
+WHY = {
+    "secret": "Files in which there may be a key or a password, by their names or folders. They were left out:",
+    "not-allowed": "You may not read these:",
+    "link": "Links. They are not followed, and this is where they lead:",
+    "upload": "Uploads that are not finished:",
+    "special": "Pipes, sockets and devices, which are no files:",
+    "made-up": "Folders that the kernel makes up:",
+    "deep": f"Folders that are in more than {MOST_DEPTH} others:",
+    "failed": "These were gone, or could not be read:",
+    "part": "Only the beginning of these is here, since the rest could not be read:",
+    "unsized": "These are empty here, although something was in them when they were read:",
+    "changed": "These are here, but were changed while they were read, so they may be damaged:",
+    "renamed": "These are here with another name, since not every computer takes theirs:",
+}
+
+
+class Unheard(Exception):
+    """Nobody listens, or one that was told so goes on."""
+
+
+def made_up():
+    """The numbers of the disks that are none."""
+    found = set()
+    with open("/proc/self/mountinfo", "rb") as mounts:
+        for line in mounts:
+            about, _, kind = line.partition(b" - ")
+            if kind.split(b" ")[0] in MADE_UP:
+                major, minor = about.split(b" ")[2].split(b":")
+                found.add(os.makedev(int(major), int(minor)))
+    return found
+
+
+class Found:
+    """Something in the folder: its names from there on, and either what kind of thing it is
+    (`file`, `folder`) or why it is not taken, as in WHY."""
+
+    def __init__(self, names, kind, about=None, folder=None, more=b""):
+        self.names, self.kind, self.about, self.folder, self.more = names, kind, about, folder, more
+
+
+def why_not(error):
+    return "not-allowed" if error.errno in (errno.EACCES, errno.EPERM) else "failed"
+
+
+def everything(descriptor, are_none, names=()):
+    """All that is below a folder, files first. `folder` of each is open until the next one."""
+    try:
+        with os.scandir(descriptor) as entries:
+            some = [os.fsencode(entry.name) for _, entry in zip(range(MOST_COUNTED + 1), entries)]
+    except OSError as error:
+        yield Found(names, why_not(error))
+        return
+    folders = []
+    for name in sorted(some):
+        its = (*names, name)
+        try:
+            about = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            to = os.readlink(name, dir_fd=descriptor) if stat.S_ISLNK(about.st_mode) else b""
+        except OSError as error:
+            yield Found(its, why_not(error))
+            continue
+        if stat.S_ISDIR(about.st_mode):
+            folders.append((name, about))
+        elif stat.S_ISLNK(about.st_mode):
+            yield Found(its, "link", more=to)
+        elif not stat.S_ISREG(about.st_mode):
+            yield Found(its, "special")
+        elif name.startswith(BESIDE):
+            yield Found(its, "upload")
+        else:
+            yield Found(its, "file", about, descriptor)
+    for name, about in folders:
+        its = (*names, name)
+        if name == UPLOADS or about.st_dev in are_none or len(names) >= MOST_DEPTH:
+            yield Found(its, "upload" if name == UPLOADS else "deep" if about.st_dev not in are_none else "made-up")
+            continue
+        try:
+            inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=descriptor)
+        except OSError as error:
+            yield Found(its, why_not(error))
+            continue
+        try:
+            yield Found(its, "folder", about, inner)
+            yield from everything(inner, are_none, its)
+        finally:
+            os.close(inner)
+
+
+def row_of(names):
+    """For an answer: where it is, from the folder on. The end tells more than the beginning."""
+    path = b"/".join(names)
+    if len(path) > MOST_NAMED_BYTES:
+        # Not from the middle of a character on.
+        path = "\u2026".encode() + path[3 - MOST_NAMED_BYTES :].lstrip(bytes(range(0x80, 0xC0)))
+    return path.decode("utf-8", "replace")
+
+
+def largest_of(inside, by, at_top, file):
+    """What in the folder has the most, and its size if it is a file. None if so many things are at
+    the top itself that no folder has more."""
+    name = max(inside, key=lambda name: inside[name][by], default=None)
+    most = 0 if name is None else inside[name][by]
+    if by == 1 and file[0] > most:
+        return file[1], file[0]
+    if most == 0 or by != 1 and at_top[by] > most:
+        return None, None
+    return name, None
+
+
+def weigh(folder):
+    # Whoever works in the system goes first.
+    os.nice(10)
+    descriptor, place = opened(folder, os.O_RDONLY)
+    end = time.monotonic() + COUNTS
+    count, size, are_all, secrets, more_secrets = 0, 0, True, [], 0
+    # Of each folder at the top, files and folders, bytes, and all things with those that are left
+    # out. The same of what is at the top itself, and the largest file there.
+    left, inside, at_top, file = {}, {}, [0, 0, 0], (0, None)
+    for one in everything(descriptor, made_up()):
+        if count + sum(left.values()) >= MOST_COUNTED or time.monotonic() > end:
+            are_all = False
+            break
+        kind = one.kind
+        if kind == "file" and not os.access(one.names[-1], os.R_OK, dir_fd=one.folder):
+            kind = "not-allowed"
+        is_below = len(one.names) > 1 or kind == "folder"
+        of = inside.setdefault(one.names[0], [0, 0, 0]) if is_below else at_top
+        of[2] += 1
+        if kind not in ("file", "folder"):
+            left[kind] = left.get(kind, 0) + 1
+            continue
+        bytes_of = one.about.st_size if kind == "file" else 0
+        count, size = count + 1, size + bytes_of
+        of[0], of[1] = of[0] + 1, of[1] + bytes_of
+        if not is_below and bytes_of > file[0]:
+            file = bytes_of, one.names[0]
+        if kind == "file" and is_secret(b"/".join((place, *one.names))):
+            if len(secrets) < MOST_NAMED:
+                secrets.append(row_of(one.names))
+            else:
+                more_secrets += 1
+    by = 0 if count > MOST_PACKED else 1 if size > MOST_PACKED_BYTES else 2
+    largest, largest_file = largest_of(inside, by, at_top, file)
+    return {
+        "count": count,
+        "size": size,
+        "are_all": are_all,
+        "fits": are_all and count <= MOST_PACKED and size <= MOST_PACKED_BYTES,
+        "largest": None if largest is None else row_of([largest]),
+        "largest_file": largest_file,
+        "secrets": secrets,
+        "more_secrets": more_secrets,
+        "left": left,
+    }
+
+
+class Granted:
+    """What `zipfile` writes to: it waits until so much is wanted."""
+
+    def __init__(self):
+        self.granted, self.begun, self.is_over = 0, b"", False
+        self.out = sys.stdout.fileno()
+        os.set_blocking(self.out, False)
+
+    def look(self, writes):
+        """Waits for one of them: that more is granted, or that something can be written."""
+        poll = select.poll()
+        poll.register(0, select.POLLIN)
+        if writes:
+            poll.register(self.out, select.POLLOUT)
+        ready = dict(poll.poll())
+        if 0 in ready:
+            told = os.read(0, 4096)
+            *lines, self.begun = (self.begun + told).split(b"\n")
+            if not told or len(self.begun) > 20:
+                self.is_over = True
+                raise Unheard
+            self.granted += sum(int(line) for line in lines)
+        return self.out in ready
+
+    def write(self, data):
+        # Also what is written when a broken zip is closed: it would look whole.
+        if self.is_over:
+            raise Unheard
+        rest = memoryview(data)
+        while rest:
+            if self.look(self.granted > 0):
+                done = os.write(self.out, rest[: self.granted])
+                rest, self.granted = rest[done:], self.granted - done
+        return len(data)
+
+    def flush(self):
+        pass
+
+
+def cut(text, most):
+    """At most so many bytes of it, and no half of a character."""
+    return text.encode()[:most].decode("utf-8", "ignore")
+
+
+def saved_as(name):
+    """A name that every computer takes."""
+    clean = ODD.sub("_", name.decode("utf-8", "replace")).rstrip(". ").lstrip(" ")
+    stem = clean.split(".")[0].rstrip()
+    if not clean:
+        return "download"
+    return cut(f"_{clean}", MOST_NAME).rstrip(". ") if DEVICE.fullmatch(stem) else clean
+
+
+class Zip:
+    def __init__(self, out, top):
+        self.top = top or b"/"
+        self.out, self.file = out, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED)
+        # The names that are given in each folder, and those of the folders.
+        self.taken, self.folders = {}, {(): saved_as(top) + "/"}
+        self.why, self.count = {}, 0
+
+    def name_of(self, names):
+        above = self.folders[names[:-1]]
+        taken = self.taken.setdefault(names[:-1], set())
+        plain = saved_as(names[-1])
+        name, number = plain, 1
+        # Some computers take no two names that differ only in this.
+        while name.casefold() in taken:
+            number += 1
+            begin, dot, end = plain.rpartition(".")
+            # A long end is none that says what kind of file it is.
+            is_kind = begin and dot and len(end.encode()) <= 50
+            begin, end = (begin, f" ({number}).{end}") if is_kind else (plain, f" ({number})")
+            name = cut(begin, MOST_NAME - len(end.encode())) + end
+        taken.add(name.casefold())
+        if os.fsencode(name) != names[-1]:
+            self.leave("renamed", names, os.fsencode(name))
+        return above + name
+
+    def leave(self, why, names, more=b""):
+        some = self.why.setdefault(why, [0, []])
+        some[0] += 1
+        if len(some[1]) < MOST_LISTED:
+            some[1].append(b"/".join((self.top, *names)) + (b"  ->  " + more if more else b""))
+
+    def info(self, name, about):
+        try:
+            day = time.localtime(about.st_mtime)[:6]
+        except (OverflowError, OSError, ValueError):
+            day = (0,)
+        info = zipfile.ZipInfo(name, day if 1980 <= day[0] <= 2107 else (1980, 1, 1, 0, 0, 0))
+        if 0 <= about.st_mtime < 1 << 31:
+            # The same by a clock that is nowhere another one.
+            info.extra = struct.pack("<HHBl", 0x5455, 5, 1, int(about.st_mtime))
+        info.external_attr = (about.st_mode & 0o170777) << 16
+        return info
+
+    def add_folder(self, names, about):
+        if names:
+            self.folders[names] = self.name_of(names) + "/"
+        info = self.info(self.folders[names], about)
+        info.external_attr |= 0x10
+        info.CRC, info.header_offset = 0, self.file.fp.tell()
+        # As `ZipFile.mkdir` of newer ones: without the sizes behind it that a file has, which
+        # not every program can read of something that is not packed.
+        self.file._didModify = True
+        self.file.filelist.append(info)
+        self.file.NameToInfo[info.filename] = info
+        self.file.fp.write(info.FileHeader(False))
+        self.file.start_dir = self.file.fp.tell()
+
+    def add_file(self, one):
+        try:
+            found = os.open(one.names[-1], os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=one.folder)
+            try:
+                if not stat.S_ISREG(os.fstat(found).st_mode):
+                    return self.leave("failed", one.names)
+                descriptor = os.open(b"/proc/self/fd/%d" % found, os.O_RDONLY | os.O_CLOEXEC)
+            finally:
+                os.close(found)
+        except OSError as error:
+            return self.leave(why_not(error), one.names)
+        try:
+            return self.add_opened(one, descriptor)
+        finally:
+            os.close(descriptor)
+
+    def add_opened(self, one, descriptor):
+        about = os.fstat(descriptor)
+        try:
+            piece = os.read(descriptor, PIECE)
+        except OSError:
+            return self.leave("failed", one.names)
+        self.count += about.st_size
+        if self.count > MOST_PACKED_BYTES:
+            raise Stop("too-large")
+        info = self.info(self.name_of(one.names), about)
+        info.compress_type, info.file_size = zipfile.ZIP_DEFLATED, about.st_size
+        # What is packed already only takes time. In a zip that is made as it is sent, not every
+        # program can read files that are not packed at all.
+        info._compresslevel = 3 if len(zlib.compress(piece, 1)) < 0.9 * len(piece) else 0
+        left, is_part = about.st_size, False
+        with self.file.open(info, "w") as to:
+            while piece and left:
+                to.write(piece[:left])
+                left -= min(left, len(piece))
+                try:
+                    piece = os.read(descriptor, PIECE)
+                except OSError:
+                    is_part = True
+                    break
+        if is_part:
+            return self.leave("part", one.names)
+        if piece and not about.st_size:
+            return self.leave("unsized", one.names)
+        if version_of(os.fstat(descriptor)) != version_of(about):
+            self.leave("changed", one.names)
+        return None
+
+    def end(self):
+        if self.why:
+            lines = []
+            for why, title in WHY.items():
+                count, some = self.why.get(why, (0, ()))
+                if count:
+                    lines += [title, *(f"  {marked(path)}" for path in some)]
+                    lines += [f"  and {count - len(some)} more"] if count > len(some) else []
+                    lines.append("")
+            info = zipfile.ZipInfo(NOT_HERE, time.localtime()[:6])
+            info.compress_type, info.external_attr = zipfile.ZIP_DEFLATED, (stat.S_IFREG | 0o644) << 16
+            self.file.writestr(info, "\r\n".join(lines))
+        self.file.close()
+
+
+def marked(path):
+    return re.sub("[\0-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]", "\ufffd", path.decode("utf-8", "replace"))
+
+
+def packed(folder, which):
+    descriptor, place = opened(folder, os.O_RDONLY)
+    are_none = made_up()
+    os.nice(10)
+    os.write(sys.stdout.fileno(), in_line({"ok": True}) + b"\n")
+    out = Granted()
+    try:
+        whole = Zip(out, folder.rstrip(b"/").rpartition(b"/")[2])
+        count, seen = 0, 0
+        whole.add_folder((), os.fstat(descriptor))
+        for one in everything(descriptor, are_none):
+            count, seen = count + (one.kind in ("file", "folder")), seen + 1
+            if count > MOST_PACKED or seen > MOST_COUNTED:
+                raise Stop("too-large")
+            if one.kind == "folder":
+                whole.add_folder(one.names, one.about)
+            elif one.kind != "file":
+                whole.leave(one.kind, one.names, one.more)
+            elif which == "careful" and is_secret(b"/".join((place, *one.names))):
+                whole.leave("secret", one.names)
+            else:
+                whole.add_file(one)
+        whole.end()
+    except Exception:
+        # Nothing more is said: it would be taken for a part of the zip.
+        out.is_over = True
+        return 1
+    return 0
+
+
+def a_choice(text):
+    if text not in ("all", "careful"):
+        raise ValueError
+    return text
+
+
+VERBS["weigh"] = (weigh, a_path)
+VERBS["zip"] = (packed, a_path, a_choice)
+TOLD.add("zip")
+GIVES.add("zip")
+ENDS.add("zip")
+
+if __name__ == "zip":
+    sys.exit(apart(sys.argv[1:]))

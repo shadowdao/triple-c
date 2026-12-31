@@ -18,6 +18,7 @@
 //! - `later.rs`: the same choice, when everything is looked at once more.
 //! - `before.rs`: what there was when it was made, and that a no holds until the end.
 //! - `shown.rs`: what a page is told, never more than it can show.
+//! - `offered.rs`: that a choice has nothing in it that was not shown.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,6 +32,7 @@ pub mod history;
 pub mod later;
 pub mod links;
 pub mod names;
+pub mod offered;
 pub mod repositories;
 pub mod search;
 pub mod secrets;

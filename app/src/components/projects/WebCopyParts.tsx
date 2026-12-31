@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import type { WebCopyBehind } from "../../lib/types";
+import type { WebCopyBehind, WebCopyHere, WebCopyNamed } from "../../lib/types";
+import { STILL_IN_HISTORY } from "./webCopyFilesText";
 import { stayedText } from "./webCopyText";
 
 /** A checkbox with its text; everything of the text can be clicked. */
@@ -104,14 +105,70 @@ export function First({
 /** What was chosen and was not sent, with the reason. */
 export function Behind({ files, more = 0 }: { files: WebCopyBehind[]; more?: number }) {
   return (
-    <First
-      rows={files.map((one) => (
-        <>
-          <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
-        </>
-      ))}
-      more={more}
-    />
+    <>
+      <First
+        rows={files.map((one) => (
+          <>
+            <Foreign mono>{one.name}</Foreign> {stayedText(one.why)}.
+          </>
+        ))}
+        more={more}
+      />
+      {files.some((one) => one.why === "unsearched") && (
+        <p className="text-xs">
+          A file that could not be searched does not come with this copy any more. If you need it
+          there and know that no key is in it, upload it on the page <strong>Files</strong> of the
+          system.
+        </p>
+      )}
+    </>
+  );
+}
+
+/** What stays here: what the project may miss there, such as its `.env`, and at the end histories. */
+export function Here({ here, isOver = false }: { here?: WebCopyHere; isOver?: boolean }) {
+  const some = ({ names, count }: WebCopyNamed) => {
+    const shown = names.slice(0, 3);
+    return (
+      <>
+        {shown.map((name, at) => (
+          <span key={name}>
+            {at > 0 && ", "}
+            <Foreign mono>{name}</Foreign>
+          </span>
+        ))}
+        {count > shown.length && ` and ${(count - shown.length).toLocaleString("en")} more`}
+      </>
+    );
+  };
+  if (!here) return null;
+  return (
+    <>
+      {here.files.count + here.again.count > 0 && (
+        <p>
+          {isOver ? "These stayed here" : "These stay here"}, and the project may need them there:{" "}
+          {here.files.count > 0 && some(here.files)}
+          {here.files.count > 0 && here.again.count > 0 && ", "}
+          {here.again.count > 0 && <>{some(here.again)} (install or build that again there)</>}.
+        </p>
+      )}
+      {here.missed.count > 0 && (
+        <p>
+          Git {isOver ? "calls" : "will call"} these deleted there, since they{" "}
+          {isOver ? "stayed" : "stay"} here: {some(here.missed)}. {STILL_IN_HISTORY}
+        </p>
+      )}
+      {/* Before that, the summary says it with the reason. */}
+      {isOver && here.history.count > 0 && (
+        <p>
+          The Git history of {some(here.history)} stayed here, since you did not tick it. If you need
+          it there, make a new copy with it: that is put beside this one.
+        </p>
+      )}
+      {isOver && here.no_history.count > 0 && (
+        <p>The Git history of {some(here.no_history)} stayed here, since it could not be copied.</p>
+      )}
+    </>
   );
 }
 

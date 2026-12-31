@@ -139,7 +139,7 @@ impl Tree {
             (&"claude".into(), &false.into())
         );
         let limit = match command[8].as_str() {
-            "send" => "86400",
+            "send" | "zip" => "86400",
             "add" => "40",
             _ => "10",
         };

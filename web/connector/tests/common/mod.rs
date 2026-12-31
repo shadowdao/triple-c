@@ -8,6 +8,7 @@ use std::fs;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -231,8 +232,12 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Each has an address of its own: a port that one gives back could go to the agent of
+    /// another test, which would answer in its place.
     pub async fn start() -> Agent {
-        Agent::at("127.0.0.1:0".parse().unwrap()).await
+        static STARTED: AtomicU8 = AtomicU8::new(1);
+        let own = STARTED.fetch_add(1, Ordering::Relaxed);
+        Agent::at(SocketAddr::from(([127, 0, 1, own], 0))).await
     }
 
     pub async fn at(address: SocketAddr) -> Agent {

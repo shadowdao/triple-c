@@ -1553,6 +1553,25 @@ pub fn table() -> Vec<Route> {
         },
         Route {
             object: true,
+            body_limit: FILES_BODY,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/files/zip",
+                Access::SignedIn,
+                post(files::weigh),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/files/zip",
+                Access::SignedIn,
+                get(files::zip),
+            )
+        },
+        Route {
+            object: true,
             ..route(
                 Method::GET,
                 "/api/systems/{id}/files/content",
@@ -2176,7 +2195,8 @@ fn in_hex(bytes: &[u8]) -> String {
 const CONTENT_POLICY: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
 
 fn is_content(path: &str) -> bool {
-    path.starts_with("/api/systems/") && path.ends_with(files::CONTENT)
+    path.starts_with("/api/systems/")
+        && (path.ends_with(files::CONTENT) || path.ends_with(files::ZIP))
 }
 
 async fn security_headers(State(is_https): State<bool>, request: Request, next: Next) -> Response {

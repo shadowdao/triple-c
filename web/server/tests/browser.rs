@@ -262,6 +262,7 @@ in_a_browser! {
     copies_of_a_system_that_is_away_are_still_looked_at
     a_copy_that_is_over_can_be_hidden
     each_state_of_a_copy_is_said_in_words
+    files_of_a_project_that_come_with_a_copy_are_said_in_words
     cancelling_and_taking_back_ask_first_and_say_what_goes
     what_a_copy_has_brought_is_listed_as_text
     copies_are_looked_at_gently
@@ -1457,6 +1458,8 @@ with_files! {
     a_large_folder_comes_in_parts
     a_file_is_shown_without_being_run
     a_file_is_downloaded
+    a_folder_is_downloaded_as_a_zip
+    keys_in_a_folder_are_asked_about_before_it_is_packed
     files_are_uploaded_in_pieces
     uploads_that_are_finished_are_one_line
     the_path_is_short_and_says_what_is_at_the_top

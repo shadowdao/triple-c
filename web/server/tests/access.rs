@@ -112,6 +112,7 @@ async fn fixture_for(
         | "/api/systems/{id}/files/folders"
         | "/api/systems/{id}/files/download"
         | "/api/systems/{id}/files/content"
+        | "/api/systems/{id}/files/zip"
         | "/api/systems/{id}/files/uploads"
         | "/api/systems/{id}/files/uploads/give-up"
         | "/api/systems/{id}/terminals/{terminal}"
@@ -169,7 +170,9 @@ async fn fixture_for(
                     json!({ "address": "http://localhost:8250/oidc/callback?code=fake" })
                 }
                 "/api/systems/{id}/ports" => json!({ "port": 3000 }),
-                "/api/systems/{id}/files/list" | "/api/systems/{id}/files/download" => {
+                "/api/systems/{id}/files/list"
+                | "/api/systems/{id}/files/download"
+                | "/api/systems/{id}/files/zip" => {
                     json!({ "path": "/workspace" })
                 }
                 "/api/systems/{id}/files/uploads" | "/api/systems/{id}/files/uploads/give-up" => {
@@ -817,6 +820,7 @@ async fn every_object_route_hides_other_peoples_objects() {
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{name} as another");
         // The owner reaches it, so the 404 was not for a wrong URL.
         let is_put = route.method == Method::PUT;
+        let is_get = route.method == Method::GET;
         let reply = by_a.send(route.method, &url, Some(body)).await;
         let is_reached = match route.path {
             ATTACH | SOUND => reply.status == ADMITTED,
@@ -831,6 +835,7 @@ async fn every_object_route_hides_other_peoples_objects() {
             "/api/systems/{id}/moves/{move}/place" => reply.text().contains("\"placed\""),
             // Without a link, which its owner alone is told.
             "/api/systems/{id}/files/content" => reply.text().contains("link_over"),
+            "/api/systems/{id}/files/zip" if is_get => reply.text().contains("link_over"),
             // More than JSON belongs into a piece.
             "/api/systems/{id}/files/uploads" if is_put => reply.text().contains("line of JSON"),
             // It takes no JSON.
@@ -946,7 +951,7 @@ fn window() -> Value {
 }
 
 /// The routes that are not GET and do not spend the limit on changes.
-const NOT_LIMITED: [&str; 28] = [
+const NOT_LIMITED: [&str; 29] = [
     // Nothing is changed by it, and it has a limit of its own: see `tests/voice.rs`.
     "POST /api/voice/transcriptions",
     // The same: see `tests/reading.rs`. The page that speaks asks for them by itself.
@@ -973,6 +978,7 @@ const NOT_LIMITED: [&str; 28] = [
     "PUT /api/systems/{id}/files/uploads",
     "POST /api/systems/{id}/files/uploads/give-up",
     "POST /api/systems/{id}/files/download",
+    "POST /api/systems/{id}/files/zip",
     // An agent in a terminal is no user, and has the limits in `NotesLimit`: see
     // `tests/mcp.rs` and `tests/notes.rs`.
     "POST /mcp",

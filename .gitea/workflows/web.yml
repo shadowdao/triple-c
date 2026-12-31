@@ -35,6 +35,8 @@ env:
   # The ephemeral Proxmox runners (eph-pve3-*) ship needrestart, which after
   # any apt-get install stops at an interactive prompt and hangs the job. See
   # build-app-preview.yml for why it is suspended rather than set to restart.
+  # They are also still installing things of their own when a job begins, so each
+  # install waits for that (DPkg::Lock::Timeout).
   NEEDRESTART_SUSPEND: "1"
   NEEDRESTART_MODE: l
   DEBIAN_FRONTEND: noninteractive
@@ -261,8 +263,8 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          ./scripts/ci-apt-update.sh
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
             --no-upgrade build-essential pkg-config curl python3
 
       - name: Install Rust stable
@@ -308,8 +310,8 @@ jobs:
       # Nothing that is there already is touched: some runners are the machine.
       - name: Install what the tests need
         run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          ./scripts/ci-apt-update.sh
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
             --no-upgrade python3 python3-jmespath shellcheck systemd e2fsprogs util-linux diffutils gpg jq openssh-client
 
       - name: Test
@@ -343,8 +345,8 @@ jobs:
 
       - name: Install what the tests need
         run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          ./scripts/ci-apt-update.sh
+          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
             --no-upgrade python3 shellcheck systemd openssh-client tzdata
 
       # Not every runner has it. The hash is that of Compose's own checksums.txt.

@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 
-use super::super::folders::choose::{Answer, Choice as FolderChoice};
+use super::super::folders::choose::Choice as FolderChoice;
 use super::super::folders::repositories::Obstacle;
 use super::super::folders::sort::Why as Cause;
 use super::super::plan::OfProject;
@@ -42,10 +42,7 @@ impl World {
             first.keys.clear();
             folders.choose(&self.inside(), &first).await?;
         }
-        let chosen = match folders.choose(&self.inside(), choice).await? {
-            Answer::Ready(chosen) => chosen,
-            Answer::Ask(open) => panic!("asks for {open:?}"),
-        };
+        let chosen = folders.choose(&self.inside(), choice).await?;
         let project = OfProject {
             folders: &folders,
             chosen: &chosen,
@@ -513,6 +510,26 @@ async fn what_can_run_something_and_is_new_stays_and_is_named() {
     if let Some(root) = sent.arrives_well(&told(&copying)) {
         assert!(!is_there(&root, "shed/.envrc"));
         assert_eq!(there(&root, "shed/other.txt"), "fine\n");
+    }
+}
+
+/// The rest of the skill was there at the choice, and still comes.
+#[tokio::test]
+async fn only_the_file_stays_with_which_a_skill_can_run_something_since() {
+    let world = project();
+    world.work("shed/.claude/skills/water/SKILL.md", "Waters the garden\n");
+    world.work("shed/.claude/skills/water/when.txt", "in the evening\n");
+    let mut copying = world.begin_files(&choice()).await;
+    let text = "---\nname: x\nhooks:\n  Stop: []\n---\n";
+    world.work("shed/.claude/skills/water/SKILL.md", text);
+    let mut sent = Sent::default();
+    sent.rest(&world, &mut copying).await;
+    let skill = "shed/.claude/skills/water/SKILL.md";
+    assert_eq!(why_of(&copying, skill), Some(StayedWhy::Runs));
+    if let Some(root) = sent.arrives_well(&told(&copying)) {
+        assert!(!is_there(&root, skill));
+        let when = "shed/.claude/skills/water/when.txt";
+        assert_eq!(there(&root, when), "in the evening\n");
     }
 }
 

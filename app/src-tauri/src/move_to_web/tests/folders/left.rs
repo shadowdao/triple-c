@@ -456,7 +456,12 @@ fn each_limit_of_a_copy_is_looked_at() {
 #[tokio::test]
 async fn a_history_that_was_not_looked_through_to_its_end_needs_a_yes() {
     let first = "head -c 400000000";
-    for (from, to) in [(first, "head -c 3"), ("T=$4 L=$5", "T=$4 L=0.000000001")] {
+    let all =
+        "{ T=$L g rev-list --all --reflog; echo \"$?\" >&5; } |\n        { T=$L told diff-tree";
+    // However fast git is, its time is over before there is anything to read.
+    let late = all.replace("{ T=$L g", "{ sleep 4; T=$L g");
+    let late = late.replace("T=$L told", "T=1 told");
+    for (from, to) in [(first, "head -c 3"), (all, &late)] {
         let world = World::new();
         sh(&world, ONE);
         assert!(
@@ -653,7 +658,7 @@ async fn skills_agents_and_commands_of_a_project_need_a_yes_for_what_they_bring(
         .collect();
     assert_eq!(shown, wanted);
     let answer = folders.choose(&world.inside(), &only(&["shop"])).await;
-    assert!(matches!(answer, Ok(Answer::Ask(open)) if open == wanted));
+    assert_eq!(answer.unwrap().open_runs, wanted);
     let choice = Choice {
         runs: wanted.iter().map(|(_, path)| path.clone()).collect(),
         ..only(&["shop"])
@@ -684,9 +689,10 @@ async fn a_skill_in_something_that_is_ticked_later_needs_a_yes_too() {
     };
     let answer = folders.choose(&world.inside(), &choice).await;
     let path = "shop/node_modules/x/.claude/commands/run.md".to_string();
-    assert!(
-        matches!(answer, Ok(Answer::Ask(open)) if open == BTreeSet::from([(Word::ClaudeCommand, path)]))
-    );
+    let open = BTreeSet::from([(Word::ClaudeCommand, path.clone())]);
+    let chosen = answer.unwrap();
+    assert_eq!(chosen.open_runs, open);
+    assert!(!files_of(&chosen).contains(&path.as_str()));
 }
 
 #[test]
@@ -704,4 +710,280 @@ fn a_key_between_two_pieces_of_a_log_is_found() {
         }
         assert!(in_long_text(&log), "{at}");
     }
+}
+
+const RUNS: &str = "---\nname: x\nhooks:\n  Stop: []\n---\n";
+
+/// Without a yes only that stays which can run something, and git there finds what is expected.
+#[tokio::test]
+async fn without_a_yes_only_what_can_run_something_stays() {
+    let world = World::new();
+    world.repository("shop");
+    for (path, text) in [
+        (".claude/settings.json", "{}"),
+        (".claude/notes.txt", "a"),
+        (".claude/skills/one/SKILL.md", RUNS),
+        (".claude/skills/one/lib/help.txt", "a"),
+        (".claude/skills/quiet/SKILL.md", "Waters the garden"),
+        (".claude/agents/one.md", RUNS),
+        (".claude/agents/quiet.md", "Waters the garden"),
+        ("shared/two/SKILL.md", RUNS),
+        ("shared/two/text.txt", "a"),
+        ("shared/three/SKILL.md", "Waters the garden"),
+        ("cfg/tasks.json", "{}"),
+        ("bare/HEAD", "ref: refs/heads/main"),
+        ("bare/objects/a", "a"),
+        ("bare/refs/heads/main", "a"),
+        ("bare/deep/more", "a"),
+        ("barely/HEAD", "a"),
+        ("part/.envrc", "a"),
+        ("part/other.txt", "a"),
+    ] {
+        world.work(&format!("shop/{path}"), text);
+    }
+    world.link("shop/.claude/skills/two", "../../shared/two");
+    world.link("shop/.claude/skills/three", "../../shared/three");
+    world.link("shop/.vscode", "cfg");
+    world.commit("shop", "all of it");
+    // Not in git: nobody misses it there.
+    world.work("shop/new/.mcp.json", "{}");
+    world.work("shop/new/with.txt", "a");
+    let choice = agreed(&["shop"], &["shop"]);
+    let mut folders = world.folders().await;
+    let asked: BTreeSet<_> = folders
+        .shown()
+        .runs
+        .into_iter()
+        .map(|one| (one.word, one.thing.path))
+        .collect();
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    // The page has shown exactly these before.
+    assert_eq!(chosen.open_runs, asked);
+    let kept = [
+        "shop/.claude/agents/one.md",
+        "shop/.claude/settings.json",
+        "shop/.claude/skills/one",
+        "shop/.vscode",
+        "shop/bare",
+        "shop/new/.mcp.json",
+        "shop/part/.envrc",
+        "shop/shared/two/SKILL.md",
+    ];
+    assert_eq!(chosen.kept_back, strings(&kept));
+    assert_eq!(
+        folders.here(&chosen, &choice).files.names[..kept.len()],
+        kept
+    );
+    let sent = files_of(&chosen);
+    for path in [
+        ".claude/notes.txt",
+        ".claude/skills/quiet/SKILL.md",
+        "shared/two/text.txt",
+        "cfg/tasks.json",
+        "barely/HEAD",
+        "part/other.txt",
+        "new/with.txt",
+    ] {
+        assert!(
+            sent.contains(&format!("shop/{path}").as_str()),
+            "{path}: {sent:?}"
+        );
+    }
+    assert!(
+        !sent
+            .iter()
+            .any(|path| path.contains("/one/") || path.contains("/bare/")),
+        "{sent:?}"
+    );
+    let Some((_root, items)) = world.place(&chosen) else {
+        return;
+    };
+    assert_eq!(items[0].get("runs"), None, "{}", items[0]);
+    world.arrives_as(&chosen, &choice);
+    // With a yes to one of them, that one comes.
+    let choice = Choice {
+        runs: strings(&["shop/.claude/skills/one/SKILL.md"]),
+        ..choice
+    };
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    assert!(files_of(&chosen).contains(&"shop/.claude/skills/one/lib/help.txt"));
+    let Some((_root, items)) = world.place(&chosen) else {
+        return;
+    };
+    assert_eq!(items[0]["runs"], json!(["claude-skill"]));
+}
+
+/// Git there finds that they are gone, and a `git commit -a` would take them away for everybody.
+/// So it is said of just those of which git says it.
+#[tokio::test]
+async fn what_git_will_call_deleted_there_is_named() {
+    let world = World::new();
+    world.repository("shop");
+    world.work("shop/.mcp.json", "{}");
+    world.work("shop/.env", "x");
+    world.work("shop/.claude/skills/one/SKILL.md", RUNS);
+    world.commit("shop", "all of it");
+    world.work("shop/new/.envrc", "a");
+    world.work("shop/new/.env", "x");
+    let mut folders = world.folders().await;
+    let choice = agreed(&["shop"], &["shop"]);
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    let here = folders.here(&chosen, &choice);
+    let missed = ["shop/.claude/skills/one", "shop/.env", "shop/.mcp.json"];
+    let mut named = here.missed.names.clone();
+    named.sort_unstable();
+    assert_eq!(
+        (named, here.missed.count),
+        (missed.map(String::from).to_vec(), 3)
+    );
+    assert_eq!((here.history.count, here.no_history.count), (0, 0));
+    let (comes, _) = folders.with_history(|name| name == "shop", &choice);
+    let asked = folders.asked(chosen.open_runs.iter(), &comes);
+    let asked: Vec<_> = asked
+        .iter()
+        .map(|one| (one.thing.path.as_str(), one.is_tracked))
+        .collect();
+    let wanted = [
+        ("shop/.mcp.json", true),
+        ("shop/new/.envrc", false),
+        ("shop/.claude/skills/one/SKILL.md", true),
+    ];
+    assert!(
+        wanted.iter().all(|one| asked.contains(one)) && asked.len() == 3,
+        "{asked:?}"
+    );
+    if let Some((root, _)) = world.place(&chosen) {
+        let said = git(
+            &root.path().join("there/workspace/shop"),
+            &["status", "--porcelain"],
+        );
+        let deleted = said
+            .lines()
+            .filter(|line| line.starts_with(" D ") && *line != " D gone.txt");
+        let deleted: Vec<_> = deleted.collect();
+        assert_eq!(
+            deleted,
+            [" D .claude/skills/one/SKILL.md", " D .env", " D .mcp.json"]
+        );
+    }
+
+    // Without the history there is no git to say it. That it stays is said instead.
+    let choice = only(&["shop"]);
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    let here = folders.here(&chosen, &choice);
+    assert_eq!(here.missed.count, 0);
+    assert_eq!(here.history.names, ["shop"]);
+    // It is not for want of a tick.
+    world.work("shop/.git/MERGE_HEAD", "0".repeat(40));
+    let mut folders = world.folders().await;
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    let here = folders.here(&chosen, &choice);
+    assert_eq!(
+        (here.history.count, here.no_history.names),
+        (0, vec!["shop".to_string()])
+    );
+}
+
+/// In what is ticked with a line, and in a skill that is a repository of its own.
+#[tokio::test]
+async fn without_a_yes_nothing_comes_that_can_run_something_in_other_places_either() {
+    let world = World::new();
+    world.repository("shop");
+    world.repository("shop/.claude/skills/own");
+    world.work("shop/.claude/skills/own/SKILL.md", RUNS);
+    world.commit("shop/.claude/skills/own", "a skill");
+    world.repository("lib");
+    world.work("lib/SKILL.md", RUNS);
+    world.commit("lib", "a skill");
+    world.git(
+        "shop",
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            "../lib",
+            ".claude/skills/sub",
+        ],
+    );
+    world.commit("shop", "a submodule");
+    world.work("shop/node_modules/x/.envrc", "a");
+    world.work("shop/node_modules/x/index.js", "a");
+    world.work("top.code-workspace", "{}");
+    world.work("bare/HEAD", "a");
+    world.work("bare/objects/a", "a");
+    world.work("bare/refs/a", "a");
+    let choice = Choice {
+        more: strings(&["shop/node_modules"]),
+        loose: strings(&["top.code-workspace"]),
+        ..agreed(
+            &["shop", "bare"],
+            &["shop", "shop/.claude/skills/own", "shop/.claude/skills/sub"],
+        )
+    };
+    let mut folders = world.folders().await;
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    let kept = [
+        "bare",
+        "shop/.claude/skills/own",
+        "shop/.claude/skills/sub",
+        "shop/node_modules/x/.envrc",
+        "top.code-workspace",
+    ];
+    assert_eq!(chosen.kept_back, strings(&kept));
+    let sent = files_of(&chosen);
+    assert!(sent.contains(&"shop/node_modules/x/index.js"));
+    assert!(
+        sent.iter()
+            .all(|path| path.starts_with("shop/") && !path.contains("/skills/")),
+        "{sent:?}"
+    );
+    let left = Choice {
+        folders: strings(&["shop"]),
+        loose: BTreeSet::new(),
+        ..choice.clone()
+    };
+    world.arrives_as(&chosen, &left);
+    // A line that is ticked does not stay.
+    assert_eq!(folders.here(&chosen, &left).again.count, 0);
+    // If nothing else is chosen, there is still the question.
+    let choice = only(&["bare"]);
+    let chosen = folders.choose(&world.inside(), &choice).await.unwrap();
+    assert!(chosen.is_empty() && chosen.open_runs.len() == 1);
+}
+
+/// A link that leads out of its folder stays, so nobody asks about it. Without another one, on
+/// its way, it does not lead out any more.
+#[tokio::test]
+async fn what_can_run_something_only_without_another_stays_too() {
+    let world = World::new();
+    world.work("shed/a/b/c.txt", "a");
+    world.link("shed/a/b/.envrc", "../..");
+    world.link("shed/.mcp.json", "a/b/.envrc/../x");
+    let mut folders = world.folders().await;
+    let chosen = folders
+        .choose(&world.inside(), &only(&["shed"]))
+        .await
+        .unwrap();
+    let kept = strings(&["shed/.mcp.json", "shed/a/b/.envrc"]);
+    assert_eq!(chosen.kept_back, kept);
+    assert_eq!(chosen.open_runs.len(), 2);
+    assert!(chosen.links.is_empty(), "{:?}", chosen.links);
+    assert_eq!(files_of(&chosen), ["shed/a/b/c.txt"]);
+}
+
+#[tokio::test]
+async fn a_skill_beside_the_projects_stays_as_a_whole_too() {
+    let world = World::new();
+    world.work(".claude/skills/one/SKILL.md", RUNS);
+    world.work(".claude/skills/one/help.txt", "a");
+    world.work(".claude/skills/quiet/SKILL.md", "Waters the garden");
+    let mut folders = world.folders().await;
+    let chosen = folders
+        .choose(&world.inside(), &only(&[".claude"]))
+        .await
+        .unwrap();
+    assert_eq!(chosen.kept_back, strings(&[".claude/skills/one"]));
+    assert_eq!(files_of(&chosen), [".claude/skills/quiet/SKILL.md"]);
 }

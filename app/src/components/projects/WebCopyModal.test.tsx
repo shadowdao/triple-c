@@ -139,6 +139,8 @@ const copyWith = (view: WebCopyView, more: Partial<WebCopy> = {}): WebCopy => ({
   error: null,
   clearError: vi.fn(),
   refresh: vi.fn(),
+  standsStill: false,
+  withoutFiles: vi.fn(async () => true),
   signIn: vi.fn(async () => true),
   askRoom: vi.fn(async () => true),
   start: vi.fn(async () => true),

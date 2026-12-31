@@ -378,6 +378,17 @@ Press **Upload files**, or drop files on the page. On a phone you can choose fro
   list of downloads of your browser: it goes on where it was, if the file is still the same and you are signed in.
 - For systems at AWS what you download is traffic that somebody pays for.
 
+**A folder** comes as one `.zip` file: press **...** beside it, then **Download as .zip**.
+
+- It can have up to 50,000 files and folders with 4 GB together. If there is more, the page says what in it has the most:
+  often that is `node_modules` or the like, and it is enough to download the folders beside it. If it is one large file, download that by itself.
+- If there may be a password or a key in some of its files, you see how many there are and which, and choose whether they are left out. Only their names and
+  folders are looked at, such as `.env`, `server.pem` or all in `.ssh`: a password in a file with another name is not noticed.
+- Links are not followed. What is not in the zip, such as links and what you may not read, is named in the list
+  `What is not in this zip.txt` in it. It also says which files have another name there, since not every computer takes theirs, and which ones were
+  changed while they were read.
+- **If your browser says that the download failed, download it anew.** It cannot go on where it was, and what has come is not whole, or cannot be opened at all.
+
 [More about the files of a system](../README.md#files-of-a-system)
 
 ## Programs with a web page, the editor and sign-ins
@@ -491,8 +502,10 @@ updates by the service. Update them yourself: `sudo apt-get update && sudo apt-g
 
 If you use Triple-C on your computer, you can bring the conversations of a project along, and go on with them here.
 
-**What comes:** conversations, Claude's notes and plans, and your own skills, agents and commands. **What does not come:** the files
-of the project, and your logins. Get the files with Git, best before you copy.
+**What comes:** conversations, Claude's notes and plans, and your own skills, agents and commands. **What does not come:** your logins.
+
+**The files of the project** come too, if your service offers it: the app then has a step for them. If it does not, get them with Git, best
+before you copy.
 
 1. Here: press **Copy a project here…** at a system that runs, and then **Copy the line**.
 2. In the app: choose "Copy to Triple-C Web" in the menu of the project, and paste the line.
@@ -502,7 +515,11 @@ of the project, and your logins. Get the files with Git, best before you copy.
 **Give the line to nobody.** Whoever has it can put something into your system. It is good for 10 minutes and works once. Did you copy it by
 mistake? Press **Withdraw the code**.
 
-Nothing in the system is overwritten. **Take back** removes what came, for 30 days. [More about copies](../README.md#copies-from-the-desktop-app)
+Nothing in the system is overwritten. A folder whose name is there already is put beside it, such as `shop-desktop`.
+
+After that there are two copies. Neither sees what you do in the other: use `git push` and `git pull` to bring work across.
+
+**Take back** removes what came, for 30 days. A folder goes only if nothing in it was changed since. [More about copies](../README.md#copies-from-the-desktop-app)
 
 ## For managers and admins
 

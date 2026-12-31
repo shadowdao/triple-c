@@ -12,7 +12,8 @@ use super::before::Before;
 use super::choose::{over, Choice, Chosen, File};
 use super::history;
 use super::repositories::Obstacle;
-use super::search::{self, Named};
+use super::search::{self, Named as ByName};
+use super::shown::{name, Named};
 use super::sort::{key, name_of, sort, Fate, Why};
 use super::tree::{mark, Id, Kind, Seen, ROOT};
 use super::Folders;
@@ -31,6 +32,42 @@ pub struct Told {
     /// Those of the ticked keys in which nothing was found: a page has one tick for all of them.
     pub doubtful: BTreeSet<String>,
     pub before: Before,
+    /// What can run something and has no yes: [`Chosen::kept_back`].
+    #[serde(default)]
+    pub kept_back: BTreeSet<String>,
+    #[serde(default)]
+    pub here: Here,
+}
+
+/// What stays here since nobody ticked it, and without which the project may not start there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Here {
+    /// Keys, then what can run something, then what git ignores.
+    pub files: Named,
+    /// It can be made again there.
+    pub again: Named,
+    /// Those of `files` that git has, if the history comes: it says there that they are gone.
+    #[serde(default)]
+    pub missed: Named,
+    /// Repositories that come without their history since nobody ticked it.
+    #[serde(default)]
+    pub history: Named,
+    /// The same for another reason.
+    #[serde(default)]
+    pub no_history: Named,
+}
+
+impl Here {
+    pub fn is_empty(&self) -> bool {
+        let all = [
+            &self.files,
+            &self.again,
+            &self.missed,
+            &self.history,
+            &self.no_history,
+        ];
+        all.iter().all(|one| one.count == 0)
+    }
 }
 
 /// A file that was read, and must not come as long as it is as it was then.
@@ -67,27 +104,10 @@ pub enum Judge {
     /// A log of git, or its list of what it ignores.
     Log,
     /// `is_told`: whoever chose it was told that nobody could search it.
-    Keys { named: Named, is_told: bool },
+    Keys { named: ByName, is_told: bool },
 }
 
 impl Folders {
-    /// Reads what the ticks need, and works out what comes of them.
-    async fn settled(
-        &mut self,
-        inside: &Inside,
-        choice: &Choice,
-        ticks: &HashSet<Id>,
-    ) -> Result<Chosen, MoveError> {
-        let is_chosen = |name: &str| choice.folders.contains(name);
-        let chosen = self.settle(is_chosen, choice, ticks)?;
-        if !self.read_unread(inside, &chosen).await? {
-            return Ok(chosen);
-        }
-        // There is not room for both.
-        drop(chosen);
-        self.settle(is_chosen, choice, ticks)
-    }
-
     pub async fn choose_again(
         &mut self,
         inside: &Inside,
@@ -107,8 +127,7 @@ impl Folders {
             let path = self.tree.path(id);
             left.push(stayed(&path, StayedWhy::Changed));
             if !choice.folders.remove(&path) {
-                self.withheld.insert(id);
-                self.withheld.extend(self.tree.all_in(id));
+                self.withhold(id);
             }
             others.push(format!("{path}/"));
         }
@@ -131,7 +150,14 @@ impl Folders {
                 left.push(stayed(path, held.why));
             }
         }
+        // Whatever has become of it: nobody said yes to it, and it was said that it stays.
+        for path in &told.kept_back {
+            if let Some(id) = self.first_link(path) {
+                self.withhold(id);
+            }
+        }
         let mut chosen = self.settled(inside, &choice, &ticks).await?;
+        let before = self.withheld.len();
         let large = chosen.files.iter().filter(|file| file.size > limits.most);
         let large: Vec<Id> = large.map(|file| file.id).collect();
         for id in large {
@@ -154,40 +180,31 @@ impl Folders {
                 }
             }
         }
-        // What one of these brings can be what another needs.
+        if self.withheld.len() > before {
+            drop(chosen);
+            chosen = self.settled(inside, &choice, &ticks).await?;
+        }
         loop {
-            let before = self.withheld.len();
-            let open = chosen.runs.iter();
-            let open: Vec<String> = open
-                .filter(|(_, path)| !choice.runs.contains(path))
-                .map(|(_, path)| path.clone())
-                .collect();
-            for path in open {
-                if let Some(id) = self.first_link(&path) {
-                    self.withheld.insert(id);
-                    left.push(stayed(&path, StayedWhy::Runs));
-                }
-            }
+            chosen = self
+                .without_open_runs(inside, &choice, &ticks, chosen, false)
+                .await?;
+            let open = chosen.open_runs.iter();
+            left.extend(open.map(|(_, path)| stayed(path, StayedWhy::Runs)));
             // Where a link leads is only known when it is known what comes.
             let links = chosen.links.keys();
             let links = links.filter(|path| told.out.contains(*path) && !told.before.came(path));
+            let links: Vec<String> = links.cloned().collect();
+            if links.is_empty() {
+                break;
+            }
             for path in links {
-                self.withheld.extend(self.tree.find(ROOT, path));
-                left.push(stayed(path, StayedWhy::NotChosen));
+                // One that nobody can keep back must not come either.
+                let id = self.tree.find(ROOT, &path).ok_or(MoveError::Unexpected)?;
+                self.withheld.insert(id);
+                left.push(stayed(&path, StayedWhy::NotChosen));
             }
             drop(chosen);
             chosen = self.settled(inside, &choice, &ticks).await?;
-            if self.withheld.len() == before {
-                break;
-            }
-        }
-        // One that nobody can keep back must not come either.
-        if chosen
-            .runs
-            .iter()
-            .any(|(_, path)| !choice.runs.contains(path))
-        {
-            return Err(MoveError::Unexpected);
         }
         if over(&chosen).is_some() {
             return Err(MoveError::Outgrown);
@@ -352,7 +369,7 @@ impl Folders {
     }
 
     /// The first link on the way to it, or itself: without that it is not there.
-    fn first_link(&self, path: &str) -> Option<Id> {
+    pub(super) fn first_link(&self, path: &str) -> Option<Id> {
         let mut at = ROOT;
         for part in path.split('/') {
             at = self.tree.child(at, part)?;
@@ -540,7 +557,56 @@ impl Folders {
             histories,
             doubtful: self.doubtful_of(choice),
             before: self.before(chosen, choice),
+            kept_back: chosen.kept_back.clone(),
+            here: self.here(chosen, choice),
         }
+    }
+
+    pub fn here(&self, chosen: &Chosen, choice: &Choice) -> Here {
+        let tree = &self.tree;
+        let (mut keys, mut ignored) = (Vec::new(), Vec::new());
+        let mut found = Here::default();
+        let mut is_wanted = false;
+        for id in tree.ids() {
+            let is_top = tree[id].above == ROOT;
+            if is_top {
+                // Files beside the folders belong to no folder that somebody could leave out.
+                is_wanted = tree[id].kind != Kind::Folder || choice.folders.contains(tree.name(id));
+            }
+            if !is_wanted {
+                continue;
+            }
+            match (self.fate(id), self.sorted.lines.get(&id)) {
+                (Fate::Key(_), _) => keys.push(id),
+                // Those that are ticked are no lines any more.
+                (_, Some(Why::Remade)) => found.again.add(|| name(&tree.path(id))),
+                (_, Some(_)) => ignored.push(id),
+                _ => {}
+            }
+        }
+        let (comes, _) = self.with_history(|name| choice.folders.contains(name), choice);
+        let kept_back = chosen.kept_back.iter();
+        let kept_back = kept_back.filter_map(|path| tree.find(ROOT, path));
+        for id in keys.iter().copied().chain(kept_back) {
+            // Of a skill all that is in it.
+            let mut all = std::iter::once(id).chain(tree.all_in(id));
+            if all.any(|id| self.is_missed(id, &comes)) {
+                found.missed.add(|| name(&tree.path(id)));
+            }
+        }
+        for place in self.without_history(choice).keys() {
+            match chosen.without_yes.contains(place) {
+                true => found.history.add(|| name(place)),
+                false => found.no_history.add(|| name(place)),
+            }
+        }
+        let keys = keys.into_iter().map(|id| tree.path(id));
+        let ignored = ignored.into_iter().map(|id| tree.path(id));
+        let runs = chosen.kept_back.iter().cloned();
+        for path in keys.chain(runs).chain(ignored) {
+            found.files.add(|| name(&path));
+        }
+        found
     }
 
     /// Those of the ticks to which somebody said yes because nothing was found in them.
