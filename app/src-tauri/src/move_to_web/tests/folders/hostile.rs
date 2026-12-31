@@ -6,6 +6,7 @@ use super::super::super::folders::budget::Budget;
 use super::super::super::folders::names::{in_git, is_place};
 use super::super::super::folders::repositories::Obstacle;
 use super::super::super::folders::tree::{self, Tree};
+use super::random::sh;
 use super::*;
 
 /// Every program that a repository can name, each of which leaves a file when it runs.
@@ -258,6 +259,9 @@ fn a_list_of_short_names_without_an_end_ends_the_look() {
     let mut list = Endless(std::io::Cursor::new(one.repeat(1_000)));
     let found = tree::Tree::parse(&mut list, &Budget::default());
     let wanted = MoveError::TooManyThings { name: "a".into() };
+    // Whoever has as many files of his own has nothing that could be made again.
+    let help = "Move it out of them if it does not have to come.";
+    assert!(wanted.to_string().contains(help));
     assert_eq!(found.unwrap_err(), wanted);
 }
 
@@ -424,6 +428,74 @@ async fn long_names_from_git_take_no_memory_without_end() {
     }
     let budget = || Budget::of(8 << 20, 32 << 20);
     look_within(&world.inside(), budget).await.unwrap();
+}
+
+/// The room that the list of this workspace takes by itself.
+async fn room_of_the_list(world: &World) -> usize {
+    let budget = Budget::default();
+    let before = budget.left();
+    Tree::read(&world.inside(), &budget).await.unwrap();
+    before - budget.left()
+}
+
+/// Each of its paths is in several lists there.
+#[tokio::test]
+async fn what_comes_is_worked_out_within_the_same_room() {
+    const COUNT: usize = 500;
+    for make in ["touch \"$n\"", "ln -s ../a.txt \"$n\""] {
+        let world = World::new();
+        sh(&world, &format!(
+            "echo a >a.txt; x=$(head -c 200 /dev/zero | tr '\\0' a); mkdir -p big/$x/$x/$x; cd big/$x/$x/$x; \
+             for n in $(seq 1 {COUNT}); do {make}; done"
+        ));
+        let list = room_of_the_list(&world).await;
+        // Five times the path of each.
+        let whole = COUNT * 5 * 600;
+        let of = |room: usize| move || Budget::of(list + room, 1 << 30);
+        let found = look_within(&world.inside(), of(whole)).await.unwrap_err();
+        assert_eq!(found, MoveError::TooManyThings { name: "big".into() });
+        // Room for one of them, but not for two at once.
+        let mut folders = look_within(&world.inside(), of(whole * 3 / 2))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            ready(folders.choose(&world.inside(), &only(&["big"])).await);
+        }
+    }
+}
+
+/// If the list has left no room, no repository is to blame for it.
+#[tokio::test]
+async fn a_repository_is_not_named_if_the_files_have_taken_the_room() {
+    let world = World::new();
+    world.repository("shop");
+    sh(
+        &world,
+        "mkdir data; cd data; seq -f 'a-file-%g' 1 2000 | xargs touch",
+    );
+    let room = room_of_the_list(&world).await + 500;
+    let budget = || Budget::of(room, 1 << 30);
+    let found = look_within(&world.inside(), budget).await.unwrap_err();
+    assert_eq!(
+        found,
+        MoveError::TooManyThings {
+            name: "data".into()
+        }
+    );
+    // Both say what to do, and neither a number that may be wrong.
+    for error in [
+        found,
+        MoveError::TooMuchOfGit {
+            name: "shop".into(),
+        },
+    ] {
+        let text = error.to_string();
+        assert!(
+            text.contains("node_modules, count too: remove them"),
+            "{text}"
+        );
+        assert!(!text.contains("2,000,000"), "{text}");
+    }
 }
 
 /// The same each time: what is found has to be found again.

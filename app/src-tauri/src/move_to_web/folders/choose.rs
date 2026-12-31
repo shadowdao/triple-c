@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::budget::Lent;
 use super::config::{values, Follows, Lost, Module, Remote};
 use super::links::{self, Word};
 use super::names::{is_place, Stage, IN_WORKSPACE};
 use super::repositories::{coming, Belongs, Obstacle, Repository};
 use super::search;
-use super::sort::{sort, Fate, Sorted, Why};
+use super::sort::{sort, Fate, Sorted};
 use super::tree::{mark, Id, Kind, Seen, ROOT};
 use super::Folders;
 use crate::move_to_web::brings;
@@ -20,7 +21,7 @@ use crate::move_to_web::inside::Inside;
 use crate::move_to_web::rules;
 
 /// Of a copy, by the format.
-const MOST_BYTES: u64 = 64 << 30;
+pub const MOST_BYTES: u64 = 64 << 30;
 const MOST_FOLDERS: usize = 1_000;
 /// Of all skills, agents and commands of a project, so much is read.
 const MOST_BROUGHT: u64 = 256 << 20;
@@ -88,6 +89,10 @@ pub struct Said {
     pub new: u64,
 }
 
+/// So often `settle` holds a path, and what it needs for each besides, in bytes.
+const HELD: usize = 5;
+const FOR_EACH: usize = 256;
+
 #[derive(Debug, Default)]
 pub struct Chosen {
     /// In the order in which they are to be read.
@@ -109,6 +114,8 @@ pub struct Chosen {
     pub left_links: BTreeSet<String>,
     /// Absolute links that became relative ones.
     pub turned_links: BTreeSet<String>,
+    /// For as long as all this is held.
+    pub(in crate::move_to_web) room: Lent,
 }
 
 #[derive(Debug)]
@@ -122,15 +129,16 @@ impl Folders {
     /// Works out what is ticked. A path that is not there any more, or is not of the
     /// kind that it was ticked as, is an error: somebody saw something else.
     pub async fn choose(&mut self, inside: &Inside, choice: &Choice) -> Result<Answer, MoveError> {
-        let ticks = self.ticks(choice)?;
+        let ticks = self.ticks(choice, true)?;
         // Nobody has looked into what can be made again.
         self.sorted = sort(&self.tree, &self.repositories, &ticks);
         self.search(inside, &ticks).await?;
 
         let is_chosen = |name: &str| choice.folders.contains(name);
-        let mut chosen = self.settle(is_chosen, choice, &ticks);
+        let mut chosen = self.settle(is_chosen, choice, &ticks)?;
         if self.read_unread(inside, &chosen).await? {
-            chosen = self.settle(is_chosen, choice, &ticks);
+            drop(chosen);
+            chosen = self.settle(is_chosen, choice, &ticks)?;
         }
         if chosen.files.is_empty() && chosen.links.is_empty() {
             return Err(MoveError::NothingChosen);
@@ -151,7 +159,9 @@ impl Folders {
         })
     }
 
-    fn ticks(&self, choice: &Choice) -> Result<HashSet<Id>, MoveError> {
+    /// `is_shown`: each line has to be one that is shown. Later a part of it may not be ignored
+    /// any more.
+    pub(super) fn ticks(&self, choice: &Choice, is_shown: bool) -> Result<HashSet<Id>, MoveError> {
         let changed = |path: &String| MoveError::Changed {
             name: rules::shown(&crate::move_to_web::keys::blanked_path(path), 300),
         };
@@ -193,7 +203,7 @@ impl Folders {
             .collect();
         for path in &choice.more {
             let id = find(path)?;
-            if !lines.contains(&id) {
+            if is_shown && !lines.contains(&id) {
                 return Err(changed(path));
             }
             ticks.insert(id);
@@ -242,6 +252,7 @@ impl Folders {
             is_chosen(self.tree.name(self.tree.top(one.place)))
                 && is_place(&self.tree.path(one.place))
                 && !self.lacks_yes(number, choice)
+                && !one.git.is_some_and(|git| self.withheld.contains(&git))
         });
         (comes, all.into_iter().map(|one| one.obstacles).collect())
     }
@@ -257,7 +268,18 @@ impl Folders {
         is_chosen: impl Fn(&str) -> bool,
         choice: &Choice,
         ticks: &HashSet<Id>,
-    ) -> Chosen {
+    ) -> Result<Chosen, MoveError> {
+        self.settle_with(is_chosen, choice, ticks, self.budget.lend())
+            .map_err(|_| self.tree.too_many())
+    }
+
+    pub(super) fn settle_with(
+        &self,
+        is_chosen: impl Fn(&str) -> bool,
+        choice: &Choice,
+        ticks: &HashSet<Id>,
+        mut room: Lent,
+    ) -> Result<Chosen, MoveError> {
         let tree = &self.tree;
         let (comes, obstacles) = self.with_history(&is_chosen, choice);
         let mut chosen = Chosen::default();
@@ -280,7 +302,7 @@ impl Folders {
                     _ => choice.loose.contains(name),
                 };
             }
-            if !is_wanted {
+            if !is_wanted || self.withheld.contains(&id) {
                 continue;
             }
             let place = match self.fate(id) {
@@ -294,6 +316,12 @@ impl Folders {
                 _ => continue,
             };
             let path = tree.path(id);
+            let leads_to = match node.kind {
+                Kind::Link => tree.target(id).len(),
+                _ => 0,
+            };
+            // Below there is a copy in each of the lists.
+            room.take(HELD * (path.len() + leads_to) + FOR_EACH)?;
             if node.kind == Kind::Link {
                 match links::relative(&path, tree.target(id), &self.workspace) {
                     Some(to) if super::names::is_target(&to) => {
@@ -387,7 +415,8 @@ impl Folders {
             .map(|(link, (_, to))| (link, to))
             .collect();
         self.say(&mut chosen, &comes);
-        chosen
+        chosen.room = room;
+        Ok(chosen)
     }
 
     /// What of the skills, agents and commands needs a yes, as far as it was read.
@@ -702,6 +731,10 @@ impl Chosen {
     pub fn in_list(path: &str) -> String {
         format!("{IN_WORKSPACE}{path}")
     }
+
+    pub fn out_of_list(path: &str) -> &str {
+        path.strip_prefix(IN_WORKSPACE).unwrap_or(path)
+    }
 }
 
 /// Never sent: what of the settings, hooks and refs stays with a repository.
@@ -777,12 +810,4 @@ pub fn amounts(folders: &Folders, sorted: &Sorted) -> HashMap<Id, Amount> {
         }
     }
     found
-}
-
-/// Why something stays, as it is counted for the page.
-pub fn why_of(fate: Fate) -> Option<Why> {
-    match fate {
-        Fate::Stays(why) => Some(why),
-        _ => None,
-    }
 }

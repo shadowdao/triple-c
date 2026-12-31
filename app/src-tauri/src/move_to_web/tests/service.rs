@@ -62,12 +62,41 @@ pub struct Inner {
     pub circle: u64,
     /// Its list has only empty pages, and always another one.
     pub is_endless: bool,
+    /// Bundles as they came.
+    pub raw: Vec<Vec<u8>>,
+    /// What it says of pieces at once. An older one says nothing.
+    pub at_once: Option<u32>,
+    /// A piece that waits for the one in front of it.
+    ahead: Option<(usize, Vec<u8>)>,
+    /// How many were sent as one that may have to.
+    pub asked_ahead: usize,
+    /// How many of them did.
+    pub aheads: usize,
+    /// So long it is until a piece is taken that has another one behind it.
+    pub late: Duration,
+    /// One piece after another gets through, however many are on their way.
+    pub one_line: bool,
+    /// At the piece with that number, once: the status, and whether it came all the same.
+    pub breaks: Option<(usize, u16, bool)>,
+    /// How many pieces were tried.
+    tried: usize,
+    /// How many pieces are on their way now, and the most that ever were.
+    under_way: (usize, usize),
+    /// Whatever else was asked while a piece was on its way.
+    pub too_early: Vec<String>,
+    /// Small ones, as they are while somebody types, that were sent beside another one.
+    pub small_ahead: usize,
+    /// Somebody types from this piece on.
+    pub types_from: usize,
+    /// How often a name is taken in `/workspace`. None: no name is free.
+    pub places: std::collections::BTreeMap<String, Option<u32>>,
 }
 
 #[derive(Clone)]
 pub struct Service {
     pub address: String,
     inner: Arc<Mutex<Inner>>,
+    line: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn answer(status: u16, body: Value) -> Response {
@@ -97,6 +126,7 @@ impl Service {
         let service = Service {
             address,
             inner: Arc::new(Mutex::new(inner)),
+            line: Arc::default(),
         };
         let app = axum::Router::new()
             .fallback(handle)
@@ -122,6 +152,18 @@ impl Service {
             headers: Vec::new(),
             is_done: false,
         });
+    }
+
+    pub fn most_under_way(&self) -> usize {
+        self.inner().under_way.1
+    }
+
+    /// It takes files of the project too, and pieces two at once.
+    pub fn takes_files(&self) {
+        let mut inner = self.inner();
+        inner.room["formats"] = json!([1, 2]);
+        inner.room["workspace_free"] = 50_000_000_000u64.into();
+        inner.at_once = Some(2);
     }
 
     pub fn count(&self, at: &str) -> usize {
@@ -174,8 +216,28 @@ impl Inner {
                 answer(200, json!({"items": [], "next": from + 1}))
             }
             ("GET", ["system"]) => answer(200, self.room.clone()),
+            ("POST", ["look"]) => {
+                assert!(self.room["formats"].as_array().unwrap().contains(&json!(2)));
+                let asked: Value = serde_json::from_slice(body).unwrap();
+                let names = asked["names"].as_array().unwrap();
+                assert!((1..=200).contains(&names.len()));
+                assert!(asked["names"].to_string().chars().count() <= 4096);
+                let place = |name: &Value| self.places.get(name.as_str().unwrap());
+                let places = names
+                    .iter()
+                    .map(|name| place(name).copied().unwrap_or(Some(0)));
+                answer(200, json!({"places": places.collect::<Vec<_>>()}))
+            }
             ("PUT", ["plan"]) => {
-                self.plan = Some(serde_json::from_slice(body).unwrap());
+                let plan: Value = serde_json::from_slice(body).unwrap();
+                if !self.room["formats"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&plan["format"])
+                {
+                    return no(409, "other_format");
+                }
+                self.plan = Some(plan);
                 self.shown()
             }
             ("GET", ["items"]) => {
@@ -211,28 +273,54 @@ impl Inner {
                 if !self.current.as_ref().is_some_and(is_same) {
                     let size = about["size"].as_u64().unwrap();
                     self.current = Some((number, sha256, size, Vec::new()));
+                    self.ahead = None;
                 }
-                let there = self.current.as_ref().unwrap().3.len();
-                answer(200, json!({"received": there}))
+                let mut there = json!({"received": self.current.as_ref().unwrap().3.len()});
+                if let Some(at_once) = self.at_once {
+                    there["at_once"] = at_once.into();
+                }
+                answer(200, there)
             }
             ("PUT", ["bundles", _, offset]) => {
                 if self.most_piece.is_some_and(|most| body.len() > most) {
                     return (StatusCode::PAYLOAD_TOO_LARGE, "<html>no</html>").into_response();
                 }
                 let (_, sum, size, data) = self.current.as_mut().unwrap();
+                let is_ahead = query.ends_with("&ahead=yes");
+                let query = query.trim_end_matches("&ahead=yes");
                 assert_eq!(query, format!("bundle={sum}&sha256={}", sha256(body)));
-                if offset.parse::<usize>().unwrap() != data.len() {
+                let offset = offset.parse::<usize>().unwrap();
+                let gap = offset.saturating_sub(data.len());
+                if is_ahead
+                    && self.at_once == Some(2)
+                    && self.ahead.is_none()
+                    && (1..=512 << 10).contains(&gap)
+                {
+                    self.ahead = Some((offset, body.to_vec()));
+                    self.bytes += body.len();
+                    self.aheads += 1;
+                    self.pieces.push((body.len(), std::time::Instant::now()));
+                    return answer(200, json!({"received": data.len(), "at_once": 2}));
+                }
+                if offset != data.len() {
                     let there = data.len();
                     return answer(409, json!({"code": "wrong_offset", "received": there}));
                 }
                 data.extend_from_slice(body);
                 self.bytes += body.len();
                 self.pieces.push((body.len(), std::time::Instant::now()));
+                if let Some((_, more)) = self.ahead.take_if(|(from, _)| *from == data.len()) {
+                    data.extend(more);
+                }
                 assert!(data.len() as u64 <= *size);
                 let mut there = json!({"received": data.len()});
                 if let Some((pace, typed)) = self.says {
                     there["pace"] = pace.into();
-                    there["typing"] = (self.pieces.len() < typed).into();
+                    let types_now = self.types_from > 0 && self.pieces.len() >= self.types_from;
+                    there["typing"] = (self.pieces.len() < typed || types_now).into();
+                }
+                if let Some(at_once) = self.at_once {
+                    there["at_once"] = at_once.into();
                 }
                 answer(200, there)
             }
@@ -242,6 +330,7 @@ impl Inner {
                 };
                 assert_eq!((data.len() as u64, sha256(&data)), (size, sum));
                 self.files.push(unpacked(&data, number));
+                self.raw.push(data);
                 self.failure = None;
                 self.shown()
             }
@@ -263,12 +352,65 @@ async fn handle(
         true => service.inner().takes,
         false => Duration::ZERO,
     };
-    let answer = handled(service, method, uri, headers, body).await;
+    let is_piece = method == Method::PUT && what.contains("/bundles/");
+    let is_ahead = uri
+        .query()
+        .is_some_and(|query| query.ends_with("&ahead=yes"));
+    let late = {
+        let mut inner = service.inner();
+        // While a piece is on its way, everything else has to wait. An assertion here would
+        // only be a line that breaks.
+        if !is_piece && inner.under_way.0 > 0 {
+            inner.too_early.push(what.clone());
+        }
+        inner.small_ahead += usize::from(is_ahead && body.len() <= 32 << 10);
+        inner.under_way.0 += usize::from(is_piece);
+        inner.asked_ahead += usize::from(is_ahead);
+        inner.under_way.1 = inner.under_way.1.max(inner.under_way.0);
+        inner.late
+    };
+    let _way = is_piece.then(|| OnWay(service.0.clone()));
+    // Whoever is asked does not know whether another one comes behind it.
+    if is_piece && !is_ahead {
+        tokio::time::sleep(late).await;
+    }
+    if is_piece && service.inner().one_line {
+        let _line = service.line.lock().await;
+        // Much longer than all else that is done for a piece, which two do at once.
+        // As a line, it takes half as long for half as much.
+        tokio::time::sleep(Duration::from_micros(body.len() as u64)).await;
+    }
+    let broken = {
+        let mut inner = service.inner();
+        inner.tried += usize::from(is_piece);
+        let at = inner.tried;
+        inner
+            .breaks
+            .take_if(|(number, ..)| is_piece && at == *number + 1)
+    };
+    let lost = |status| StatusCode::from_u16(status).unwrap().into_response();
+    let answer = match broken {
+        Some((_, status, false)) => lost(status),
+        Some((_, status, true)) => {
+            handled(service, method, uri, headers, body).await;
+            lost(status)
+        }
+        None => handled(service, method, uri, headers, body).await,
+    };
     match hold {
         Some((at, long)) if at == what => tokio::time::sleep(long).await,
         _ => tokio::time::sleep(takes).await,
     }
     answer
+}
+
+/// Whoever hangs up is not on the way any more either.
+struct OnWay(Service);
+
+impl Drop for OnWay {
+    fn drop(&mut self) {
+        self.0.inner().under_way.0 -= 1;
+    }
 }
 
 async fn handled(

@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 
+use serde::{Deserialize, Serialize};
+
 use super::budget::Budget;
 use super::shown;
 use crate::move_to_web::error::MoveError;
@@ -12,15 +14,25 @@ use crate::move_to_web::inside::{broken, Inside};
 
 /// Two records for each thing, each ended by a NUL: whether it can be read (`r`),
 /// kind, size, time, mode, disk and number there, path; and where a link leads.
-/// A folder comes before what is in it. The last one says how `find` ended.
+/// A folder comes before what is in it. The last one says how `find` ended, and the one before it
+/// what it could not look through, if there was something. What only the rights forbid is marked
+/// with the folder itself.
 pub const LIST: &str = r#"
 find --version 2>/dev/null | grep -q GNU || exit 3
 {
   if cd -P "$2" 2>/dev/null; then
+    # What it prints goes past the words of its errors.
+    { words=$( {
+      {
     find . -mindepth 1 -ignore_readdir_race \
       \( -type l -printf r -o -type d ! -executable -printf n -o -readable -printf r -o -printf n \) \
-      -printf '\t%y\t%s\t%T@\t%m\t%D:%i\t%P\0%l\0' 2>/dev/null
-    printf 'end\t%s\0' "$?"
+      -printf '\t%y\t%s\t%T@\t%m\t%D:%i\t%P\0%l\0' 2>&1 >&5 5>&-
+        printf 'end%s' "$?"
+      } | sed '/: Permission denied$/d' | tail -c 60000
+    } ); } 5>&1
+    code=${words##*end}
+    [ "$code" = 0 ] || printf 'words\t%s\0' "${words%end*}"
+    printf 'end\t%s\0' "$code"
   else
     printf 'end\t2\0'
   fi
@@ -35,6 +47,8 @@ pub const MOST_DEPTH: usize = 500;
 const MOST_NAMES: usize = 128 << 20;
 /// `find` can go deeper than the longest path that Linux takes.
 const MOST_RECORD: u64 = 64 << 10;
+/// What `find` said may have been cut off then.
+const MOST_WORDS: usize = 59_000;
 const MOST_NAME: usize = 4 << 10;
 
 pub type Id = u32;
@@ -80,6 +94,10 @@ pub mod mark {
     pub const TOO_DEEP: u16 = 1 << 13;
     /// It was read, and it is no text, but a picture or something like that.
     pub const NO_WORDS: u16 = 1 << 14;
+    /// The disk answered with an error, so more can be in this folder than was listed.
+    pub const INCOMPLETE: u16 = 1 << 15;
+    /// Of a folder: nobody knows all that is in it.
+    pub const UNLISTED: u16 = UNREADABLE | INCOMPLETE;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,7 +119,7 @@ pub struct Node {
 
 /// Which file it was, and as it was then. Another one means that it has to be
 /// read again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Seen {
     pub size: u64,
     pub time: (u64, u32),
@@ -155,6 +173,7 @@ impl Tree {
         // The folders that we are in: the length of their path, and which they are.
         let mut path: Vec<u8> = Vec::new();
         let mut inside: Vec<(usize, Id)> = vec![(0, ROOT)];
+        let mut words: Vec<u8> = Vec::new();
         let mut odd_names: HashMap<Id, Vec<u8>> = HashMap::new();
         loop {
             next(&mut from, &mut record)?;
@@ -166,6 +185,10 @@ impl Tree {
                 };
                 break;
             }
+            if let Some(said) = record.strip_prefix(b"words\t") {
+                words = said.to_vec();
+                continue;
+            }
             next(&mut from, &mut target)?;
             // Its place in the lists is counted with it.
             let has_room = budget.keep(record.len() + target.len()).is_ok();
@@ -176,12 +199,63 @@ impl Tree {
             found.take(&record, &target, &mut path, &mut inside)?;
             let id = found.nodes.len() as Id - 1;
             if id == before && found[id].has(mark::NO_TEXT) {
+                // Only names in one folder are compared, and there can be many.
                 let path = record.splitn(7, |byte| *byte == b'\t').last();
-                odd_names.insert(id, path.unwrap_or_default().to_vec());
+                let name = path.and_then(|path| path.rsplit(|byte| *byte == b'/').next());
+                odd_names.insert(id, name.unwrap_or_default().to_vec());
             }
         }
         found.sort(odd_names)?;
+        if found.is_incomplete {
+            found.mark_incomplete(&words);
+        }
         Ok(found)
+    }
+
+    /// Finds the folders that `find` could not look through. If its words are not understood it
+    /// can have been any of them.
+    fn mark_incomplete(&mut self, words: &[u8]) {
+        let is_cut = words.len() >= MOST_WORDS;
+        let text = std::str::from_utf8(words).ok();
+        let lines = text.filter(|text| !is_cut && !text.contains('\\'));
+        let mut those: Vec<Id> = Vec::new();
+        for line in lines.into_iter().flat_map(str::lines) {
+            let path = line.strip_prefix("find: '");
+            let path = path.and_then(|rest| Some(&rest[..rest.rfind("': ")?]));
+            let mut at = ROOT;
+            for name in path.unwrap_or("").split('/').filter(|name| *name != ".") {
+                match self.child(at, name) {
+                    Some(id) if self[id].kind == Kind::Folder => at = id,
+                    _ => break,
+                }
+            }
+            those.push(at);
+        }
+        let is_closed = |id: Id| self[id].has(mark::UNREADABLE);
+        if those.is_empty() && !self.ids().any(is_closed) {
+            those.push(ROOT);
+        }
+        if lines.is_none() {
+            those.push(ROOT);
+        }
+        for id in those {
+            self.nodes[id as usize].marks |= mark::INCOMPLETE;
+        }
+    }
+
+    /// It is not in the list, and it could be there all the same.
+    pub fn is_unlisted(&self, path: &str) -> bool {
+        let mut at = ROOT;
+        for name in path.split('/') {
+            if self[at].has(mark::UNLISTED) && self[at].kind == Kind::Folder {
+                return self.find(ROOT, path).is_none();
+            }
+            match self.child(at, name) {
+                Some(id) => at = id,
+                None => return false,
+            }
+        }
+        false
     }
 
     fn take(
@@ -285,7 +359,7 @@ impl Tree {
     }
 
     /// With the folder that has the most of them.
-    fn too_many(&self) -> MoveError {
+    pub fn too_many(&self) -> MoveError {
         let (mut count, mut top): (HashMap<Id, usize>, Id) = (HashMap::new(), ROOT);
         for id in self.ids() {
             if self[id].above == ROOT {

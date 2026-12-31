@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::choose::Chosen;
 use super::names::{in_git, Stage};
 use super::repositories::Repository;
@@ -48,18 +50,31 @@ pub struct Again {
 }
 
 impl Again {
+    #[cfg(test)]
     pub fn is_nothing(&self) -> bool {
         self.anew.is_empty() && self.gone.is_empty()
     }
 }
 
-/// `sent` is what was sent, as each file was when it was read.
-pub fn compare(sent: &BTreeMap<String, Seen>, now: &Chosen) -> Again {
+/// How a file was when it was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Was {
+    /// None: it was another one than the list had said, so nobody knows which.
+    pub seen: Option<Seen>,
+    pub size: u64,
+    pub run: bool,
+    pub private: bool,
+}
+
+pub fn compare(sent: &BTreeMap<String, Was>, now: &Chosen) -> Again {
     let mut found = Again::default();
     let mut rest: BTreeSet<&str> = sent.keys().map(String::as_str).collect();
     for file in &now.files {
         rest.remove(file.path.as_str());
-        if sent.get(&file.path) != Some(&file.seen) {
+        let is_same = sent.get(&file.path).is_some_and(|was| {
+            was.seen == Some(file.seen) && (was.run, was.private) == (file.run, file.private)
+        });
+        if !is_same {
             found.anew.push(file.path.clone());
         }
     }

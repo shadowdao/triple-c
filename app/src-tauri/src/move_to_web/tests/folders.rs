@@ -13,7 +13,7 @@ use super::super::folders::shown::{Folder, Repository, Shown};
 use super::super::folders::{look, look_within, Folders};
 use super::*;
 
-mod changing;
+pub(super) mod changing;
 mod history;
 mod hostile;
 mod keys;
@@ -33,10 +33,15 @@ const WHO: &[(&str, &str)] = &[
     ("GIT_AUTHOR_EMAIL", "gardener@example.invalid"),
     ("GIT_COMMITTER_NAME", "Gardener"),
     ("GIT_COMMITTER_EMAIL", "gardener@example.invalid"),
+    // Else a commit goes on in the background, and newer ones prune worktrees that are not whole
+    // there, while a test makes one.
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "maintenance.auto"),
+    ("GIT_CONFIG_VALUE_0", "false"),
 ];
 
 /// Real git in a folder, with nothing of whoever runs the tests.
-fn git(place: &Path, arguments: &[&str]) -> String {
+pub(super) fn git(place: &Path, arguments: &[&str]) -> String {
     let done = Command::new("git")
         .args(arguments)
         .current_dir(place)
@@ -50,33 +55,33 @@ fn git(place: &Path, arguments: &[&str]) -> String {
 
 impl World {
     /// A file below `/workspace`.
-    fn work(&self, path: &str, data: impl AsRef<[u8]>) -> PathBuf {
+    pub(super) fn work(&self, path: &str, data: impl AsRef<[u8]>) -> PathBuf {
         put(&self.workspace, path, data)
     }
 
-    fn link(&self, path: &str, to: &str) {
+    pub(super) fn link(&self, path: &str, to: &str) {
         let path = self.workspace.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(to, path).unwrap();
     }
 
-    fn git(&self, place: &str, arguments: &[&str]) -> String {
+    pub(super) fn git(&self, place: &str, arguments: &[&str]) -> String {
         git(&self.workspace.join(place), arguments)
     }
 
     /// An empty repository.
-    fn init(&self, place: &str) {
+    pub(super) fn init(&self, place: &str) {
         std::fs::create_dir_all(self.workspace.join(place)).unwrap();
         self.git(place, &["init", "-q", "-b", "main"]);
     }
 
-    fn commit(&self, place: &str, message: &str) {
+    pub(super) fn commit(&self, place: &str, message: &str) {
         self.git(place, &["add", "-A"]);
         self.git(place, &["commit", "-q", "-m", message]);
     }
 
     /// One with a few commits, a branch, a stash and work that is not committed.
-    fn repository(&self, place: &str) {
+    pub(super) fn repository(&self, place: &str) {
         self.init(place);
         let at = |path: &str| format!("{place}/{path}");
         self.work(&at("a.txt"), "a\n");
@@ -108,7 +113,7 @@ impl World {
         std::fs::set_permissions(self.workspace.join(path), mode).unwrap();
     }
 
-    async fn folders(&self) -> Folders {
+    pub(super) async fn folders(&self) -> Folders {
         look(&self.inside()).await.unwrap()
     }
 
@@ -186,12 +191,12 @@ fn ready(answer: Result<Answer, MoveError>) -> Chosen {
     }
 }
 
-fn strings(all: &[&str]) -> BTreeSet<String> {
+pub(super) fn strings(all: &[&str]) -> BTreeSet<String> {
     all.iter().map(|one| one.to_string()).collect()
 }
 
 /// These folders, and nothing more ticked.
-fn only(folders: &[&str]) -> Choice {
+pub(super) fn only(folders: &[&str]) -> Choice {
     Choice {
         folders: strings(folders),
         ..Choice::default()
@@ -200,7 +205,7 @@ fn only(folders: &[&str]) -> Choice {
 
 /// The same with a yes to these histories. That of [`World::repository`] always needs one:
 /// `gone.txt` is not there any more, so nobody could look into it.
-fn agreed(folders: &[&str], history: &[&str]) -> Choice {
+pub(super) fn agreed(folders: &[&str], history: &[&str]) -> Choice {
     Choice {
         history: strings(history),
         ..only(folders)
@@ -227,7 +232,7 @@ fn repository<'a>(shown: &'a Shown, place: &str) -> &'a Repository {
 }
 
 /// Asks the program in the system. None without a Python that is new enough; CI has one.
-fn kit(arguments: &[&str], given: &Value) -> Option<Value> {
+pub(super) fn kit(arguments: &[&str], given: &Value) -> Option<Value> {
     use std::io::Write;
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let is_new = "import sys; sys.exit(sys.version_info < (3, 9))";
