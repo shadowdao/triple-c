@@ -676,6 +676,7 @@ macro_rules! dictating {
 
 dictating! {
     dictation_is_switched_on_and_off_for_a_group
+    an_admin_allows_and_forbids_voice_calls
     dictation_says_in_one_sentence_how_it_is
     a_recording_is_sent_as_it_was_heard
     what_may_be_noise_stands_in_the_box_too

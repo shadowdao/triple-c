@@ -1,6 +1,7 @@
-//! Who may dictate and have answers read aloud, and what they have chosen for that.
+//! Who may dictate, have answers read aloud and talk with Claude, and what they have chosen for
+//! that.
 //!
-//! Nobody may dictate until an admin has allowed it for everybody or for a group. Reading
+//! Nobody may dictate or call until an admin has allowed it for everybody or for a group. Reading
 //! aloud is allowed at first. What is set for
 //! groups counts for their members instead of what is set for everybody, and off wins among
 //! them: nobody gets past a rule that forbids by being in another group too.
@@ -39,6 +40,8 @@ pub struct Rule {
     /// Whether they may be read by the voice of this installation's own server, which none of
     /// the three before is about.
     pub own_voice: bool,
+    /// Whether they may talk with Claude Code in its terminals: see [`crate::calls`].
+    pub calls: bool,
 }
 
 #[derive(FromRow)]
@@ -50,6 +53,7 @@ struct Row {
     services: Option<Vec<Uuid>>,
     speak_characters: i32,
     own_voice: bool,
+    calls: bool,
 }
 
 impl Row {
@@ -61,6 +65,7 @@ impl Row {
             services: self.services.map(BTreeSet::from_iter),
             speak_characters: self.speak_characters,
             own_voice: self.own_voice,
+            calls: self.calls,
         };
         (self.oidc_group, rule)
     }
@@ -91,6 +96,7 @@ impl Rule {
                 (one, other) => one.min(other),
             },
             own_voice: self.own_voice && other.own_voice,
+            calls: self.calls && other.calls,
         }
     }
 }
@@ -157,11 +163,11 @@ pub async fn save(
     sqlx::query(
         "INSERT INTO voice_rules
              (oidc_group, dictation, reading, service_voices, services, speak_characters,
-              own_voice)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+              own_voice, calls)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (oidc_group) DO UPDATE
          SET dictation = $2, reading = $3, service_voices = $4, services = $5,
-             speak_characters = $6, own_voice = $7",
+             speak_characters = $6, own_voice = $7, calls = $8",
     )
     .bind(group)
     .bind(rule.dictation)
@@ -170,6 +176,7 @@ pub async fn save(
     .bind(rule.services.as_ref().map(Vec::from_iter))
     .bind(rule.speak_characters)
     .bind(rule.own_voice)
+    .bind(rule.calls)
     .execute(&mut **tx)
     .await
     .context("cannot save who may dictate")?;

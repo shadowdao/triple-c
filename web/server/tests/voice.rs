@@ -993,7 +993,8 @@ async fn an_admin_switches_it_on_and_off() {
     };
     let of = |dictation: bool| {
         json!({ "dictation": dictation, "reading": true, "service_voices": false,
-                "services": null, "speak_characters": 100_000, "own_voice": true })
+                "services": null, "speak_characters": 100_000, "own_voice": true,
+                "calls": false })
     };
     let (on, off) = (of(true), of(false));
     assert_eq!(

@@ -15648,6 +15648,45 @@ const TESTS = {
     }
   },
 
+  async an_admin_allows_and_forbids_voice_calls(world) {
+    const { way, api } = world;
+    const page = await openAsAdmin(world, "#voice");
+    await isAt(page, "Voice");
+    const EVERYBODY = "/api/admin/voice/everybody";
+    const PATH = "/api/admin/voice/groups?group=developers";
+    const everybody = partOf(page, "For everybody");
+    const groups = partOf(page, "For groups");
+    // Off, until somebody changes that.
+    await reads(everybody, "Nobody may make voice calls, except where a group may.");
+    await sees(page, "The service keeps nothing of it");
+    const before = await api("GET", "/api/admin/voice");
+    await everybody.getByRole("button", { name: "Allow voice calls for everybody" }).click();
+    await reads(everybody, "Everybody may make voice calls, except where a group may not.");
+    await hasFocus(page, "Forbid voice calls for everybody");
+    // And nothing else.
+    const { everybody: rule } = await api("GET", "/api/admin/voice");
+    check(rule.calls === true, "it is not saved");
+    for (const name of ["dictation", "reading", "own_voice"]) check(rule[name] === before.everybody[name], name);
+    check(count(way, "PUT", EVERYBODY) === 1, "it was not sent once");
+
+    // A new rule begins as it is for everybody.
+    await until("the field follows", async () => (await listOf(page, "Voice calls").inputValue()) === "yes");
+    await chooseGroup(page, "developers");
+    await button(page, "Add this rule").click();
+    await reads(groups, "They may make voice calls.");
+    await button(page, "Forbid voice calls for developers").click();
+    await reads(groups, "They may not make voice calls.");
+    // The other buttons do not undo it.
+    await button(page, "Let developers dictate").or(button(page, "Forbid developers to dictate")).click();
+    await until("three were sent", () => count(way, "PUT", PATH) === 3);
+    const [{ calls }] = (await api("GET", "/api/admin/voice")).groups;
+    check(calls === false, "another button has undone it");
+    await everybody.getByRole("button", { name: "Forbid voice calls for everybody" }).click();
+    await reads(everybody, "Nobody may make voice calls, except where a group may.");
+    await page.setViewportSize({ width: 320, height: 568 });
+    await fitsIn(page, 320);
+  },
+
   async two_admins_do_not_undo_each_other_about_dictation(world) {
     const { api } = world;
     const page = await openAsAdmin(world, "#voice");

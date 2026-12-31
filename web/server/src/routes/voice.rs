@@ -474,6 +474,8 @@ pub struct Fields {
     speak_characters: Option<i32>,
     #[serde(default, deserialize_with = "present")]
     own_voice: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    calls: Option<bool>,
     version: Option<String>,
 }
 
@@ -523,6 +525,7 @@ fn with(old: Option<&Rule>, everybody: Option<&Rule>, new: Fields) -> Result<Rul
         services: None,
         speak_characters: voice::CHARACTERS,
         own_voice: everybody.is_none_or(|rule| rule.own_voice),
+        calls: everybody.is_some_and(|rule| rule.calls),
     };
     let old = old.unwrap_or(&at_first).clone();
     let rule = Rule {
@@ -532,6 +535,7 @@ fn with(old: Option<&Rule>, everybody: Option<&Rule>, new: Fields) -> Result<Rul
         services: new.services.unwrap_or(old.services),
         speak_characters: new.speak_characters.unwrap_or(old.speak_characters),
         own_voice: new.own_voice.unwrap_or(old.own_voice),
+        calls: new.calls.unwrap_or(old.calls),
     };
     if !(0..=MOST_CHARACTERS).contains(&rule.speak_characters) {
         let reason = format!("speak_characters must be 0 to {MOST_CHARACTERS}");
