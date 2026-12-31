@@ -1,7 +1,7 @@
 "use strict";
 
 // The part #voice of the page for admins: how the containers for voice are doing, who may
-// dictate, who may have answers read aloud, and the voice services for that. The helpers of admin.js and manage.js are used here.
+// dictate, who may have answers read aloud, who may call, and the voice services for that. The helpers of admin.js and manage.js are used here.
 
 const VOICE = "/api/admin/voice";
 const SERVICES = `${VOICE}/services`;
@@ -437,6 +437,12 @@ function showVoice() {
       "There can be voices of voice services too. What is read is sent there, and costs. Nobody has them until you allow it, and each person is told first where the text goes.",
     ]);
 
+    addPart(place, "Voice calls", [
+      "People can talk with Claude Code in its terminal, as on the phone: while a call is on, their microphone goes through this service to their system, and Claude Code there sends it to Anthropic.",
+      "The service keeps nothing of it, and logs only who called when, and for how long. In that system every program can listen, also other agents that work there.",
+      "A call needs a Claude account with a plan, no API key. At the first one the system installs what plays sound, about 60 MB. Nobody may call until you allow it. Where you forbid it, calls that are on end within seconds.",
+    ]);
+
     const showOwn = addOwnVoice(place);
     const showServices = addServices(place);
 
@@ -444,7 +450,7 @@ function showVoice() {
     // Which of them are open, since they are drawn anew.
     const open = new Set();
     const showForAll = addArea(forAll, (area, rule, services, hasOwn) => {
-      const { dictation, reading, own_voice, version } = rule;
+      const { dictation, reading, own_voice, calls, version } = rule;
       area.className = "fields";
       added(area, "p", dictation ? "Everybody may dictate, except where a group may not." : "Nobody may dictate, except where a group may.");
       const button = addKeyed(area, `${dictation ? "Forbid" : "Allow"} dictation for everybody`, "wraps", "all", async () => {
@@ -465,6 +471,11 @@ function showVoice() {
           if (await changeVoice(own, "Saving", ofAll, "This rule was not changed", "PUT", `${VOICE}/everybody`, body)) lookAgain();
         });
       }
+      added(area, "p", calls ? "Everybody may make voice calls, except where a group may not." : "Nobody may make voice calls, except where a group may.");
+      const call = addKeyed(area, `${calls ? "Forbid" : "Allow"} voice calls for everybody`, "wraps", "all-calls", async () => {
+        const body = { dictation, reading, calls: !calls, version };
+        if (await changeVoice(call, "Saving", ofAll, "This rule was not changed", "PUT", `${VOICE}/everybody`, body)) lookAgain();
+      });
       addServiceRule(area, rule, services, `${VOICE}/everybody`, "everybody", ofAll, open);
     });
     const ofAll = addProblem(forAll);
@@ -478,13 +489,14 @@ function showVoice() {
       if (groups.length === 0) added(area, "p", "No group has a rule.", "none");
       const rows = added(area, "ul", "", "rows");
       for (const rule of groups) {
-        const { group, name, dictation, reading, own_voice, version } = rule;
+        const { group, name, dictation, reading, own_voice, calls, version } = rule;
         const called = groupInWords({ group, name });
         const row = added(rows, "li", "", "row");
         const words = added(row, "div", "");
         added(words, "span", called, "title");
         const both = [`Its members may ${dictation ? "" : "not "}dictate.`, `They may ${reading ? "" : "not "}have answers read aloud.`];
         if (hasOwn && reading) both.push(`They may ${own_voice ? "" : "not "}use this server's voice.`);
+        both.push(`They may ${calls ? "" : "not "}make voice calls.`);
         added(words, "span", both.join(" "), "seen");
         const actions = added(row, "div", "", "actions");
         const turn = addKeyed(actions, `${dictation ? "Forbid" : "Allow"} dictation`, "wraps", `turn:${group}`, async () => {
@@ -504,6 +516,11 @@ function showVoice() {
           });
           own.ariaLabel = `${own_voice ? "Forbid" : "Allow"} this server's voice for ${called}`;
         }
+        const call = addKeyed(actions, `${calls ? "Forbid" : "Allow"} voice calls`, "wraps", `calls:${group}`, async () => {
+          const body = { dictation, reading, calls: !calls, version };
+          if (await changeVoice(call, "Saving", problem, "This rule was not changed", "PUT", voiceOf(group), body)) lookAgain();
+        });
+        call.ariaLabel = `${calls ? "Forbid" : "Allow"} voice calls for ${called}`;
         const remove = addKeyed(actions, "Remove", "", `remove:${group}`, async () => {
           if (await changeVoice(remove, "Removing", problem, "This rule was not removed", "DELETE", voiceOf(group), { version })) lookAgain();
         });
@@ -528,11 +545,15 @@ function showVoice() {
     const hearers = addField(ofOwn, "This server's voice", "select");
     added(hearers, "option", "is allowed").value = "yes";
     added(hearers, "option", "is not allowed").value = "no";
-    let isAsked = false;
-    hearers.addEventListener("change", () => (isAsked = true));
-    const showHearers = ({ own, everybody }) => {
+    const callers = addField(added(pair, "div", ""), "Voice calls", "select");
+    added(callers, "option", "are allowed").value = "yes";
+    added(callers, "option", "are not allowed").value = "no";
+    const asked = new Set();
+    for (const one of [hearers, callers]) one.addEventListener("change", () => asked.add(one));
+    const showAsForAll = ({ own, everybody }) => {
       ofOwn.hidden = !own.is_set_up;
-      if (!isAsked) hearers.value = everybody.own_voice ? "yes" : "no";
+      if (!asked.has(hearers)) hearers.value = everybody.own_voice ? "yes" : "no";
+      if (!asked.has(callers)) callers.value = everybody.calls ? "yes" : "no";
     };
     addWhoseGroups(form);
     const notAdded = addProblem(form);
@@ -540,13 +561,13 @@ function showVoice() {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (isTooSoon(add)) return;
-      const [dictation, reading] = [members, readers].map(({ value }) => value === "yes");
+      const [dictation, reading, calls] = [members, readers, callers].map(({ value }) => value === "yes");
       // Left out, the service takes what is so for everybody.
       const own = ofOwn.hidden ? {} : { own_voice: hearers.value === "yes" };
-      const body = { dictation, reading, ...own, version: current.found.version_of_none };
+      const body = { dictation, reading, calls, ...own, version: current.found.version_of_none };
       if (!(await changeVoice(add, "Adding", notAdded, "This rule was not added", "PUT", voiceOf(group.value()), body))) return;
       group.choose("");
-      isAsked = false;
+      asked.clear();
       lookAgain();
     });
     // Closing the page would lose it.
@@ -562,7 +583,7 @@ function showVoice() {
       showGroups(found.groups, found.services, found.own.is_set_up);
       showUse(found.use, found.services);
       group.show(found.known);
-      showHearers(found);
+      showAsForAll(found);
     };
   };
   // A container that has just been started may answer in a moment.

@@ -39,6 +39,7 @@ use common::{add_user, send, Client, ALL_AREAS, COOKIE, NO_SECRETS, NO_SET_UP, O
 const TEST_OBJECT: &str = "/api/test/objects/{id}";
 /// Its owner gets [`ADMITTED`]: these requests cannot become a WebSocket.
 const ATTACH: &str = "/api/systems/{id}/terminals/{terminal}/attach";
+const SOUND: &str = "/api/systems/{id}/terminals/{terminal}/sound";
 
 /// The real table, and a route of each class it may not have yet: without
 /// them a walk over the table could pass by testing nothing.
@@ -118,17 +119,24 @@ async fn fixture_for(
         | "/api/systems/{id}/setup/run"
         | "/api/systems/{id}/ports"
         | "/api/systems/{id}/editor"
+        | "/api/systems/{id}/sound"
         | "/api/systems/{id}/sign-in"
         | "/api/systems/{id}/backend/wake"
         | "/api/systems/{id}/terminals/{terminal}/message"
         | "/api/systems/{id}/terminals/{terminal}/pictures"
         | "/api/systems/{id}/terminals/{terminal}/reading"
+        | SOUND
         | ATTACH => {
             let name = Uuid::new_v4().to_string();
             let system = add_system(pool, owner, &name).await;
             // For the one that sets it up.
             sqlx::query("UPDATE systems SET setup_script = 'make' WHERE id = $1")
                 .bind(system)
+                .execute(pool)
+                .await
+                .unwrap();
+            // For the one that installs what calls need.
+            sqlx::query("UPDATE voice_rules SET calls = true")
                 .execute(pool)
                 .await
                 .unwrap();
@@ -815,7 +823,7 @@ async fn every_object_route_hides_other_peoples_objects() {
         let is_get = route.method == Method::GET;
         let reply = by_a.send(route.method, &url, Some(body)).await;
         let is_reached = match route.path {
-            ATTACH => reply.status == ADMITTED,
+            ATTACH | SOUND => reply.status == ADMITTED,
             // Nothing is sent from a test.
             "/api/me/devices/{id}/test" => reply.text().contains("could not be reached"),
             // It is off, which is said only to whom it belongs.
@@ -1241,6 +1249,8 @@ async fn exactly_these_routes_are_no_use_of_a_session() {
         "POST /api/systems/{id}/backend/wake",
         "GET /api/systems/{id}/terminals",
         "GET /api/systems/{id}/terminals/{terminal}/attach",
+        "GET /api/systems/{id}/terminals/{terminal}/sound",
+        "GET /api/systems/{id}/sound",
         "GET /api/systems/{id}/ports",
         "GET /api/systems/{id}/moves",
         "GET /api/systems/{id}/editor",

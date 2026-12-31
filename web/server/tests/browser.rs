@@ -20,6 +20,7 @@ mod common;
 
 use common::aws::{self, Aws};
 use common::browser::{at_ports, in_browser, in_browser_at_aws, programs, with_files};
+use common::calls::{says, Voice};
 use common::cloud::Cloud;
 use common::creation::{Site, NO_IMAGE};
 use common::ec2::{self, FakeEc2, ACCOUNT, LONG, REGION};
@@ -677,6 +678,7 @@ macro_rules! dictating {
 
 dictating! {
     dictation_is_switched_on_and_off_for_a_group
+    an_admin_allows_and_forbids_voice_calls
     dictation_says_in_one_sentence_how_it_is
     a_recording_is_sent_as_it_was_heard
     what_may_be_noise_stands_in_the_box_too
@@ -694,6 +696,96 @@ dictating! {
     keys_begin_and_end_a_recording
     the_language_is_remembered
     dictation_has_room_on_a_small_screen
+}
+
+/// The same where everybody may call and have things read aloud as well.
+async fn browse_calling(name: &'static str) -> Voice {
+    let stt = Stt::start().await;
+    let settings = [("TCW_DICTATION_URL", stt.url.as_str())];
+    let look = Duration::from_millis(20);
+    let site = Site::with_settings(|_| {}, |timing| timing.look = look, &settings).await;
+    sqlx::query("UPDATE voice_rules SET dictation = true, reading = true, calls = true")
+        .execute(site.pool())
+        .await
+        .unwrap();
+    let voice = site.setup.fake.tmux().voice.clone();
+    let nobody = says(json!({ "type": "users", "claude": 0, "others": 0 }));
+    let ready = says(json!({ "type": "ready", "claude": "2.1.300" }));
+    voice.lock().begins_with = Some([ready, nobody].concat());
+    let picks_up = {
+        let (voice, fake) = (voice.clone(), site.setup.fake.clone());
+        async move {
+            while voice.lock().runs.first().is_none_or(|run| run.pieces < 100) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // The program there finds out which one it is by the name of its tmux.
+            let terminals: Vec<_> = fake.tmux().sessions.keys().cloned().collect();
+            voice.prints(says(
+                json!({ "type": "users", "claude": 1, "others": 0, "terminals": terminals }),
+            ));
+            std::future::pending().await
+        }
+    };
+    tokio::select! {
+        () = browse_on(&site, name) => {}
+        () = picks_up => {}
+    }
+    site.finish().await;
+    voice
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser: run web/e2e/page/run.sh"]
+async fn a_call_goes_through_the_service() {
+    let voice = browse_calling("a_call_goes_through_the_service").await;
+    assert_eq!(voice.end(), (true, true));
+    let program = voice.lock();
+    assert_eq!(program.runs.len(), 1);
+    assert!(
+        program.asked.iter().all(|what| what == "look"),
+        "{:?}",
+        program.asked
+    );
+}
+
+macro_rules! calling {
+    ($($name:ident)*) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "needs a browser: run web/e2e/page/run.sh"]
+        async fn $name() {
+            browse_calling(stringify!($name)).await;
+        }
+    )*};
+}
+
+calling! {
+    a_call_begins_only_after_a_press_and_a_notice
+    the_button_for_calls_is_only_where_one_can_call
+    what_a_system_lacks_for_calls_is_installed_after_a_press
+    each_end_of_a_call_has_words
+    a_lost_call_comes_back_and_not_for_ever
+    a_call_that_is_refused_to_nobody_says_so
+    a_full_service_is_asked_again_only_after_a_while
+    calls_that_break_off_at_once_are_not_begun_for_ever
+    a_connection_that_says_nothing_is_lost
+    a_call_never_goes_on_by_itself_after_a_sleep
+    a_page_that_comes_back_says_which_call_it_had
+    the_bar_names_the_claude_that_listens
+    a_browser_that_cannot_play_or_say_what_tabs_do_keeps_nobody_waiting
+    the_focus_stays_with_a_call_that_ends
+    claude_that_does_not_pick_up_or_leaves_ends_the_call
+    a_claude_that_is_in_a_call_already_is_not_asked
+    a_muted_microphone_sends_silence_and_says_so
+    the_microphone_of_a_call_goes_off_on_every_way_out
+    a_call_that_is_given_up_early_opens_nothing
+    a_call_without_a_microphone_says_what_to_do
+    a_microphone_that_falls_silent_is_said
+    a_call_goes_on_beside_everything_else
+    calls_dictation_and_reading_aloud_do_not_meet
+    a_call_says_that_somebody_is_there_once_a_minute
+    a_call_has_room_on_every_screen
+    a_delay_of_the_sound_that_stays_is_worked_off_unheard
+    the_measurement_of_calls_takes_no_cut_click_for_another
 }
 
 #[tokio::test(flavor = "multi_thread")]

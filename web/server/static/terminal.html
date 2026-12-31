@@ -19,6 +19,7 @@
 <script src="/touch.js" defer></script>
 <script src="/dictate.js" defer></script>
 <script src="/aloud.js" defer></script>
+<script src="/call.js" defer></script>
 <script src="/manage.js" defer></script>
 <script src="/updates.js" defer></script>
 <script src="/backends.js" defer></script>
@@ -57,12 +58,23 @@
 </div>
 </details>
 </header>
+<!-- Above each part of the page: whether the microphone is open is always seen. -->
+<section id="in-call" aria-label="Voice call" tabindex="-1" data-microphone="off" hidden>
+<p id="call-microphone" role="status">Microphone off</p>
+<p id="call-says" role="status"></p>
+<p id="call-others" role="status"></p>
+<!-- Both change all the time. -->
+<p id="call-levels" aria-hidden="true" hidden><span>You</span><meter></meter><span>Claude</span><meter></meter></p>
+<div class="actions"><button id="call-mute" type="button" hidden>Mute</button><div id="call-actions"></div></div>
+<details id="call-details"><summary>Details</summary><p id="call-numbers"></p></details>
+</section>
 <main>
 <div class="bar">
 <button id="list" type="button" aria-keyshortcuts="Control+Shift+ArrowUp">Refresh</button>
 <h1 id="title" tabindex="-1">Systems</h1>
 <p id="place"></p>
 <button id="aloud" type="button" aria-keyshortcuts="Control+Shift+," hidden><span class="whole"></span><span class="count"></span></button>
+<button id="call" type="button" aria-label="Call Claude" hidden><span class="whole">Call</span></button>
 <button id="write" type="button" aria-controls="writing" aria-expanded="false" hidden>Write</button>
 <a id="files" class="button" href="/terminal" hidden><span class="whole">Files</span></a>
 <!-- In place of the one before, where there is room for both. -->

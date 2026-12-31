@@ -128,10 +128,11 @@ impl About {
     }
 }
 
-/// With whether the person types in a terminal: then a page sends less at once.
-fn answer(state: &AppState, user: &CurrentUser, begun: &Begun) -> Json<Value> {
+/// With whether the person types in a terminal, or there is a voice call on the system: then a
+/// page sends less at once.
+fn answer(state: &AppState, user: &CurrentUser, system: SystemId, begun: &Begun) -> Json<Value> {
     let mut answer = json!(begun);
-    answer["typing"] = state.hub.is_typing(user.id).into();
+    answer["typing"] = state.hub.is_busy(user.id, system).into();
     Json(answer)
 }
 
@@ -142,9 +143,10 @@ pub async fn begin_upload(
     Id(id): Id,
     ApiJson(about): ApiJson<About>,
 ) -> Result<Json<Value>, ApiError> {
-    let (agent, _) = admit(&state, &user, SystemId(id), Use::Change).await?;
+    let system = SystemId(id);
+    let (agent, _) = admit(&state, &user, system, Use::Change).await?;
     let begun = files::begun(&agent, &about.upload()?).await?;
-    Ok(answer(&state, &user, &begun))
+    Ok(answer(&state, &user, system, &begun))
 }
 
 pub async fn give_up_upload(
@@ -220,7 +222,7 @@ pub async fn add_piece(
             add_up(&state, entry).await?;
         }
         drop((place, open));
-        Ok(answer(&state, &user, &begun))
+        Ok(answer(&state, &user, system, &begun))
     })
     .await
 }
@@ -298,7 +300,7 @@ pub async fn content(
                 of_stream,
                 &link,
                 (from, to),
-                user.id,
+                (user.id, system),
                 (&state.downloads, &state.hub),
                 (state.file_timing, state.terminal_timing.stuck),
             );
@@ -394,7 +396,7 @@ pub async fn zip(
                 &agent,
                 of_stream,
                 &link,
-                user.id,
+                (user.id, system),
                 (&state.downloads, &state.hub),
                 (state.file_timing, state.terminal_timing.stuck),
             );

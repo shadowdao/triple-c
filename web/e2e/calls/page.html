@@ -1,0 +1,41 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>The sound of a call</title>
+<!-- Only for the measurement, until the terminal's page has calls: does with the sound what the
+     trial's page does, and speaks to the route as that page will. -->
+<button id="start">Start</button>
+<p id="state" role="status"></p>
+<script type="module">
+const at = (id) => document.getElementById(id);
+at("start").onclick = async () => {
+  at("start").hidden = true;
+  try {
+    const audio = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    await audio.audioWorklet.addModule("/worklet.js");
+    await audio.resume();
+    const mic = new AudioWorkletNode(audio, "mic", { numberOfOutputs: 0 });
+    const speaker = new AudioWorkletNode(audio, "speaker", { numberOfInputs: 0, outputChannelCount: [1] });
+    speaker.connect(audio.destination);
+    const socket = new WebSocket(`ws://${location.host}/sound`);
+    socket.binaryType = "arraybuffer";
+    let ways = [], inHand = {}, isReady = false;
+    socket.onclose = () => { at("state").textContent = "The connection ended."; at("start").hidden = false; };
+    socket.onmessage = ({ data }) => {
+      if (typeof data !== "string") return speaker.port.postMessage(data, [data]);
+      const said = JSON.parse(data);
+      if (said.type === "ready") { isReady = true; at("state").textContent = "Connected."; }
+      if (said.type === "echo") ways = [...ways, performance.now() - said.at].slice(-20);
+      if (said.type === "problem") at("state").textContent = said.word;
+      if (said.type === "users") globalThis.users = said;
+    };
+    mic.port.onmessage = ({ data }) => { if (isReady && socket.readyState === 1 && socket.bufferedAmount < 19200) socket.send(data); };
+    speaker.port.onmessage = ({ data }) => (inHand = data);
+    audio.createMediaStreamSource(stream).connect(mic);
+    setInterval(() => {
+      if (!isReady || socket.readyState !== 1) return;
+      socket.send(JSON.stringify({ type: "echo", at: performance.now() }));
+      const sorted = [...ways].sort((a, b) => a - b);
+      globalThis.numbers = { way: Math.round(sorted[sorted.length >> 1] ?? 0), worst: Math.round(sorted.at(-1) ?? 0), ...inHand };
+    }, 500);
+  } catch (error) { at("state").textContent = error.message; at("start").hidden = false; }
+};
+</script></html>

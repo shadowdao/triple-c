@@ -298,8 +298,9 @@ jobs:
           fi
 
   # The scripts that build the VM template and the image for AWS, and the programs in
-  # the VM, with stand-ins for Proxmox, AWS and Docker. And the program in a system that
-  # unpacks what was copied from the desktop app, and the one that looks into its folders.
+  # the VM, with stand-ins for Proxmox, AWS and Docker. And the programs in a system: what
+  # unpacks what was copied from the desktop app, what looks into its folders, and what carries
+  # the sound of a call.
   proxmox:
     runs-on: ubuntu-latest
     steps:
@@ -327,6 +328,9 @@ jobs:
 
       - name: Test what looks into the folders of a system
         run: web/files/tests/run.sh
+
+      - name: Test what carries the sound of a call in a system
+        run: web/calls/tests/run.sh
 
       - name: Test how a release is made
         run: web/release/tests/run.sh

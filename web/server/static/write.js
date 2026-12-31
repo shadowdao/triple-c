@@ -419,6 +419,7 @@ function startWriting(mine, kind) {
 function stopWriting() {
   stopDictating();
   stopOfferingAnswers();
+  stopOfferingCall();
   writing = null;
   element("write").hidden = true;
   element("writing").hidden = true;

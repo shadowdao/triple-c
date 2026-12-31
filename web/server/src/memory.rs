@@ -52,6 +52,10 @@ const _: () = assert!(
     crate::finishing::HELD <= REQUEST,
     "finishing a sign-in may take more than a request has"
 );
+const _: () = assert!(
+    crate::calls::HELD <= REQUEST,
+    "a voice call may take more than a terminal has"
+);
 /// What a system's connection may take beside its streams: see `triple_c_mux`.
 pub const CONNECTION: usize = 1104 * KIB;
 /// And its WebSocket.

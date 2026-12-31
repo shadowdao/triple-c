@@ -181,6 +181,35 @@ Choose **Reading aloud** in the menu under your name. There are two things, and 
 Under **Voice** you choose who speaks. A voice of your device is there at once. If an admin has set up other voices, the
 page says for each where your text goes. Code and tables are left out. [More about it](../README.md#reading-aloud)
 
+### Call Claude
+
+You can talk with Claude as on the phone, at a computer. You need:
+
+- **A Claude account** with which you have signed in to Claude in that terminal. Calls do not work with an API key, with Bedrock or with another
+  backend. There is no button **Call** then, or Claude says so in the terminal.
+- **An admin** who has allowed voice calls. Without that there is no button either.
+- **A microphone**, and best headphones. Without them it mostly works too, but Claude may hear itself.
+
+This is how it goes:
+
+1. Press **Call** above the terminal. The first time on a system the page offers to install the sound there. That mostly takes a minute, and you can go on working.
+2. Allow the microphone, if the browser asks.
+3. The page types `/voice call` for you. **Press Enter in the terminal.** Claude picks up, and you can talk.
+
+The bar at the top says all the time whether the microphone is on, muted or off, and the tab has a dot in its title. **Mute** switches it to silence, and you still hear Claude.
+You can go to other terminals and parts of the page meanwhile, and answer Claude's questions in the terminal. The call goes on.
+
+**To end it** press **End** in the bar. It ends too if you close the page, sign out, or end the terminal, and Claude can end it. The microphone closes at once.
+
+Good to know:
+
+- While the microphone is on, **every program on that system can listen**, also other agents. The bar says how many do.
+- **Files wait for your voice.** Uploads, downloads and copies of that system go on during a call, but slowly. They get faster again after it.
+- You cannot dictate or have something read aloud during a call.
+- You have one call at a time. If you call from another device, the call goes on there.
+- If the connection breaks off, the page tries again for half a minute. After a longer sleep of the computer the call is over: press **Call** again.
+- The bar names the Claude that you talk with. If one in another terminal was in a call already, it is that one: end the call there first to call another.
+
 ### Continue a conversation
 
 If a terminal has ended, its conversation is still on the system. Press **Continue a conversation** and choose one. It opens
@@ -521,7 +550,7 @@ If you are an admin, **Admin** is at the top. Its parts, in their order:
 | **Limits** | say how much people may have |
 | **Backends** | add backends for everybody and for teams, and say who may use which |
 | **Variables** | the same for variables and secrets |
-| **Voice** | allow dictation and reading aloud, and add voice services |
+| **Voice** | allow dictation, reading aloud and voice calls, and add voice services |
 | **Memory** | see how many notes there are, not what they say |
 | **Settings** | set how [Claude Code works](../README.md#settings-for-claude-code) for everybody, and who may use [the editor](../README.md#the-editor) |
 | **All systems** | see all of them, stop, delete or forget one |
@@ -610,6 +639,8 @@ updates. The emergency ends by itself once all are done, or with **End the emerg
 | "Something is already typed in Claude's prompt" | It would be mixed up with your message | Send it or delete it in the terminal |
 | "It is not known whether this was sent" | The connection was lost in between | Look in the terminal before you send it again |
 | "The browser did not let this page copy." | A setting of your browser | Press Ctrl+Shift+C |
+| "This browser does not let the page use the microphone" | You or your browser have refused it for this address | Click the sign to the left of the address, allow the microphone, and press **Call** again |
+| "Claude did not pick up" | Nobody pressed Enter in the terminal, or Claude cannot call with this login | Look in the terminal: Claude says there why |
 | "There is no answer to read yet" | Claude has not finished an answer in this terminal | Wait for one. If it stays, open a new terminal |
 | "Files are turned off in the settings of this system." | You or an admin have set that | Look under **Settings** at the system, or ask an admin. In a terminal your files are there all the same |
 | "This file was changed on your device while it was uploaded" | Something wrote to it meanwhile | Choose it again once it does not change any more |
@@ -653,6 +684,7 @@ you use from a team's or an admin's secrets you can read, and so can everybody e
 |---|---|
 | The backend, or Anthropic with your Claude login | your messages, and the code that Claude reads |
 | A voice service, if you choose one of its voices | the text that is read aloud |
+| Anthropic, during a call | what your microphone hears |
 | The maker of your browser | that there is a notification, not what it says. With some settings of the browser, also what you type, for the spell check |
 
 The service does not store what is shown or typed in terminals. Conversations with Claude are files on your system, in your home folder.

@@ -22,6 +22,7 @@ use super::{FolderLink, Link, Problem, Refused};
 use crate::agent::{AgentClient, AgentError};
 use crate::hub::{Hub, TerminalRoom};
 use crate::memory::{NoPlace, Places, Taken};
+use crate::systems::SystemId;
 
 /// How many downloads there can be at once in all, and of one person.
 pub const MOST_DOWNLOADS: usize = 12;
@@ -35,7 +36,7 @@ const ENDS: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy)]
 pub struct FileTiming {
     pub most: Pace,
-    /// While the person types in a terminal.
+    /// While the person types in a terminal, or somebody is in a voice call on the system.
     pub quiet: Pace,
     /// The most that can come of a folder.
     pub most_zip: u64,
@@ -43,7 +44,7 @@ pub struct FileTiming {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Pace {
-    /// Bytes in a second, for all downloads of a person together.
+    /// Bytes in a second, for all downloads of a person together that go at this pace.
     pub rate: u64,
     /// The most bytes that are granted and have not come yet.
     pub ahead: u64,
@@ -75,14 +76,22 @@ impl Default for FileTiming {
     }
 }
 
-/// When a person's next piece may be granted.
-type Next = Arc<Mutex<Option<Instant>>>;
+/// When the next piece may be granted.
+type Next = Mutex<Option<Instant>>;
+
+/// That of a person, for each pace. A voice call holds back only the files of its own system: a
+/// quiet piece of those must not keep the ones of another system waiting.
+#[derive(Default)]
+struct Nexts {
+    most: Next,
+    quiet: Next,
+}
 
 /// The room for downloads, and how fast those of each person go.
 pub struct Downloads {
     places: Places,
     /// An entry is good for as long as a download uses it.
-    next: Mutex<HashMap<Uuid, Weak<Mutex<Option<Instant>>>>>,
+    next: Mutex<HashMap<Uuid, Weak<Nexts>>>,
 }
 
 impl Default for Downloads {
@@ -122,11 +131,11 @@ impl Downloads {
         place.map_err(problem)
     }
 
-    fn next(&self, user: Uuid) -> Next {
+    fn next(&self, user: Uuid) -> Arc<Nexts> {
         let mut all = self.next.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|_, next| next.strong_count() > 0);
         all.get(&user).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let next = Next::default();
+            let next = Arc::<Nexts>::default();
             all.insert(user, Arc::downgrade(&next));
             next
         })
@@ -170,7 +179,8 @@ pub struct Download {
     /// Whether the end of the program says that this was all, and not the length.
     is_open: bool,
     owner: Uuid,
-    next: Next,
+    system: SystemId,
+    next: Arc<Nexts>,
     hub: Hub,
     timing: FileTiming,
     /// How long the browser may take nothing, and the system give nothing or not read.
@@ -221,7 +231,7 @@ impl Download {
         room: TerminalRoom,
         link: &Link,
         part: (u64, u64),
-        owner: Uuid,
+        (owner, system): (Uuid, SystemId),
         (downloads, hub): (&Downloads, &Hub),
         (timing, stuck): (FileTiming, Duration),
     ) -> Result<Download, Refused> {
@@ -231,6 +241,7 @@ impl Download {
             left: part.1 - part.0,
             is_open: false,
             owner,
+            system,
             next: downloads.next(owner),
             hub: hub.clone(),
             timing,
@@ -243,7 +254,7 @@ impl Download {
         agent: &AgentClient,
         room: TerminalRoom,
         link: &FolderLink,
-        owner: Uuid,
+        (owner, system): (Uuid, SystemId),
         (downloads, hub): (&Downloads, &Hub),
         (timing, stuck): (FileTiming, Duration),
     ) -> Result<Download, Refused> {
@@ -253,6 +264,7 @@ impl Download {
             left: timing.most_zip,
             is_open: true,
             owner,
+            system,
             next: downloads.next(owner),
             hub: hub.clone(),
             timing,
@@ -267,14 +279,17 @@ impl Download {
         let mut hears = true;
         while self.left > 0 || way.ahead > 0 {
             let begin = Instant::now();
-            let (pace, most) = match self.hub.is_typing(self.owner) {
-                true => (self.timing.quiet, self.timing.quiet.ahead),
-                false => (self.timing.most, way.most),
+            let (pace, most, next) = match self.hub.is_busy(self.owner, self.system) {
+                true => {
+                    let quiet = self.timing.quiet;
+                    (quiet, quiet.ahead, &self.next.quiet)
+                }
+                false => (self.timing.most, way.most, &self.next.most),
             };
             let piece = pace.piece.min(self.left);
             let may_grant = hears && piece > 0 && (way.ahead == 0 || way.ahead + piece <= most);
             tokio::select! {
-                () = turn(&self.next, piece, pace.rate), if may_grant => {
+                () = turn(next, piece, pace.rate), if may_grant => {
                     let granted = timeout(self.stuck, self.program.grant(piece)).await;
                     match granted.map_err(|_| AgentError::TimedOut)? {
                         // It may have ended just now. What it has said to that comes yet.
@@ -555,7 +570,7 @@ mod tests {
             }
             begin.elapsed().as_secs_f64()
         };
-        let took = tokio::join!(takes(&first), takes(&second), takes(&other));
+        let took = tokio::join!(takes(&first.most), takes(&second.most), takes(&other.most));
         // 50 pieces are 0.78 seconds.
         assert!((1.4..1.7).contains(&took.0.max(took.1)), "{took:?}");
         assert!((0.7..0.9).contains(&took.2), "{took:?}");
@@ -563,7 +578,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let begin = Instant::now();
         for _ in 0..50 {
-            turn(&first, PIECE, 1 << 20).await;
+            turn(&first.most, PIECE, 1 << 20).await;
         }
         assert!(begin.elapsed() > Duration::from_millis(700));
         // Nothing is kept of whoever has none.

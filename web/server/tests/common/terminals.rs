@@ -33,6 +33,7 @@ use triple_c_web::systems::SystemId;
 use triple_c_web::AppState;
 use uuid::Uuid;
 
+use super::calls::Voice;
 use super::enrol::{add_system, enrol, with_credential};
 use super::files::{self, Tree};
 use super::kit::Kit;
@@ -193,6 +194,8 @@ pub struct Tmux {
     pub asked_servers: Vec<String>,
     /// What the editor's script prints there, how it ends, and what it was asked to do.
     pub editor: (String, i64, Vec<String>),
+    /// The program for voice calls, and what installs what it needs.
+    pub voice: Voice,
     /// The conversations there, as `src/conversations/look.py` prints them.
     pub conversations: Vec<Value>,
     /// How looking for them ends, and what it prints instead of the truth.
@@ -405,6 +408,13 @@ impl Fake {
                     Some((code, text)) => (text.clone(), *code),
                     None => (look(&tmux), 0),
                 };
+            }
+            ["sh", "-c", script, "triple-c-calls", word, again] => {
+                assert_eq!(script, again);
+                let mut voice = tmux.voice.lock();
+                voice.asked.push(word.into());
+                let ready = || ("state ready\n".into(), 0);
+                return voice.installer.clone().unwrap_or_else(ready);
             }
             ["timeout", "-k", "2", "25", "sh", "-c", script] => {
                 assert!(script.contains("#{window_activity}"), "{script}");
@@ -735,7 +745,12 @@ async fn exec_here(fake: Fake, headers: HeaderMap, spec: Value) -> Result<Json<V
         return Ok(Json(answer));
     }
     // Only what the user of the system is not to change is done as root.
-    let of_root = ["triple-c-settings", "triple-c-pages", "triple-c-ssh"];
+    let of_root = [
+        "triple-c-settings",
+        "triple-c-pages",
+        "triple-c-ssh",
+        "triple-c-calls",
+    ];
     let is_of_root = command
         .get(3)
         .is_some_and(|word| of_root.contains(&&**word));
@@ -802,6 +817,16 @@ async fn attach(State(fake): State<Fake>, upgrade: WebSocketUpgrade) -> Response
             let started = json!({ "type": "started", "exec_id": "relay" });
             let _ = socket.send(text(started)).await;
             return program(&fake, socket, true, port).await;
+        }
+        let env = spec["env"].as_array().unwrap();
+        let is_voice = |pair: &Value| pair.as_str().unwrap().starts_with("VOICE=");
+        if env.iter().any(is_voice) {
+            assert_eq!(
+                (&spec["user"], &spec["tty"]),
+                (&json!("claude"), &json!(false))
+            );
+            let voice = fake.tmux().voice.clone();
+            return voice.run(socket).await;
         }
         let key = command[2].strip_prefix("triple-c-").unwrap().to_owned();
         assert_eq!(command.last().unwrap(), "attach-session");

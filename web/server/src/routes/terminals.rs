@@ -68,6 +68,7 @@ use crate::ssh_keys::on_system;
 use crate::systems::{self, System, SystemId};
 use crate::terminals::{self, Kind, TerminalId, MAX_NAME, MOST_ATTACHED, MOST_PER_SYSTEM};
 use crate::updates::door::Shut;
+use crate::voice;
 use crate::AppState;
 use crate::{git_access, injection};
 
@@ -85,13 +86,15 @@ const ON_THE_WAY: u64 = 256 * 1024;
 const MAX_SIZE: u16 = 1000;
 
 /// The browser must sign in again.
-const OVER: Close = (4401, "the session is over");
+pub(super) const OVER: Close = (4401, "the session is over");
 /// It must not try again.
-const GONE: Close = (4404, "the terminal is gone");
+pub(super) const GONE: Close = (4404, "the terminal is gone");
+/// An admin has forbidden calls.
+pub(super) const OFF: Close = (4403, "voice calls are not allowed");
 /// It may try again.
-const LOST: Close = (4503, "the system is not connected");
+pub(super) const LOST: Close = (4503, "the system is not connected");
 /// The same: its agent does not listen yet.
-const NOT_YET: Close = (4425, "the workspace is still starting");
+pub(super) const NOT_YET: Close = (4425, "the workspace is still starting");
 /// The same: nobody gets in before its updates are installed.
 const SHUT: Close = (4423, "the system is being updated");
 /// Somebody detached it, as with `tmux detach`. The terminal is still there,
@@ -102,7 +105,7 @@ const BUSY: Close = (1013, "too many attempts");
 /// The same: the user has too much open already.
 const TOO_MUCH: Close = (4429, "too much is going on on your systems");
 /// The same: all users together have.
-const FULL: Close = (4513, "the service is full");
+pub(super) const FULL: Close = (4513, "the service is full");
 
 /// How long the parts of an attached terminal may take.
 #[derive(Debug, Clone, Copy)]
@@ -493,10 +496,14 @@ pub async fn attach(
         .write_buffer_size(0)
         .max_write_buffer_size(4 * PIECE);
     Ok(upgrade.on_upgrade(async move |socket| {
-        let terminal = Wanted {
+        let right = Right {
             state: &state,
             user: &user,
             system,
+            calls: false,
+        };
+        let terminal = Wanted {
+            right,
             terminal,
             size,
         };
@@ -514,73 +521,37 @@ pub async fn attach(
     }))
 }
 
-/// Who wants to be attached to what.
-struct Wanted<'a> {
-    state: &'a AppState,
-    user: &'a CurrentUser,
-    system: SystemId,
-    terminal: TerminalId,
-    size: Size,
+/// When a person did something that the session does not know of yet.
+pub(super) type Used = watch::Sender<Option<DateTime<Utc>>>;
+
+/// What has to stay so for as long as somebody is joined to a system: with a terminal, or with
+/// the sound of a call.
+#[derive(Clone, Copy)]
+pub(super) struct Right<'a> {
+    pub state: &'a AppState,
+    pub user: &'a CurrentUser,
+    pub system: SystemId,
+    /// Whether they have to be allowed to call besides.
+    pub calls: bool,
 }
 
-impl Wanted<'_> {
-    /// Sees an attached terminal through. Returns how to close the browser's
-    /// connection, or `None` if that is lost. The connection is one of requests
-    /// until there is room for a terminal, which is given to `count`.
-    async fn keep(
-        &self,
-        sink: &mut SplitSink<WebSocket, Message>,
-        stream: &mut SplitStream<WebSocket>,
-        count: impl FnOnce(TerminalRoom),
-    ) -> Option<Close> {
-        // When a person did something that the session does not know of yet.
-        let used = watch::Sender::new(None);
-        let attached = async {
-            // Kept to the end: what is still on its way to the browser when the
-            // stream is gone counts too.
-            let agent = self.state.hub.agent(self.system);
-            let room = agent.and_then(|agent| Ok((agent.terminal_room()?, agent)));
-            let (room, agent) = match room {
-                Ok(room) => room,
-                Err(ApiError::Unavailable(_) | ApiError::Shut(_)) => {
-                    return Some(self.lost().await)
-                }
-                Err(error) => return Some(close_for(error)),
-            };
-            count(room.clone());
-            match self.open(&agent, room.clone()).await {
-                Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
-                Err(ApiError::Unavailable(_) | ApiError::Absent(_)) => Some(self.lost().await),
-                Err(ApiError::Starting(_)) => Some(match self.lost().await {
-                    LOST => NOT_YET,
-                    close => close,
-                }),
-                Err(ApiError::Shut(_)) => Some(self.lost().await),
-                Err(error) => Some(close_for(error)),
-            }
-        };
-        // Everything else is dropped at once when one of the first two is done.
-        tokio::select! {
-            biased;
-            () = self.state.stopping.cancelled() => Some(STOPPING),
-            close = self.watch(&used) => Some(close),
-            close = attached => close,
-        }
-    }
-
-    /// Whether the user may still use the system.
-    async fn check(&self) -> Result<(), ApiError> {
+impl Right<'_> {
+    /// Whether that is still so.
+    pub(super) async fn check(&self) -> Result<(), ApiError> {
         let pool = &self.state.pool;
         if !session::still_valid(pool, &self.user.session, Utc::now()).await? {
             return Err(ApiError::Unauthenticated);
         }
         systems::find(pool, self.user, self.system).await?;
+        if self.calls && !voice::rule_of(pool, self.user.id).await?.calls {
+            return Err(ApiError::Forbidden);
+        }
         Ok(())
     }
 
     /// Looks at the session from time to time, and returns once it is over or
     /// could not be looked at for too long. It also notes the use of it.
-    async fn watch(&self, used: &watch::Sender<Option<DateTime<Utc>>>) -> Close {
+    pub(super) async fn watch(&self, used: &Used) -> Close {
         let timing = self.state.terminal_timing;
         // The guard has just let the user in.
         let mut sure = Instant::now();
@@ -602,6 +573,7 @@ impl Wanted<'_> {
                 Ok(Ok(())) => sure = asked,
                 Ok(Err(ApiError::Unauthenticated)) | Err(_) => return OVER,
                 Ok(Err(ApiError::NotFound)) => return GONE,
+                Ok(Err(ApiError::Forbidden)) => return OFF,
                 Ok(Err(ApiError::Internal(cause))) => tracing::warn!("{cause:#}"),
                 Ok(Err(_)) => {}
             }
@@ -610,10 +582,11 @@ impl Wanted<'_> {
 
     /// How to close when the system is gone. Blocking a user also ends the
     /// connections of their systems, and must not look like that.
-    async fn lost(&self) -> Close {
+    pub(super) async fn lost(&self) -> Close {
         match timeout(self.state.connect_timing.goodbye, self.check_lost()).await {
             Ok(Err(ApiError::Unauthenticated)) => OVER,
             Ok(Err(ApiError::NotFound)) => GONE,
+            Ok(Err(ApiError::Forbidden)) => OFF,
             _ if self.is_shut() => SHUT,
             _ => LOST,
         }
@@ -633,12 +606,69 @@ impl Wanted<'_> {
             _ => Ok(()),
         }
     }
+}
+
+/// Who wants to be attached to what.
+struct Wanted<'a> {
+    right: Right<'a>,
+    terminal: TerminalId,
+    size: Size,
+}
+
+impl Wanted<'_> {
+    /// Sees an attached terminal through. Returns how to close the browser's
+    /// connection, or `None` if that is lost. The connection is one of requests
+    /// until there is room for a terminal, which is given to `count`.
+    async fn keep(
+        &self,
+        sink: &mut SplitSink<WebSocket, Message>,
+        stream: &mut SplitStream<WebSocket>,
+        count: impl FnOnce(TerminalRoom),
+    ) -> Option<Close> {
+        let used = watch::Sender::new(None);
+        let attached = async {
+            // Kept to the end: what is still on its way to the browser when the
+            // stream is gone counts too.
+            let agent = self.right.state.hub.agent(self.right.system);
+            let room = agent.and_then(|agent| Ok((agent.terminal_room()?, agent)));
+            let (room, agent) = match room {
+                Ok(room) => room,
+                Err(ApiError::Unavailable(_) | ApiError::Shut(_)) => {
+                    return Some(self.right.lost().await)
+                }
+                Err(error) => return Some(close_for(error)),
+            };
+            count(room.clone());
+            match self.open(&agent, room.clone()).await {
+                Ok(attached) => self.join(agent, attached, sink, stream, &used).await,
+                Err(ApiError::Unavailable(_) | ApiError::Absent(_)) => {
+                    Some(self.right.lost().await)
+                }
+                Err(ApiError::Starting(_)) => Some(match self.right.lost().await {
+                    LOST => NOT_YET,
+                    close => close,
+                }),
+                Err(ApiError::Shut(_)) => Some(self.right.lost().await),
+                Err(error) => Some(close_for(error)),
+            }
+        };
+        // Everything else is dropped at once when one of the first two is done.
+        tokio::select! {
+            biased;
+            () = self.right.state.stopping.cancelled() => Some(STOPPING),
+            close = self.right.watch(&used) => Some(close),
+            close = attached => close,
+        }
+    }
 
     /// tmux says so too when it fails for another reason, for want of memory for example.
     /// So the credential of the terminal stays until the next look at the system, which
     /// tells the two apart.
     fn seems_gone(&self) {
-        self.state.reports.closed(self.system, self.terminal);
+        self.right
+            .state
+            .reports
+            .closed(self.right.system, self.terminal);
     }
 
     /// Attaches to the terminal, if it is there.
@@ -648,15 +678,16 @@ impl Wanted<'_> {
             self.seems_gone();
             return Err(ApiError::NotFound);
         };
-        let (actor, system) = authorize(self.state, self.user, self.system).await?;
+        let (actor, system) =
+            authorize(self.right.state, self.right.user, self.right.system).await?;
         // Not each time: a page attaches again by itself, and can do it as
         // often as it likes.
-        let limit = &self.state.activity_limit;
-        let what = Attaching::new(self.user, self.system, self.terminal);
+        let limit = &self.right.state.activity_limit;
+        let what = Attaching::new(self.right.user, self.right.system, self.terminal);
         if limit.attach(what, Instant::now().into_std())? {
             let action = "attach_terminal";
             let entry = entry(actor, action, &system, self.terminal, kind, Outcome::Ok);
-            record(self.state, entry).await?;
+            record(self.right.state, entry).await?;
             limit.attached(what, Instant::now().into_std());
         }
         let Size { cols, rows } = self.size;
@@ -670,9 +701,9 @@ impl Wanted<'_> {
         attached: Attached,
         sink: &mut SplitSink<WebSocket, Message>,
         stream: &mut SplitStream<WebSocket>,
-        used: &watch::Sender<Option<DateTime<Utc>>>,
+        used: &Used,
     ) -> Option<Close> {
-        let timing = self.state.terminal_timing;
+        let timing = self.right.state.terminal_timing;
         let (near, far) = tokio::io::duplex(PIPE);
         let (shown, typing) = split(near);
         let (size, sizes) = watch::channel(self.size);
@@ -683,12 +714,12 @@ impl Wanted<'_> {
         let sent = AtomicU64::new(0);
         let (exited, exit) = oneshot::channel();
         let seen = || {
-            let reports = &self.state.reports;
-            reports.seen(self.system, self.terminal, Utc::now());
+            let reports = &self.right.state.reports;
+            reports.seen(self.right.system, self.terminal, Utc::now());
         };
         let on_system = async {
             let Ok(code) = run(&agent, attached, far, sizes).await else {
-                return self.lost().await;
+                return self.right.lost().await;
             };
             // `tmux detach` ends this too, and not the terminal.
             let end = match terminals::find(&agent, self.terminal).await {
@@ -698,8 +729,8 @@ impl Wanted<'_> {
                     Ok(code)
                 }
                 Ok(Some(_)) => Err(DETACHED),
-                Err(AgentError::Shut(_)) => return self.lost().await,
-                Err(error) => match self.lost().await {
+                Err(AgentError::Shut(_)) => return self.right.lost().await,
+                Err(error) => match self.right.lost().await {
                     // Or there was no room to ask.
                     LOST => Err(close_for(error.into())),
                     close => return close,
@@ -722,7 +753,7 @@ impl Wanted<'_> {
     }
 }
 
-fn close_for(error: ApiError) -> Close {
+pub(super) fn close_for(error: ApiError) -> Close {
     match error {
         ApiError::Unauthenticated => OVER,
         ApiError::NotFound => GONE,
@@ -733,7 +764,7 @@ fn close_for(error: ApiError) -> Close {
         ApiError::Busy(_) => TOO_MUCH,
         ApiError::Full => FULL,
         ApiError::Internal(cause) => {
-            tracing::error!("cannot attach to a terminal: {cause:#}");
+            tracing::error!("cannot join somebody to a system: {cause:#}");
             OWN_FAULT
         }
         _ => OWN_FAULT,
@@ -858,7 +889,7 @@ async fn receive(
     size: watch::Sender<Size>,
     sent: &AtomicU64,
     heard: watch::Sender<Heard>,
-    used: &watch::Sender<Option<DateTime<Utc>>>,
+    used: &Used,
     seen: impl Fn(),
 ) {
     // After a close this goes on, which sends the answer to it.

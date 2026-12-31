@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""Carries the sound of a call between the service and Claude Code, which finds in this system a
+microphone and a speaker that are not real. Runs as the user of the system, for one page.
+
+  triple-c-voice [FOLDER]
+
+FOLDER is /run/triple-c-voice, which install.sh makes. Standard library only: its text goes along
+with each start.
+
+Both ways there are records: a byte that says what it is, two for the size with the larger one
+first, and that much data.
+
+  1  a piece of 20 ms: 48000 samples a second, one channel, 16 bits, the smaller byte first
+  2  JSON. To this program:
+       {"type": "echo", "at": NUMBER}     is sent back
+       {"type": "end"}                    ends the call: the microphone and the speaker go
+     From this program:
+       {"type": "ready", "claude": VERSION}
+              from now on nothing of the sound is lost. VERSION is that of the Claude Code that is
+              installed, or null
+       {"type": "users", "claude": NUMBER, "others": NUMBER, "terminals": [ID, ...]}
+              how many Claudes have the microphone or the speaker open, and how many other
+              programs can hear something. ID is that of a terminal in which one of these Claudes
+              runs. One of an editor has none. Once at first, and then when it changes
+       {"type": "echo", "at": NUMBER}     left out if the page is far behind with reading
+       {"type": "problem", "word": WORD}  the last thing it says
+
+    missing   the sound programs are not installed
+    folder    FOLDER is not there, or not this user's alone
+    busy      another one of these does not make way
+    sound     the sound programs do not work, or have ended
+    taken     another page has the sound now
+
+What else comes is left out. All input is read at once, whatever the sound programs do: what waits
+before this program has no limit. Sound that would come late is dropped. None of it is written
+anywhere, or said in a message.
+
+There is one of these at a time: a new one ends the one before. The microphone and the speaker are
+PulseAudio, which belongs to a process of its own, the keeper. It stays for half a minute without
+any of these programs, so that a call outlives a connection that breaks, and then ends all.
+"""
+
+import collections
+import ctypes
+import errno
+import fcntl
+import json
+import os
+import re
+import selectors
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+SOUND, TEXT = 1, 2
+PIECE = 1920
+LASTS = 0.02
+# So many pieces may wait for a sound program that takes none.
+MOST_WAITING = 3
+# A piece that was never needed for this long keeps nothing from breaking off, and only makes all
+# that comes later. A connection that stood still for a moment leaves that behind.
+STANDS = 10
+# So many records may wait for a page that reads none, before echoes are left out.
+MOST_RECORDS = 50
+# What a pipe holds: two pieces. A smaller one there cannot be.
+PIPE = 4096
+SET_PIPE_SIZE, COUNT_UNREAD = 1031, 0x541B
+# How long PulseAudio stays without a page, and how long it stays idle if even the keeper is gone.
+KEEPS, IDLE = 30, 60
+# The most that a step of the beginning may take.
+LONGEST = 15
+# How long the microphone has to run without a hitch before it counts.
+STEADY = 0.2
+MOST_ANSWER = 1 << 20
+# So many terminals are named. More would not fit into a record, and nobody reads them.
+MOST_NAMED = 8
+
+FORMAT = ["--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=20", "--process-time-msec=10"]
+PROGRAMS = ("pulseaudio", "pacat", "parec", "pactl")
+# Without `norewinds` such a sink works two seconds ahead: then all is lost that comes in the first
+# two seconds after somebody opens it.
+MODULES = (
+    "module-null-sink sink_name=mic_in rate=48000 channels=1 norewinds=1",
+    "module-remap-source source_name=mic master=mic_in.monitor",
+    "module-null-sink sink_name=speaker rate=48000 channels=1 norewinds=1",
+)
+
+
+class Problem(Exception):
+    """Its text is one of the words above."""
+
+
+class Over(Exception):
+    """The page is gone, or has ended the call."""
+
+
+def now():
+    return time.monotonic()
+
+
+def record(kind, data):
+    return struct.pack(">BH", kind, len(data)) + data
+
+
+def began(pid):
+    """When a process began. No later one with its number has that too."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as file:
+            rest = file.read().rpartition(b")")[2].split()
+    except OSError:
+        return None
+    return None if rest[0] == b"Z" else rest[19].decode()
+
+
+class Turn:
+    """A file that one process at a time has, and in which it says who it is."""
+
+    def __init__(self, folder, name):
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        self.file = os.open(os.path.join(folder, name), flags, 0o600)
+
+    def take(self):
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        os.ftruncate(self.file, 0)
+        os.pwrite(self.file, f"{os.getpid()} {began(os.getpid())}\n".encode(), 0)
+        return True
+
+    def is_taken(self):
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(self.file, fcntl.LOCK_UN)
+        return False
+
+    def tell(self, what):
+        """Sends a signal to whoever has it. Nobody else can get it."""
+        said = os.pread(self.file, 100, 0).decode("ascii", "replace").split()
+        if len(said) != 2 or not said[0].isdigit():
+            return
+        try:
+            process = os.pidfd_open(int(said[0]))
+        except OSError:
+            return
+        try:
+            # From here on the number is that of the process that was opened.
+            if began(int(said[0])) == said[1]:
+                signal.pidfd_send_signal(process, what)
+        except OSError:
+            pass
+        finally:
+            os.close(process)
+
+    def drop(self):
+        os.close(self.file)
+
+
+def surroundings(folder):
+    """For the sound programs. Settings that somebody made for others do not count."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("PULSE_")}
+    env["PULSE_SERVER"] = f"unix:{folder}/native"
+    env["PULSE_RUNTIME_PATH"] = f"{folder}/run"
+    env["PULSE_STATE_PATH"] = f"{folder}/state"
+    # Or each of them would make a file in the home folder.
+    env["PULSE_COOKIE"] = f"{folder}/cookie"
+    env["LC_ALL"] = "C"
+    return env
+
+
+def check(folder):
+    try:
+        about = os.lstat(folder)
+    except OSError:
+        raise Problem("folder")
+    is_ours = stat.S_ISDIR(about.st_mode) and about.st_uid == os.getuid()
+    if not is_ours or about.st_mode & 0o077:
+        raise Problem("folder")
+    path = os.environ.get("PATH", os.defpath).split(":")
+    if not all(any(os.access(os.path.join(one, name), os.X_OK) for one in path) for name in PROGRAMS):
+        raise Problem("missing")
+
+
+def begin_as_child():
+    """Ends PulseAudio with the keeper, however that ends."""
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+    try:
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
+    except (OSError, AttributeError):
+        pass
+
+
+def keep(folder, wanted):
+    """The keeper: has PulseAudio as its child until nobody has wanted it for long enough."""
+    os.setsid()
+    nothing = os.open(os.devnull, os.O_RDWR)
+    for one in (0, 1, 2):
+        # Whoever started this waits until nobody has these any more.
+        os.dup2(nothing, one)
+    mine = Turn(folder, "keeper")
+    if not mine.take():
+        return
+    # These wait until it asks for them.
+    signals = [signal.SIGTERM, signal.SIGCHLD]
+    signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    for name in ("run", "state"):
+        os.makedirs(os.path.join(folder, name), 0o700, exist_ok=True)
+    place = os.path.join(folder, "native")
+    command = ["pulseaudio", "-n", "--daemonize=no", f"--exit-idle-time={IDLE}", "--use-pid-file=no"]
+    # What it says goes nowhere, and no sound into memory that others can open.
+    command += ["--disable-shm=yes", "--log-level=error", "--log-target=stderr"]
+    for module in (f"module-native-protocol-unix socket={place} auth-anonymous=1 auth-cookie-enabled=0", *MODULES):
+        command += ["-L", module]
+    try:
+        sound = subprocess.Popen(command, env=surroundings(folder), cwd="/", preexec_fn=begin_as_child)
+    except OSError:
+        return
+    wanted_at = now()
+    while now() - wanted_at < KEEPS and not signal.sigtimedwait(signals, 0.5):
+        if wanted.is_taken():
+            wanted_at = now()
+    sound.terminate()
+    try:
+        sound.wait(2)
+    except subprocess.TimeoutExpired:
+        sound.kill()
+        sound.wait()
+    try:
+        os.unlink(place)
+    except OSError:
+        pass
+
+
+def version_of_claude():
+    """Of the one that a terminal starts. Asking it would take a second."""
+    home = os.path.expanduser("~")
+    leads_to = os.path.realpath(os.path.join(home, ".local/bin/claude"))
+    found = re.search(r"/claude/versions/(\d+\.\d+\.\d+)$", leads_to)
+    return found and found.group(1)
+
+
+def is_claude(pid):
+    try:
+        program = os.readlink(f"/proc/{pid}/exe").replace(" (deleted)", "")
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as file:
+            name = file.read().strip()
+    except OSError:
+        return False
+    return name == "claude" or "/claude/versions/" in program or os.path.basename(program) == "claude"
+
+
+def terminal_of(pid):
+    """The ID of the terminal that a process was started in, as its tmux has told it, or `None`.
+    conversations/look.py finds it in the same way."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as file:
+            around = file.read(256 * 1024).split(b"\0")
+    except OSError:
+        return None
+    sockets = [pair for pair in around if pair.startswith(b"TMUX=")]
+    found = sockets and re.match(rb"TMUX=/[^,]*/triple-c-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}),", sockets[0])
+    return found[1].decode() if found else None
+
+
+class Users:
+    """Asks PulseAudio who has what open, once a second."""
+
+    def __init__(self, voice):
+        self.voice = voice
+        self.asks = None
+        self.at = 0
+        self.said = None
+
+    def step(self):
+        if self.asks is None:
+            if now() < self.at:
+                return
+            self.at = now() + 1
+            self.claudes, self.others = set(), set()
+            self.ask("source-outputs")
+        elif now() > self.until:
+            self.asks.kill()
+
+    def ask(self, what):
+        self.what, self.answer, self.until = what, b"", now() + 5
+        command = ["pactl", "--format=json", "list", what]
+        self.asks = self.voice.start(command, stdout=subprocess.PIPE)
+        os.set_blocking(self.asks.stdout.fileno(), False)
+        self.voice.watch(self.asks.stdout, selectors.EVENT_READ, self.read)
+
+    def read(self):
+        data = take(self.asks.stdout.fileno(), 65536)
+        if data is None:
+            return
+        self.answer += data
+        if data and len(self.answer) < MOST_ANSWER:
+            return
+        self.voice.forget(self.asks.stdout)
+        self.asks.stdout.close()
+        self.asks.kill()
+        self.asks.wait()
+        self.asks = None
+        try:
+            self.count(json.loads(self.answer))
+        except (ValueError, TypeError, AttributeError, KeyError):
+            # It says no less the next time.
+            return
+        if self.what == "source-outputs":
+            self.ask("sink-inputs")
+            return
+        terminals = sorted({terminal_of(pid) for pid in self.claudes} - {None})[:MOST_NAMED]
+        said = {"claude": len(self.claudes), "others": len(self.others), "terminals": terminals}
+        if said != self.said:
+            self.said = said
+            self.voice.say(type="users", **said)
+
+    def count(self, streams):
+        for stream in streams:
+            # Those without a client are PulseAudio's own.
+            if stream.get("client") in (None, "n/a"):
+                continue
+            pid = stream["properties"].get("application.process.id")
+            if pid in self.voice.own():
+                continue
+            if pid and pid.isdigit() and is_claude(pid):
+                self.claudes.add(pid)
+            elif self.what == "source-outputs":
+                self.others.add(pid or stream["index"])
+
+    def end(self):
+        if self.asks:
+            self.asks.kill()
+            self.asks.wait()
+
+
+def take(file, most):
+    """What is there to read: nothing at its end, and `None` if there is nothing yet."""
+    try:
+        return os.read(file, most)
+    except BlockingIOError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.EIO, errno.ECONNRESET):
+            return b""
+        raise
+
+
+class Voice:
+    def __init__(self, folder):
+        self.folder = folder
+        self.env = None
+        self.files = selectors.DefaultSelector()
+        self.input = bytearray()
+        # What goes to the page: records that wait for the pipe. Text always finds room.
+        self.output = collections.deque()
+        self.waiting = collections.deque()
+        self.rest = b""
+        self.heard = bytearray()
+        self.keeper = self.mic = self.ear = None
+        self.users = Users(self)
+        self.is_ready = False
+        # The least that has waited for the microphone, and since when.
+        self.least, self.least_since = 0, now()
+        # Until the page has sent something.
+        self.fills = True
+        self.is_taken = False
+        self.has_heard = False
+
+    # What goes on all the time
+
+    def watch(self, file, events, does):
+        self.files.register(file, events, does)
+
+    def forget(self, file):
+        try:
+            self.files.unregister(file)
+        except (KeyError, ValueError):
+            pass
+
+    def step(self, longest=LASTS):
+        for key, _ in self.files.select(longest):
+            # One before may have ended it.
+            if key.fd in self.files.get_map():
+                key.data()
+        if self.is_taken:
+            raise Problem("taken")
+
+    def until(self, is_so, word, longest=LONGEST):
+        end = now() + longest
+        while not is_so():
+            if now() > end:
+                raise Problem(word)
+            self.step()
+
+    def start(self, command, **pipes):
+        pipes = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, **pipes}
+        try:
+            return subprocess.Popen(command, env=self.env, cwd="/", stderr=subprocess.DEVNULL, **pipes)
+        except OSError:
+            raise Problem("sound")
+
+    def runs(self, *command):
+        """Whether it ends well. The input is read meanwhile."""
+        program = self.start(command)
+        try:
+            end = now() + 5
+            while program.poll() is None and now() < end:
+                self.step()
+            return program.poll() == 0
+        finally:
+            program.kill()
+            program.wait()
+
+    # The page
+
+    def read(self):
+        data = take(0, 65536)
+        if data is None:
+            return
+        if not data:
+            raise Over
+        self.input += data
+        at = 0
+        while len(self.input) - at >= 3:
+            kind, size = struct.unpack_from(">BH", self.input, at)
+            if len(self.input) - at - 3 < size:
+                break
+            self.take(kind, bytes(self.input[at + 3 : at + 3 + size]))
+            at += 3 + size
+        del self.input[:at]
+
+    def take(self, kind, data):
+        if kind == SOUND and len(data) == PIECE and self.is_ready:
+            self.fills = False
+            if not self.is_needless():
+                self.put(data)
+        elif kind == TEXT:
+            try:
+                said = json.loads(data)
+                what, at = said.get("type"), said.get("at")
+            except (ValueError, AttributeError, RecursionError):
+                return
+            if what == "end":
+                self.end_sound()
+                raise Over
+            # Neither what is no number in JSON, nor more than a page can want.
+            is_number = type(at) in (int, float) and -1e300 < at < 1e300
+            if what == "echo" and is_number and len(self.output) < MOST_RECORDS:
+                self.say(type="echo", at=at)
+
+    def say(self, **what):
+        self.send(record(TEXT, json.dumps(what).encode()))
+
+    def send(self, data):
+        if not self.output:
+            self.watch(1, selectors.EVENT_WRITE, self.write)
+        self.output.append(data)
+
+    def write(self):
+        while self.output:
+            try:
+                count = os.write(1, self.output[0])
+            except BlockingIOError:
+                return
+            except OSError:
+                raise Over
+            if count < len(self.output[0]):
+                self.output[0] = self.output[0][count:]
+                return
+            self.output.popleft()
+        self.forget(1)
+
+    # The sound
+
+    def put(self, piece):
+        if not self.waiting and not self.rest:
+            self.watch(self.mic.stdin, selectors.EVENT_WRITE, self.feed)
+        self.waiting.append(piece)
+        # The oldest goes: it is the one that comes too late.
+        while len(self.waiting) > MOST_WAITING:
+            self.waiting.popleft()
+
+    def is_needless(self):
+        """Whether to leave out one piece, so that what follows comes earlier."""
+        self.least = min(self.least, self.unread())
+        if now() < self.least_since + STANDS:
+            return False
+        is_so = self.least >= PIECE
+        self.least, self.least_since = self.unread(), now()
+        return is_so
+
+    def feed(self):
+        while self.rest or self.waiting:
+            self.rest = self.rest or self.waiting.popleft()
+            try:
+                self.rest = self.rest[os.write(self.mic.stdin.fileno(), self.rest) :]
+            except BlockingIOError:
+                return
+            except OSError:
+                raise Problem("sound")
+        self.forget(self.mic.stdin)
+
+    def hear(self):
+        data = take(self.ear.stdout.fileno(), 65536)
+        if data is None:
+            return
+        if not data:
+            raise Problem("sound")
+        self.has_heard = True
+        self.heard += data
+        while len(self.heard) >= PIECE:
+            piece = bytes(self.heard[:PIECE])
+            del self.heard[:PIECE]
+            if self.is_ready and len(self.output) < MOST_WAITING:
+                self.send(record(SOUND, piece))
+
+    def unread(self):
+        """How much of the microphone's sound its program has not taken yet."""
+        count = bytearray(4)
+        fcntl.ioctl(self.mic.stdin.fileno(), COUNT_UNREAD, count)
+        return struct.unpack("i", count)[0] + sum(map(len, self.waiting)) + len(self.rest)
+
+    def own(self):
+        return {str(one.pid) for one in (self.mic, self.ear, self.users.asks) if one}
+
+    # From the beginning to the end
+
+    def take_over(self):
+        self.turn = Turn(self.folder, "voice")
+        end, harder = now() + LONGEST, now() + 3
+        while not self.turn.take():
+            if now() > end:
+                raise Problem("busy")
+            # Again and again: it may have said who it is only just now, or be another one.
+            self.turn.tell(signal.SIGKILL if now() > harder else signal.SIGUSR1)
+            self.step(0.05)
+
+    def begin_sound(self):
+        self.keeper = Turn(self.folder, "keeper")
+        if not self.runs("pactl", "info"):
+            # One that does not answer, or is just about to end.
+            self.end_sound(self.step)
+            if os.fork() == 0:
+                try:
+                    keep(self.folder, self.turn_of_others())
+                finally:
+                    os._exit(0)
+            self.until(lambda: self.runs("pactl", "info"), "sound")
+        for one in (("source", "mic"), ("sink", "speaker")):
+            if not self.runs("pactl", f"set-default-{one[0]}", one[1]):
+                raise Problem("sound")
+
+    def turn_of_others(self):
+        """The same file, opened by itself: what this process has does not count for the keeper."""
+        self.turn.drop()
+        return Turn(self.folder, "voice")
+
+    def end_sound(self, waits=time.sleep):
+        if not self.keeper:
+            return
+        end = now() + 5
+        while self.keeper.is_taken():
+            self.keeper.tell(signal.SIGTERM if now() < end else signal.SIGKILL)
+            if now() > end + 2:
+                raise Problem("sound")
+            waits(LASTS)
+
+    def begin_pipes(self):
+        self.mic = self.start(["pacat", "--playback", "-d", "mic_in", *FORMAT], stdin=subprocess.PIPE)
+        self.ear = self.start(["parec", "-d", "speaker.monitor", *FORMAT], stdout=subprocess.PIPE)
+        for file in (self.mic.stdin, self.ear.stdout):
+            fcntl.fcntl(file.fileno(), SET_PIPE_SIZE, PIPE)
+            os.set_blocking(file.fileno(), False)
+        self.watch(self.ear.stdout, selectors.EVENT_READ, self.hear)
+
+    def carry(self):
+        """Fills the microphone with silence until the page does, and goes on for as long as it does."""
+        begin = now()
+        given_at = begin - LASTS
+        steady_since = None
+        while True:
+            self.step(LASTS / 2 if self.fills else 0.25)
+            if self.mic.poll() is not None:
+                # What it had not taken yet stays in its pipe, so that no more silence comes, and
+                # nothing is written that would say so. That `parec` ends is heard: see `hear`.
+                raise Problem("sound")
+            if self.fills and now() > given_at + LASTS / 2 and not self.unread():
+                # Only once the piece before is taken: what waits here now would do so for good,
+                # since all is taken as quickly as it comes, and no quicker. And not much more than
+                # is played, whoever takes it.
+                self.put(bytes(PIECE))
+                given_at = now()
+            if self.is_ready:
+                self.users.step()
+                continue
+            if not self.has_heard or now() > given_at + 3 * LASTS:
+                steady_since = None
+                if now() > begin + LONGEST:
+                    raise Problem("sound")
+            else:
+                steady_since = steady_since or now()
+                if now() > steady_since + STEADY:
+                    self.is_ready = True
+                    self.say(type="ready", claude=version_of_claude())
+
+    def run(self):
+        for file in (0, 1):
+            os.set_blocking(file, False)
+        try:
+            # What waits after this is out of its sight.
+            fcntl.fcntl(1, SET_PIPE_SIZE, 2 * PIPE)
+        except OSError:
+            pass
+        self.watch(0, selectors.EVENT_READ, self.read)
+        self.env = surroundings(self.folder)
+        check(self.folder)
+        self.take_over()
+        self.begin_sound()
+        self.begin_pipes()
+        self.carry()
+
+    def close(self):
+        self.users.end()
+        for one in (self.mic, self.ear):
+            if one:
+                one.kill()
+                one.wait()
+
+
+def main():
+    folder = sys.argv[1] if len(sys.argv) > 1 else "/run/triple-c-voice"
+    voice = Voice(folder)
+
+    def taken(*_):
+        voice.is_taken = True
+
+    def over(*_):
+        raise Over
+
+    os.umask(0o077)
+    signal.signal(signal.SIGUSR1, taken)
+    signal.signal(signal.SIGTERM, over)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    code = 0
+    try:
+        voice.run()
+    except Over:
+        pass
+    except Problem as problem:
+        code = 1
+        try:
+            voice.say(type="problem", word=str(problem))
+            end = now() + 1
+            while voice.output and now() < end:
+                voice.write()
+                time.sleep(0.01)
+        except Over:
+            pass
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        voice.close()
+    # Without waiting for anything that is still open.
+    os._exit(code)
+
+
+main()

@@ -1051,7 +1051,7 @@ Admins have a link **Admin** at the top of the page, which leads to `/admin`. It
 - **Settings**: how [Claude Code works](#settings-for-claude-code) in everybody's terminals, by default or enforced, and who may use [the editor](#the-editor).
 - **Memory**: how many [notes](#shared-memory) each team has, and all people together, but not what they say.
   All notes of a team can be deleted here, which its own deletion needs.
-- **Voice**: whether the containers for [dictation](#dictation) and for [this server's own voice](#this-servers-own-voice) answer, where they are and what is wrong with them, who may dictate, and who may have answers [read aloud](#reading-aloud), and by which voices.
+- **Voice**: whether the containers for [dictation](#dictation) and for [this server's own voice](#this-servers-own-voice) answer, where they are and what is wrong with them, who may dictate, who may have answers [read aloud](#reading-aloud) and by which voices, and who may [call](#voice-calls).
 - **All systems**: whose they are and what they do, with *Stop*, *Delete* and *Forget*.
 - **Updates**: what waits on [all systems](#updates-of-systems), which are too old for anything but a rebuild, and when
   updates are installed.
@@ -1730,7 +1730,7 @@ hostile one can make it hold as much as it allows. What it allows is bounded for
 
 | | At most | Each holds at most | Together |
 |---|---|---|---|
-| Requests to systems, among them attached terminals and [downloads](#files-of-a-system) | 482 | 1600 KiB: 960 for its stream, 640 for a terminal's or a file's way to the browser | 753 MiB |
+| Requests to systems, among them attached terminals, [downloads](#files-of-a-system) and [voice calls](#voice-calls) | 482 | 1600 KiB: 960 for its stream, 640 for a terminal's or a file's way to the browser | 753 MiB |
 | Connections of systems | 300 | 1568 KiB: 1104 for the connection, 464 for its WebSocket | 459 MiB |
 | Bodies of requests | 8 MiB, and 64 KiB without a session | four times its size, with what is made of it | 32 MiB |
 | Terminals that are given more than 16 KiB of secrets, while they start | 4 | 1344 KiB: five times the most there can be, and 64 | 5 MiB |
@@ -2151,6 +2151,31 @@ Voice services of ElevenLabs stay as they are; those of Polly are lost with thei
 the service, and in the database run
 `DROP TABLE voice_use, voice_services; ALTER TABLE voice_rules DROP COLUMN service_voices, DROP COLUMN services, DROP COLUMN speak_characters; ALTER TABLE preferences DROP COLUMN told; UPDATE preferences SET speak = speak - 'service'; DELETE FROM _sqlx_migrations WHERE description = 'voice services';`.
 Then the keys, the counts and who may use them are lost. That works only while no later version has changed the database: take back what came after it first, in the order under "To go back to an older version" in [Backups](#backups).
+
+### Voice calls
+
+Claude Code can be talked with as on the phone (`/voice call` there), with a microphone and a speaker. A system has neither, so this
+service carries the sound between a browser and the system of the terminal. The button is **Call**, above a terminal of Claude. How it is used is in the
+[user guide](docs/user-guide.md#call-claude).
+
+**Nobody may call at first.** Under **Voice** on `/admin`, an admin allows it for everybody or for a group. If somebody is in several groups that have a rule, off wins.
+Where it is forbidden again, calls that are on end within seconds.
+
+- **What goes where:** the microphone's sound goes through this service to the person's own system, and from there Claude Code sends it to Anthropic. In that system every program can listen while a call is on, also other agents that work there.
+- **What is kept:** nothing of the sound. The activity log has who called on which system and in which terminal, when, for how long, and how it ended. The log of the service says at most once a minute that Claude Code did not pick up, and its version.
+- **What it needs:** a Claude account with a plan. An API key and other backends do not do. The system installs PulseAudio and ALSA's part for it once, about 60 MB, which takes about a minute. It says so if its disk has no room for that, if the packages cannot be fetched, or if something of its user's would have to go: then nothing is changed.
+- **Who may call** is who may type into the terminal. That is looked at again while the call is on: it ends with the session, the terminal and the system.
+- **Limits:** one call for each person, where a new one takes over, and 10 for the whole service. A call ends after 3 hours. If the browser is gone without a word it ends within 20 seconds, and comes back to the same call if it returns within half a minute more.
+- **Files wait for it:** while a call is on, uploads, downloads and copies of that system are slow, whoever does them, so that they do not hold the sound up. Those of other systems go on as they do.
+- **Updates** of the system wait until the call is over, as they do for work in a terminal.
+- **The microphone** is asked for after a press of the button, and is open only while the bar of the call says so. It closes when the call ends, the page is closed or the person signs out. A call goes on while another part of the same page is shown.
+- **A connection that breaks off** is tried again by the page for half a minute, by the clock: after a longer sleep of the computer the call is over, and the microphone stays closed until somebody presses **Call**. A page that comes back never takes the call from one where **Call** was pressed later. While the service or a former call of the person has no room for it, it tries twice, after 15 seconds and more. After too many changes in a minute (code 4430) it never does.
+- **Delay:** if more than 60 ms of Claude's voice have been waiting in the browser for three seconds, the page takes pieces out where the sound goes on without a break. **Details** in the bar has the numbers.
+- **It does not mix with dictation or reading aloud**, in any tab of the browser: during a call neither begins, and a call does not begin while somebody dictates. What is being read aloud stops for it.
+- **Which Claude listens** can be another one than that of the terminal where **Call** was pressed, if it was in a call already. The bar names its terminal, and nothing is typed then. It names none for a Claude in the editor, or in a tmux that somebody has started in a terminal.
+- **The browser** has to be a new one. Tried in Chromium, so Chrome and Edge should do. Firefox is expected to work from version 148 on. Safari has not been tried.
+
+To go back to a version without voice calls see [Backups](#backups).
 
 ### How the Claude terminals are doing
 
@@ -3842,8 +3867,14 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
+**To go back to the version from before voice calls**, no backup is needed, as long as no later version has changed the database.
+Stop the service (`docker compose stop web`), and in the database run
+`ALTER TABLE voice_rules DROP COLUMN calls; DELETE FROM _sqlx_migrations WHERE description = 'voice calls';`.
+Then get the older source and run `docker compose up -d --build`. Who may call is lost, and nothing else.
+
 **To go back to the version whose copies from the desktop app could not bring the files of a project**, no backup is needed, as
-long as no later version has changed the database. **First finish, cancel or take back every copy that brings files**, with
+long as no later version has changed the database, or what it changed is taken back: first voice calls, as above.
+**First finish, cancel or take back every copy that brings files**, with
 its system running, and wait until its page says that this is done: the older
 version cannot go on with one or take it back, and what it left in a system stays there, in `/workspace/.triple-c-moves`, and can be as
 large as the project. So set `TCW_COPY_FILES=false` before that, and no new one begins. Then stop
@@ -3852,33 +3883,33 @@ the service (`docker compose stop web`), and in the database run
 Then get the older source and run `docker compose up -d --build`. Copies without files that are under way go on.
 
 **To go back to the version from before SSH keys**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first what copies of files need, as above. Stop the service (`docker compose stop web`), and in the database run
+database, or what it changed is taken back: first voice calls and what copies of files need, as above. Stop the service (`docker compose stop web`), and in the database run
 `DELETE FROM secrets WHERE kind = 'ssh_key'; ALTER TABLE system_secrets DROP COLUMN chosen_for; ALTER TABLE secrets DROP CONSTRAINT secrets_kind_check, ADD CONSTRAINT secrets_kind_check CHECK (kind IN ('anthropic_api_key', 'bedrock', 'git', 'env')); DELETE FROM _sqlx_migrations WHERE description = 'ssh keys';`.
 Then get the older source and run `docker compose up -d --build`. The SSH keys that were saved are lost, also those that were
 made here and are nowhere else. Systems that are running keep them in memory until they are restarted.
 
 **To go back to the version from before [waking the computer of a backend](#waking-the-computer-of-a-backend)**, no backup is
-needed, as long as no later version has changed the database, or what it changed is taken back: first what copies of files need and SSH keys, as above. Stop the service (`docker compose stop web`), and in the database run
+needed, as long as no later version has changed the database, or what it changed is taken back: first voice calls, what copies of files need and SSH keys, as above. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE backends DROP COLUMN mac_address; DELETE FROM _sqlx_migrations WHERE description = 'waking';`.
 If the [helper](#waking-the-computer-of-a-backend) runs, end it with `docker compose stop wake` and take `compose.wake.yml` out of
 `COMPOSE_FILE`. Then get the older source and run `docker compose up -d --build`. The hardware addresses of backends are lost, and
 nothing else.
 
 **To go back to the version whose copies from the desktop app had only a code and a pass**, but could not send anything yet, no backup is
-needed, as long as no later version has changed the database, or what it changed is taken back: first what copies of files need, SSH keys and the hardware
+needed, as long as no later version has changed the database, or what it changed is taken back: first voice calls, what copies of files need, SSH keys and the hardware
 addresses of backends, as above. Cancel or finish all copies first: what they left in a system is else
 removed only by the next copy into it. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE moves DROP COLUMN plan_files, DROP COLUMN plan_bytes, DROP COLUMN unpacked, DROP COLUMN sent, DROP COLUMN bundle_sha256, DROP COLUMN bundle_size, DROP COLUMN received, DROP COLUMN work, DROP COLUMN tries, DROP COLUMN begun_at, DROP COLUMN failed_at, DROP COLUMN look_at, DROP COLUMN is_placing, DROP COLUMN left_over, DROP COLUMN failure, DROP COLUMN failure_noted, DROP COLUMN placed, DROP COLUMN back; DELETE FROM _sqlx_migrations WHERE description = 'move progress';`.
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before copies from the desktop app** ("Copy to Triple-C Web"), no backup is needed, as long as
-no later version has changed the database, or what it changed is taken back: first what copies of files need, SSH keys, the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
+no later version has changed the database, or what it changed is taken back: first voice calls, what copies of files need, SSH keys, the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
 `DROP TABLE moves; DELETE FROM _sqlx_migrations WHERE description = 'moves';`.
 Then get the older source and run `docker compose up -d --build`. Copies that were not finished cannot go on, and which there were is
 only in the activity log.
 
 **To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first SSH keys, the hardware addresses of backends and the three of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+database, or what it changed is taken back: first voice calls, SSH keys, the hardware addresses of backends and the three of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
 `triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
 service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
 
@@ -3918,7 +3949,7 @@ AWS first**, and look in the console: a restored database does not know them. Th
 so for every version before it: the ways below begin only once a database is restored that does not have the change. An update from a version
 before platforms at AWS brings both changes at once, and then only the backup leads back.
 
-**If you go back by more than one of the ways in this file**, take the newest first: what copies of files need, SSH keys, waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: voice calls, what copies of files need, SSH keys, waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.
@@ -4189,6 +4220,11 @@ and for each new version of Claude Code. It takes about 5 minutes.
 read in another. It is run by hand too, when `server/src/notes/start.rs` changes or what `/mcp` answers, and for a new version
 of Claude Code. It needs Docker and the workspace image, and no account.
 
+`e2e/calls/measure.sh` measures how long the sound of a call with Claude takes from the browser to a program in a system
+and back, and what of it is lost: also on slow lines, and during a download or an upload. Run it when
+`server/src/calls/triple-c-voice` changes or what the sound passes on its way. It needs Docker and the workspace image,
+and no account, and takes about 15 minutes.
+
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
 
@@ -4196,7 +4232,7 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `touch.js` scrolling with a finger and the row of keys there, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, `copies.js` the copies from the desktop app, and
+has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `touch.js` scrolling with a finger and the row of keys there, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, `call.js` voice calls, with `call-sound.js` there, `copies.js` the copies from the desktop app, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/move` is where the line of a copy leads to; its `move.js` only takes the code out of the address. `/admin` has `admin.js` and `voice-admin.js`, and uses the helpers of `terminal.js`,
 `manage.js` and `memory.js`, so it has every element that `terminal.js` looks for when it starts.

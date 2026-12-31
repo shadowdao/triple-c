@@ -2695,6 +2695,114 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   }
 }
 
+/* A call with Claude: above every part of the page while a microphone is open, and before and
+   after that as long as something is to be said. */
+
+#in-call:not([hidden]) {
+  --tone: var(--border-control);
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-4);
+  max-height: 60vh;
+  padding: var(--space-2) var(--space-4);
+  overflow-y: auto;
+  border: solid var(--tone);
+  border-width: 0 0 2px 4px;
+  background: var(--bg-overlay);
+  font-size: var(--text-small);
+}
+
+#in-call[data-microphone="on"] {
+  --tone: var(--error);
+}
+
+#call-microphone {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+
+/* A shape for each: full while it hears, an empty ring if muted, and a line if it is off. */
+#call-microphone::before {
+  flex: none;
+  width: 0.75rem;
+  height: 0.75rem;
+  border: 2px solid var(--tone);
+  border-radius: 50%;
+  content: "";
+}
+
+#in-call[data-microphone="on"] #call-microphone {
+  color: var(--error);
+}
+
+#in-call[data-microphone="on"] #call-microphone::before {
+  background: var(--tone);
+}
+
+#in-call[data-microphone="off"] #call-microphone::before {
+  height: 0;
+  border-width: 1px;
+  border-radius: 0;
+}
+
+#call-says {
+  flex: 1 1 16rem;
+  overflow-wrap: anywhere;
+}
+
+#call-says a {
+  color: var(--accent);
+}
+
+#call-others:not(:empty) {
+  color: var(--warning);
+}
+
+#call-levels {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+}
+
+#call-levels meter {
+  width: 4rem;
+}
+
+#call-actions {
+  display: contents;
+}
+
+#call-details[open] {
+  flex-basis: 100%;
+}
+
+#call-details summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+/* There is nothing to know of it yet, or any more. */
+#in-call[data-microphone="off"] #call-details {
+  display: none;
+}
+
+main:has(#terminal:not([hidden])) #call {
+  flex: none;
+  order: 3;
+  min-height: 2rem;
+  margin-left: auto;
+}
+
+main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ #call,
+main:has(#terminal:not([hidden])) #call:not([hidden]) ~ :is(#write, #files, #files-beside, #finish) {
+  margin-left: 0;
+}
+
 /* The files of a system: a folder, and below it what is on its way into the system. */
 
 .files,

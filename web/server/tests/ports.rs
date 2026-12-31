@@ -1588,6 +1588,8 @@ async fn the_way_back_keeps_the_rest() {
     };
     // The later migrations first. That of platforms at AWS has no way back in the README, only a
     // backup.
+    let calls = command("ALTER TABLE voice_rules DROP COLUMN calls;");
+    calls.execute(&world.pool).await.unwrap();
     let move_files = command("ALTER TABLE moves DROP COLUMN format");
     move_files.execute(&world.pool).await.unwrap();
     let ssh_keys = command("DELETE FROM secrets WHERE kind = 'ssh_key';");

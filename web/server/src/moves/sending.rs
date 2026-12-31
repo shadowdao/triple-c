@@ -930,11 +930,11 @@ pub async fn announce(
 
 /// How much of a bundle is there, and how the app is to go on.
 fn there_is(state: &AppState, received: i64, talk: &Talk) -> Value {
-    let is_typed_in = talk.program.client.is_typed_in();
-    let mut there = json!({ "received": received, "pace": PACE, "typing": is_typed_in });
+    let is_talking = talk.program.client.is_talking();
+    let mut there = json!({ "received": received, "pace": PACE, "typing": is_talking });
     if state.copies_files {
-        // A second piece fills the line, and whoever types there would feel it.
-        there["at_once"] = if is_typed_in { 1 } else { PIECES_AT_ONCE }.into();
+        // A second piece fills the line, and whoever types or has a call there would feel it.
+        there["at_once"] = if is_talking { 1 } else { PIECES_AT_ONCE }.into();
     }
     there
 }

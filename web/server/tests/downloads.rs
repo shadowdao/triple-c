@@ -801,6 +801,58 @@ async fn an_empty_file_that_is_empty_no_more_is_another_one() {
     world.setup.finish().await;
 }
 
+/// How much comes in two seconds.
+async fn takes(answer: &mut Answer) -> usize {
+    let (begin, mut size) = (Instant::now(), 0);
+    let mut piece = vec![0; 1 << 16];
+    while begin.elapsed() < Duration::from_secs(2) {
+        size += answer.stream.read(&mut piece).await.unwrap();
+    }
+    size
+}
+
+/// Whoever calls on one system loads from another as fast as ever, also while they load from both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_costs_a_download_from_another_system_nothing() {
+    let world = World::new().await;
+    let tree = Tree::new();
+    let (other, _machine) = connect(&world.setup, world.setup.ann, "other", &tree).await;
+    // So much that neither comes to its end here.
+    for tree in [&world.tree, &tree] {
+        let large = fs::File::create(tree.path("workspace/large")).unwrap();
+        large.set_len(8 << 30).unwrap();
+    }
+    let path = tree.path("workspace/large");
+    let body = json!({ "path": path.to_str().unwrap() });
+    let prepare = format!("/api/systems/{}/files/download", other.0);
+    let reply = world.ann.send(Method::POST, &prepare, Some(body)).await;
+    let link = reply.json()["url"].as_str().unwrap().to_owned();
+    let mut free = world.get(&link, &[]).await;
+    assert_eq!(free.status, 200);
+    let mut held = world.begun().await;
+
+    let hub = world.setup.state.hub.clone();
+    let system = world.system;
+    let calls = async {
+        loop {
+            hub.agent(system).unwrap().is_called();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let loads = async {
+        // What was on its way by then still comes.
+        tokio::join!(takes(&mut held), takes(&mut free));
+        tokio::join!(takes(&mut held), takes(&mut free))
+    };
+    let (held, free) = tokio::select! {
+        () = calls => unreachable!(),
+        both = loads => both,
+    };
+    assert!(held < 2 << 20, "{held}");
+    assert!(free > 4 << 20, "{free}");
+    world.setup.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_makes_room_for_whoever_types() {
     let world = World::new().await;
@@ -812,17 +864,13 @@ async fn a_download_makes_room_for_whoever_types() {
     large.unwrap().set_len(8 << 30).unwrap();
     let mut answer = world.begun().await;
     let mut speed = async || {
-        let (begin, mut size) = (Instant::now(), 0);
-        let mut piece = vec![0; 1 << 16];
-        while begin.elapsed() < Duration::from_secs(2) {
-            size += answer.stream.read(&mut piece).await.unwrap();
-        }
+        let size = takes(&mut answer).await;
         assert_eq!(world.tree.knobs().sending, 1);
         size
     };
     assert!(speed().await > 4 << 20);
     // What the program is granted is nothing that somebody types.
-    assert!(!hub.is_typing(world.setup.ann));
+    assert!(!hub.is_busy(world.setup.ann, world.system));
     // In another system of hers: it can be the line to the browser that is narrow.
     let fake = common::terminals::Fake::default();
     let (system, _typed_in) = world.setup.system(world.setup.ann, "other", &fake).await;
@@ -833,11 +881,21 @@ async fn a_download_makes_room_for_whoever_types() {
     let path = format!("{terminals}/{terminal}/attach?cols=80&rows=24");
     let mut browser = world.setup.open(&world.ann, &path).await.unwrap();
     browser.types("x").await;
-    until(|| hub.is_typing(world.setup.ann)).await;
-    assert!(!hub.is_typing(Uuid::new_v4()));
+    until(|| hub.is_busy(world.setup.ann, world.system)).await;
+    assert!(!hub.is_busy(Uuid::new_v4(), world.system));
     // What was on its way by then still comes.
     speed().await;
     browser.types("x").await;
+    assert!(speed().await < 2 << 20);
+    until(|| !hub.is_busy(world.setup.ann, world.system)).await;
+
+    // A call in the same system does the same, and one in another does not.
+    let is_called = |system| hub.agent(system).unwrap().is_called();
+    is_called(system);
+    assert!(speed().await > 4 << 20);
+    is_called(world.system);
+    speed().await;
+    is_called(world.system);
     assert!(speed().await < 2 << 20);
     world.setup.finish().await;
 }
@@ -953,6 +1011,24 @@ print(json.dumps({one: zip.read(one).decode('latin-1') for one in zip.namelist()
 }
 
 const NOT_HERE: &str = "What is not in this zip.txt";
+
+/// A folder makes room for a call as a file does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zip_makes_room_for_a_call_on_its_system() {
+    let world = World::new().await;
+    let hub = world.setup.state.hub.clone();
+    let is_called = || hub.agent(world.system).unwrap().is_called();
+    let mut answer = world.packing().await;
+    let size = takes(&mut answer).await;
+    assert!(size > 2 << 20, "{size}");
+    // What was on its way by then still comes.
+    is_called();
+    takes(&mut answer).await;
+    is_called();
+    let size = takes(&mut answer).await;
+    assert!(size > 0 && size < 2 << 20, "{size}");
+    world.setup.finish().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_comes_as_a_zip_with_a_list_of_what_is_not_in_it() {

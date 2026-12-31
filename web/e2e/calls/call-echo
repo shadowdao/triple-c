@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Stands in for Claude in a call: opens the microphone and the speaker as Claude Code does, with
+ALSA's `plug:default`. Standard library only.
+
+  call-echo echo           plays back what it hears, until it is ended
+  call-echo measure        plays the signal of the measurement and says when; says what it hears
+  call-echo file PATH      writes the signal into a WAV file, for a browser's microphone
+
+The signal is a quiet hum of 47 samples, which 20 ms are no multiple of: so a piece that is
+missing breaks it. Every 499 ms there is a loud click in it, 2, 4, 6 or 8 ms long, by which it can
+be told from the one before. probe.js finds the same in the browser. What is said are lines of
+JSON: `at` in milliseconds, `sample` counts what was heard. `broken` says that the hum has broken
+off, and `silent` for how many samples there was none.
+"""
+
+import array
+import ctypes
+import json
+import math
+import sys
+import threading
+import time
+import wave
+
+RATE = 48000
+HUM = 47
+EVERY = HUM * 510
+WIDTH = 96
+CLICKS = 4
+BLOCK = 480
+LOUD = 16384
+# The hum is louder than this at least once in its 47 samples, and silence never.
+HUMS = 3000
+# As often as this it is said how long there has been none.
+SAID = 24000
+# How much ALSA may hold, in microseconds.
+LATENCY = 40000
+
+PLAYBACK, CAPTURE = 0, 1
+S16_LE, INTERLEAVED = 2, 3
+
+
+def signal():
+    hum = [round(6000 * math.sin(2 * math.pi * n / HUM)) for n in range(HUM)]
+    whole = array.array("h", hum * (EVERY * CLICKS // HUM))
+    for click in range(CLICKS):
+        # Not at the beginning, where a file of it is played again.
+        begin = click * EVERY + EVERY // 2
+        for n in range(WIDTH * (click + 1)):
+            whole[begin + n] = 26000 if n % 8 < 4 else -26000
+    return whole
+
+
+def say(**what):
+    print(json.dumps(what), flush=True)
+
+
+class Sound:
+    def __init__(self, direction):
+        self.alsa = ctypes.CDLL("libasound.so.2")
+        for name in ("snd_pcm_readi", "snd_pcm_writei"):
+            getattr(self.alsa, name).restype = ctypes.c_long
+            getattr(self.alsa, name).argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        self.alsa.snd_strerror.restype = ctypes.c_char_p
+        self.pcm = ctypes.c_void_p()
+        self.check(self.alsa.snd_pcm_open(ctypes.byref(self.pcm), b"plug:default", direction, 0))
+        self.check(self.alsa.snd_pcm_set_params(self.pcm, S16_LE, INTERLEAVED, 1, RATE, 1, LATENCY))
+        self.block = array.array("h", bytes(2 * BLOCK))
+        self.address = ctypes.c_void_p(self.block.buffer_info()[0])
+        self.breaks = 0
+
+    def check(self, code):
+        if code < 0:
+            sys.exit("the sound: " + self.alsa.snd_strerror(int(code)).decode())
+        return code
+
+    def moves(self, call, block):
+        done = 0
+        while done < BLOCK:
+            place = ctypes.c_void_p(self.address.value + 2 * done)
+            count = call(self.pcm, place, BLOCK - done)
+            if count < 0:
+                # Too late, for one that keeps no time of its own. If the sound is gone, this ends it.
+                self.breaks += 1
+                self.check(self.alsa.snd_pcm_recover(self.pcm, int(count), 1))
+                continue
+            done += count
+        return block
+
+    def read(self):
+        return self.moves(self.alsa.snd_pcm_readi, self.block)
+
+    def write(self, block):
+        self.block[:] = block
+        self.moves(self.alsa.snd_pcm_writei, self.block)
+
+
+class Ear:
+    """Finds the clicks, and where the hum breaks."""
+
+    def __init__(self):
+        self.count = 0
+        self.last = array.array("h", bytes(2 * HUM))
+        self.begin = self.high = -EVERY
+        self.is_whole = True
+        self.is_cut = False
+        self.same = 0
+        self.hummed = 0
+        self.since = 0
+
+    def goes_on(self, until, at):
+        """The hum is back, or it is said by now that it is not."""
+        # Where it only jumps there is no silence.
+        if until > self.since:
+            say(silent=until - self.since, at=at)
+
+    def hear(self, block, at):
+        both = self.last + block
+        is_quiet = self.count - self.high > 2 * HUM + 100
+        if is_quiet and self.is_whole and both[HUM:] == both[:-HUM] and (max(both[-HUM:]) > HUMS or not self.hummed):
+            if self.hummed:
+                self.hummed = self.count + len(block) - 1
+            self.count += len(block)
+            self.last = both[-HUM:]
+            return
+        for n in range(len(block)):
+            value, before, here = both[n + HUM], both[n], self.count + n
+            if abs(value) > LOUD:
+                if here - self.high > 1000:
+                    self.begin, self.at = here, at
+                    # Or its beginning may be missing, and it would be taken for a shorter one: then as
+                    # much seems to be lost as is between that one and this.
+                    self.is_cut = here - self.hummed > HUM
+                self.high = here
+            elif here - self.high == 64 and here > 1000:
+                size = (self.high - self.begin + 1) / WIDTH
+                # Nor may its end be missing: the hum goes on after it.
+                if not self.is_cut and self.hummed > self.high:
+                    say(heard=round(size) - 1, at=self.at, sample=self.begin)
+            if abs(value) > HUMS:
+                self.hummed = here
+            is_silent = here - self.hummed > HUM
+            if here - self.high <= HUM + 8:
+                if not self.is_whole:
+                    self.goes_on(self.begin, at)
+                self.is_whole, self.same = True, 0
+            elif abs(value - before) > 60 or (is_silent and self.hummed):
+                if self.is_whole:
+                    say(broken=here, at=at)
+                    self.since = self.hummed + 1 if is_silent else here
+                self.is_whole, self.same = False, 0
+                if here - self.since >= SAID:
+                    self.goes_on(here, at)
+                    self.since = here
+            else:
+                self.same += 1
+                if not self.is_whole and self.same > HUM:
+                    self.goes_on(here - 2 * HUM, at)
+                    self.is_whole = True
+        self.count += len(block)
+        self.last = both[-HUM:]
+
+
+def listen():
+    ear, microphone = Ear(), Sound(CAPTURE)
+    say(listens=True)
+    while True:
+        block = microphone.read()
+        ear.hear(block, time.time() * 1000)
+
+
+def play():
+    speaker, whole = Sound(PLAYBACK), signal()
+    # A whole number of blocks: 47 of them are a multiple of the hum.
+    place, sample = 0, 0
+    begins = {click * EVERY + EVERY // 2: click for click in range(CLICKS)}
+    while True:
+        block = array.array("h")
+        while len(block) < BLOCK:
+            more = whole[place : place + BLOCK - len(block)]
+            for begin, click in begins.items():
+                if place <= begin < place + len(more):
+                    say(played=click, at=time.time() * 1000, sample=sample + len(block) + begin - place)
+            block += more
+            place = (place + len(more)) % len(whole)
+        speaker.write(block)
+        sample += BLOCK
+
+
+def echo():
+    microphone, speaker = Sound(CAPTURE), Sound(PLAYBACK)
+    say(listens=True)
+    silence = array.array("h", bytes(2 * BLOCK))
+    seen = None
+    while True:
+        block = array.array("h", microphone.read())
+        if seen != speaker.breaks:
+            # It begins to play once it has as much as it may hold.
+            for _ in range(LATENCY * RATE // 1000000 // BLOCK):
+                speaker.write(silence)
+            seen = speaker.breaks
+        speaker.write(block)
+
+
+def main():
+    what = sys.argv[1] if len(sys.argv) > 1 else ""
+    if what == "file" and len(sys.argv) == 3:
+        with wave.open(sys.argv[2], "wb") as file:
+            file.setnchannels(1)
+            file.setsampwidth(2)
+            file.setframerate(RATE)
+            file.writeframes(signal().tobytes())
+    elif what == "echo":
+        echo()
+    elif what == "measure":
+        threading.Thread(target=play, daemon=True).start()
+        listen()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
