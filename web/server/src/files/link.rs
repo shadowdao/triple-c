@@ -25,6 +25,11 @@ fn context(user: Uuid, system: SystemId) -> String {
     format!("download:{user}:{}", system.0)
 }
 
+/// Another one than for a file: so one is never taken for the other.
+fn folder_context(user: Uuid, system: SystemId) -> String {
+    format!("download-folder:{user}:{}", system.0)
+}
+
 impl Link {
     /// For a file that fits: see [`super::look`].
     pub fn new(file: RawPath, state: State, now: DateTime<Utc>) -> Link {
@@ -82,6 +87,60 @@ impl Link {
         sum.update(of.as_bytes());
         sum.update(self.file.bytes());
         format!("\"{}\"", URL_SAFE_NO_PAD.encode(&sum.finalize()[..18]))
+    }
+}
+
+/// The same for a folder as a zip file, with whether files that often hold a key stay out of it.
+pub struct FolderLink {
+    pub folder: RawPath,
+    pub leaves: bool,
+    until: DateTime<Utc>,
+}
+
+impl FolderLink {
+    /// For one that fits: see [`super::weigh`].
+    pub fn new(folder: RawPath, leaves: bool, now: DateTime<Utc>) -> FolderLink {
+        let until = now + LASTS;
+        FolderLink {
+            folder,
+            leaves,
+            until,
+        }
+    }
+
+    pub fn seal(&self, sealer: &Sealer, user: Uuid, system: SystemId) -> String {
+        let until = self.until.timestamp().to_be_bytes();
+        let plain = [&until[..], &[self.leaves.into()], self.folder.bytes()].concat();
+        URL_SAFE_NO_PAD.encode(sealer.seal(&folder_context(user, system), &plain))
+    }
+
+    pub fn open(
+        text: &str,
+        sealer: &Sealer,
+        user: Uuid,
+        system: SystemId,
+        now: DateTime<Utc>,
+    ) -> Result<FolderLink, Problem> {
+        let sealed = URL_SAFE_NO_PAD.decode(text).ok();
+        let context = folder_context(user, system);
+        let plain = sealed.and_then(|sealed| sealer.open(&context, &sealed).ok());
+        let link = plain.and_then(|plain| FolderLink::read(&plain));
+        link.filter(|link| now < link.until)
+            .ok_or(Problem::LinkOver)
+    }
+
+    fn read(plain: &[u8]) -> Option<FolderLink> {
+        let (until, rest) = plain.split_first_chunk()?;
+        let (leaves, folder) = rest.split_first()?;
+        Some(FolderLink {
+            folder: RawPath::checked(folder.into()).ok()?,
+            leaves: *leaves != 0,
+            until: DateTime::from_timestamp(i64::from_be_bytes(*until), 0)?,
+        })
+    }
+
+    pub fn to_save_as(&self) -> String {
+        format!("{}.zip", self.folder.to_save_as())
     }
 }
 

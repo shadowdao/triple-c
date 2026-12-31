@@ -6,6 +6,7 @@
 //! to be read for nobody after a cancel either.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 use uuid::Uuid;
 
 use super::program::Sending;
-use super::{Link, Problem, Refused};
+use super::{FolderLink, Link, Problem, Refused};
 use crate::agent::{AgentClient, AgentError};
 use crate::hub::{Hub, TerminalRoom};
 use crate::memory::{NoPlace, Places, Taken};
@@ -36,6 +37,8 @@ pub struct FileTiming {
     pub most: Pace,
     /// While the person types in a terminal.
     pub quiet: Pace,
+    /// The most that can come of a folder.
+    pub most_zip: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +69,8 @@ impl Default for FileTiming {
                 ahead: 32 << 10,
                 piece: PIECE,
             },
+            // 4 GB of files, which may not get smaller, and what a zip has around 50,000 of them.
+            most_zip: (4 << 30) + (512 << 20),
         }
     }
 }
@@ -162,6 +167,8 @@ async fn turn(next: &Next, bytes: u64, rate: u64) {
 pub struct Download {
     program: Sending,
     left: u64,
+    /// Whether the end of the program says that this was all, and not the length.
+    is_open: bool,
     owner: Uuid,
     next: Next,
     hub: Hub,
@@ -171,18 +178,27 @@ pub struct Download {
 }
 
 /// What the browser takes from.
-pub struct Taker(mpsc::Receiver<Result<Bytes, AgentError>>);
+pub struct Taker(mpsc::Receiver<Bytes>, Arc<AtomicBool>);
 /// And what is put there.
-pub struct Giver(mpsc::Sender<Result<Bytes, AgentError>>);
+pub struct Giver(mpsc::Sender<Bytes>, Arc<AtomicBool>);
 
 pub fn pipe() -> (Giver, Taker) {
-    let (give, take) = mpsc::channel(1);
-    (Giver(give), Taker(take))
+    let ((give, take), is_whole) = (mpsc::channel(1), Arc::default());
+    (Giver(give, Arc::clone(&is_whole)), Taker(take, is_whole))
 }
 
 impl Taker {
-    pub fn into_body(mut self) -> Body {
-        Body::from_stream(stream::poll_fn(move |cx| self.0.poll_recv(cx)))
+    /// If nothing more is given, and nobody said that this was all, the answer breaks off: a
+    /// browser would else take what has come of a zip for the whole.
+    pub fn into_body(self) -> Body {
+        Body::from_stream(stream::unfold(Some(self), async |taker| {
+            let mut taker = taker?;
+            match taker.0.recv().await {
+                Some(data) => Some((Ok(data), Some(taker))),
+                None if taker.1.load(Ordering::Acquire) => None,
+                None => Some((Err(AgentError::Broken), None)),
+            }
+        }))
     }
 }
 
@@ -190,6 +206,11 @@ impl Giver {
     /// Completes when the browser has gone.
     pub async fn is_gone(&self) {
         self.0.closed().await;
+    }
+
+    /// Says that this was all.
+    pub fn ends(self) {
+        self.1.store(true, Ordering::Release);
     }
 }
 
@@ -208,6 +229,29 @@ impl Download {
         Ok(Download {
             program,
             left: part.1 - part.0,
+            is_open: false,
+            owner,
+            next: downloads.next(owner),
+            hub: hub.clone(),
+            timing,
+            stuck,
+        })
+    }
+
+    /// Starts to pack a folder.
+    pub async fn pack(
+        agent: &AgentClient,
+        room: TerminalRoom,
+        link: &FolderLink,
+        owner: Uuid,
+        (downloads, hub): (&Downloads, &Hub),
+        (timing, stuck): (FileTiming, Duration),
+    ) -> Result<Download, Refused> {
+        let program = Sending::pack(agent, room, &link.folder, link.leaves).await?;
+        Ok(Download {
+            program,
+            left: timing.most_zip,
+            is_open: true,
             owner,
             next: downloads.next(owner),
             hub: hub.clone(),
@@ -220,6 +264,7 @@ impl Download {
     pub async fn run(mut self, to: &Giver, sent: &mut u64) -> Result<(), AgentError> {
         let mut way = Way::new(self.timing.most);
         let mut speed = Speed::new(self.stuck);
+        let mut hears = true;
         while self.left > 0 || way.ahead > 0 {
             let begin = Instant::now();
             let (pace, most) = match self.hub.is_typing(self.owner) {
@@ -227,16 +272,28 @@ impl Download {
                 false => (self.timing.most, way.most),
             };
             let piece = pace.piece.min(self.left);
-            let may_grant = piece > 0 && (way.ahead == 0 || way.ahead + piece <= most);
+            let may_grant = hears && piece > 0 && (way.ahead == 0 || way.ahead + piece <= most);
             tokio::select! {
                 () = turn(&self.next, piece, pace.rate), if may_grant => {
                     let granted = timeout(self.stuck, self.program.grant(piece)).await;
-                    granted.map_err(|_| AgentError::TimedOut)??;
+                    match granted.map_err(|_| AgentError::TimedOut)? {
+                        // It may have ended just now. What it has said to that comes yet.
+                        Err(_) if self.is_open => {
+                            hears = false;
+                            continue;
+                        }
+                        granted => granted?,
+                    }
                     self.left -= piece;
                     way.is_granted(piece, Instant::now());
                 }
                 data = self.program.next() => {
-                    let data = data?;
+                    let Some(data) = data? else {
+                        return match self.is_open {
+                            true => Ok(()),
+                            false => Err(AgentError::Broken),
+                        };
+                    };
                     let count = data.len() as u64;
                     // Not the time in which the service itself held it up.
                     let begin = if may_grant { Instant::now() } else { begin };
@@ -244,7 +301,7 @@ impl Download {
                     if !way.has_come(count, Instant::now()) {
                         return Err(AgentError::Broken);
                     }
-                    let given = timeout(self.stuck, to.0.send(Ok(data))).await;
+                    let given = timeout(self.stuck, to.0.send(data)).await;
                     given.map_err(|_| AgentError::TimedOut)?.map_err(|_| AgentError::NotConnected)?;
                     *sent += count;
                     if !speed.is_enough(count, begin.elapsed(), self.left == 0) {
@@ -256,6 +313,10 @@ impl Download {
                     return Err(AgentError::TimedOut);
                 }
             }
+        }
+        // More than there can be of a folder that fits.
+        if self.is_open {
+            return Err(AgentError::Broken);
         }
         Ok(())
     }

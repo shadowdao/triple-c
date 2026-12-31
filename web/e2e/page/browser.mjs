@@ -54,6 +54,8 @@ export async function startProxy(session) {
       const options = { ...SERVICE, method: request.method, path: request.url, headers: asTheProxy(request.headers) };
       const onward = http.request(options, (answer) => {
         response.writeHead(answer.statusCode, answer.headers);
+        // One that breaks off does so here too.
+        answer.on("aborted", () => response.destroy());
         answer.pipe(response);
       });
       onward.on("error", () => response.destroy());

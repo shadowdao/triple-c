@@ -729,9 +729,10 @@ async function ask(path, options = {}) {
     const isUnknown = [502, 504].includes(response.status) || (response.ok && answer === null);
     const isOwn = typeof answer?.error === "string";
     const message = isOwn ? answer.error : `the service answered ${response.status}`;
-    // `needed` and `free` in bytes, if a disk has too little room.
-    const { code, needed, free } = answer ?? {};
-    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code, wait, needed, free });
+    // `needed` and `free` in bytes, if a disk has too little room. `largest`: what in a folder has the
+    // most, if there is too much in it.
+    const { code, needed, free, largest, largest_can_come_alone } = answer ?? {};
+    throw Object.assign(failure(message + when, response.status, isUnknown, isOwn), { code, wait, needed, free, largest, largest_can_come_alone });
   }
   return answer;
 }

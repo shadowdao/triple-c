@@ -10,6 +10,7 @@ import hashlib
 import importlib.machinery
 import itertools
 import importlib.util
+import io
 import json
 import os
 import random
@@ -25,6 +26,8 @@ import threading
 import time
 import types
 import unittest
+import unittest.mock
+import zipfile
 from pathlib import Path
 
 PROGRAM = Path(__file__).resolve().parents[2] / "server/src/files/triple-c-browse"
@@ -1613,6 +1616,460 @@ def main():
     # Whatever hangs ends the run.
     signal.alarm(300)
     unittest.main()
+
+
+ZIP = PROGRAM.with_name("triple-c-zip")
+ZIP_STARTER = 'import os; exec(compile(os.environ.pop("BROWSE"), "triple-c-zip", "exec"), {"__name__": "zip"})'
+NOT_HERE = "What is not in this zip.txt"
+
+
+class Packs(Test):
+    """With the program that is sent along behind the other one."""
+
+    def setUp(self):
+        super().setUp()
+        self.shop = self.work / "shop"
+        self.shop.mkdir()
+
+    def began(self, *arguments, change=lambda text: text):
+        env = {"BROWSE": change(PROGRAM.read_text() + "\n" + ZIP.read_text()), "PATH": "/usr/bin:/bin"}
+        command = [sys.executable, "-I", "-c", ZIP_STARTER, *map(str, arguments)]
+        program = subprocess.Popen(command, env=env, bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(program.stdin.close)
+        self.addCleanup(program.stdout.close)
+        self.addCleanup(program.wait, 60)
+        self.addCleanup(program.kill)
+        return program
+
+    def weighed(self, folder=None, **how):
+        program = self.began("weigh", digits(folder or self.shop), **how)
+        answer = json.loads(program.stdout.read())
+        self.assertEqual(program.wait(60), 0 if answer["ok"] else 1)
+        return answer
+
+    def packed(self, which="all", folder=None, code=0, **how):
+        """What comes if as much is granted as it wants, and what is in it."""
+        program = self.began("zip", digits(folder or self.shop), which, **how)
+        program.stdin.write(b"%d\n" % (1 << 40))
+        self.assertEqual(json.loads(program.stdout.readline()), {"ok": True})
+        content = program.stdout.read()
+        self.assertEqual(program.wait(60), code)
+        if code:
+            self.assertRaises(zipfile.BadZipFile, zipfile.ZipFile, io.BytesIO(content))
+            return None
+        found = zipfile.ZipFile(io.BytesIO(content))
+        self.assertIsNone(found.testzip())
+        return found
+
+    def files(self, found):
+        return {one: found.read(one) for one in found.namelist() if not one.endswith("/")}
+
+
+class Packing(Packs):
+    """A folder as a zip file."""
+
+    def test_all_of_it_comes_with_its_times_and_rights(self):
+        (self.shop / "a/b").mkdir(parents=True)
+        (self.shop / "a/run.sh").write_bytes(b"x" * 100_000)
+        (self.shop / "a/run.sh").chmod(0o4755)
+        noise = os.urandom(300_000)
+        (self.shop / "noise").write_bytes(noise)
+        (self.shop / "empty").touch()
+        os.utime(self.shop / "a/run.sh", (1_700_000_000, 1_700_000_000))
+        os.utime(self.shop / "noise", (0, 1 << 33))
+        os.utime(self.shop / "empty", (0, 0))
+        found = self.packed()
+        self.assertEqual(self.files(found), {"shop/a/run.sh": b"x" * 100_000, "shop/noise": noise, "shop/empty": b""})
+        self.assertEqual({one for one in found.namelist() if one.endswith("/")}, {"shop/", "shop/a/", "shop/a/b/"})
+        run = found.getinfo("shop/a/run.sh")
+        self.assertEqual(oct(run.external_attr >> 16), "0o100755")
+        self.assertEqual(run.extra[-4:], (1_700_000_000).to_bytes(4, "little"))
+        self.assertLess(run.compress_size, 1_000)
+        # What cannot be made smaller only gets a frame. Each kind can be read as it comes.
+        self.assertLess(found.getinfo("shop/noise").compress_size, 300_100)
+        self.assertEqual({one.compress_type for one in found.filelist if not one.is_dir()}, {zipfile.ZIP_DEFLATED})
+        self.assertEqual(found.getinfo("shop/noise").date_time[0], 1980)
+
+    def test_what_is_not_in_it_is_named(self):
+        for name in (".env", "id_rsa", "id_rsa.pub", "a.pem", "plain"):
+            (self.shop / name).write_text(name)
+        (self.outside / "secret").write_text("outside")
+        os.symlink(self.outside, self.shop / "way out")
+        os.symlink("../outside/secret", self.shop / "file out")
+        os.mkfifo(self.shop / "pipe")
+        for name in ("closed", "closed file"):
+            (self.shop / name).mkdir() if name == "closed" else (self.shop / name).touch()
+            (self.shop / name).chmod(0)
+        (self.shop / ".triple-c-uploads").mkdir()
+        (self.shop / ".triple-c-upload-x").touch()
+        said = self.weighed()
+        self.assertEqual((said["count"], said["fits"], said["are_all"]), (5, True, True))
+        self.assertEqual(said["secrets"], [".env", "a.pem", "id_rsa"])
+        self.assertEqual(said["left"], {"link": 2, "special": 1, "not-allowed": 2, "upload": 2})
+        found = self.files(self.packed("careful"))
+        lines = found.pop(NOT_HERE).decode().split("\r\n")
+        self.assertEqual(found, {"shop/id_rsa.pub": b"id_rsa.pub", "shop/plain": b"plain"})
+        for one in (
+            "shop/.env", "shop/id_rsa", "shop/a.pem", "shop/pipe", "shop/closed", "shop/closed file",
+            "shop/.triple-c-uploads", "shop/.triple-c-upload-x", "shop/file out  ->  ../outside/secret",
+            f"shop/way out  ->  {self.outside}",
+        ):
+            self.assertIn(f"  {one}", lines)
+        self.assertIn("shop/.env", self.files(self.packed("all")))
+        # Without a reason for it there is no list.
+        (self.shop / "inner").mkdir()
+        self.assertEqual(self.packed(folder=self.shop / "inner").namelist(), ["inner/"])
+
+    def test_names_do_no_harm_where_it_is_unpacked(self):
+        names = [
+            b"..\\..\\up", b"a:b", b"A_b", b"a_B", b"con.txt", b"x.", b"x", b"\xff\xfe", "\u202egnp.exe".encode(),
+            b"new\nline", b"...", b"a?.tar.gz", b"a_.tar.gz", b"C:",
+        ]
+        for name in names:
+            with open(os.path.join(os.fsencode(self.shop), name), "wb") as file:
+                file.write(name)
+        found = self.files(self.packed())
+        lines = found.pop(NOT_HERE).decode().split("\r\n")
+        self.assertEqual(sorted(found.values()), sorted(names))
+        self.assertEqual(len({one.casefold() for one in found}), len(names))
+        for one in found:
+            self.assertRegex(one, "\\Ashop/[^/\\\\:?*<>|\"\0-\x1f\u202a-\u202e]*[^. ]\\Z")
+            self.assertNotRegex(one.lower(), "/con[.]")
+        self.assertIn("  shop/new\ufffdline  ->  new_line", lines)
+        self.assertEqual(found["shop/A_b"], b"A_b")
+        self.assertEqual((found["shop/a_b (2)"], found["shop/a_B (3)"]), (b"a:b", b"a_B"))
+
+    def test_the_limits_are_those_of_the_one_who_counted(self):
+        for number in range(6):
+            (self.shop / "many" / str(number)).mkdir(parents=True)
+        (self.shop / "large").write_bytes(bytes(1000))
+        few = lambda text: text.replace("MOST_PACKED = 50_000", "MOST_PACKED = 7")
+        small = lambda text: text.replace("MOST_PACKED_BYTES = 4 << 30", "MOST_PACKED_BYTES = 999")
+        exact = lambda text: text.replace("MOST_PACKED = 50_000", "MOST_PACKED = 8").replace("4 << 30\nMOST_DEPTH", "1000\nMOST_DEPTH")
+        for change, fits, largest in ((few, False, "many"), (small, False, "large"), (exact, True, "many")):
+            said = self.weighed(change=change)
+            self.assertEqual((said["fits"], said["count"], said["size"], said["are_all"]), (fits, 8, 1000, True))
+            self.assertEqual(said["largest"], largest)
+            self.packed(code=0 if fits else 1, change=change)
+        said = self.weighed(change=lambda text: text.replace("MOST_COUNTED = 500_000", "MOST_COUNTED = 3"))
+        self.assertEqual((said["fits"], said["are_all"]), (False, False))
+        # A part of what is there is never taken for all, whatever it is.
+        for number in range(4):
+            os.symlink("x", self.shop / "many/0" / str(number))
+        for most, fits in ((12, True), (11, False), (3, False)):
+            change = lambda text: text.replace("MOST_COUNTED = 500_000", f"MOST_COUNTED = {most}")
+            said = self.weighed(change=change)
+            self.assertEqual((said["fits"], said["are_all"]), (fits, fits), most)
+            self.packed(code=0 if fits else 1, change=change)
+        said = self.weighed(change=lambda text: text.replace("COUNTS = 7", "COUNTS = 0"))
+        self.assertEqual((said["fits"], said["are_all"]), (False, False))
+
+    def test_what_is_left_out_counts_too_and_is_named_only_so_often(self):
+        for number in range(5):
+            os.symlink("x", self.shop / f"link{number}")
+        few = lambda text: text.replace("MOST_COUNTED = 500_000", "MOST_COUNTED = 4")
+        said = self.weighed(change=few)
+        self.assertEqual((said["fits"], said["count"], sum(said["left"].values())), (False, 0, 4))
+        self.packed(code=1, change=few)
+        found = self.packed(change=lambda text: text.replace("MOST_LISTED = 1_000", "MOST_LISTED = 2"))
+        lines = found.read(NOT_HERE).decode().split("\r\n")
+        self.assertEqual(lines[1:], ["  shop/link0  ->  x", "  shop/link1  ->  x", "  and 3 more", ""])
+
+    def test_it_goes_behind_what_works_in_the_system(self):
+        said = self.weighed(change=lambda text: text.replace('"are_all": are_all,', '"are_all": are_all, "nice": os.nice(0),'))
+        self.assertEqual(said["nice"], min(os.nice(0) + 10, 19))
+        program = self.began("zip", digits(self.shop), "all")
+        program.stdout.readline()
+        child = Path(f"/proc/{program.pid}/task/{program.pid}/children").read_text().split()
+        self.assertEqual(os.getpriority(os.PRIO_PROCESS, int(child[0])), min(os.getpriority(os.PRIO_PROCESS, 0) + 10, 19))
+
+    def test_a_file_that_always_grows_has_an_end(self):
+        (self.shop / "log").write_bytes(b"x" * 10)
+        names, counts = self.whole(), []
+
+        def grows(descriptor, count):
+            counts.append(count)
+            self.assertLess(len(counts), 100)
+            return b"x" * 7
+
+        out = io.BytesIO()
+        whole = names["Zip"](types.SimpleNamespace(write=out.write, flush=out.flush), b"top")
+        whole.add_folder((), os.stat(self.shop))
+        folder = os.open(self.shop, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        with unittest.mock.patch("os.read", grows):
+            whole.add_file(names["Found"]((b"log",), "file", os.stat(self.shop / "log"), folder))
+        whole.end()
+        self.assertEqual(self.files(zipfile.ZipFile(out)), {"top/log": b"x" * 10})
+
+    def test_by_bytes_the_largest_is_another_one(self):
+        (self.shop / "many").mkdir()
+        for number in range(9):
+            (self.shop / "many" / str(number)).touch()
+        (self.shop / "large").mkdir()
+        (self.shop / "large/one").write_bytes(bytes(1000))
+        small = lambda text: text.replace("MOST_PACKED_BYTES = 4 << 30", "MOST_PACKED_BYTES = 999")
+        few = lambda text: text.replace("MOST_PACKED = 50_000", "MOST_PACKED = 5")
+        largest = lambda change: [self.weighed(change=change)[one] for one in ("largest", "largest_file")]
+        self.assertEqual(largest(small), ["large", None])
+        self.assertEqual(largest(few), ["many", None])
+        # A file at the top can be it too, but not because of its number.
+        (self.shop / "disk.img").write_bytes(bytes(1001))
+        (self.shop / "small").write_bytes(bytes(1))
+        self.assertEqual(largest(small), ["disk.img", 1001])
+        self.assertEqual(largest(few), ["many", None])
+        # No folder has the most.
+        for number in range(12):
+            (self.shop / f"file{number}").touch()
+        self.assertEqual(largest(few), [None, None])
+
+    def test_only_some_names_are_said(self):
+        for number in range(25):
+            (self.shop / f"{'x' * 230}{number:02}.key").touch()
+        said = self.weighed()
+        self.assertEqual((len(said["secrets"]), said["more_secrets"]), (20, 5))
+        for one in said["secrets"]:
+            self.assertRegex(one, r"\A\u2026x+\d\d\.key\Z")
+            self.assertEqual(len(one.encode()), 200)
+        self.assertLess(len(json.dumps(said)), 16 << 10)
+
+    def test_a_long_path_is_cut_between_characters_and_with_a_sign(self):
+        row_of = self.whole()["row_of"]
+        self.assertEqual(row_of([b"a" * 100, b"b" * 99]), "a" * 100 + "/" + "b" * 99)
+        for more in range(4):
+            said = row_of([("\U0001f600" * 60).encode(), b"b" * more])
+            self.assertRegex(said, "\\A\u2026\U0001f600{48,49}/b*\\Z")
+
+    def test_folders_that_are_very_deep_are_left_out(self):
+        deep = self.shop
+        for number in range(103):
+            deep = deep / "d"
+        deep.mkdir(parents=True)
+        (deep / "file").touch()
+        said = self.weighed()
+        self.assertEqual((said["left"], said["count"]), ({"deep": 1}, 100))
+        found = self.packed()
+        self.assertIn("shop/" + "d/" * 100, found.namelist())
+        self.assertIn("in more than 100 others", found.read(NOT_HERE).decode())
+
+    def test_what_the_kernel_makes_up_is_not_read(self):
+        # Here /proc is one, and it is in the folder that is packed.
+        kit = types.SimpleNamespace(**self.whole())
+        found = kit.everything(os.open("/", os.O_RDONLY), kit.made_up())
+        kinds = {}
+        for one in found:
+            if len(one.names) == 1:
+                kinds[one.names[0]] = one.kind
+            if one.names[0] > b"proc" and one.kind == "folder":
+                break
+            self.assertFalse(one.names[0] == b"proc" and len(one.names) > 1)
+        self.assertEqual(kinds[b"proc"], "made-up")
+
+    def whole(self):
+        names = {"__name__": "test"}
+        exec(compile(PROGRAM.read_text() + "\n" + ZIP.read_text(), "zip", "exec"), names)
+        return names
+
+    def test_a_link_that_takes_the_place_of_something_is_not_followed(self):
+        (self.outside / "file").write_text("outside")
+        # A pipe in which something waits. One without that would hold it up.
+        os.mkfifo(self.outside / "pipe")
+        pipe = os.open(self.outside / "pipe", os.O_RDWR)
+        self.addCleanup(os.close, pipe)
+        os.write(pipe, b"outside")
+        for what in ("file", "folder", "pipe"):
+            shop = self.work / what
+            shop.mkdir()
+            (shop / "a").mkdir()
+            (shop / "a/file").write_text("inside")
+            names = self.whole()
+            real = os.open
+
+            def swaps(path, how, **where):
+                if path == (b"a" if what == "folder" else b"file") and "dir_fd" in where:
+                    place = shop / "a" if what == "folder" else shop / "a/file"
+                    if not (self.root / f"away-{what}").exists():
+                        place.rename(self.root / f"away-{what}")
+                        if what == "pipe":
+                            os.link(self.outside / "pipe", place)
+                        else:
+                            os.symlink(self.outside if what == "folder" else self.outside / "file", place)
+                return real(path, how, **where)
+
+            out = io.BytesIO()
+            whole = names["Zip"](types.SimpleNamespace(write=out.write, flush=out.flush), b"top")
+            whole.add_folder((), os.stat(shop))
+            with unittest.mock.patch("os.open", swaps):
+                for one in names["everything"](real(shop, os.O_RDONLY), set()):
+                    if one.kind == "folder":
+                        whole.add_folder(one.names, one.about)
+                    elif one.kind == "file":
+                        whole.add_file(one)
+                    else:
+                        whole.leave(one.kind, one.names)
+            whole.end()
+            found = self.files(zipfile.ZipFile(out))
+            self.assertNotIn(b"outside", found.values())
+            self.assertIn("top/a", found.pop(NOT_HERE).decode())
+            self.assertEqual(found, {})
+
+    def test_a_file_that_changes_is_said_and_harms_no_other(self):
+        for name in "abc":
+            (self.shop / name).write_bytes(os.urandom(1 << 20))
+        program = self.began("zip", digits(self.shop), "all")
+        program.stdin.write(b"100000\n")
+        content = program.stdout.readline()
+        while len(content) < 100_000:
+            content += program.stdout.read(1 << 16)
+        # It is in the middle of the first one.
+        with open(self.shop / "a", "ab") as file:
+            file.write(b"more")
+        os.truncate(self.shop / "b", 5)
+        program.stdin.write(b"%d\n" % (1 << 40))
+        found = self.files(zipfile.ZipFile(io.BytesIO((content + program.stdout.read()).split(b"\n", 1)[1])))
+        self.assertEqual(program.wait(60), 0)
+        listed = found[NOT_HERE].decode()
+        self.assertIn("were changed while they were read", listed)
+        self.assertIn("  shop/a", listed)
+        self.assertNotIn("  shop/b", listed)
+        self.assertEqual((len(found["shop/a"]), len(found["shop/b"])), (1 << 20, 5))
+        self.assertEqual(found["shop/c"], (self.shop / "c").read_bytes())
+
+    def test_no_more_comes_than_was_granted_and_nothing_after_the_end(self):
+        (self.shop / "noise").write_bytes(os.urandom(1 << 20))
+        program = self.began("zip", digits(self.shop), "all")
+        program.stdout.readline()
+        got = 0
+        for grant in (1, 70_000, 3):
+            program.stdin.write(b"%d\n" % grant)
+            got += grant
+            while got:
+                got -= len(program.stdout.read(got))
+            self.assertEqual(select.select([program.stdout], [], [], 0.3)[0], [])
+        program.stdin.close()
+        self.assertEqual(program.stdout.read(), b"")
+        self.assertEqual(program.wait(10), 1)
+
+    def test_it_ends_while_it_reads_what_becomes_very_small(self):
+        with open(self.shop / "zeros", "wb") as file:
+            file.truncate(4 << 30)
+        program = self.began("zip", digits(self.shop), "all")
+        program.stdin.write(b"%d\n" % (1 << 40))
+        program.stdout.readline()
+        program.stdout.read(10)
+        program.stdin.close()
+        self.assertEqual(program.wait(10), 1)
+        # Also the process that does the work.
+        self.assertTrue(select.select([program.stdout], [], [], 10)[0])
+
+    def test_a_folder_that_cannot_be_opened_says_why(self):
+        for folder, word in ((self.work / "none", "gone"), (self.shop / "file", "no-folder"), (self.shop / "closed", "not-allowed")):
+            (self.shop / "file").touch()
+            if word == "not-allowed":
+                folder.mkdir(0)
+            for verb in (("weigh",), ("zip", "all")):
+                program = self.began(verb[0], digits(folder), *verb[1:])
+                self.assertEqual(json.loads(program.stdout.read()), {"ok": False, "error": word})
+                self.assertEqual(program.wait(10), 1)
+        program = self.began("zip", digits(self.shop), "some")
+        self.assertEqual(json.loads(program.stdout.read())["error"], "usage")
+
+    def test_no_name_gets_longer_than_linux_takes(self):
+        long = "\u00e9" * 125
+        names = [
+            f"{long}B.txt", f"{long}b.txt", f"{long}b.tx", f"{long}B.tx", "a" * 255, "A" * 255, "con." + "x" * 251,
+            "z." + "x" * 253, "Z." + "x" * 253,
+        ]
+        for name in names:
+            (self.shop / name).write_text(name)
+        found = self.files(self.packed())
+        lines = found.pop(NOT_HERE).decode().split("\r\n")
+        self.assertEqual(sorted(one.decode() for one in found.values()), sorted(names))
+        self.assertEqual(len({one.casefold() for one in found}), len(names))
+        for one in found:
+            self.assertLessEqual(len(one.removeprefix("shop/").encode()), 255, one)
+        self.assertEqual(found["shop/" + "\u00e9" * 123 + " (2).txt"].decode(), f"{long}b.txt")
+        self.assertIn("  shop/" + "a" * 255 + "  ->  " + "a" * 251 + " (2)", lines)
+
+    def test_a_file_that_says_that_it_is_empty_and_is_not_is_named(self):
+        """Some disks that are programs do that. Here a read finds something."""
+        names, real = self.whole(), os.read
+        for name in ("empty", "odd"):
+            (self.shop / name).touch()
+        out = io.BytesIO()
+        whole = names["Zip"](types.SimpleNamespace(write=out.write, flush=out.flush), b"top")
+        whole.add_folder((), os.stat(self.shop))
+        folder = os.open(self.shop, os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        for name in ("empty", "odd"):
+            with unittest.mock.patch("os.read", real if name == "empty" else lambda *_: b"something"):
+                whole.add_file(names["Found"]((name.encode(),), "file", os.stat(self.shop / name), folder))
+        whole.end()
+        found = self.files(zipfile.ZipFile(out))
+        lines = found.pop(NOT_HERE).decode().split("\r\n")
+        self.assertEqual(found, {"top/empty": b"", "top/odd": b""})
+        self.assertEqual(lines, ["These are empty here, although something was in them when they were read:", "  top/odd", ""])
+
+
+class Secrets(Packs):
+    """Files in which a key may be. A list and a zip must find the same ones."""
+
+    ASKED = (
+        ".env", ".env.local", ".envrc", "prod.env", ".netrc", ".git-credentials", "credentials", ".credentials.json",
+        ".aws-credentials", ".npmrc", ".pypirc", ".pgpass", ".claude.json", ".vault-token", "secrets.json", "secret.YAML",
+        "id_rsa", "ID_ED25519", "server.pem", "a.key", "a.p12", "a.pfx", "a.kdbx", "new\n.pem",
+        ".ssh/deploy", ".ssh/config", ".aws/config", ".kube/config", ".kube/cache/a", ".docker/config.json", ".config/gh/hosts.yml",
+        ".gnupg/private-keys-v1.d/a",
+    )  # fmt: skip
+    NOT_ASKED = (
+        "id_rsa.pub", "a.txt", "environment", "key", "pem", "monkey.txt", "secrets.rs", "my-credentials.md", "new.pem\n",
+        ".env.example", ".env.sample", ".env.template", ".env.local.example", "known_hosts",
+        ".ssh/id_rsa.pub", ".ssh/deploy.pub", ".ssh/known_hosts", ".ssh/known_hosts.old", ".ssh/authorized_keys",
+        ".config/other/hosts.yml", ".config/gh.txt", "ssh/config", "x.aws/config", ".awsome/config", "folder.pem/a.txt",
+    )  # fmt: skip
+
+    def setUp(self):
+        super().setUp()
+        for name in (*self.ASKED, *self.NOT_ASKED):
+            (self.shop / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.shop / name).write_text(name)
+
+    def asked_in(self, folder):
+        """Of a folder and all below it, as the pages list them."""
+        found = set()
+        for row in self.run_it("list", digits(folder), 0)["rows"]:
+            path = folder / os.fsdecode(name_of(row))
+            if row["kind"] == "folder":
+                self.assertNotIn("secret", row)
+                found |= self.asked_in(path)
+            elif "secret" in row:
+                found.add(path)
+        return found
+
+    def test_a_list_and_a_zip_find_the_same_ones(self):
+        self.assertEqual(self.asked_in(self.shop), {self.shop / name for name in self.ASKED})
+        every = lambda text: text.replace("MOST_NAMED = 20", "MOST_NAMED = 100")
+        self.assertEqual(sorted(self.weighed(change=every)["secrets"]), sorted(self.ASKED))
+        found = self.files(self.packed("careful"))
+        listed = found.pop(NOT_HERE).decode()
+        self.assertEqual(sorted(one.decode() for one in found.values()), sorted(self.NOT_ASKED))
+        for name in self.ASKED:
+            self.assertIn(f"  shop/{name}\r\n".replace("\n.", "\ufffd."), listed)
+
+    def test_the_folder_that_is_chosen_counts_too(self):
+        for folder, names in ((".ssh", ["config", "deploy"]), (".config/gh", ["hosts.yml"]), (".kube/cache", ["a"])):
+            self.assertEqual(self.weighed(self.shop / folder)["secrets"], names)
+            left = self.files(self.packed("careful", self.shop / folder))
+            self.assertFalse({name.encode() for name in names} & {one.rpartition("/")[2].encode() for one in left})
+        # Also behind a link with another name.
+        os.symlink(".ssh", self.shop / "plain")
+        self.assertEqual(self.weighed(self.shop / "plain")["secrets"], ["config", "deploy"])
+
+    def test_a_link_with_a_harmless_name_is_asked_about(self):
+        (self.work / "links").mkdir()
+        for name, to in (("env", "../shop/.env"), ("way", "../shop/.ssh/deploy"), ("gone", "/none/.env"), ("text", "../shop/a.txt")):
+            os.symlink(to, self.work / "links" / name)
+        self.assertEqual({one.name for one in self.asked_in(self.work / "links")}, {"env", "way", "gone"})
 
 
 if __name__ == "__main__":

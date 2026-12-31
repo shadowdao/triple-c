@@ -1377,6 +1377,8 @@ with_files! {
     a_large_folder_comes_in_parts
     a_file_is_shown_without_being_run
     a_file_is_downloaded
+    a_folder_is_downloaded_as_a_zip
+    keys_in_a_folder_are_asked_about_before_it_is_packed
     files_are_uploaded_in_pieces
     uploads_that_are_finished_are_one_line
     the_path_is_short_and_says_what_is_at_the_top
