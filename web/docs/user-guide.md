@@ -207,7 +207,8 @@ Good to know:
 - **Files wait for your voice.** Uploads, downloads and copies of that system go on during a call, but slowly. They get faster again after it.
 - You cannot dictate or have something read aloud during a call.
 - You have one call at a time. If you call from another device, the call goes on there.
-- If the connection breaks off, the page tries again for half a minute.
+- If the connection breaks off, the page tries again for half a minute. After a longer sleep of the computer the call is over: press **Call** again.
+- The bar names the Claude that you talk with. If one in another terminal was in a call already, it is that one: end the call there first to call another.
 
 ### Continue a conversation
 

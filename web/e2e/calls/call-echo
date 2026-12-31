@@ -103,6 +103,7 @@ class Ear:
         self.last = array.array("h", bytes(2 * HUM))
         self.begin = self.high = -EVERY
         self.is_whole = True
+        self.is_cut = False
         self.same = 0
         self.hummed = 0
         self.since = 0
@@ -127,10 +128,15 @@ class Ear:
             if abs(value) > LOUD:
                 if here - self.high > 1000:
                     self.begin, self.at = here, at
+                    # Or its beginning may be missing, and it would be taken for a shorter one: then as
+                    # much seems to be lost as is between that one and this.
+                    self.is_cut = not self.hummed or here - self.hummed > HUM
                 self.high = here
             elif here - self.high == 64 and here > 1000:
                 size = (self.high - self.begin + 1) / WIDTH
-                say(heard=round(size) - 1, at=self.at, sample=self.begin)
+                # Nor may its end be missing: the hum goes on after it.
+                if not self.is_cut and self.hummed > self.high:
+                    say(heard=round(size) - 1, at=self.at, sample=self.begin)
             if abs(value) > HUMS:
                 self.hummed = here
             is_silent = here - self.hummed > HUM

@@ -32,6 +32,7 @@ use tokio::time::{
     interval_at, sleep, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior,
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::connect::{goodbye, Close, STOPPING};
 use super::extract::{parameters, Id};
@@ -44,7 +45,8 @@ use crate::agent::{AgentClient, Output, PipedInput, PipedOutput};
 use crate::auth::CurrentUser;
 use crate::calls::on_system::{self, Do};
 use crate::calls::{
-    self, Call, CallTiming, FromPage, Next, Problem, Record, Records, Said, Way, MOST_TEXT, SOCKET,
+    self, Call, CallTiming, FromPage, Next, Press, Problem, Record, Records, Said, Way, MOST_TEXT,
+    SOCKET,
 };
 use crate::error::ApiError;
 use crate::hub::TerminalRoom;
@@ -63,8 +65,8 @@ const _: () = assert!(MAX_MESSAGE >= calls::PIECE && MAX_MESSAGE >= MOST_TEXT);
 
 /// The page has ended it, and it must not begin again by itself.
 const ENDED: Close = (1000, "the call is over");
-/// The same person calls from somewhere else. It must not try again, or the two would take the
-/// call from each other for ever.
+/// The same person calls from somewhere else, or has done so since this page had its call. It must
+/// not try again, or the two would take the call from each other for ever.
 const TAKEN: Close = (4409, "the call goes on elsewhere");
 /// It must not try again.
 const TOO_LONG: Close = (4408, "this call has lasted as long as one may");
@@ -139,6 +141,17 @@ pub async fn open(
     .await
 }
 
+/// What the address says: `call`, an ID that the page makes at each press of the button and names
+/// again when it comes back, and `ago`, how many milliseconds that press is past. Without them it
+/// is a press now.
+fn press(state: &AppState, call: Option<String>, ago: Option<String>) -> Result<Press, ApiError> {
+    let call = call.map_or(Ok(Uuid::new_v4()), |call| call.parse());
+    let call = call.map_err(|_| ApiError::Invalid("call must be an ID".into()))?;
+    let ago = ago.map_or(Ok(0), |ago| ago.parse());
+    let ago = ago.map_err(|_| ApiError::Invalid("ago must be milliseconds".into()))?;
+    Ok(state.calls.press(call, Duration::from_millis(ago)))
+}
+
 /// The sound of a call. Only for whoever may type into the terminal, and is allowed to call.
 pub async fn sound(
     State(state): State<AppState>,
@@ -150,10 +163,12 @@ pub async fn sound(
 ) -> Result<Response, ApiError> {
     // First, so that nobody else learns anything about it.
     let system = systems::find(&state.pool, &user, system).await?.id;
-    let rate = parameters(query).remove("rate");
+    let mut asked = parameters(query);
+    let rate = asked.remove("rate");
     if rate.is_some_and(|rate| rate != RATE) {
         return Err(ApiError::Invalid(format!("rate must be {RATE}")));
     }
+    let press = press(&state, asked.remove("call"), asked.remove("ago"))?;
     let upgrade = upgrade.map_err(|_| ApiError::Invalid("this is not a WebSocket".into()))?;
     let place = place.map(|Extension(place)| place).unwrap_or_default();
     let open = state.sockets.token();
@@ -170,7 +185,11 @@ pub async fn sound(
             system,
             calls: true,
         };
-        let wanted = Wanted { right, terminal };
+        let wanted = Wanted {
+            right,
+            terminal,
+            press,
+        };
         let (mut sink, mut stream) = socket.split();
         let count = |room| place.becomes(room);
         let mut start = None;
@@ -192,6 +211,7 @@ pub async fn sound(
 struct Wanted<'a> {
     right: Right<'a>,
     terminal: TerminalId,
+    press: Press,
 }
 
 /// What a call has before anything of it is in the system.
@@ -330,7 +350,8 @@ impl Wanted<'_> {
     }
 
     /// Whether they may have a call here now. If so it takes over from another one of theirs,
-    /// and not before: a call that cannot be must not end one that is. Its start is recorded
+    /// and not before: a call that cannot be must not end one that is. Nor does it if the other
+    /// one was asked for later, and this page only comes back. Its start is recorded
     /// then, before anything of it is in the system.
     async fn admit(
         &self,
@@ -355,7 +376,8 @@ impl Wanted<'_> {
             Ok(admitted) => admitted,
             Err(error) => return Err(self.why(error).await),
         };
-        let call = state.calls.begin(user.id, self.right.system);
+        let begun = state.calls.begin(user.id, self.right.system, self.press);
+        let call = begun.map_err(|_| TAKEN)?;
         let begins = async {
             let seat = match call.place(state.call_timing.takes_over).await {
                 Ok(seat) => seat,

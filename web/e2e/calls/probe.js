@@ -8,7 +8,7 @@ const registerProcessor = (() => {
   let port;
   const say = (what) => (port ? port.postMessage(what) : waiting.push(what));
   class Ear {
-    constructor(name) { this.name = name; this.count = 0; this.last = new Float32Array(HUM); this.begin = this.high = -1e6; this.isWhole = true; this.same = 0; this.hummed = 0; this.since = 0; }
+    constructor(name) { this.name = name; this.count = 0; this.last = new Float32Array(HUM); this.begin = this.high = -1e6; this.isWhole = true; this.isCut = false; this.same = 0; this.hummed = 0; this.since = 0; }
     goesOn(until, at) { if (until > this.since) say({ name: this.name, silent: until - this.since, at }); }
     hear(samples) {
       const at = Date.now();
@@ -17,9 +17,9 @@ const registerProcessor = (() => {
         const before = this.last[here % HUM];
         this.last[here % HUM] = value;
         if (Math.abs(value) > LOUD) {
-          if (here - this.high > 1000) { this.begin = here; this.at = at; }
+          if (here - this.high > 1000) { this.begin = here; this.at = at; this.isCut = !this.hummed || here - this.hummed > HUM; }
           this.high = here;
-        } else if (here - this.high === 64) say({ name: this.name, click: Math.round((this.high - this.begin + 1) / WIDTH) - 1, at: this.at, sample: this.begin });
+        } else if (here - this.high === 64 && !this.isCut && this.hummed > this.high) say({ name: this.name, click: Math.round((this.high - this.begin + 1) / WIDTH) - 1, at: this.at, sample: this.begin });
         if (Math.abs(value) > HUMS) this.hummed = here;
         const isSilent = this.hummed > 0 && here - this.hummed > HUM;
         if (here - this.high <= HUM + 8) {

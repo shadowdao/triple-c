@@ -709,16 +709,20 @@ async fn browse_calling(name: &'static str) -> Voice {
         .await
         .unwrap();
     let voice = site.setup.fake.tmux().voice.clone();
-    let users = |claude| says(json!({ "type": "users", "claude": claude, "others": 0 }));
+    let nobody = says(json!({ "type": "users", "claude": 0, "others": 0 }));
     let ready = says(json!({ "type": "ready", "claude": "2.1.300" }));
-    voice.lock().begins_with = Some([ready, users(0)].concat());
+    voice.lock().begins_with = Some([ready, nobody].concat());
     let picks_up = {
-        let (voice, users) = (voice.clone(), users(1));
+        let (voice, fake) = (voice.clone(), site.setup.fake.clone());
         async move {
             while voice.lock().runs.first().is_none_or(|run| run.pieces < 100) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            voice.prints(users);
+            // The program there finds out which one it is by the name of its tmux.
+            let terminals: Vec<_> = fake.tmux().sessions.keys().cloned().collect();
+            voice.prints(says(
+                json!({ "type": "users", "claude": 1, "others": 0, "terminals": terminals }),
+            ));
             std::future::pending().await
         }
     };
@@ -764,6 +768,11 @@ calling! {
     a_full_service_is_asked_again_only_after_a_while
     calls_that_break_off_at_once_are_not_begun_for_ever
     a_connection_that_says_nothing_is_lost
+    a_call_never_goes_on_by_itself_after_a_sleep
+    a_page_that_comes_back_says_which_call_it_had
+    the_bar_names_the_claude_that_listens
+    a_browser_that_cannot_play_or_say_what_tabs_do_keeps_nobody_waiting
+    the_focus_stays_with_a_call_that_ends
     claude_that_does_not_pick_up_or_leaves_ends_the_call
     a_claude_that_is_in_a_call_already_is_not_asked
     a_muted_microphone_sends_silence_and_says_so

@@ -95,10 +95,10 @@ async fn sound_goes_both_ways_until_the_page_ends_it() {
         json!({ "type": "echo", "at": 1234.5 })
     );
     let voice = voice(&setup);
-    voice.prints(says(json!({ "type": "users", "claude": 2, "others": 1 })));
+    let users = json!({ "type": "users", "claude": 2, "others": 1, "terminals": [terminal] });
+    voice.prints(says(users.clone()));
     voice.prints(says(json!({ "type": "nonsense" })));
     voice.prints(record(1, &piece(3)));
-    let users = json!({ "type": "users", "claude": 2, "others": 1 });
     assert_eq!(browser.hears().await, users);
     assert_eq!(browser.next().await, Some(Message::binary(piece(3))));
     assert_eq!(voice.lock().runs[0].pieces, 1);
@@ -196,7 +196,14 @@ async fn only_the_owner_calls_and_only_from_the_page() {
         let refused = setup.open_from(&ann, &path, origins).await;
         assert_eq!(refused.err(), Some(403), "{origins:?}");
     }
-    for query in ["?rate=44100", "?rate=24000", "?rate="] {
+    for query in [
+        "?rate=44100",
+        "?rate=24000",
+        "?rate=",
+        "?call=mine",
+        "?ago=-1",
+        "?ago=1.5",
+    ] {
         let refused = setup.open(&ann, &format!("{path}{query}")).await;
         assert_eq!(refused.err(), Some(400), "{query}");
     }
@@ -362,6 +369,41 @@ async fn there_are_ten_calls_at_most() {
         }
     })
     .await;
+    setup.finish().await;
+}
+
+/// Its connection was lost, and by now the person calls from somewhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_comes_back_does_not_take_the_call_from_a_later_one() {
+    let (setup, terminal) = world(|_| {}).await;
+    let ann = setup.ann().await;
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let calls = async |call: Uuid, ago: u64| {
+        let query = format!("?rate=48000&call={call}&ago={ago}");
+        let path = sound_path(&setup, terminal) + &query;
+        let mut browser = setup.open(&ann, &path).await.expect("refused");
+        browser.confirms = false;
+        browser
+    };
+    let mut before = calls(first, 0).await;
+    before.is_ready().await;
+    // Its page comes back to it, whether the service has seen that it was gone or not.
+    let mut back = calls(first, 5_000).await;
+    back.is_ready().await;
+    assert_eq!(before.over().await.1, TAKEN);
+    let mut later = calls(second, 0).await;
+    later.is_ready().await;
+    assert_eq!(back.over().await.1, TAKEN);
+    let mut again = calls(first, 60_000).await;
+    assert_eq!(again.over().await.1, TAKEN);
+    // The later one has heard nothing of that.
+    later.send(Message::binary(piece(4))).await;
+    assert_eq!(later.next().await, Some(Message::binary(piece(4))));
+    assert_eq!(voice(&setup).lock().runs.len(), 3);
+    // Another press there does take it.
+    let mut pressed = calls(Uuid::new_v4(), 0).await;
+    pressed.is_ready().await;
+    assert_eq!(later.over().await.1, TAKEN);
     setup.finish().await;
 }
 

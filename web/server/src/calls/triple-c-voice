@@ -18,9 +18,10 @@ first, and that much data.
        {"type": "ready", "claude": VERSION}
               from now on nothing of the sound is lost. VERSION is that of the Claude Code that is
               installed, or null
-       {"type": "users", "claude": NUMBER, "others": NUMBER}
+       {"type": "users", "claude": NUMBER, "others": NUMBER, "terminals": [ID, ...]}
               how many Claudes have the microphone or the speaker open, and how many other
-              programs can hear something. Once at first, and then when it changes
+              programs can hear something. ID is that of a terminal in which one of these Claudes
+              runs. One of an editor has none. Once at first, and then when it changes
        {"type": "echo", "at": NUMBER}     left out if the page is far behind with reading
        {"type": "problem", "word": WORD}  the last thing it says
 
@@ -74,6 +75,8 @@ LONGEST = 15
 # How long the microphone has to run without a hitch before it counts.
 STEADY = 0.2
 MOST_ANSWER = 1 << 20
+# So many terminals are named. More would not fit into a record, and nobody reads them.
+MOST_NAMED = 8
 
 FORMAT = ["--format=s16le", "--rate=48000", "--channels=1", "--latency-msec=20", "--process-time-msec=10"]
 PROGRAMS = ("pulseaudio", "pacat", "parec", "pactl")
@@ -251,6 +254,19 @@ def is_claude(pid):
     return name == "claude" or "/claude/versions/" in program or os.path.basename(program) == "claude"
 
 
+def terminal_of(pid):
+    """The ID of the terminal that a process was started in, as its tmux has told it, or `None`.
+    conversations/look.py finds it in the same way."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as file:
+            around = file.read(256 * 1024).split(b"\0")
+    except OSError:
+        return None
+    sockets = [pair for pair in around if pair.startswith(b"TMUX=")]
+    found = sockets and re.match(rb"TMUX=/[^,]*/triple-c-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}),", sockets[0])
+    return found[1].decode() if found else None
+
+
 class Users:
     """Asks PulseAudio who has what open, once a second."""
 
@@ -297,7 +313,8 @@ class Users:
         if self.what == "source-outputs":
             self.ask("sink-inputs")
             return
-        said = {"claude": len(self.claudes), "others": len(self.others)}
+        terminals = sorted({terminal_of(pid) for pid in self.claudes} - {None})[:MOST_NAMED]
+        said = {"claude": len(self.claudes), "others": len(self.others), "terminals": terminals}
         if said != self.said:
             self.said = said
             self.voice.say(type="users", **said)

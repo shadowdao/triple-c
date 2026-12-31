@@ -36,6 +36,18 @@ def heard(change):
     return sum("broken" in one for one in said), sum(one.get("silent", 0) for one in said), shift
 
 
+def clicks(change):
+    """Which clicks it finds, in turn."""
+    sound = echo.signal() * 3
+    change(sound)
+    said = []
+    echo.say = lambda **what: said.append(what)
+    ear = echo.Ear()
+    for at in range(0, len(sound) - echo.BLOCK, echo.BLOCK):
+        ear.hear(sound[at : at + echo.BLOCK], at)
+    return [one["heard"] for one in said if "heard" in one]
+
+
 class Ear(unittest.TestCase):
     def looks(self, change, breaks, silent, shift):
         found = heard(change)
@@ -72,6 +84,32 @@ class Ear(unittest.TestCase):
             del sound[SECOND + 6 * PIECE : SECOND + 11 * PIECE]
 
         self.looks(change, 2, 5 * PIECE, 0)
+
+    def test_a_click_that_is_not_there_whole_is_taken_for_no_other(self):
+        whole = [(click, click * echo.EVERY + echo.EVERY // 2) for click in range(echo.CLICKS)]
+        for click, begin in whole:
+            for cut in (0, 96, 204, 300):
+                size = echo.WIDTH * (click + 1)
+                if cut >= size:
+                    continue
+
+                def begins(sound):
+                    sound[:] = array.array("h", bytes(2 * 100 * PIECE)) + sound[begin + cut :]
+
+                def is_there(sound):
+                    del sound[: begin + cut]
+
+                def ends(sound):
+                    # Of the second time, so that there is always one before.
+                    del sound[echo.CLICKS * echo.EVERY + begin + size - cut :]
+                    sound.extend(array.array("h", bytes(2 * 100 * PIECE)))
+
+                with self.subTest(click=click, cut=cut):
+                    # One that begins with the sound cannot be told from a cut one.
+                    for change in (begins, is_there):
+                        self.assertEqual(clicks(change)[0], (click + 1) % echo.CLICKS)
+                    # One that nothing comes after can be cut too.
+                    self.assertEqual(clicks(ends)[-1], (click - 1) % echo.CLICKS)
 
     def test_long_silence_is_said_while_it_lasts(self):
         def change(sound):

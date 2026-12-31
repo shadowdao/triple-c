@@ -30,6 +30,8 @@ fn records_are_put_together_wherever_they_are_cut() {
         text(r#"{"type":"ready","claude":"2.1.300"}"#),
         record(SOUND, &[1; PIECE]).to_vec(),
         record(SOUND, &[2; PIECE]).to_vec(),
+        text(r#"{"type":"users","claude":2,"others":0,"terminals":["10000000-0000-4000-8000-000000000001"]}"#),
+        // Of the program of a version before this one.
         text(r#"{"type":"users","claude":2,"others":0}"#),
         text(r#"{"type":"echo","at":12.5}"#),
         text(r#"{"type":"problem","word":"sound"}"#),
@@ -43,7 +45,8 @@ fn records_are_put_together_wherever_they_are_cut() {
                 r#"{"type":"ready","claude":"2.1.300"}"#,
                 "sound 1",
                 "sound 2",
-                r#"{"type":"users","claude":2,"others":0}"#,
+                r#"{"type":"users","claude":2,"others":0,"terminals":["10000000-0000-4000-8000-000000000001"]}"#,
+                r#"{"type":"users","claude":2,"others":0,"terminals":[]}"#,
                 r#"{"type":"echo","at":12.5}"#,
                 r#"{"type":"problem","word":"sound"}"#,
             ],
@@ -80,6 +83,7 @@ fn only_what_is_known_is_told_on() {
         r#"{"type":"hello"}"#,
         r#"{"type":"problem","word":"<b>"}"#,
         r#"{"type":"users","claude":-1,"others":0}"#,
+        r#"{"type":"users","claude":1,"others":0,"terminals":["<b>"]}"#,
         r#"{"type":"echo","at":"now"}"#,
     ] {
         assert_eq!(read(&text(unknown), 100).ok(), Some(vec![]), "{unknown}");
@@ -143,15 +147,49 @@ async fn a_way_wakes_whoever_waits_at_it() {
     assert!(done.unwrap().unwrap());
 }
 
+#[test]
+fn a_page_that_comes_back_takes_nothing_from_a_later_call() {
+    let calls = Arc::new(Calls::default());
+    let (ann, bob) = (Uuid::new_v4(), Uuid::new_v4());
+    let on = SystemId(Uuid::new_v4());
+    let ago = |call: Uuid, seconds| calls.press(call, Duration::from_secs(seconds));
+    // The service has begun since they were pressed, and the later one is back first.
+    let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+    let of_new = calls.begin(ann, on, ago(new, 3600)).unwrap();
+    assert!(calls.begin(ann, on, ago(old, 7200)).is_err());
+    assert!(!of_new.is_over.is_cancelled());
+    // Whichever comes first, the later one has it.
+    let of_bob = calls.begin(bob, on, ago(old, 7200)).unwrap();
+    let later = calls.begin(bob, on, ago(new, 3600)).unwrap();
+    assert!(of_bob.is_over.is_cancelled() && !later.is_over.is_cancelled());
+    // The same one may, also if its page counts a little differently now.
+    let again = calls.begin(ann, on, ago(new, 3601)).unwrap();
+    assert!(of_new.is_over.is_cancelled());
+    // Nor once the later one is over: that is what the person wanted last.
+    drop((again, of_new));
+    assert!(calls.begin(ann, on, ago(old, 7200)).is_err());
+    // One that was overtaken on its way is not the later one.
+    let slow = calls.press(old, Duration::ZERO);
+    std::thread::sleep(Duration::from_millis(20));
+    // And a press always takes over.
+    let quick = calls.begin(ann, on, calls.press(Uuid::new_v4(), Duration::ZERO));
+    assert!(quick.is_ok());
+    assert!(calls.begin(ann, on, slow).is_err());
+    // No number is too large.
+    let long = calls.press(old, Duration::from_millis(u64::MAX));
+    assert!(calls.begin(ann, on, long).is_err());
+}
+
 #[tokio::test]
 async fn the_last_call_of_a_person_wins() {
     let calls = Arc::new(Calls::default());
     let (ann, bob) = (Uuid::new_v4(), Uuid::new_v4());
     let (one, other) = (SystemId(Uuid::new_v4()), SystemId(Uuid::new_v4()));
-    let first = calls.begin(ann, one);
-    let of_bob = calls.begin(bob, one);
+    let press = || calls.press(Uuid::new_v4(), Duration::ZERO);
+    let first = calls.begin(ann, one, press()).unwrap();
+    let of_bob = calls.begin(bob, one, press()).unwrap();
     let first_place = first.place(Duration::ZERO).await.ok().unwrap();
-    let second = calls.begin(ann, other);
+    let second = calls.begin(ann, other, press()).unwrap();
     assert!(first.is_over.is_cancelled());
     assert!(!of_bob.is_over.is_cancelled() && !second.is_over.is_cancelled());
     assert!(calls.is_on(one) && calls.is_on(other));

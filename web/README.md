@@ -2168,10 +2168,11 @@ Where it is forbidden again, calls that are on end within seconds.
 - **Files wait for it:** while a call is on, uploads, downloads and copies of that system are slow, whoever does them, so that they do not hold the sound up. Those of other systems go on as they do.
 - **Updates** of the system wait until the call is over, as they do for work in a terminal.
 - **The microphone** is asked for after a press of the button, and is open only while the bar of the call says so. It closes when the call ends, the page is closed or the person signs out. A call goes on while another part of the same page is shown.
-- **A connection that breaks off** is tried again by the page for half a minute. While the service or a former call of the person has no room for it, it tries twice, after 15 seconds and more. After too many changes in a minute (code 4430) it never does.
+- **A connection that breaks off** is tried again by the page for half a minute, by the clock: after a longer sleep of the computer the call is over, and the microphone stays closed until somebody presses **Call**. A page that comes back never takes the call from one where **Call** was pressed later. While the service or a former call of the person has no room for it, it tries twice, after 15 seconds and more. After too many changes in a minute (code 4430) it never does.
 - **Delay:** if more than 60 ms of Claude's voice have been waiting in the browser for three seconds, the page takes pieces out where the sound goes on without a break. **Details** in the bar has the numbers.
 - **It does not mix with dictation or reading aloud**, in any tab of the browser: during a call neither begins, and a call does not begin while somebody dictates. What is being read aloud stops for it.
-- **The browser** has to be a new one: Chrome or Edge, or Firefox from version 148 on.
+- **Which Claude listens** can be another one than that of the terminal where **Call** was pressed, if it was in a call already. The bar names its terminal, and nothing is typed then. It names none for a Claude in the editor, or in a tmux that somebody has started in a terminal.
+- **The browser** has to be a new one. Tried in Chromium, so Chrome and Edge should do. Firefox is expected to work from version 148 on. Safari has not been tried.
 
 To go back to a version without voice calls see [Backups](#backups).
 
@@ -4211,7 +4212,7 @@ of Claude Code. It needs Docker and the workspace image, and no account.
 `e2e/calls/measure.sh` measures how long the sound of a call with Claude takes from the browser to a program in a system
 and back, and what of it is lost: also on slow lines, and during a download or an upload. Run it when
 `server/src/calls/triple-c-voice` changes or what the sound passes on its way. It needs Docker and the workspace image,
-and no account, and takes about 15 minutes. The service does not offer calls yet.
+and no account, and takes about 15 minutes.
 
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.

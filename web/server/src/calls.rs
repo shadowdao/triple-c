@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -127,10 +127,13 @@ pub enum Said {
         /// The version of Claude Code there.
         claude: Option<String>,
     },
-    /// How many programs have the microphone or the speaker open: Claude's, and others.
+    /// How many programs have the microphone or the speaker open: Claude's, and others. And the
+    /// terminals that these Claudes run in, as far as they run in one.
     Users {
         claude: u32,
         others: u32,
+        #[serde(default)]
+        terminals: Vec<Uuid>,
     },
     Echo {
         at: f64,
@@ -332,18 +335,40 @@ pub async fn start(
     agent.pipe_in(room, &spec).await
 }
 
+/// Which call a page wants, and when the button was pressed for it. A page that comes back names
+/// the one that it had.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Press {
+    call: Uuid,
+    /// In milliseconds since the service has started, so it can be before that.
+    at: i128,
+}
+
+/// The person has pressed the button for another call since.
+#[derive(Debug)]
+pub(crate) struct Outdated;
+
 /// The calls that there are.
 pub struct Calls {
     places: Places,
     running: Mutex<Running>,
     missed: Minutely,
+    since: Instant,
 }
 
 #[derive(Default)]
 struct Running {
-    /// Of each person the last one.
-    last: HashMap<Uuid, (u64, SystemId, CancellationToken)>,
+    /// Of each person the last one. It stays once that is over, or a page that comes back later
+    /// would not be told that there was a later one.
+    last: HashMap<Uuid, Last>,
     count: u64,
+}
+
+struct Last {
+    number: u64,
+    press: Press,
+    /// Where it is on, and what ends it. `None` once it is over.
+    on: Option<(SystemId, CancellationToken)>,
 }
 
 impl Default for Calls {
@@ -352,6 +377,7 @@ impl Default for Calls {
             places: Places::new(MOST_CALLS, MOST_CALLS_PER_USER),
             running: Mutex::default(),
             missed: Minutely::default(),
+            since: Instant::now(),
         }
     }
 }
@@ -361,29 +387,53 @@ impl Calls {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Has to be asked when the request comes: until the call may begin it can take a while, and
+    /// another one can overtake it meanwhile.
+    pub(crate) fn press(&self, call: Uuid, ago: Duration) -> Press {
+        let millis = |time: Duration| i128::try_from(time.as_millis()).unwrap_or(i128::MAX / 2);
+        let at = millis(self.since.elapsed()) - millis(ago);
+        Press { call, at }
+    }
+
     /// Takes over from the call that this person has, if they have one, and waits until that has
-    /// made room. The last one wins, so this one can be over before it has begun.
-    pub(crate) fn begin(self: &Arc<Calls>, user: Uuid, system: SystemId) -> Call {
+    /// made room. The one that was pressed last wins, so this one can be over before it has begun,
+    /// and a page that comes back takes nothing from a later one.
+    pub(crate) fn begin(
+        self: &Arc<Calls>,
+        user: Uuid,
+        system: SystemId,
+        press: Press,
+    ) -> Result<Call, Outdated> {
         let is_over = CancellationToken::new();
         let mut running = self.lock();
+        let last = running.last.get(&user).map(|last| last.press);
+        if last.is_some_and(|last| last.call != press.call && last.at > press.at) {
+            return Err(Outdated);
+        }
         running.count += 1;
         let number = running.count;
-        let this = (number, system, is_over.clone());
-        if let Some((.., before)) = running.last.insert(user, this) {
+        let this = Last {
+            number,
+            press,
+            on: Some((system, is_over.clone())),
+        };
+        if let Some((_, before)) = running.last.insert(user, this).and_then(|last| last.on) {
             before.cancel();
         }
         drop(running);
-        Call {
+        Ok(Call {
             calls: self.clone(),
             user,
             number,
             is_over,
-        }
+        })
     }
 
     /// Whether somebody is in a call on this system.
     pub fn is_on(&self, system: SystemId) -> bool {
-        self.lock().last.values().any(|(_, on, _)| *on == system)
+        let running = self.lock();
+        let mut on = running.last.values().filter_map(|last| last.on.as_ref());
+        on.any(|(on, _)| *on == system)
     }
 
     /// Claude has not come. That is how a new version of it shows that something has changed.
@@ -417,9 +467,9 @@ impl Call {
 impl Drop for Call {
     fn drop(&mut self) {
         let mut running = self.calls.lock();
-        let last = running.last.get(&self.user);
-        if last.is_some_and(|(number, ..)| *number == self.number) {
-            running.last.remove(&self.user);
+        let last = running.last.get_mut(&self.user);
+        if let Some(last) = last.filter(|last| last.number == self.number) {
+            last.on = None;
         }
     }
 }

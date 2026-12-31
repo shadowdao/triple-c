@@ -70,6 +70,8 @@ elif me == "pactl":
 elif me == "pacat":
     note(sys.argv[1:])
     server = connect()
+    while is_so("full"):
+        time.sleep(0.02)
     with open(os.path.join(here, "mic"), "ab", buffering=0) as file:
         while True:
             data = os.read(0, 1920)
@@ -101,6 +103,12 @@ def until(is_so, what):
         if time.monotonic() > end:
             raise AssertionError(f"it does not come: {what}")
         time.sleep(0.01)
+
+
+def stop(pid):
+    os.kill(pid, signal.SIGSTOP)
+    # On a slow computer that takes a moment, in which it would still do something.
+    until(lambda: Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "T", "it stands still")
 
 
 def record(kind, data):
@@ -243,7 +251,7 @@ class Case(unittest.TestCase):
     def stops(self, name):
         """The stand-in that was started last does nothing any more."""
         pid = self.calls(name)[-1][0]
-        os.kill(pid, signal.SIGSTOP)
+        stop(pid)
         return pid
 
 
@@ -272,15 +280,14 @@ class Carrying(Case):
         until(lambda: len(self.sound()) == 2 and page.of("echo"), "both and the echo")
 
     def test_it_is_ready_once_the_microphone_takes_silence(self):
+        (self.bin / "full").touch()
         page = Page(self)
         until(lambda: self.calls("pacat"), "pacat")
-        pid = self.stops("pacat")
-        taken = len(self.mic())
         # It says nothing for as long as nothing is taken. This is no wait for something to happen.
         time.sleep(1)
         self.assertEqual(page.of("ready"), [])
-        self.assertLessEqual(len(self.mic()), taken + 3)
-        os.kill(pid, signal.SIGCONT)
+        self.assertEqual(self.mic(), [])
+        (self.bin / "full").unlink()
         page.ready()
         self.assertFalse(any(map(any, self.mic())))
         self.assertGreater(len(self.mic()), 3)
@@ -528,9 +535,9 @@ class Ending(Case):
                 page.program.stdin.close()
                 self.assertEqual(page.ends(), 0)
                 # As one that hangs: it does not end when it is asked to either.
-                os.kill(stuck[0], signal.SIGSTOP)
+                stop(stuck[0])
                 if both:
-                    os.kill(int((self.folder / "keeper").read_text().split()[0]), signal.SIGSTOP)
+                    stop(int((self.folder / "keeper").read_text().split()[0]))
                 (self.folder / "native").unlink()
                 Page(self).ready()
                 self.assertNotEqual(self.servers(), stuck)
@@ -551,7 +558,7 @@ class TakingOver(Case):
 
     def test_one_that_hangs_is_ended_too(self):
         first = Page(self).ready()
-        first.program.send_signal(signal.SIGSTOP)
+        stop(first.program.pid)
         Page(self).ready()
         self.assertEqual(first.program.wait(HANGS), -signal.SIGKILL)
 
@@ -581,10 +588,10 @@ class TakingOver(Case):
 
 
 class Users(Case):
-    def program(self, name):
+    def program(self, name, env=None):
         """One that is called so, as far as others can see."""
         code = f"import ctypes, time; ctypes.CDLL(None).prctl(15, {name!r}.encode()); print(flush=True); time.sleep(600)"
-        program = subprocess.Popen([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE)
+        program = subprocess.Popen([sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, env=env)
         self.addCleanup(program.stdout.close)
         self.addCleanup(program.wait)
         self.addCleanup(program.kill)
@@ -603,13 +610,14 @@ class Users(Case):
         said = []
 
         def comes(claude, others):
-            said.append({"type": "users", "claude": claude, "others": others})
+            said.append({"type": "users", "claude": claude, "others": others, "terminals": []})
             until(lambda: page.of("users") == said, f"{said[-1]}, and not {page.of('users')}")
 
         comes(0, 0)
         # It has looked again by then.
         time.sleep(2.5)
-        claude, second, one, two = self.program("claude"), self.program("claude"), self.program("arecord"), self.program("sox")
+        nowhere = {}
+        claude, second, one, two = (self.program(name, nowhere) for name in ("claude", "claude", "arecord", "sox"))
         self.has("sink-inputs", claude)
         comes(1, 0)
         # Its own two are never others, and one with two streams is one.
@@ -627,6 +635,37 @@ class Users(Case):
         time.sleep(2.5)
         self.has("source-outputs")
         comes(0, 0)
+
+    def test_it_says_in_which_terminals_these_claudes_run(self):
+        page = Page(self).ready()
+        one, two = (f"{n}0000000-0000-4000-8000-00000000000{n}" for n in "ab")
+
+        def claude(tmux):
+            return self.program("claude", {"TMUX": tmux})
+
+        def comes(claudes, *terminals):
+            now = {"type": "users", "claude": claudes, "others": 0, "terminals": list(terminals)}
+            until(lambda: page.of("users")[-1:] == [now], f"{now}, and not {page.of('users')}")
+
+        first, second = claude(f"/tmp/tmux-1000/triple-c-{one},12,0"), claude(f"/tmp/tmux-1000/triple-c-{two},13,0")
+        self.has("source-outputs", second, first)
+        comes(2, one, two)
+        # As many, but another one.
+        self.has("source-outputs", first)
+        comes(1, one)
+        self.has("source-outputs", second)
+        comes(1, two)
+        # In a tmux that somebody has started there, or nowhere, as in an editor. Two in one count once.
+        others = [claude(f"/tmp/tmux-1000/{name},14,0") for name in ("default", "triple-c-1", f"triple-c-{one.upper()}")]
+        self.has("source-outputs", second, claude(f"/tmp/tmux-1000/triple-c-{two},13,1"), self.program("claude", {}), *others)
+        comes(6, two)
+        # Another program in a terminal is no Claude of it.
+        self.has("source-outputs", self.program("sox", {"TMUX": f"/tmp/tmux-1000/triple-c-{one},12,0"}))
+        until(lambda: page.of("users")[-1] == {"type": "users", "claude": 0, "others": 1, "terminals": []}, "no Claude")
+        # Not more than there is room for.
+        many = [f"{n:08x}-0000-4000-8000-000000000000" for n in range(12)]
+        self.has("source-outputs", *(claude(f"/tmp/tmux-1000/triple-c-{one},12,0") for one in many))
+        comes(12, *many[:8])
 
     def test_it_says_which_claude_is_installed(self):
         self.assertIsNone(Page(self).ready().of("ready")[0]["claude"])

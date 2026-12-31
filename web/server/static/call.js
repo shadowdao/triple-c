@@ -21,8 +21,8 @@ const LONGEST_COUNT = 3 * 1000;
 // A connection that says nothing for so long is lost: there is an answer to an echo each time.
 const ECHO_EVERY = 2 * 1000;
 const LONGEST_NO_WORD = 8 * 1000;
-const LONGEST_CONNECTING = 30 * 1000;
-// So long the system keeps the call for a page that comes back.
+// So long the system keeps the call for a page that comes back. After that the microphone never goes
+// on by itself: somebody can have closed the computer and opened it somewhere else.
 const LONGEST_LOST = 30 * 1000;
 const FIRST_RETRY = 500;
 // A connection that lasted this long begins again with the first wait.
@@ -35,9 +35,11 @@ const MOST_NOTHING = 4;
 // As loud as a voice, and not as what is always there.
 const VOICE = 0.1;
 const INSTALLS_LOOK = 2 * 1000;
+const LONGEST_LOCKS = 2 * 1000;
 const SEEN_FOR = 8 * 1000;
 
 const TO_CALL = "Press Call";
+const WAS_AWAY = "The call has ended: there was no connection for more than half a minute, as when the computer sleeps. The microphone is off.";
 const NO_CALLS = "Voice calls are not allowed. An admin can allow them.";
 // For these somebody has to do something, or it is over. It does not go on by itself.
 const CALL_IS_OVER = new Map([
@@ -63,7 +65,7 @@ const CALL_WAITS_LONG = new Map([
 ]);
 const NO_SOUND = new Map([
   ["missing", `The sound programs are not on the system any more. ${TO_CALL} to install them.`],
-  ["folder", `The place for the sound is not on the system any more. ${TO_CALL} to make it again.`],
+  ["folder", `A folder that calls need is missing on the system. ${TO_CALL} to make it again.`],
   ["busy", "An earlier call on this system does not make way. Wait half a minute, then press Call."],
   ["sound", `The sound programs on the system have stopped. ${TO_CALL} to try again. If that does not help, restart the system.`],
 ]);
@@ -100,17 +102,39 @@ let calling = null;
 let hidesCall = 0;
 
 const isCalling = () => calling !== null;
-async function isInCall() {
-  const { held } = (await navigator.locks?.query()) ?? { held: [] };
-  // Not while the sound is only installed: that takes a while, and no microphone.
-  return Boolean(calling?.context) || held.some(({ name }) => name === CALL_LOCK);
+// What other tabs hold, by name. A browser that does not say that must not keep anybody waiting.
+async function heldByTabs() {
+  try {
+    const { held } = await beforeLong(navigator.locks.query(), LONGEST_LOCKS);
+    return held.map(({ name }) => name);
+  } catch {
+    return [];
+  }
 }
+async function isInCall() {
+  // Not while the sound is only installed: that takes a while, and no microphone.
+  return Boolean(calling?.context) || (await heldByTabs()).includes(CALL_LOCK);
+}
+
+// Milliseconds that go on while the computer sleeps, as those of `performance` may not, and that
+// never go back, as those of `Date` do when the clock is set.
+const callClock = (() => {
+  let [time, date, steady] = [0, Date.now(), performance.now()];
+  return () => {
+    const [newDate, newSteady] = [Date.now(), performance.now()];
+    time += Math.max(newDate - date, newSteady - steady, 0);
+    [date, steady] = [newDate, newSteady];
+    return time;
+  };
+})();
 
 // The bar
 
 function showMicrophone(state) {
   callBar.dataset.microphone = state;
   setText(element("call-microphone"), MICROPHONE[state]);
+  // It would be nowhere once the button is gone.
+  if (state === "off" && document.activeElement === callMute) callBar.focus();
   callMute.hidden = state === "off";
   callMute.textContent = state === "muted" ? "Unmute" : "Mute";
   element("call-levels").hidden = state === "off";
@@ -124,7 +148,9 @@ function showCall(words, buttons) {
   const text = [words].flat();
   // Or it would be said again.
   const said = text.map((one) => one.textContent ?? one).join("");
-  if (callSays.textContent !== said) callSays.replaceChildren(...text);
+  const leadsTo = text.find((one) => one.href)?.href;
+  const isSame = callSays.textContent === said && callSays.querySelector("a")?.href === leadsTo;
+  if (!isSame) callSays.replaceChildren(...text);
   callActions.replaceChildren();
   for (const [name, act, className = ""] of buttons) addedButton(callActions, name, className, act);
   callBar.hidden = false;
@@ -146,8 +172,11 @@ function hideCall() {
 // What is said of a call that is over, or cannot be. It stays until somebody has read it, unless
 // it is what they wanted.
 function sayCallIsOver(words, buttons = [], isBrief = false) {
+  const isNew = callBar.hidden;
   showMicrophone("off");
   showCall(words, [...buttons, ["Close", hideCall]]);
+  // As when a call begins: it answers a press.
+  if (isNew) callBar.focus();
   if (isBrief) hidesCall = setTimeout(hideCall, SEEN_FOR);
 }
 
@@ -163,7 +192,7 @@ function showNumbers(one) {
   const { held = 0, gaps = 0, cuts = 0, worked = 0 } = one.heard;
   setText(
     element("call-numbers"),
-    `To the system and back: ${way}. Of Claude's voice ${Math.round(held)} ms are in hand. It had ${gaps} gaps, ${cuts} cuts, and ${Math.round(worked)} ms were caught up. ${one.unsent} pieces of yours were not sent.`,
+    `To the system and back: ${way}. Waiting to be played: ${Math.round(held)} ms. Claude's voice had ${gaps} gaps, ${cuts} cuts, and ${Math.round(worked)} ms were caught up. ${one.unsent} pieces of yours were not sent.`,
   );
 }
 
@@ -189,10 +218,10 @@ async function tellOfCalls() {
   if (ifItCan(() => localStorage.getItem(TOLD_OF_CALLS)) === pageOf) return true;
   const pressed = await askAloud(
     "Before your first call",
-    "Your voice goes to this system, and Claude Code there sends it to Anthropic. While the microphone is on, every program on the system can listen, also other agents that work there. So do not call where a program runs that you do not trust. You need a Claude account with voice calls: they do not work with an API key. Headphones are best, or Claude may hear itself.",
+    "The page types /voice call into the terminal for you, and you press Enter there. Your voice goes to this system, and Claude Code there sends it to Anthropic. While the microphone is on, every program on the system can listen, also other agents that work there. So do not call where a program runs that you do not trust. You need a Claude account with voice calls: they do not work with an API key. Headphones are best, or Claude may hear itself.",
     [
       ["", "Not now", ""],
-      ["call", "I know, call", "primary"],
+      ["call", "Start the call", "primary"],
     ],
   );
   if (pressed) ifItCan(() => localStorage.setItem(TOLD_OF_CALLS, pageOf));
@@ -219,6 +248,9 @@ function newCall(mine) {
   const system = mine.system;
   calling = {
     of: mine,
+    // By which the service knows a page that comes back from one where Call was pressed later.
+    call: crypto.randomUUID(),
+    pressedAt: callClock(),
     path: mine.path,
     system,
     name,
@@ -238,15 +270,21 @@ function newCall(mine) {
     // How the connection goes.
     isReady: false,
     readyAt: 0,
-    cameAt: 0,
+    // When the service said something for the last time.
+    cameAt: callClock(),
     echoAt: 0,
     lostAt: null,
     tries: 0,
     slowTries: 0,
     problem: null,
-    // How many Claudes have the sound open, if that was said. `isAsked` once the command was put into
-    // the prompt, and what is said then.
+    // How many Claudes have the sound open, if that was said, and the terminals that they run in.
+    // `isAsked` once the command was put into the prompt, and what is said then.
     claudes: null,
+    heardBy: 0,
+    terminals: [],
+    // What others of these are called.
+    names: null,
+    shownWho: "",
     isAsked: false,
     asked: "Waiting for Claude.",
     countUntil: Infinity,
@@ -310,7 +348,11 @@ const againAt = (mine) => (callOf === mine ? [["Try again", pressCall]] : []);
 async function beginCall(mine, isWhatever = false) {
   const one = newCall(mine);
   // While this is a press: later a browser may not let it sound.
-  one.context = new AudioContext({ sampleRate: CALL_RATE, latencyHint: "interactive" });
+  try {
+    one.context = new AudioContext({ sampleRate: CALL_RATE, latencyHint: "interactive" });
+  } catch {
+    return stopCall("The browser cannot play sound now. Close other tabs that play some and try again, or reload the page.", againAt(mine));
+  }
   callBar.hidden = false;
   callBar.focus();
   showMicrophone("off");
@@ -395,7 +437,7 @@ async function install(mine, begins) {
 // The microphone and the loudspeaker
 
 async function openCall(one) {
-  const held = (await navigator.locks?.query())?.held.map(({ name }) => name) ?? [];
+  const held = await heldByTabs();
   if (calling !== one) return;
   if (held.includes(RECORDING) && !held.includes(CALL_LOCK)) {
     return stopCall("You are dictating in another tab. Finish that, then press Call.");
@@ -409,7 +451,7 @@ async function openCall(one) {
     if (calling === one) stopCall("What it takes to call did not arrive.", againAt(one.of));
     return;
   }
-  if (calling !== one) return;
+  if (calling !== one || isTooLate(one)) return;
   showCall("Allow the microphone, if the browser asks.", [CANCEL]);
   let stream = null;
   try {
@@ -437,13 +479,15 @@ async function openCall(one) {
     one.quiet += 1;
     tick(one);
   }, 1000);
+  // Whoever has allowed the microphone may have taken their time.
+  one.cameAt = callClock();
   connectCall(one);
 }
 
 function putSoundTogether(one) {
   const { context, stream, over } = one;
   const { signal } = over;
-  one.mic = new AudioWorkletNode(context, "mic", { numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
+  one.mic = new AudioWorkletNode(context, "mic", { outputChannelCount: [1], channelCount: 1, channelCountMode: "explicit" });
   one.speaker = new AudioWorkletNode(context, "speaker", { numberOfInputs: 0, outputChannelCount: [1] });
   one.speaker.connect(context.destination);
   one.mic.port.onmessage = ({ data }) => sendPiece(one, data);
@@ -461,6 +505,8 @@ function putSoundTogether(one) {
   // It can be that something else needs the sound.
   context.addEventListener("statechange", () => context.state === "running" || context.resume().catch(() => {}), { signal });
   context.createMediaStreamSource(stream).connect(one.mic);
+  // It is silent, but in Safari what leads nowhere may not run.
+  one.mic.connect(context.destination);
 }
 
 function sendPiece(one, piece) {
@@ -485,21 +531,32 @@ function toggleMute() {
   if (!one?.stream) return;
   one.isMuted = !one.isMuted;
   for (const track of one.stream.getTracks()) track.enabled = !one.isMuted;
+  // That says it. The words below stay, or a screen reader would say both.
   showMicrophone(one.isMuted ? "muted" : "on");
-  showHowItGoes(one);
 }
 
 // The connection
 
+// Ends the call if there was no word from the service for so long that nobody may count on it any
+// more. That is asked before all that would let it go on: after a sleep each of them can be first.
+function isTooLate(one) {
+  if (callClock() - one.cameAt <= LONGEST_LOST) return false;
+  stopCall(WAS_AWAY, callOf === one.of ? [["Call", pressCall, "primary"]] : []);
+  return true;
+}
+
 function connectCall(one) {
-  const url = new URL(`${one.path}/sound?rate=${CALL_RATE}`, location.href);
+  if (isTooLate(one)) return;
+  const ago = Math.round(callClock() - one.pressedAt);
+  const url = new URL(`${one.path}/sound?${new URLSearchParams({ rate: CALL_RATE, call: one.call, ago })}`, location.href);
   url.protocol = url.protocol.replace("http", "ws");
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
-  Object.assign(one, { socket, isReady: false, problem: null, claudes: null, goneAt: null, usedAt: -Infinity, cameAt: performance.now() });
+  Object.assign(one, { socket, isReady: false, problem: null, claudes: null, goneAt: null, usedAt: -Infinity });
   socket.onmessage = ({ data }) => {
-    if (one.socket !== socket) return;
-    one.cameAt = performance.now();
+    // It can have waited here while the computer slept.
+    if (one.socket !== socket || isTooLate(one)) return;
+    one.cameAt = callClock();
     if (typeof data === "string") hearOfCall(one, JSON.parse(data));
     else one.speaker.port.postMessage(data, [data]);
   };
@@ -517,6 +574,8 @@ function hearOfCall(one, said) {
   if (said.type === "problem") one.problem = said.word;
   if (said.type !== "users") return;
   one.claudes = said.claude;
+  // Of the last ones that were there: Claude can be gone for a moment.
+  if (said.claude > 0) Object.assign(one, { heardBy: said.claude, terminals: said.terminals ?? [] });
   showOthers(said.others);
   // It can be said before the sound is on, and Claude must not come before that.
   if (one.isReady) countClaude(one, now);
@@ -525,9 +584,11 @@ function hearOfCall(one, said) {
 function countClaude(one, now) {
   if (one.claudes > 0) {
     one.goneAt = null;
-    if (one.wasIn) return;
-    one.wasIn = true;
+    const who = [one.heardBy, ...one.terminals].join();
+    if (one.wasIn && one.shownWho === who) return;
+    Object.assign(one, { wasIn: true, shownWho: who });
     showHowItGoes(one);
+    if (one.terminals.some((id) => id !== one.id)) learnNames(one);
   } else if (one.wasIn) one.goneAt ??= now;
   else askClaude(one);
 }
@@ -539,10 +600,33 @@ function showHowItGoes(one) {
     return showCall("The microphone gives no sound now. Is it switched off, or does another program use it?", [END]);
   }
   if (!one.wasIn) return showCall(one.asked, [END]);
-  const link = document.createElement("a");
-  link.href = `#${partOf(one.system.id, one.id)}`;
-  link.textContent = `${one.name} on ${one.system.name}`;
-  showCall([one.isMuted ? "In a call, and Claude does not hear you: " : "In a call: ", link], [END]);
+  showCall(whoHears(one), [END]);
+}
+
+// Names the terminal of the Claude that listens, which need not be the one where Call was pressed.
+function whoHears({ heardBy, terminals, id, name, names, system, isAsked }) {
+  const [only] = terminals;
+  const isKnown = heardBy === 1 && terminals.length === 1;
+  const words = [];
+  if (isKnown) {
+    const link = document.createElement("a");
+    link.href = `#${partOf(system.id, only)}`;
+    link.textContent = `${(only === id ? name : names?.get(only)) ?? "another terminal"} on ${system.name}`;
+    words.push("In a call: ", link);
+  } else words.push(`In a call with ${heardBy > 1 ? `${heardBy} Claudes` : "Claude"} on ${system.name}`);
+  if (isAsked || terminals.includes(id)) return words;
+  // It was in a call before, so nothing was typed here.
+  return [...words, `. That one was there before, so Claude in ${name} is not called. End the call there first if you want this one.`];
+}
+
+// What the other terminals of the system are called.
+async function learnNames(one) {
+  if (one.names) return;
+  one.names = new Map();
+  const all = await ask(`/api/systems/${encodeURIComponent(one.system.id)}/terminals`).catch(() => null);
+  if (calling !== one || !Array.isArray(all)) return;
+  for (const { id, name } of all) one.names.set(id, name ?? "Unnamed");
+  if (one.wasIn) showHowItGoes(one);
 }
 
 // Puts the command into Claude's prompt. Somebody presses Enter there.
@@ -568,9 +652,10 @@ async function askClaude(one) {
 }
 
 function tick(one) {
+  if (isTooLate(one)) return;
   const now = performance.now();
   if (one.quiet > MOST_NOTHING) return stopCall("The microphone gives nothing any more, so the call is over. Look whether it is connected, then press Call.");
-  if (one.socket && now - one.cameAt > (one.isReady ? LONGEST_NO_WORD : LONGEST_CONNECTING)) {
+  if (one.isReady && callClock() - one.cameAt > LONGEST_NO_WORD) {
     const { socket } = one;
     callIsCut(one, 1006);
     return socket.close();
@@ -604,18 +689,22 @@ function callIsCut(one, code) {
   if (code === 4502) return stopCall(NO_SOUND.get(one.problem) ?? NO_SOUND.get("sound"), again);
   if (code === 4403) stopOfferingCall();
   if (CALL_IS_OVER.has(code)) return stopCall(CALL_IS_OVER.get(code), [1011, 4408].includes(code) ? again : []);
+  if (isTooLate(one)) return;
   if (wasReady && lasted >= CALL_SETTLED) Object.assign(one, { tries: 0, slowTries: 0, lostAt: null });
-  one.lostAt ??= now;
+  // Since the last word, which can be a while ago.
+  one.lostAt ??= one.cameAt;
+  // A code of its own is a word of the service.
+  if (code !== 1006) one.cameAt = callClock();
   let why = CALL_WAITS_LONG.get(code);
   let wait = FIRST_RETRY * 2 ** one.tries;
   if (why) {
     one.slowTries += 1;
     if (one.slowTries > MOST_SLOW) return stopCall(`${why} Try again in some minutes.`, again);
-    wait = SLOW_RETRY * one.slowTries * (1 + Math.random() / 5);
+    wait = SLOW_RETRY * (1 + Math.random() / 5);
   } else {
     why = CALL_WAITS.get(code) ?? "The connection is lost.";
     one.tries += 1;
-    if (now + wait - one.lostAt > LONGEST_LOST) return stopCall(`${why} The call is over, since that took too long. Press Call once it is better.`, again);
+    if (callClock() + wait - one.lostAt > LONGEST_LOST) return stopCall(`${why} The call is over, since that took too long. Press Call once it is better.`, again);
     // A page is not told why it was refused.
     if (!wasReady) lookWhoIsHere(one);
   }
@@ -636,3 +725,5 @@ for (const kind of ["keydown", "pointerdown"]) {
   window.addEventListener(kind, ({ isTrusted }) => isTrusted && calling && (calling.isUsed = true), { capture: true, passive: true });
 }
 for (const kind of ["pagehide", "signedout"]) window.addEventListener(kind, endCall);
+// Once somebody looks at it, it says how it is. Before the microphone is on there is no connection.
+document.addEventListener("visibilitychange", () => !document.hidden && calling?.ticks && isTooLate(calling));
