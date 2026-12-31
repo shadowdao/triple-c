@@ -16777,6 +16777,18 @@ const TESTS = {
     check(await isOff(page), "a microphone is on");
   },
 
+  async a_call_that_is_refused_to_nobody_says_so(world) {
+    const { way, context } = world;
+    // A page is not told why its connection was refused.
+    const calls = await withCalls(context, (call) => call.closes(4000));
+    const { page } = await canCall(world);
+    way.meddle = ({ path }) => (path === "/api/me" ? { status: 401, body: { error: "not signed in" } } : undefined);
+    await callButton(page).click();
+    await callSays(page, "You are not signed in any more, so the call is over.", "off");
+    check(await isOff(page), "a microphone is on");
+    check(calls.length <= 2, `${calls.length} tries`);
+  },
+
   async a_full_service_is_asked_again_only_after_a_while(world) {
     const { context } = world;
     let code = 4513;
@@ -16791,7 +16803,11 @@ const TESTS = {
       const wait = calls.at(-1).at - calls.at(-2).at;
       check(wait >= 14_900, `again after ${wait} ms`);
       await callSays(page, `${words} Trying again in 3`);
-      await inBar(page, "End").click();
+      // Not for ever: each try counts among the changes of a minute.
+      if (now === 4429) {
+        await callSays(page, `${words} Try again in some minutes.`, "off");
+        check(calls.length === from + 3, `${calls.length - from} tries`);
+      } else await inBar(page, "End").click();
       check(await isOff(page), "a microphone is on");
     }
   },
@@ -16893,6 +16909,18 @@ const TESTS = {
     const from = call.pieces.length;
     await until("two seconds are sent", () => call.pieces.length > from + 100);
     check(call.pieces.slice(from).every(isSilence), "something was heard");
+    // Neither the microphone nor the page would let anything through, each by itself.
+    const track = (isOn) => page.evaluate((isOn) => {
+      const [track] = heard.streams.at(-1).getTracks();
+      const was = track.enabled;
+      track.enabled = isOn;
+      return was;
+    }, isOn);
+    check((await track(true)) === false, "the microphone itself is on");
+    const open = call.pieces.length;
+    await until("two seconds more are sent", () => call.pieces.length > open + 100);
+    check(call.pieces.slice(open).every(isSilence), "the page has let something through");
+    await track(false);
     await inBar(page, "Unmute").click();
     await callSays(page, "In a call: talk on box", "on");
     await until("the tone is sent again", () => call.pieces.slice(-20).some((piece) => !isSilence(piece)));
@@ -16936,11 +16964,19 @@ const TESTS = {
     // Whoever signs out here does not wait for the service with an open one.
     await callButton(page).click();
     await picksUp(page, calls);
-    await page.evaluate(() => sessionStorage.removeItem("stopped"));
+    await page.evaluate(() => {
+      sessionStorage.removeItem("stopped");
+      // The last thing before the page leaves, which would stop it too.
+      const drop = globalThis.dropDrafts;
+      globalThis.dropDrafts = () => {
+        sessionStorage.setItem("stopped early", sessionStorage.getItem("stopped"));
+        drop();
+      };
+    });
     await page.locator("#who").click();
     await button(page, "Sign out").click();
     await page.waitForURL(/signed-out/);
-    check((await page.evaluate(() => sessionStorage.getItem("stopped"))) === "yes", "it was not stopped");
+    check((await page.evaluate(() => sessionStorage.getItem("stopped early"))) === "yes", "it was not stopped at once");
     await until("the service was told", () => calls.at(-1).isOver);
   },
 
@@ -17246,6 +17282,7 @@ const TESTS = {
     // A noise is like nothing, and gets there too.
     let seed = 1;
     const noise = () => ((seed = (seed * 48_271) % 2_147_483_647), seed / 2_147_483_647 - 0.5);
+    check(plays(noise, 120, 4).speaker.worked === 0, "a noise was broken off at once");
     check(plays(noise, 120, 25).held <= 62, "a noise stays late");
     // Pauses go first.
     const talk = (at) => (at % 48_000 < 24_000 ? voice(at) : 0);
