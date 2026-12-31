@@ -4112,6 +4112,11 @@ and for each new version of Claude Code. It takes about 5 minutes.
 read in another. It is run by hand too, when `server/src/notes/start.rs` changes or what `/mcp` answers, and for a new version
 of Claude Code. It needs Docker and the workspace image, and no account.
 
+`e2e/calls/measure.sh` measures how long the sound of a call with Claude takes from the browser to a program in a system
+and back, and what of it is lost: also on slow lines, and during a download or an upload. Run it when
+`server/src/calls/triple-c-voice` changes or what the sound passes on its way. It needs Docker and the workspace image,
+and no account, and takes about 15 minutes. The service does not offer calls yet.
+
 To run the service on your machine, use `TCW_PUBLIC_URL=http://localhost:8080`; the provider then
 needs `http://localhost:8080/auth/callback` as a redirect URI.
 
