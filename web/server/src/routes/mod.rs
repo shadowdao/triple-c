@@ -29,6 +29,7 @@ mod agents;
 mod aws;
 mod backend_rules;
 mod backends;
+mod calls;
 pub(crate) mod connect;
 mod devices;
 mod editor;
@@ -1584,6 +1585,35 @@ pub fn table() -> Vec<Route> {
                 "/api/systems/{id}/terminals/{terminal}/attach",
                 Access::SignedIn,
                 get(terminals::attach),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/terminals/{terminal}/sound",
+                Access::SignedIn,
+                get(calls::sound),
+            )
+        },
+        Route {
+            object: true,
+            is_use: false,
+            ..route(
+                Method::GET,
+                "/api/systems/{id}/sound",
+                Access::SignedIn,
+                get(calls::show),
+            )
+        },
+        Route {
+            object: true,
+            ..route(
+                Method::POST,
+                "/api/systems/{id}/sound",
+                Access::SignedIn,
+                post(calls::open),
             )
         },
         // The page asks this by itself when it is opened with an address.

@@ -19,6 +19,7 @@ pub mod auth;
 pub mod aws;
 pub mod backends;
 pub mod bedrock;
+pub mod calls;
 pub mod client_address;
 pub mod config;
 mod containers;
@@ -146,6 +147,10 @@ pub struct AppState {
     pub downloads: Arc<files::Downloads>,
     /// The pieces of uploads that are on their way.
     pub uploads: Arc<files::Uploads>,
+    /// The voice calls that there are.
+    pub calls: Arc<calls::Calls>,
+    /// The defaults, except in tests.
+    pub call_timing: calls::CallTiming,
     /// Whether copies can bring the files of a project: see [`config::Config::copies_files`].
     pub copies_files: bool,
     /// When systems were asked about their updates in vain.
@@ -252,6 +257,8 @@ impl AppState {
             file_timing: files::FileTiming::default(),
             downloads: Arc::default(),
             uploads: Arc::default(),
+            calls: Arc::default(),
+            call_timing: calls::CallTiming::default(),
             looks: Arc::default(),
             at_work: Arc::default(),
             wake_jobs: Arc::default(),

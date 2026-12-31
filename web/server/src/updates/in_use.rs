@@ -45,6 +45,8 @@ pub enum Work {
     /// Somebody has the editor open, or had it a short time ago.
     Editor,
     MaybeEditor,
+    /// Somebody talks with Claude Code.
+    Call,
     /// The system did not say who works.
     NoAnswer,
 }
@@ -94,6 +96,7 @@ impl Work {
             }
             Work::Editor => "The editor is open, or was a short time ago.".into(),
             Work::MaybeEditor => "The editor may have been open a short time ago.".into(),
+            Work::Call => "Somebody is in a voice call.".into(),
             Work::NoAnswer => "The system did not say whether somebody works.".into(),
         }
     }
@@ -130,6 +133,9 @@ impl AtWork {
 /// the kit says. Empty if nobody works.
 pub async fn look(state: &AppState, system: SystemId) -> Result<Vec<Work>> {
     let mut work = in_terminals(state, system).await;
+    if state.calls.is_on(system) {
+        work.push(Work::Call);
+    }
     let timing = &state.update_timing;
     for (kind, lately, is_used, may_be_used) in [
         (
