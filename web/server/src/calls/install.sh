@@ -8,26 +8,38 @@
 # `$2` is this text. What it says:
 #
 #   state ready         all is there
+#   state elsewhere     all is there, but Claude's sound would go somewhere else: see below
 #   state none          something is missing, and nobody sees to it
 #   state installing    somebody does
 #   state failed WORD   it did not work, and WORD says why: `space`, `reach` (the packages cannot
-#                       be fetched), `lock` (another program installs something, and did not end)
-#                       or `failed`
-#   own FILE            somebody has a sound setting of their own there, which comes before ours.
-#                       It is never changed
+#                       be fetched), `lock` (another program installs something, and did not end),
+#                       `remove` (some of the user's packages would have to go) or `failed`
+#   package NAME        one that would have to go: with `failed remove`, ten at most
+#   goes TYPE           with `elsewhere`: what ALSA uses by default. `pulse` is a server that the
+#                       user runs, of PulseAudio or PipeWire, or else what a file of theirs says
+#   own FILE            somebody has a sound setting of their own there. It is never changed
 #
-# If all is there already it changes nothing: also if it came with the image.
+# `open` ends with one of the states too, whatever happens.
+#
+# If all is there already it changes nothing: also if it came with the image. No package is ever
+# removed, and no server or setting of the user's is changed or stopped. What can change is the
+# version of a library that is there already, if what is installed needs the newer one.
+#
+# `elsewhere` is what ALSA itself says to the user of the system at that moment, with the
+# environment of this command and nothing started by it. It cannot know of a server that starts
+# later, nor of what a shell sets for a terminal, such as PULSE_SERVER.
 set -u
 umask 022
-LC_ALL=C DEBIAN_FRONTEND=noninteractive
-export LC_ALL DEBIAN_FRONTEND
+# Nothing that runs is restarted for a new library.
+LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+export LC_ALL DEBIAN_FRONTEND NEEDRESTART_SUSPEND
 ca_do=$1 ca_self=$2
 ca_user=claude
 # Only root writes here. The state goes with a restart, as a worker does.
 ca_home=/run/triple-c-voice-install
 # For a socket and little else, and for no other user. `triple-c-voice` is given no other one.
 ca_folder=/run/triple-c-voice
-# What is fetched, until it is installed: nothing of the user's own lists or packages is touched.
+# What is fetched, until it is installed: the user's own lists and archives stay as they are.
 ca_cache=/var/cache/triple-c-voice
 ca_packages='pulseaudio pulseaudio-utils libasound2-plugins'
 # 60 MB that are fetched, 50 of lists, 200 installed, and room to work.
@@ -43,6 +55,26 @@ ctl.!default { type pulse server \"unix:$ca_folder/native\" }"
 # Or a program that finds no sound would start a server that nobody has asked for.
 ca_pulse_text="$ca_mark
 autospawn = no"
+
+# The default as a program finds it that opens it: with the files of all, and with what PulseAudio's
+# own setting does, which leads to the user's server if one answers. That one comes before ours.
+ca_asks='
+import ctypes as c, sys
+alsa = c.CDLL("libasound.so.2")
+place, value = c.c_void_p(), c.c_char_p()
+def text(name):
+    is_there = alsa.snd_config_search(default, name, c.byref(place)) >= 0
+    return (value.value or b"").decode() if is_there and alsa.snd_config_get_string(place, c.byref(value)) >= 0 else ""
+if alsa.snd_config_update() < 0:
+    sys.exit(1)
+top, default = c.c_void_p.in_dll(alsa, "snd_config"), c.c_void_p()
+if alsa.snd_config_search_definition(top, b"pcm", b"default", c.byref(default)) < 0:
+    print("nothing")
+elif text(b"server") == sys.argv[1]:
+    print("here")
+else:
+    print(text(b"type") or "something")
+'
 
 # Whole or not at all, also for whoever reads it just then.
 say() { printf '%s\n' "$1" > "$ca_home/state.$$" && mv -f "$ca_home/state.$$" "$ca_home/state"; }
@@ -81,9 +113,24 @@ make_folder() {
 # Whether a worker is there: it has the lock for as long as it lives.
 is_worked_on() { [ -e "$ca_home/lock" ] && ! flock -n -s "$ca_home/lock" true; }
 
+# Where Claude's sound would go: `here`, or a type of ALSA. Nothing, if that cannot be found out.
+goes_to() {
+  ca_id=$(id -u "$ca_user") || return
+  ca_run=${XDG_RUNTIME_DIR:-/run/user/$ca_id}
+  [ -d "$ca_run" ] || ca_run=
+  timeout -k 1 5 setpriv --reuid "$ca_user" --regid "$(id -g "$ca_user")" --init-groups \
+    env HOME="$ca_theirs" ${ca_run:+"XDG_RUNTIME_DIR=$ca_run"} python3 -I -c "$ca_asks" "unix:$ca_folder/native" \
+    2> /dev/null < /dev/null | head -n 1 | tr -cd 'a-z0-9_-' | cut -c 1-30
+}
 look() {
+  ca_theirs=$(getent passwd "$ca_user" | cut -d : -f 6)
   if is_all_there; then
-    echo 'state ready'
+    ca_goes=$(goes_to)
+    case $ca_goes in
+      # What cannot be found out keeps nobody from trying.
+      here | '') echo 'state ready' ;;
+      *) printf 'state elsewhere\ngoes %s\n' "$ca_goes" ;;
+    esac
   elif is_worked_on; then
     echo 'state installing'
   else
@@ -94,9 +141,12 @@ look() {
       failed*) ;;
       *) ca_said=none ;;
     esac
-    printf 'state %s\n' "$ca_said"
+    # The packages follow the word.
+    # shellcheck disable=SC2086
+    set -- $ca_said
+    echo "state $1${2:+ $2}"
+    [ "$#" -le 2 ] || { shift 2 && printf 'package %s\n' "$@"; }
   fi
-  ca_theirs=$(getent passwd "$ca_user" | cut -d : -f 6)
   for ca_one in /etc/asound.conf "$ca_theirs/.asoundrc" "$ca_theirs/.config/alsa/asoundrc"; do
     [ ! -e "$ca_one" ] || printf 'own %s\n' "$ca_one"
   done
@@ -107,7 +157,9 @@ get() {
   ca_time=$1
   shift
   # The lock of another one that installs is waited for.
-  ca_said=$(timeout -k 10 "$ca_time" apt-get -y -q -o DPkg::Lock::Timeout=180 -o Dpkg::Use-Pty=0 \
+  # None of the user's packages goes, whatever their own settings for `apt-get` say.
+  ca_said=$(timeout -k 10 "$ca_time" apt-get -y -q --no-remove -o APT::Get::AutomaticRemove=false \
+    -o DPkg::Lock::Timeout=180 -o Dpkg::Use-Pty=0 \
     -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
     -o Dpkg::Options::=--force-confold -o Dir::State::lists="$ca_cache/lists" \
     -o Dir::Cache::archives="$ca_cache/archives" -o Dir::Cache::pkgcache= \
@@ -121,6 +173,11 @@ is_there_room() {
 }
 # Why `get` has failed.
 give_up() {
+  if has_said 'Packages need to be removed'; then
+    # shellcheck disable=SC2086
+    get 120 --simulate -o APT::Get::Remove=true install --no-install-recommends $ca_packages
+    fail "remove $(printf '%s\n' "$ca_said" | sed -n 's/^Remv \([a-z0-9][a-z0-9.+-]*\).*/\1/p' | head -n 10 | tr '\n' ' ')"
+  fi
   if has_said 'No space left|enough free space' || ! is_there_room 20480; then fail space; fi
   if has_said 'Could not get lock|Unable to (acquire|lock)'; then fail lock; fi
   if has_said 'Unable to (locate|fetch)|Failed to fetch|no installation candidate|Could not resolve|Temporary failure'; then
@@ -135,7 +192,7 @@ install_packages() {
   is_there_room "$NEEDS_KB" || fail space
   # A system that was stopped while something was installed: nothing can be before this is done.
   # What it still lacks is for `apt-get` to say.
-  if [ -n "$(dpkg --audit 2> /dev/null)" ]; then dpkg --configure -a > /dev/null 2>&1 9>&- < /dev/null; fi
+  if [ -n "$(dpkg --audit 2> /dev/null)" ]; then dpkg --force-confold --configure -a > /dev/null 2>&1 9>&- < /dev/null; fi
   # Repositories that the user has added may fail: what counts is whether these packages come.
   get 300 update
   # shellcheck disable=SC2086
@@ -154,7 +211,11 @@ put_the_rest() {
 case $ca_do in
   look) look ;;
   open)
-    mkdir -p "$ca_home" && : >> "$ca_home/lock" || exit 3
+    # For root alone: whoever can open the lock can also hold it.
+    if ! { mkdir -p "$ca_home" && chmod 700 "$ca_home" && : >> "$ca_home/lock"; } 2> /dev/null; then
+      echo 'state failed failed'
+      exit 3
+    fi
     exec 9< "$ca_home/lock"
     ca_tries=0
     until flock -n 9; do
@@ -162,7 +223,7 @@ case $ca_do in
       ca_said=
       read -r ca_said 2> /dev/null < "$ca_home/state"
       if [ "$ca_said" = installing ] && [ "$ca_tries" -ge 2 ]; then break; fi
-      [ "$ca_tries" -lt 15 ] || exit 4
+      [ "$ca_tries" -lt 15 ] || { echo 'state failed lock' && exit 4; }
       ca_tries=$((ca_tries + 1))
       sleep 0.2
     done
@@ -173,7 +234,7 @@ case $ca_do in
       exec 9<&-
       look
     else
-      say installing || exit 3
+      say installing 2> /dev/null || { echo 'state failed failed' && exit 3; }
       # It has the lock from here on, and goes on once this command has ended.
       setsid sh -c "$ca_self" triple-c-calls work "$ca_self" < /dev/null > /dev/null 2>&1 &
       echo 'state installing'

@@ -4,6 +4,7 @@ It writes into /etc, /run and /usr as root, so it runs only in a container of it
 run.sh makes.
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -35,12 +36,16 @@ THEIRS = [Path("/etc/asound.conf"), Path("/home/claude/.asoundrc"), Path("/home/
 STAND_IN = f"""#!{sys.executable} -I
 import json, os, pathlib, sys, time
 me, how = os.path.basename(sys.argv[0]), json.loads(pathlib.Path("{HOW}").read_text())
-step = "download" if "--download-only" in sys.argv else sys.argv[-1] if sys.argv[-1] in ("update", "--audit") else "install"
+step = "simulate" if "--simulate" in sys.argv else "download" if "--download-only" in sys.argv else sys.argv[-1] if sys.argv[-1] in ("update", "--audit") else "install"
 with open("{CALLS}", "a") as file:
     file.write(json.dumps([me, step, sys.argv[1:], os.getpid()]) + "\\n")
 if me == "df":
     print("Filesystem 1024-blocks Used Available Capacity Mounted on")
     print("overlay 9 9", how.get("free", 9 << 20), "1% /")
+elif me == "setpriv":
+    # Where ALSA leads the user of the system: there is none here.
+    print(how.get("goes", "here") or "", end="")
+    sys.exit(how.get("goes") is None and "goes" in how)
 elif me == "dpkg":
     print("libsomething\\n" if step == "--audit" and how.get("audit") else "", end="")
 else:
@@ -57,11 +62,11 @@ else:
 """
 
 
-def run(what):
+def run(what, code=0):
     command = ["sh", "-c", SCRIPT, "triple-c-calls", what, SCRIPT]
     env = {"PATH": f"{BIN}:/usr/sbin:/usr/bin:/sbin:/bin"}
     done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=HANGS)
-    assert (done.returncode, done.stderr) == (0, ""), done
+    assert (done.returncode, done.stderr) == (code, ""), done
     return done.stdout.splitlines()
 
 
@@ -99,7 +104,7 @@ class Installing(unittest.TestCase):
                 one.unlink(missing_ok=True)
         BIN.mkdir(parents=True)
         self.how()
-        for name in ("apt-get", "dpkg", "df"):
+        for name in ("apt-get", "dpkg", "df", "setpriv"):
             (BIN / name).write_text(STAND_IN)
             (BIN / name).chmod(0o755)
 
@@ -117,6 +122,8 @@ class Installing(unittest.TestCase):
             self.assertIn(f"Dir::State::lists={CACHE}/lists", arguments)
             self.assertIn(f"Dir::Cache::archives={CACHE}/archives", arguments)
             self.assertIn("DPkg::Lock::Timeout=180", arguments)
+            self.assertIn("--no-remove", arguments)
+            self.assertIn("APT::Get::AutomaticRemove=false", arguments)
         self.assertEqual(calls()[-1][1][-3:], ["pulseaudio", "pulseaudio-utils", "libasound2-plugins"])
 
     def test_it_does_nothing_if_all_is_there(self):
@@ -179,6 +186,47 @@ class Installing(unittest.TestCase):
                 self.assertEqual(ends(), ["state ready"])
                 is_done()
 
+    def test_packages_of_the_user_stay_and_are_named_if_they_are_in_the_way(self):
+        # As apt-get 3 says it.
+        wants = "The following packages will be REMOVED:\n  pipewire-alsa\nE: Packages need to be removed but remove is disabled."
+        many = [f"a-{n}" for n in range(14)]
+        for goes in (["pipewire-audio", "pipewire-alsa"], many):
+            with self.subTest(goes=goes):
+                self.setUp()
+                said = "\n".join(f"Remv {one} [1.2-3] [other:amd64 ]" for one in goes)
+                self.how(download=wants, simulate=f"NOTE: This is only a simulation!\n{said}\nInst pulseaudio (17.0)")
+                run("open")
+                self.assertEqual(ends(), ["state failed remove", *(f"package {one}" for one in goes[:10])])
+                self.assertEqual([one[0] for one in calls()], ["update", "download", "simulate"])
+                self.assertFalse(CACHE.exists() or ALSA.exists() or PULSE.exists())
+
+    def test_it_says_if_the_sound_would_go_somewhere_else(self):
+        run("open")
+        self.assertEqual(ends(), ["state ready"])
+        self.how(goes="pulse\n")
+        self.assertEqual(run("look"), ["state elsewhere", "goes pulse"])
+        self.assertEqual(run("open"), ["state elsewhere", "goes pulse"])
+        # What a file of somebody's says is no line of ours.
+        self.how(goes="x y\u00e9;" + "z" * 100 + "\nstate ready\n")
+        self.assertEqual(run("look"), ["state elsewhere", "goes xy" + "z" * 28])
+        # Nobody knows: that is no reason not to try.
+        self.how(goes=None)
+        self.assertEqual(run("look"), ["state ready"])
+
+    def test_open_always_says_how_it_is(self):
+        STATE.write_text("in the way")
+        self.assertEqual(run("open", 3), ["state failed failed"])
+        STATE.unlink()
+        STATE.mkdir()
+        with open(STATE / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(run("open", 4), ["state failed lock"])
+
+    def test_nobody_else_can_hold_its_lock(self):
+        run("open")
+        ends()
+        self.assertEqual(stat.S_IMODE(STATE.stat().st_mode), 0o700)
+
     def test_it_is_not_ready_if_nothing_came_of_it(self):
         self.how(nothing=True)
         run("open")
@@ -193,7 +241,7 @@ class Installing(unittest.TestCase):
         self.how(audit=True)
         run("open")
         self.assertEqual(ends(), ["state ready"])
-        self.assertEqual([one[1] for one in calls("dpkg")], [["--audit"], ["--configure", "-a"]])
+        self.assertEqual([one[1] for one in calls("dpkg")], [["--audit"], ["--force-confold", "--configure", "-a"]])
 
     def test_a_worker_that_was_ended_is_no_installation(self):
         Path("/try/hold-download").touch()
