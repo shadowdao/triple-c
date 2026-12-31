@@ -105,6 +105,8 @@ const IN_A_CALL = "You are in a call. End it, then dictate.";
 const NOT_IN_FRONT = "This page was not in front any more.";
 const PHONE_TOOK_IT = "The phone gives this page no sound any more, as when somebody phones.";
 const PHONE_LOST_IT = "The microphone that you had is gone, as when earphones are taken off.";
+// In ms: for so long the system keeps Claude's side of a call that nobody has ended.
+const CALL_KEPT = 30_000;
 const WAITS_FOR_YOU = "Claude stays in the call for half a minute. After that, Go on calls again.";
 const MAY_GET_DARK = "This phone may switch its screen off, and the microphone with it. Touch the page now and then.";
 const NO_ECHO_CANCELLING = "This phone does not keep Claude's voice out of the microphone. Use earphones.";
@@ -121,6 +123,10 @@ let callOf = null;
 // The call there is, or what is done before one: what begins later takes its place.
 let calling = null;
 let hidesCall = 0;
+// When the button above the terminal came or moved, and when the microphone was muted: a press just
+// after that was meant for what was there before.
+let callMovedAt = -Infinity;
+let mutedAt = -Infinity;
 
 const isCalling = () => calling !== null;
 // Not every device with a finger: a computer goes on with a page that is not in front. A phone that
@@ -162,6 +168,7 @@ const callClock = (() => {
 // The bar
 
 function showMicrophone(state) {
+  if (state === "muted") mutedAt = performance.now();
   callBar.dataset.microphone = state;
   setText(element("call-microphone"), MICROPHONE[state]);
   // It would be nowhere once the button is gone.
@@ -186,12 +193,14 @@ function showCall(words, buttons) {
   for (const [name, act, className = ""] of buttons) addedButton(callActions, name, className, act);
   callBar.hidden = false;
   callButton.hidden = !callOf || isCalling();
+  callMovedAt = performance.now();
   if (hadFocus) callBar.focus();
 }
 
 function hideCall() {
   clearTimeout(hidesCall);
   const hadFocus = callBar.contains(document.activeElement);
+  if (!callBar.hidden) callMovedAt = performance.now();
   callBar.hidden = true;
   callSays.replaceChildren();
   callButton.hidden = !callOf || isCalling();
@@ -203,11 +212,14 @@ function hideCall() {
 }
 
 // What is said of a call that is over, or cannot be. It stays until somebody has read it, unless
-// it is what they wanted.
+// it is what they wanted. Each of `buttons` leads to a call. It can come by itself to where Mute, End
+// or Cancel was in that moment, and who wanted that must not open the microphone.
 function sayCallIsOver(words, buttons = [], isBrief = false) {
   const isNew = callBar.hidden;
+  const at = performance.now();
+  const later = buttons.map(([name, act, className]) => [name, ({ currentTarget }) => isTooSoon(currentTarget, at) || act(), className]);
   showMicrophone("off");
-  showCall(words, [...buttons, ["Close", hideCall]]);
+  showCall(words, [...later, ["Close", hideCall]]);
   // As when a call begins: it answers a press.
   if (isNew) callBar.focus();
   if (isBrief) hidesCall = setTimeout(hideCall, SEEN_FOR);
@@ -244,6 +256,7 @@ function showNumbers(one) {
 function offerCall(mine) {
   if (mine.backend) return;
   callOf = mine;
+  if (callButton.hidden) callMovedAt = performance.now();
   callButton.hidden = isCalling();
 }
 
@@ -289,7 +302,7 @@ async function pressCall() {
 
 // A call from its beginning to its end
 
-function newCall(mine, { name = element("title").textContent, isMuted = false } = {}) {
+function newCall(mine, { name = element("title").textContent, isMuted = false, thereUntil = -Infinity } = {}) {
   clearTimeout(hidesCall);
   const over = new AbortController();
   const id = decodeURIComponent(mine.path.split("/").at(-1));
@@ -344,6 +357,8 @@ function newCall(mine, { name = element("title").textContent, isMuted = false } 
     countUntil: Infinity,
     ringsUntil: Infinity,
     wasIn: false,
+    // Until when Claude is still in the call that this one goes on with, by `callClock`.
+    thereUntil,
     goneAt: null,
     // What the microphone gives, and for how many seconds it gave nothing.
     isMuted,
@@ -394,14 +409,20 @@ function stopCall(words, buttons, isBrief, isKept) {
 // Here the microphone goes off before anything else is done: the browser may stop the page right
 // after. Nothing goes on by itself later, only with a press.
 function pauseCall(one, why) {
-  const { of: mine, name, isMuted, wasIn } = one;
+  const { of: mine, name, isMuted } = one;
+  const now = callClock();
+  // Or it was left again before the service has said who is there. Once Claude was asked to call,
+  // it was not.
+  const isThere = one.wasIn || (!one.isAsked && now < one.thereUntil);
+  const isNewWait = one.wasIn || one.thereUntil === Infinity;
+  const thereUntil = !isThere ? -Infinity : isNewWait ? now + CALL_KEPT : one.thereUntil;
   const goOn = () => {
     if (isCalling()) return;
     if (dictating?.hasRecording()) return sayCallIsOver(STILL_DICTATING);
     // Where the sound goes in that system was accepted before.
-    beginCall(mine, true, { name, isMuted });
+    beginCall(mine, true, { name, isMuted, thereUntil });
   };
-  stopCall(wasIn ? `${why} ${WAITS_FOR_YOU}` : `${why} Claude was not in the call yet.`, [["Go on", goOn, "primary"]], false, wasIn);
+  stopCall(isThere ? `${why} ${WAITS_FOR_YOU}` : `${why} Claude was not in the call yet.`, [["Go on", goOn, "primary"]], false, isThere);
 }
 
 // Without a word: nobody is there to read it.
@@ -470,14 +491,7 @@ function sayWhereItGoes(mine, { goes, own }) {
 
 function offerToInstall(mine, { state, reason, packages }) {
   const why = state === "failed" ? (NOT_INSTALLED[reason] ?? NOT_INSTALLED.failed)(packages) : "This system has no sound yet. That is installed once: about 60 MB, which mostly takes a minute. Your work goes on meanwhile.";
-  const at = performance.now();
-  sayCallIsOver(why, [
-    [
-      state === "failed" ? "Try again" : "Install the sound",
-      ({ currentTarget }) => isTooSoon(currentTarget, at) || install(mine, true),
-      "primary",
-    ],
-  ]);
+  sayCallIsOver(why, [[state === "failed" ? "Try again" : "Install the sound", () => install(mine, true), "primary"]]);
 }
 
 async function install(mine, begins) {
@@ -567,15 +581,20 @@ const sayOfPhone = (words) => setText(element("call-phone"), words);
 // Or the phone would be locked while somebody talks, and the call paused.
 async function keepScreenOn(one) {
   const isStillOn = () => calling === one && !document.hidden;
-  if (one.stream.getAudioTracks()[0].getSettings().echoCancellation === false) sayOfPhone(NO_ECHO_CANCELLING);
+  const said = [];
+  const say = (words) => sayOfPhone([...said, words].join(" "));
+  if (one.stream.getAudioTracks()[0].getSettings().echoCancellation === false) {
+    say(NO_ECHO_CANCELLING);
+    said.push(NO_ECHO_CANCELLING);
+  }
   try {
     const awake = await navigator.wakeLock.request("screen");
     if (calling !== one) return void awake.release().catch(() => {});
     one.awake = awake;
     // As when the battery is low.
-    awake.addEventListener("release", () => isStillOn() && sayOfPhone(MAY_GET_DARK));
+    awake.addEventListener("release", () => isStillOn() && say(MAY_GET_DARK));
   } catch {
-    if (isStillOn()) sayOfPhone(MAY_GET_DARK);
+    if (isStillOn()) say(MAY_GET_DARK);
   }
 }
 
@@ -624,7 +643,7 @@ function sendPiece(one, piece) {
 
 function toggleMute() {
   const one = calling;
-  if (!one?.stream) return;
+  if (!one?.stream || (one.isMuted && isTooSoon(callMute, mutedAt))) return;
   one.isMuted = !one.isMuted;
   for (const track of one.stream.getTracks()) track.enabled = !one.isMuted;
   // That says it. The words below stay, or a screen reader would say both.
@@ -663,6 +682,8 @@ function hearOfCall(one, said) {
   const now = performance.now();
   if (said.type === "ready") {
     Object.assign(one, { isReady: true, readyAt: now, echoAt: now, countUntil: now + LONGEST_COUNT });
+    // In time: from here on it waits anew once this ends.
+    if (callClock() < one.thereUntil) one.thereUntil = Infinity;
     showHowItGoes(one);
     if (one.claudes !== null) countClaude(one, now);
   }
@@ -823,7 +844,7 @@ async function lookWhoIsHere(one) {
   if (calling === one && me === null) stopCall(CALL_IS_OVER.get(4401));
 }
 
-callButton.addEventListener("click", () => isTooSoon(callButton) || pressCall());
+callButton.addEventListener("click", () => isTooSoon(callButton, callMovedAt) || pressCall());
 callMute.addEventListener("click", toggleMute);
 element("call-details").addEventListener("toggle", () => calling && showNumbers(calling));
 // It keeps the session, as in a terminal: only what a person does.

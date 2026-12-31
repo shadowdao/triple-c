@@ -792,6 +792,8 @@ calling! {
     a_phone_has_no_open_microphone_however_early_the_page_goes
     a_computer_goes_on_calling_in_the_background
     what_takes_the_microphone_of_a_phone_pauses_the_call
+    a_press_meant_for_what_was_there_before_begins_no_call
+    whoever_leaves_again_at_once_finds_claude_still_there
     the_screen_of_a_phone_stays_on_as_long_as_a_call
     a_call_leaves_room_for_the_terminal_on_a_phone
     a_delay_of_the_sound_that_stays_is_worked_off_unheard

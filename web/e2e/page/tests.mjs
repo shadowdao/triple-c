@@ -823,8 +823,29 @@ const writes = (way, text, more = {}) =>
   (way.meddle = ({ path }) => (path === TRANSCRIPTIONS ? { status: 200, body: { text, ...more } } : undefined));
 // Voice calls
 const bar = (page) => page.getByRole("region", { name: "Voice call" });
-const inBar = (page, name) => button(bar(page), name);
-const callButton = (page) => button(page, "Call Claude");
+// What leads to a call counts half a second after it came or moved, or somebody could press it who
+// meant what was there before. Where the clock stands still, it goes on for that long.
+const countsForACall = async (page) => {
+  const left = () => page.evaluate(() => 500 - (performance.now() - Math.max(callMovedAt, mutedAt)));
+  const before = await left();
+  if (before <= 0) return;
+  await pause(before + 20);
+  if ((await left()) === before) await page.clock.runFor(Math.ceil(before) + 20);
+};
+const leadsToACall = (page, found) => {
+  for (const how of ["click", "tap"]) {
+    const press = found[how].bind(found);
+    found[how] = async (options) => {
+      await found.waitFor();
+      await countsForACall(page);
+      return press(options);
+    };
+  }
+  return found;
+};
+const inBar = (page, name) =>
+  ["Mute", "End", "Cancel", "Close"].includes(name) ? button(bar(page), name) : leadsToACall(page, button(bar(page), name));
+const callButton = (page) => leadsToACall(page, button(page, "Call Claude"));
 // What the bar says, and of the microphone the same as its sign.
 const callSays = async (page, words, microphone = null) => {
   await reads(bar(page), words);
@@ -17164,6 +17185,7 @@ const TESTS = {
     // The bar answers a press, also if there never was a call.
     await page.evaluate(() => Object.defineProperty(navigator, "mediaDevices", { value: undefined }));
     await callButton(page).focus();
+    await countsForACall(page);
     await page.keyboard.press("Enter");
     await until("something is said", () => bar(page).isVisible());
     await hasFocus(page, "in-call");
@@ -17889,6 +17911,152 @@ const TESTS = {
     await until("the system is told", () => calls.at(-1).has("end"));
   },
 
+  // It changes by itself, and somebody may be about to press what was there.
+  async a_press_meant_for_what_was_there_before_begins_no_call(world) {
+    const { way } = world;
+    const { page, calls, id } = await callsOnPhone(world);
+    // Presses the button in the moment in which it appears, or is called so.
+    const pressesAtOnce = (name) =>
+      page.evaluate((name) => {
+        globalThis.pressed = 0;
+        const look = () => {
+          const found = [...document.querySelectorAll("#in-call button, #call")].find((one) => (one.ariaLabel ?? one.textContent) === name && one.checkVisibility());
+          if (!found || pressed) return;
+          globalThis.pressed += 1;
+          sees.disconnect();
+          found.click();
+        };
+        const sees = new MutationObserver(look);
+        sees.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+      }, name);
+    const asked = () => page.evaluate(() => heard.asked);
+    const nothingBegan = async (what, does) => {
+      const before = [await asked(), calls.length, way.asked.filter(({ method }) => method === "POST").length].join();
+      await does();
+      await until(`${what} is pressed`, () => page.evaluate(() => pressed === 1));
+      await pause(700);
+      const after = [await asked(), calls.length, way.asked.filter(({ method }) => method === "POST").length].join();
+      check(before === after, `${what}: something began, ${before} is ${after}`);
+      await microphoneIs(page, "off");
+    };
+    const path = `/api/systems/${id}/sound`;
+    const none = { state: "none", reason: null, packages: [], goes: null, own: [] };
+    let sound = null;
+    way.meddle = ({ path: asked }) => (sound && asked === path ? { status: 200, body: { allowed: true, reason: null, sound } } : undefined);
+
+    // The very place of Mute, when the earphones are pulled out.
+    await taps(callButton(page));
+    await picksUp(page, calls);
+    await nothingBegan("Go on", () =>
+      page.evaluate(() => {
+        const { left, right, top, bottom } = document.getElementById("call-mute").getBoundingClientRect();
+        heard.streams.at(-1).getTracks()[0].dispatchEvent(new Event("ended"));
+        const found = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+        globalThis.pressed = found.textContent === "Go on" ? 1 : 0;
+        found.click();
+      }),
+    );
+    // Once somebody has read it, it does.
+    await taps(inBar(page, "Go on"));
+    await until("it is there again", () => calls.length === 2);
+    calls[1].says({ type: "users", claude: 1, others: 0 });
+    await callSays(page, "In a call: talk on box", "on");
+    await pressesAtOnce("Try again");
+    await nothingBegan("Try again", () => calls[1].closes(1011));
+    // Above the terminal, once the bar has gone and all has moved up.
+    await pressesAtOnce("Call Claude");
+    await nothingBegan("Call Claude", () => page.evaluate(() => hideCall()));
+    // Before a call: where Cancel was.
+    for (const [name, state] of [["Install the sound", none], ["Call all the same", { ...none, state: "elsewhere", goes: "pulse" }]]) {
+      sound = state;
+      await pressesAtOnce(name);
+      await nothingBegan(name, () => taps(callButton(page)));
+      await taps(inBar(page, "Close"));
+    }
+    // And Close, while it is installed.
+    sound = { ...none, state: "installing" };
+    await taps(callButton(page));
+    await callSays(page, "Installing the sound on box.");
+    await pressesAtOnce("Call");
+    await nothingBegan("Call", () => (sound = { ...none, state: "ready" }));
+    // Whoever is muted, and presses once too often.
+    sound = null;
+    await taps(callButton(page));
+    await picksUp(page, calls);
+    await pressesAtOnce("Unmute");
+    await inBar(page, "Mute").tap();
+    await until("it is pressed", () => page.evaluate(() => pressed === 1));
+    await pause(300);
+    await microphoneIs(page, "muted");
+    check(await page.evaluate(() => heard.streams.at(-1).getTracks().every(({ enabled }) => !enabled)), "the microphone itself is on");
+    await goesToTheBackground(page);
+    await setHidden(page, false);
+    await pressesAtOnce("Unmute");
+    await taps(inBar(page, "Go on"));
+    await until("it is pressed", () => page.evaluate(() => pressed === 1));
+    await pause(300);
+    await microphoneIs(page, "muted");
+    await taps(inBar(page, "Unmute"));
+    await microphoneIs(page, "on");
+  },
+
+  async whoever_leaves_again_at_once_finds_claude_still_there(world) {
+    const { page, calls } = await callsOnPhone(world);
+    await taps(callButton(page));
+    await picksUp(page, calls);
+    await goesToTheBackground(page);
+    // From here on nobody says by themselves who is there. The route added last is asked first.
+    const quiet = await withCalls(page.context(), (call) => call.says({ type: "ready", claude: null }));
+    const goesOnQuietly = async () => {
+      const count = quiet.length;
+      await setHidden(page, false);
+      await taps(inBar(page, "Go on"));
+      await until("it is there again", () => quiet.length === count + 1);
+      await until("it is connected", () => page.evaluate(() => calling.isReady));
+    };
+    for (const _ of [1, 2]) {
+      await goesOnQuietly();
+      await goesToTheBackground(page);
+      await callSays(page, `This page was not in front any more. ${BACK}`, "off");
+      await until("the service knows", () => quiet.at(-1).isOver);
+      check(!quiet.at(-1).has("end"), "the call was ended in the system");
+    }
+    // Once the service has said that no Claude is there, it is a new call.
+    await goesOnQuietly();
+    quiet.at(-1).says({ type: "users", claude: 0, others: 0 });
+    await callSays(page, "Claude picks up in a moment.", "on");
+    await goesToTheBackground(page);
+    await callSays(page, "Claude was not in the call yet.", "off");
+    await until("it is ended", () => quiet.at(-1).has("end"));
+    // And so is one after more than the half minute, which has no word from the service yet.
+    await goesOnQuietly();
+    quiet.at(-1).says({ type: "users", claude: 1, others: 0 });
+    await callSays(page, "In a call: talk on box", "on");
+    await goesToTheBackground(page);
+    await callSays(page, BACK, "off");
+    const passes = (seconds) =>
+      page.evaluate((seconds) => {
+        const { now } = performance;
+        performance.now = () => now.call(performance) + 1000 * seconds;
+      }, seconds);
+    // Whoever is back in time has half a minute anew: 32 s after the first time here.
+    await passes(20);
+    await goesOnQuietly();
+    await page.evaluate(() => {
+      const { now } = performance;
+      performance.now = () => now.call(performance) + 12_000;
+      Object.defineProperty(document, "hidden", { value: true, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await callSays(page, BACK, "off");
+    check(!quiet.at(-1).has("end"), "the call was ended in the system");
+    await passes(31);
+    await goesOnQuietly();
+    await goesToTheBackground(page);
+    await callSays(page, "Claude was not in the call yet.", "off");
+    await until("it is ended", () => quiet.at(-1).has("end"));
+  },
+
   async the_screen_of_a_phone_stays_on_as_long_as_a_call(world) {
     const { page, calls } = await callsOnPhone(world);
     const DARK = "This phone may switch its screen off, and the microphone with it. Touch the page now and then.";
@@ -17921,6 +18089,17 @@ const TESTS = {
     await page.evaluate(() => letLockGo());
     await until("it is let go", async () => (await locks()) === "true,true");
     await says("");
+    // One does not hide the other.
+    await page.evaluate(() => {
+      globalThis.isBatteryLow = true;
+      const { getSettings } = MediaStreamTrack.prototype;
+      MediaStreamTrack.prototype.getSettings = function () {
+        return { ...getSettings.call(this), echoCancellation: false };
+      };
+    });
+    await taps(callButton(page));
+    await picksUp(page, calls);
+    await says(`This phone does not keep Claude's voice out of the microphone. Use earphones. ${DARK}`);
   },
 
   async a_call_leaves_room_for_the_terminal_on_a_phone(world) {

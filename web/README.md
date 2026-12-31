@@ -2172,6 +2172,7 @@ Where it is forbidden again, calls that are on end within seconds.
 - **On a phone** (Android, iPhone and iPad) the call needs the page in front. A browser there may stop a page in the background at any time, or let it listen on where nobody sees the bar.
   So it is always the same: once the phone is locked, or another app or tab is in front, the microphone closes. The same if the phone gives the page no sound for more than 4 seconds, as when somebody phones, or if the microphone is gone.
   Claude hears silence for half a minute, and **Go on** in the bar leads back into the same call. After that its call has ended, and **Go on** calls again. Nothing opens the microphone without that press. The screen stays on during a call, if the phone allows it. If not, the bar says so.
+  An Android tablet that asks for pages as for a computer **and** has a mouse or a trackpad cannot be told from a computer: there a call goes on in the background, and the bar says that the microphone is on.
 - **Data:** a computer sends and gets 48,000 samples a second, about 700 MB an hour. A phone has half of that, about 350 MB an hour: the page asks for it with `rate=24000`, and the sound programs in the system convert it.
 - **Echo:** the page asks the browser to keep Claude's voice out of the microphone. Chrome on a computer does that for all that it plays. On Android the phone does it, if it can. If not, Chrome does it only for calls of its own kind (WebRTC), which these are not, and Claude hears
   itself without earphones. **Details** in the bar says who does it.
