@@ -617,7 +617,8 @@ async fn speak(input: &mut PipedInput, to_system: &Way) -> Infallible {
     loop {
         let (Next::Sound(one) | Next::Text(one)) = to_system.next().await;
         if input.send(one).await.is_err() {
-            return pending().await;
+            // For ever: the output says how it ends.
+            pending::<()>().await;
         }
     }
 }

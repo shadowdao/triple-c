@@ -616,13 +616,23 @@ async fn an_answer_says_whether_the_person_types() {
         made["id"].as_str().unwrap()
     );
     let mut browser = world.setup.open(&world.ann, &path).await.unwrap();
-    browser.types("x").await;
-    until(|| world.setup.state.hub.is_busy(ann, world.system)).await;
-    let upload = world.upload("new.txt", STEP);
-    assert_eq!(good(&upload.begin(&world.ann).await)["typing"], true);
-    assert_eq!(
-        good(&upload.piece(&world.ann, 0, STEP).await)["typing"],
-        true
-    );
+    // It goes on: on a slow computer the answers can take longer than one key counts.
+    let types = async {
+        loop {
+            browser.types("x").await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let uploads = async {
+        until(|| world.setup.state.hub.is_busy(ann, world.system)).await;
+        let upload = world.upload("new.txt", STEP);
+        assert_eq!(good(&upload.begin(&world.ann).await)["typing"], true);
+        let piece = upload.piece(&world.ann, 0, STEP).await;
+        assert_eq!(good(&piece)["typing"], true);
+    };
+    tokio::select! {
+        () = types => unreachable!(),
+        () = uploads => {}
+    }
     world.setup.finish().await;
 }
