@@ -453,7 +453,7 @@ it. The sidebar row carries only the two hover controls.
 | **Files** | Project Home header, and the **Files** tab | Running | Switches to the Files tab to browse, view and rename files inside the container, upload files into it and save one back out |
 | **Config** | The **Config** tab | Always | Per-project configuration (most fields need the container stopped) |
 | **Back up container** | **⋯** overflow menu | A container exists | Saves a `.tar.gz` archive of the container to a location you choose |
-| **Copy to Triple-C Web…** | **⋯** overflow menu | Always; the project has to be running | Copies the project's conversations with Claude into a system of Triple-C Web. See [Copy to Triple-C Web](#copy-to-triple-c-web) |
+| **Copy to Triple-C Web…** | **⋯** overflow menu | Always; the project has to be running | Copies the project into a system of Triple-C Web: its conversations with Claude, and its files. See [Copy to Triple-C Web](#copy-to-triple-c-web) |
 | **Reset container…** | **⋯** overflow menu | Stopped or Error | Destroys the container, snapshot image and both volumes, then recreates from the base image (wipes `~/.claude`) — asks first |
 | **Remove project…** | **⋯** overflow menu | Always | Deletes the project, its container, its volumes and its stored credentials — asks first |
 
@@ -521,8 +521,8 @@ When starting, stopping, or resetting a container, progress is shown inline on t
 
 ## Copy to Triple-C Web
 
-If you use Triple-C Web, the version that runs on a server, you can go on there with the conversations of a project from
-this app. It is a **copy**: the project here stays as it is, and from then on the two go their own ways.
+If you use Triple-C Web, the version that runs on a server, you can go on there with a project from
+this app: with its conversations, and with its files. It is a **copy**: the project here stays as it is, and from then on the two go their own ways.
 
 1. **Start the project.** Its conversations can only be read while it runs. End what Claude still does in it.
 2. In Project Home, open the **⋯** menu and choose **Copy to Triple-C Web…**. Triple-C looks through the project and shows
@@ -534,13 +534,14 @@ this app. It is a **copy**: the project here stays as it is, and from then on th
      keys, or has an unusual name says so, and is only copied if you tick it.
      All files in the folder of a skill go along, except those that are named below it: what looks like a key stays here
    - the project's instructions for Claude, only if you tick them where there seems to be a key in them
+   - [the files of the project](#the-files-of-the-project), in a step of their own
 3. In Triple-C Web, open the page of a system, press **Copy a project here…** and then **Copy the line**. Paste that line
    into the app. The code in it is good for 10 minutes, once. **Give it to nobody.**
 4. **Check** the address, the account and the system that are shown. Nothing has been sent up to here. Press **Start**.
 
-**Not copied** are sign-ins, keys, tokens and environment variables, settings and hooks, MCP servers and plugins, scheduled
-tasks, and your files (but see below). The dialog lists what there is, and which repositories have something that is not
-pushed. Push it, and clone it there.
+**Not copied** are sign-ins, keys, tokens and environment variables, settings and hooks, MCP servers and plugins, and scheduled
+tasks. Of the files, only what is ticked comes. The dialog lists what there is, and which repositories have something that is
+not pushed: if you leave their files out, push it, and clone it there.
 
 > **Conversations can contain passwords and keys** that Claude has seen, such as from an `.env` file. They are copied as
 > they are, and are then in the system there, in its snapshots, and in reach of whoever runs that server. Leave out

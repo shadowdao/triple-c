@@ -1,7 +1,6 @@
 //! The files of a project come with a copy too (format 2), and two pieces of a bundle at once.
 //! As in `moves_sending.rs` a real `triple-c-move` unpacks and places it, here with its second
-//! part. Nobody is offered that yet: see "Whether a service offers it" in
-//! `docs/superpowers/specs/2026-12-29-web-move-format-2.md`.
+//! part. See "Whether a service offers it" in `docs/superpowers/specs/2026-12-29-web-move-format-2.md`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -73,7 +73,7 @@ services:
       # First read "Set up web ports" in README.md.
       TCW_PORTS_DOMAIN: ${TCW_PORTS_DOMAIN:-}
       TCW_EDITOR_URL: ${TCW_EDITOR_URL:-}
-      # "false": copies from the desktop app bring no files of a project.
+      # "true" or "false". With "false", copies from the desktop app bring no files of a project.
       TCW_COPY_FILES: ${TCW_COPY_FILES:-}
       RUST_LOG: ${RUST_LOG:-info}
     secrets:
