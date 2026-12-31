@@ -264,6 +264,7 @@ pub async fn mine(
         "language": language.map(Language::code),
         "languages": &LANGUAGES[..],
         "reading": rule.reading,
+        "calls": rule.calls,
         "speak": voice::speak(&state.pool, user.id).await?,
         "speaks": speaks,
         "services": may_use(&state, user.id, &rule).await?,

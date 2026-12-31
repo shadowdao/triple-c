@@ -49,7 +49,13 @@
   // The title of the tab, and before it how many agents somebody should look at.
   let title = document.title.replace(/ - Triple-C$/, "");
   let count = 0;
-  const showTitle = () => (document.title = `${count > 0 ? `(${count}) ` : ""}${title} - Triple-C`);
+  // And before that a sign, while a microphone is open.
+  let sign = "";
+  const showTitle = () => (document.title = `${sign}${count > 0 ? `(${count}) ` : ""}${title} - Triple-C`);
+  globalThis.setTitleSign = (now) => {
+    sign = now;
+    showTitle();
+  };
   globalThis.setTitle = (now) => {
     title = now;
     showTitle();
@@ -260,6 +266,8 @@
       if (!response.ok && response.status !== 401) {
         throw new Error(`/api/sign-out answered ${response.status}`);
       }
+      // Nobody waits with an open microphone until the page is gone.
+      globalThis.endCall?.();
       ifItCan(() => localStorage.setItem(LAST_OUT, String(Date.now())));
       tabs.postMessage("");
       // What `port.js` keeps in this tab for whoever signs in.

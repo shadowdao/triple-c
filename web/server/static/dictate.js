@@ -163,6 +163,14 @@ async function startDictating(place, box) {
     become("asking");
     // What was said of the last one is over.
     box.say("");
+    if (await isInCall()) {
+      if (mine !== attempt) return;
+      stop();
+      become("idle");
+      box.say(IN_A_CALL);
+      return;
+    }
+    if (mine !== attempt) return;
     // Before there is a microphone, which would be on while nothing records.
     try {
       await beforeLong(context.audioWorklet.addModule("/capture.js"), LONGEST_UNTIL_READY);

@@ -48,6 +48,7 @@ const NO_VOICES_BUT_OWN = "This device has no voices of its own, so this server'
 const ELSEWHERE = "Reads aloud on another device now.";
 const PRESS_FIRST = "Click or press a key, so that this page may speak.";
 const NOT_WHILE_RECORDING = "Nothing is read aloud while you dictate.";
+const NOT_IN_A_CALL = "Nothing is read aloud during a call.";
 const WHY_NOTHING = new Map([
   ["none", "There is no answer to read yet. A terminal that was opened before the last update has none, and what was answered before reading aloud was allowed is not kept."],
   ["off", "Claude's answers are not passed on: the setting “Messages in the overview” is off."],
@@ -392,8 +393,8 @@ async function isRecording() {
   return held.some(({ name }) => name === RECORDING);
 }
 
-// While somebody dictates nothing is said, or the microphone would hear it. Returns what
-// ends that.
+// While somebody dictates or is in a call nothing is said, or the microphone would hear it. Returns
+// what ends that.
 function keepQuiet() {
   hushAll();
   let end = () => {};
@@ -547,7 +548,10 @@ async function readAnswer() {
   become("answer");
   tellAloud("Reading.", false);
   try {
-    if (await isRecording()) return void (mine === turn && tellAloud(NOT_WHILE_RECORDING));
+    if (await isRecording()) {
+      const why = (await isInCall()) ? NOT_IN_A_CALL : NOT_WHILE_RECORDING;
+      return void (mine === turn && tellAloud(why));
+    }
     if (mine !== turn) return;
     const get = async (byDevice) => {
       const body = JSON.stringify({ on_device: byDevice, ...(await ifVoiceless(byDevice)) });
@@ -594,7 +598,9 @@ function pressAloud() {
 // At a terminal of Claude, if this person may.
 async function offerAnswers(mine) {
   const found = await knowChoices();
-  if (shown !== mine || !found?.reading) return;
+  if (shown !== mine) return;
+  if (found?.calls) offerCall(mine);
+  if (!found?.reading) return;
   answerOf = mine;
   showAnswerButton("");
 }
@@ -857,6 +863,7 @@ async function trySaying(text) {
   if (mayGetSound()) wakeSounds();
   become("answer");
   try {
+    if (await isInCall()) return void (mine === turn && tellAloud(NOT_IN_A_CALL));
     const get = async (byDevice) => {
       const tried = (voice) => change("POST", "/api/voice/try", voice);
       if (!byDevice && voiceOfService()) return tried(voiceOfService());

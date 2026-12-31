@@ -2154,8 +2154,8 @@ Then the keys, the counts and who may use them are lost. That works only while n
 ### Voice calls
 
 Claude Code can be talked with as on the phone (`/voice call` there), with a microphone and a speaker. A system has neither, so this
-service carries the sound between a browser and the system of the terminal. **The page does not offer it yet**: this version has the
-part of the service, its limits and the switch for admins.
+service carries the sound between a browser and the system of the terminal. The button is **Call**, above a terminal of Claude. How it is used is in the
+[user guide](docs/user-guide.md#call-claude).
 
 **Nobody may call at first.** Under **Voice** on `/admin`, an admin allows it for everybody or for a group. If somebody is in several groups that have a rule, off wins.
 Where it is forbidden again, calls that are on end within seconds.
@@ -2167,6 +2167,11 @@ Where it is forbidden again, calls that are on end within seconds.
 - **Limits:** one call for each person, where a new one takes over, and 10 for the whole service. A call ends after 3 hours. If the browser is gone without a word it ends within 20 seconds, and comes back to the same call if it returns within half a minute more.
 - **Files wait for it:** while a call is on, uploads, downloads and copies of that system are slow, whoever does them, so that they do not hold the sound up. Those of other systems go on as they do.
 - **Updates** of the system wait until the call is over, as they do for work in a terminal.
+- **The microphone** is asked for after a press of the button, and is open only while the bar of the call says so. It closes when the call ends, the page is closed or the person signs out. A call goes on while another part of the same page is shown.
+- **A connection that breaks off** is tried again by the page for half a minute. While the service or a former call of the person has no room for it, it tries twice, after 15 seconds and more. After too many changes in a minute (code 4430) it never does.
+- **Delay:** if more than 60 ms of Claude's voice have been waiting in the browser for three seconds, the page takes pieces out where the sound goes on without a break. **Details** in the bar has the numbers.
+- **It does not mix with dictation or reading aloud**, in any tab of the browser: during a call neither begins, and a call does not begin while somebody dictates. What is being read aloud stops for it.
+- **The browser** has to be a new one: Chrome or Edge, or Firefox from version 148 on.
 
 To go back to a version without voice calls see [Backups](#backups).
 
@@ -4169,7 +4174,7 @@ The pages are plain files in `server/static/`, with no build step. `app.css` has
 them, as custom properties that share their names with the desktop app's. `shell.js` is for the top of
 every page for signed-in users; a new part of the service gets a link in that page's `<nav>`.
 `/terminal` has some more, which share their names: `terminal.js` attaches to terminals, `systems.js`
-has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `touch.js` scrolling with a finger and the row of keys there, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, `copies.js` the copies from the desktop app, and
+has the list of systems, `agents.js` the overview of agents above it, `device.js` notifications in this browser, `manage.js` has the form for a new one and the settings of one, `memory.js` the notes, `write.js` the box under a terminal, `touch.js` scrolling with a finger and the row of keys there, `dictate.js` what speaks into it, `aloud.js` what is read aloud, with `capture.js` beside the page where the sound is, `call.js` voice calls, with `call-sound.js` there, `copies.js` the copies from the desktop app, and
 `sign-in.js` finishes sign-ins. `/finish` uses that too; its `finish.js` runs before all else, to take
 the address out of the page's. `/extension/privacy` has the text of `extension/STORES.md`, which a test compares. `/move` is where the line of a copy leads to; its `move.js` only takes the code out of the address. `/admin` has `admin.js` and `voice-admin.js`, and uses the helpers of `terminal.js`,
 `manage.js` and `memory.js`, so it has every element that `terminal.js` looks for when it starts.

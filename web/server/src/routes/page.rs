@@ -34,6 +34,8 @@ const WRITE: &str = include_str!("../../static/write.js");
 const TOUCH: &str = include_str!("../../static/touch.js");
 const DICTATE: &str = include_str!("../../static/dictate.js");
 const ALOUD: &str = include_str!("../../static/aloud.js");
+const CALL: &str = include_str!("../../static/call.js");
+const CALL_SOUND: &str = include_str!("../../static/call-sound.js");
 const CAPTURE: &str = include_str!("../../static/capture.js");
 const MANAGE: &str = include_str!("../../static/manage.js");
 const UPDATES: &str = include_str!("../../static/updates.js");
@@ -110,7 +112,10 @@ pub fn version() -> &'static str {
             WRITE,
             TOUCH,
             DICTATE,
+            ALOUD,
             CAPTURE,
+            CALL,
+            CALL_SOUND,
             MANAGE,
             BACKENDS,
             WAKING,
@@ -134,6 +139,7 @@ pub fn version() -> &'static str {
             SIGN_IN,
             FINISH_PAGE,
             FINISH,
+            OPEN_PAGE,
             PORTS,
             FILES,
             UPLOADS,
@@ -234,6 +240,16 @@ pub async fn dictate_script(headers: HeaderMap) -> Response {
 /// The part of it that runs where the sound is.
 pub async fn capture_script(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, CAPTURE)
+}
+
+/// Voice calls with Claude.
+pub async fn call_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, CALL)
+}
+
+/// The part of them that runs where the sound is.
+pub async fn call_sound_script(headers: HeaderMap) -> Response {
+    file(&headers, SCRIPT, CALL_SOUND)
 }
 
 /// Reading answers aloud, and saying which terminal is done.
@@ -445,4 +461,26 @@ pub async fn xterm_style(headers: HeaderMap) -> Response {
 
 pub async fn xterm_fit(headers: HeaderMap) -> Response {
     file(&headers, SCRIPT, XTERM_FIT)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Or a browser would keep an old one of it after an update.
+    #[test]
+    fn each_file_counts_for_the_version() {
+        let text = include_str!("page.rs");
+        let (_, rest) = text.split_once("let files = [").unwrap();
+        let (list, _) = rest.split_once("];").unwrap();
+        let counted: Vec<_> = list
+            .split(',')
+            .map(|one| one.trim().trim_start_matches('&'))
+            .collect();
+        let files = text
+            .lines()
+            .filter(|line| line.starts_with("const ") && line.contains("include_str!"));
+        for file in files {
+            let name = file.split([' ', ':']).nth(1).unwrap();
+            assert!(counted.contains(&name), "{name}");
+        }
+    }
 }

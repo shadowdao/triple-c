@@ -228,6 +228,18 @@ pub fn table() -> Vec<Route> {
         ),
         route(
             Method::GET,
+            "/call.js",
+            Access::Public,
+            get(page::call_script),
+        ),
+        route(
+            Method::GET,
+            "/call-sound.js",
+            Access::Public,
+            get(page::call_sound_script),
+        ),
+        route(
+            Method::GET,
             "/voice-admin.js",
             Access::Public,
             get(page::voice_admin_script),
