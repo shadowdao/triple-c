@@ -263,12 +263,24 @@ async fn the_app_hears_whether_somebody_types_in_the_system() {
         working_dir: None,
         env: Vec::new(),
     };
+    // A voice call needs the same.
+    client.is_called();
+    let mut at = 0;
+    assert_eq!(is_typing(at).await, true);
+    soon(async {
+        while is_typing(at + 1).await == true {
+            at += 1;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await;
+    at += 2;
     // Only looking at one is not typing.
     let mut terminal = client.attach(&spec, 80, 24).await.unwrap();
-    assert_eq!(is_typing(0).await, false);
+    assert_eq!(is_typing(at).await, false);
     terminal.input.send("x".into()).await.unwrap();
-    assert_eq!(is_typing(1).await, true);
-    let mut at = 2;
+    assert_eq!(is_typing(at + 1).await, true);
+    at += 2;
     soon(async {
         while is_typing(at).await == true {
             at += 1;

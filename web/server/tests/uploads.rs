@@ -617,7 +617,7 @@ async fn an_answer_says_whether_the_person_types() {
     );
     let mut browser = world.setup.open(&world.ann, &path).await.unwrap();
     browser.types("x").await;
-    until(|| world.setup.state.hub.is_typing(ann)).await;
+    until(|| world.setup.state.hub.is_busy(ann, world.system)).await;
     let upload = world.upload("new.txt", STEP);
     assert_eq!(good(&upload.begin(&world.ann).await)["typing"], true);
     assert_eq!(

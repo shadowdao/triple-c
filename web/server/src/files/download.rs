@@ -21,6 +21,7 @@ use super::{Link, Problem, Refused};
 use crate::agent::{AgentClient, AgentError};
 use crate::hub::{Hub, TerminalRoom};
 use crate::memory::{NoPlace, Places, Taken};
+use crate::systems::SystemId;
 
 /// How many downloads there can be at once in all, and of one person.
 pub const MOST_DOWNLOADS: usize = 12;
@@ -163,6 +164,7 @@ pub struct Download {
     program: Sending,
     left: u64,
     owner: Uuid,
+    system: SystemId,
     next: Next,
     hub: Hub,
     timing: FileTiming,
@@ -200,7 +202,7 @@ impl Download {
         room: TerminalRoom,
         link: &Link,
         part: (u64, u64),
-        owner: Uuid,
+        (owner, system): (Uuid, SystemId),
         (downloads, hub): (&Downloads, &Hub),
         (timing, stuck): (FileTiming, Duration),
     ) -> Result<Download, Refused> {
@@ -209,6 +211,7 @@ impl Download {
             program,
             left: part.1 - part.0,
             owner,
+            system,
             next: downloads.next(owner),
             hub: hub.clone(),
             timing,
@@ -222,7 +225,7 @@ impl Download {
         let mut speed = Speed::new(self.stuck);
         while self.left > 0 || way.ahead > 0 {
             let begin = Instant::now();
-            let (pace, most) = match self.hub.is_typing(self.owner) {
+            let (pace, most) = match self.hub.is_busy(self.owner, self.system) {
                 true => (self.timing.quiet, self.timing.quiet.ahead),
                 false => (self.timing.most, way.most),
             };

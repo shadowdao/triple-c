@@ -822,7 +822,7 @@ async fn a_download_makes_room_for_whoever_types() {
     };
     assert!(speed().await > 4 << 20);
     // What the program is granted is nothing that somebody types.
-    assert!(!hub.is_typing(world.setup.ann));
+    assert!(!hub.is_busy(world.setup.ann, world.system));
     // In another system of hers: it can be the line to the browser that is narrow.
     let fake = common::terminals::Fake::default();
     let (system, _typed_in) = world.setup.system(world.setup.ann, "other", &fake).await;
@@ -833,11 +833,21 @@ async fn a_download_makes_room_for_whoever_types() {
     let path = format!("{terminals}/{terminal}/attach?cols=80&rows=24");
     let mut browser = world.setup.open(&world.ann, &path).await.unwrap();
     browser.types("x").await;
-    until(|| hub.is_typing(world.setup.ann)).await;
-    assert!(!hub.is_typing(Uuid::new_v4()));
+    until(|| hub.is_busy(world.setup.ann, world.system)).await;
+    assert!(!hub.is_busy(Uuid::new_v4(), world.system));
     // What was on its way by then still comes.
     speed().await;
     browser.types("x").await;
+    assert!(speed().await < 2 << 20);
+    until(|| !hub.is_busy(world.setup.ann, world.system)).await;
+
+    // A call in the same system does the same, and one in another does not.
+    let is_called = |system| hub.agent(system).unwrap().is_called();
+    is_called(system);
+    assert!(speed().await > 4 << 20);
+    is_called(world.system);
+    speed().await;
+    is_called(world.system);
     assert!(speed().await < 2 << 20);
     world.setup.finish().await;
 }

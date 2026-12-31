@@ -419,15 +419,15 @@ impl Connection {
 }
 
 impl Hub {
-    /// Whether somebody types in a terminal of any of this user's systems, and would feel
-    /// what else goes over the same lines.
-    pub fn is_typing(&self, owner: Uuid) -> bool {
+    /// Whether a file of `system` has to leave room on the lines that it goes over: somebody types
+    /// in a terminal of any of `owner`'s systems, or there is a voice call on this one, whoever
+    /// the file is for.
+    pub fn is_busy(&self, owner: Uuid, system: SystemId) -> bool {
         let connections = self.lock();
-        let mut theirs = connections
-            .live
-            .iter()
-            .filter(|one| one.caller.owner == owner);
-        theirs.any(|one| one.agent.is_typed_in())
+        connections.live.iter().any(|one| {
+            let is_typed_in = one.caller.owner == owner && one.agent.is_typed_in();
+            is_typed_in || (one.caller.system == system && one.agent.has_call())
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connections> {

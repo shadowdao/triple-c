@@ -274,6 +274,8 @@ pub struct AgentClient {
     has_answered: Arc<AtomicBool>,
     /// When somebody last typed in any terminal of the system.
     typed: Typed,
+    /// When it was last said that there is a voice call on the system.
+    called: Typed,
     /// `None` for what the service itself does, which a closed door does not end.
     opening: Option<Opening>,
 }
@@ -282,6 +284,11 @@ type Typed = Arc<Mutex<Option<Instant>>>;
 
 /// Whoever stops for longer than this is not typing any more.
 const TYPES_ON: Duration = Duration::from_secs(5);
+
+fn is_lately(at: &Typed) -> bool {
+    let at = *at.lock().unwrap_or_else(PoisonError::into_inner);
+    at.is_some_and(|at| at.elapsed() < TYPES_ON)
+}
 
 /// One time that the door of a system is open: see [`crate::updates::door`]. When that is
 /// over, all that was given out in it ends.
@@ -383,6 +390,7 @@ impl AgentClient {
             connected: Instant::now(),
             has_answered: Arc::default(),
             typed: Typed::default(),
+            called: Typed::default(),
             opening: None,
         }
     }
@@ -674,8 +682,23 @@ impl AgentClient {
     /// Whether somebody types in a terminal of the system, and would feel what else goes
     /// over its connection.
     pub fn is_typed_in(&self) -> bool {
-        let typed = *self.typed.lock().unwrap_or_else(PoisonError::into_inner);
-        typed.is_some_and(|at| at.elapsed() < TYPES_ON)
+        is_lately(&self.typed)
+    }
+
+    /// There is a voice call on the system. It has to be said again before [`TYPES_ON`] is over:
+    /// so nothing is held back for a call that ended without a word.
+    pub fn is_called(&self) {
+        *self.called.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Whether files that come and go have to leave room on its connection, for whoever types
+    /// there or for the sound of a call.
+    pub fn is_talking(&self) -> bool {
+        self.is_typed_in() || self.has_call()
+    }
+
+    pub fn has_call(&self) -> bool {
+        is_lately(&self.called)
     }
 
     /// Something listens in the agent's place, whatever it says.
@@ -949,15 +972,34 @@ impl Piped {
     /// Waits for more of what it prints. While nobody asks, the system is held up. If this is
     /// dropped before it is done, nothing is lost.
     pub async fn next(&mut self) -> Result<Output, AgentError> {
-        loop {
-            match next(&mut self.0).await.ok_or(AgentError::Broken)? {
-                Said::Output(data) => return Ok(Output::Data(data)),
-                Said::Exit(code) => return Ok(Output::Ended(code)),
-                Said::Failed => return Err(AgentError::Broken),
-                // Also what it complains about, which comes on channel 2.
-                Said::Started(_) | Said::Other => {}
-            }
-        }
+        next_output(&mut self.0).await
+    }
+
+    /// Both ends by themselves, for a command whose input can wait while it prints. The input
+    /// ends once both are dropped.
+    pub fn split(self) -> (PipedInput, PipedOutput) {
+        let (input, output) = self.0.split();
+        (PipedInput(input), PipedOutput(output))
+    }
+}
+
+pub struct PipedInput(SplitSink<WebSocketStream<Stream>, Message>);
+
+impl PipedInput {
+    /// Waits as long as the system takes nothing. If this is dropped before it is done, the
+    /// next one goes on with what is left.
+    pub async fn send(&mut self, input: Bytes) -> Result<(), AgentError> {
+        let sent = self.0.send(Message::Binary(input)).await;
+        sent.map_err(|_| AgentError::Broken)
+    }
+}
+
+pub struct PipedOutput(SplitStream<WebSocketStream<Stream>>);
+
+impl PipedOutput {
+    /// [`Piped::next`]
+    pub async fn next(&mut self) -> Result<Output, AgentError> {
+        next_output(&mut self.0).await
     }
 }
 
@@ -989,14 +1031,7 @@ pub struct TerminalOutput(SplitStream<WebSocketStream<Stream>>);
 impl TerminalOutput {
     /// Waits for more. While nobody asks, the system is held up.
     pub async fn next(&mut self) -> Result<Output, AgentError> {
-        loop {
-            match next(&mut self.0).await.ok_or(AgentError::Broken)? {
-                Said::Output(data) => return Ok(Output::Data(data)),
-                Said::Exit(code) => return Ok(Output::Ended(code)),
-                Said::Failed => return Err(AgentError::Broken),
-                Said::Started(_) | Said::Other => {}
-            }
-        }
+        next_output(&mut self.0).await
     }
 }
 
@@ -1040,6 +1075,21 @@ where
         Message::Close(_) => return None,
         _ => Said::Other,
     })
+}
+
+async fn next_output<S>(socket: &mut S) -> Result<Output, AgentError>
+where
+    S: futures_util::Stream<Item = Result<Message, tungstenite::Error>> + Unpin,
+{
+    loop {
+        match next(socket).await.ok_or(AgentError::Broken)? {
+            Said::Output(data) => return Ok(Output::Data(data)),
+            Said::Exit(code) => return Ok(Output::Ended(code)),
+            Said::Failed => return Err(AgentError::Broken),
+            // Also what a command without a terminal complains about, which comes on channel 2.
+            Said::Started(_) | Said::Other => {}
+        }
+    }
 }
 
 #[cfg(test)]
