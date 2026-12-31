@@ -13400,7 +13400,13 @@ const TESTS = {
       const found = page.locator(".copy");
       await until(`${shot}: "${title}" with "${wanted}"`, async () =>
         (await found.count()) === 1 && (await found.locator(".copy-title").textContent()) === title && (await buttons()) === wanted);
-      const all = await found.textContent();
+      // Two states after each other can have the same title and buttons.
+      let all = "";
+      const isSaid = async () => {
+        all = await found.textContent();
+        return texts.every((text) => all.includes(text));
+      };
+      await until(`${shot}: ${JSON.stringify(texts)}`, isSaid).catch(() => {});
       for (const text of texts) check(all.includes(text), `${shot}: "${text}" is not in "${all}"`);
       check(!/undefined|null|NaN|\bmove\b/i.test(all), `${shot}: ${all}`);
       const isBad = await found.locator(".copy-title").evaluate((one) => one.classList.contains("is-bad"));
