@@ -293,7 +293,7 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          ./scripts/ci-apt-update.sh
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
@@ -404,7 +404,7 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+          ./scripts/ci-apt-update.sh
           sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \

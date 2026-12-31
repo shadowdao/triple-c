@@ -1,7 +1,7 @@
 #!/bin/bash
 # For the jobs of .gitea/workflows/web.yml: what they build with.
 set -euo pipefail
-sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get update
+"$(dirname "$0")/../../scripts/ci-apt-update.sh"
 sudo env NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y \
   build-essential pkg-config curl jq python3
 # The tests make their SSH keys with it. A runner that has it keeps its own.

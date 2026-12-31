@@ -188,8 +188,9 @@ class Format(Test):
             data, kept = unpacked(data), unpacked(kept)
             if name == "hostile/cut-off.tar.gz":
                 # And so end elsewhere.
-                ((data, is_whole), _), ((kept, _), _) = data, kept
-                self.assertFalse(is_whole)
+                ((data, is_whole), rest), ((kept, kept_is_whole), kept_rest) = data, kept
+                self.assertEqual([is_whole, rest, kept_is_whole, kept_rest], [False, b"", False, b""])
+                self.assertGreater(min(len(data), len(kept)), 100)
                 data, kept = data[: len(kept)], kept[: len(data)]
             self.assertEqual(kept == data, True, name)
 
