@@ -451,8 +451,8 @@ If you use Triple-C on your computer, you can bring the conversations of a proje
 
 **What comes:** conversations, Claude's notes and plans, and your own skills, agents and commands. **What does not come:** your logins.
 
-**The files of the project** come too, if your service offers it: the app then has a step for them. If it does not, get them with Git, best
-before you copy.
+**The files of the project** come too: the app has a step for them, in which you choose. If it has none, update the app. If it says that
+this service cannot take files, an administrator has switched that off: get them with Git, best before you copy.
 
 1. Here: press **Copy a project here…** at a system that runs, and then **Copy the line**.
 2. In the app: choose "Copy to Triple-C Web" in the menu of the project, and paste the line.

@@ -1,7 +1,7 @@
 # Copy to Triple-C Web: format 2, with the files of the project
 
 Date: 2026-12-29
-Status: version 2. The program and the service know it. The service offers it to nobody yet, see
+Status: version 2. The program, the service and the app know it. Somebody can switch it off, see
 [Whether a service offers it](#whether-a-service-offers-it).
 
 Format 2 brings everything that [format 1](2026-12-28-web-move-format.md) brings, and the files of the project in
@@ -540,11 +540,10 @@ As with `brings`, nothing there does not mean harmless: a `Makefile` or a `packa
 
 ## Whether a service offers it
 
-**It does not, until all parts are there.** `TCW_COPY_FILES=true` in the environment of the service switches it on. It is off by default,
-in no guide and on no page, and is there for tests only. When the app and the page can do their part, it goes away, and every service offers
-format 2.
+**It does, unless somebody has switched it off** with `TCW_COPY_FILES=false` in the environment of the service. It was off until the app and
+the page could do their part.
 
-While it is off, the service is as it was: it sends the program without its second part, so `formats` is `[1]`, a plan of format 2 and
+While it is off, the service is as it was before format 2: it sends the program without its second part, so `formats` is `[1]`, a plan of format 2 and
 `look` are `409` `other_format`, pieces come one after another, and no answer has a key that it did not have. A move of format 2 that has
 begun is brought to its end all the same, and can be taken back. Its app is still offered both formats, and can send its plan again. One that is not in the
 database (it may be older than the system) is in nobody's way either.

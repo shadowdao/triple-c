@@ -61,9 +61,8 @@ pub struct Config {
     pub ecs_path: Option<EcsPath>,
     /// Where the helper that wakes the computers of backends listens. `None`: nobody can.
     pub wake_socket: Option<PathBuf>,
-    /// Whether copies from the desktop app can bring the files of the project too. **It is not
-    /// for people yet**, so it is in no guide and off unless it is set: neither the app nor the
-    /// page can do anything with it. See "Whether a service offers it" in
+    /// Whether copies from the desktop app can bring the files of the project too. They can,
+    /// unless it is switched off. See "Whether a service offers it" in
     /// `docs/superpowers/specs/2026-12-29-web-move-format-2.md`.
     pub copies_files: bool,
 }
@@ -283,7 +282,7 @@ impl Config {
             voice_ca: vars.certificates("TCW_VOICE_CA")?,
             ecs_path,
             wake_socket: vars.wake_socket()?,
-            copies_files: vars.is_on("TCW_COPY_FILES")?,
+            copies_files: vars.is_on_or("TCW_COPY_FILES", true)?,
         })
     }
 }
@@ -317,8 +316,13 @@ impl<F: Fn(&str) -> Option<String>> Vars<F> {
 
     /// What is off if nothing is said.
     fn is_on(&self, name: &str) -> Result<bool, String> {
+        self.is_on_or(name, false)
+    }
+
+    fn is_on_or(&self, name: &str, unset: bool) -> Result<bool, String> {
         match self.optional(name)?.as_deref() {
-            None | Some("false") => Ok(false),
+            None => Ok(unset),
+            Some("false") => Ok(false),
             Some("true") => Ok(true),
             Some(_) => Err(format!("{name} must be true or false")),
         }
@@ -764,10 +768,11 @@ mod tests {
         }
     }
 
-    /// Nothing that people see can do anything with it yet.
     #[test]
-    fn copies_bring_no_files_unless_that_is_set() {
-        assert!(!load(&vars()).unwrap().copies_files);
+    fn copies_bring_files_unless_that_is_switched_off() {
+        assert!(load(&vars()).unwrap().copies_files);
+        // As Compose passes on what is not in `.env`.
+        assert!(load(&with("TCW_COPY_FILES", "")).unwrap().copies_files);
         assert!(!load(&with("TCW_COPY_FILES", "false")).unwrap().copies_files);
         assert!(load(&with("TCW_COPY_FILES", "true")).unwrap().copies_files);
     }

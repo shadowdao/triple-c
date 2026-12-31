@@ -250,8 +250,9 @@ async fn as_an_older_app(copies_files: bool) -> Vec<(StatusCode, Value)> {
         for name in ["free", "workspace_free", "until", "system"] {
             said.remove(name);
         }
-        if said.contains_key("formats") {
-            said.remove("formats");
+        if let Some(formats) = said.remove("formats") {
+            // It looks for its own.
+            assert_eq!(formats[0], 1);
         }
         at_once += usize::from(said.remove("at_once").is_some());
     }

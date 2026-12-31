@@ -560,7 +560,7 @@ was left as it was; that stays until you close it. On the page of the system you
 
 ### The files of the project
 
-If your service offers it, the dialog has a step more, **Files of the project**. You choose folders there, and they come as they
+The dialog has a step for them, **Files of the project**. You choose folders there, and they come as they
 are now, also with work that is not committed. The folders here stay as they are.
 
 - **What looks like a key or a password is not ticked**, such as `.env`. Tick only what you need there. This search is a help and no
@@ -584,7 +584,7 @@ other with `git push` and `git pull`.
 
 | It says | What to do |
 |---|---|
-| This service cannot take files of the project | Copy the rest without files. An administrator can change that |
+| This service cannot take files of the project | It is older, or an administrator has switched that off. Copy the rest without files |
 | This code has been used or has ended | Get a new line in Triple-C Web |
 | The service cannot be reached | Check the address, and whether you need a VPN for it |
 | This computer does not trust the certificate | A company's own certificate authority has to be in the certificate store of this computer |
