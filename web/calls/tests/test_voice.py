@@ -304,7 +304,7 @@ class Carrying(Case):
         for rate, size in ((48000, PIECE), (24000, PIECE // 2)):
             page = Page(self, more=[str(rate)]).ready()
             page.sends(record(SOUND, piece(0, size)))
-            until(self.sound, "the first piece")
+            until(lambda: any((self.bin / "mic").read_bytes()), "the first piece")
             pid = self.stops("pacat")
             for number in range(60):
                 page.sends(record(SOUND, piece(number, size)))

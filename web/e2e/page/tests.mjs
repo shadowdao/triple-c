@@ -17763,6 +17763,7 @@ const TESTS = {
     await callSays(page, "In a call: talk on box", "muted");
     await until("silence goes out", () => calls[2].pieces.length > 5);
     check(calls[2].pieces.every((piece) => peakOf(piece) === 0), "it is heard");
+    check(await page.evaluate(() => heard.streams.at(-1).getTracks().every(({ enabled }) => !enabled)), "the microphone itself is on");
     // From another part of the page too: it is the same call.
     await page.evaluate(() => (location.hash = "#settings"));
     await leaves("elsewhere");
