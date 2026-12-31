@@ -1148,10 +1148,11 @@ async fn twenty_terminals_at_once_leave_room_for_the_pages() {
         let mut in_use = 0;
         for _ in 0..30 {
             assert_eq!(session.get("/api/me").await.status, StatusCode::OK);
+            // One that has its answer may still have to be given back, when the next begins.
             let of_agents: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity
                  WHERE application_name = current_setting('application_name')
-                     AND query LIKE 'WITH words%' AND state <> 'idle'",
+                     AND query LIKE 'WITH words%' AND state = 'active'",
             )
             .fetch_one(&pool)
             .await
