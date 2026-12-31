@@ -1162,12 +1162,23 @@ const TESTS = {
       return readFileSync(await (await coming).path());
     };
     const asked = await menu(page, "shop");
+    // The second press of a double click comes just when the question does.
+    await page.evaluate(() => {
+      new MutationObserver((_, observer) => {
+        const button = [...document.querySelectorAll("dialog button")].find((one) => one.textContent === "Leave them out");
+        if (!button) return;
+        observer.disconnect();
+        button.click();
+        window.wasPressed = true;
+      }).observe(document.body, { childList: true, subtree: true });
+    });
     await button(asked, "Download as .zip").click();
     await sees(page, "The names of 2 files in it look as if there were a key or a password in them. A download leaves a copy on this device.");
     const names = await asked.getByRole("listitem").allTextContents();
     check(names.join() === ".env,certs/server.pem", names.join());
     await hasFocus(page, "Leave them out");
-    check(gets() === 0, "it came without an answer");
+    check(await page.evaluate(() => window.wasPressed), "nothing was pressed");
+    check((await asked.isVisible()) && gets() === 0, "it came without an answer");
     await shoot(page, "zip-keys");
     const without = await got(asked, "Leave them out");
     check(without.includes("shop/a.txt") && !without.includes("shop/.env") && !without.includes("server.pem"), "a key is in it");

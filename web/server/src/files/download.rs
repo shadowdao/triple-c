@@ -18,7 +18,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 use uuid::Uuid;
 
 use super::program::Sending;
-use super::{FolderLink, Link, Problem, Refused, MOST_ZIP};
+use super::{FolderLink, Link, Problem, Refused};
 use crate::agent::{AgentClient, AgentError};
 use crate::hub::{Hub, TerminalRoom};
 use crate::memory::{NoPlace, Places, Taken};
@@ -37,6 +37,8 @@ pub struct FileTiming {
     pub most: Pace,
     /// While the person types in a terminal.
     pub quiet: Pace,
+    /// The most that can come of a folder.
+    pub most_zip: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +69,8 @@ impl Default for FileTiming {
                 ahead: 32 << 10,
                 piece: PIECE,
             },
+            // 4 GB of files, which may not get smaller, and what a zip has around 50,000 of them.
+            most_zip: (4 << 30) + (512 << 20),
         }
     }
 }
@@ -246,7 +250,7 @@ impl Download {
         let program = Sending::pack(agent, room, &link.folder, link.leaves).await?;
         Ok(Download {
             program,
-            left: MOST_ZIP,
+            left: timing.most_zip,
             is_open: true,
             owner,
             next: downloads.next(owner),

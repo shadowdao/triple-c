@@ -315,10 +315,6 @@ pub async fn look(agent: &AgentClient, file: &RawPath) -> Result<State, ApiError
     }
 }
 
-/// The most that can come of a folder: 4 GB of files, which may not get smaller, and what a zip
-/// has around 50,000 of them.
-pub(crate) const MOST_ZIP: u64 = (4 << 30) + (512 << 20);
-
 /// What a zip of a folder would have in it, if there can be one.
 pub async fn weigh(agent: &AgentClient, folder: &RawPath) -> Result<Weighed, ApiError> {
     if !folder.fits_link() {

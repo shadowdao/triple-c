@@ -1115,6 +1115,48 @@ os._exit({code})"
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_zip_that_is_ready_before_the_browser_takes_it_is_whole() {
+    let world = World::new().await;
+    world.folder("shop");
+    let link = world.weighed("shop").await["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Gives what it is asked for, and ends well once nobody asks for a while: the browser takes
+    // nothing. By the time that it does, nobody is there who could be asked for more.
+    world.tree.knobs().instead = Some(
+        "import os, select
+os.write(1, b'{\"ok\":true}\\n')
+while select.select([0], [], [], 3)[0]:
+    for line in os.read(0, 4096).split():
+        rest = int(line)
+        while rest:
+            rest -= os.write(1, bytes(rest))
+os._exit(0)"
+            .into(),
+    );
+    let mut answer = world.get(&link, &[]).await;
+    world.has_ended(Duration::from_secs(60)).await;
+    let (came, is_whole) = answer.pieces().await;
+    assert!(is_whole, "after {} bytes", came.len());
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_than_a_folder_can_give_is_not_the_whole() {
+    let world = World::with(|state| state.file_timing.most_zip = 100_000).await;
+    world.folder("shop");
+    let noise = (0..200_000).map(|_| rand::random()).collect::<Vec<u8>>();
+    world.write("shop/noise", &noise);
+    let said = world.weighed("shop").await;
+    let mut answer = world.get(said["url"].as_str().unwrap(), &[]).await;
+    let (came, is_whole) = answer.pieces().await;
+    assert_eq!((came.len(), is_whole), (100_000, false));
+    world.has_ended(Duration::from_secs(5)).await;
+    world.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn after_a_cancel_nothing_is_packed_any_more() {
     let world = World::new().await;
     let answer = world.packing().await;
