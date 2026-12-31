@@ -3111,7 +3111,7 @@ page without a sign-in.
   the action *Allow* for paths that begin with `/api/move/bundles/` before the managed rules, or count that rule and those
   that look into the body for this path only. A limit on requests for each address has to allow 2400 a minute
   for `/api/move`, and more if several people copy from behind one address. If it answers 429, the copy only gets slower; if it
-  answers 403, the copy ends after a few tries.
+  answers 403, the copy stops after a few tries, and goes on with *Continue* once that is changed.
 - **A 401 with `"code": "copy_pass_ended"`** comes only from these routes: the pass or the code that the app sent is good for nothing.
   Whether it is unknown, used up or ended is not said. A 401 without it means that neither arrived as the app sends it.
 - What a proxy itself refuses has no code of the service's, so the app can only say that something in between did not let it through.
@@ -3843,7 +3843,8 @@ it does not start on a database that the newer version has changed. What was sav
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
 **To go back to the version whose copies from the desktop app could not bring the files of a project**, no backup is needed, as
-long as no later version has changed the database. **First finish, cancel or take back every copy that brings files**: the older
+long as no later version has changed the database. **First finish, cancel or take back every copy that brings files**, with
+its system running, and wait until its page says that this is done: the older
 version cannot go on with one or take it back, and what it left in a system stays there, in `/workspace/.triple-c-moves`, and can be as
 large as the project. So set `TCW_COPY_FILES=false` before that, and no new one begins. Then stop
 the service (`docker compose stop web`), and in the database run
