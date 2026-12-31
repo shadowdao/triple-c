@@ -24,6 +24,8 @@ const MOST_PAGES = 2000;
 // Those that nobody wants to see in the list any more, by ID, in this browser.
 const HIDDEN_COPIES = "hidden-copies";
 const MOST_HIDDEN = 200;
+// So long without a new step, and it does not only take long.
+const STANDS_STILL = 60 * 60 * 1000;
 
 const THE_APP = "In Triple-C on your computer, open the menu of the project and press “Copy to Triple-C Web”.";
 const GIVE_TO_NOBODY =
@@ -65,12 +67,69 @@ const BRINGS = new Map([
   ["unclear", "something that could not be read for sure"],
 ]);
 
+// What of the files of a project can run something by itself.
+const RUNS_BY_ITSELF = new Map([
+  ["claude-settings", "settings of Claude Code"],
+  ["mcp", "MCP servers, which are programs that Claude starts"],
+  ["vscode-tasks", "tasks of VS Code"],
+  ["envrc", ".envrc, with commands that run when somebody enters the folder"],
+  ["mise", "mise.toml, with commands that run when somebody enters the folder"],
+  ["code-workspace", "a workspace of VS Code, with tasks or settings"],
+  ["bare-repository", "a Git repository without files, whose settings can run something"],
+  ["claude-skill", "a skill for Claude"],
+  ["claude-agent", "an agent for Claude"],
+  ["claude-command", "a command for Claude"],
+]);
+
+// What Git finds in a folder that is another thing than on the computer.
+const DIFFERS = new Map([
+  ["head", "the current commit"],
+  ["branch", "the branch that is in use"],
+  ["branches", "the branches"],
+  ["stashes", "the stashes"],
+  ["changed", "which files are changed"],
+  ["new", "which files are new"],
+  ["fsck", "something is damaged"],
+  ["tie", "its tie to its repository"],
+  ["git", "Git could not look"],
+  ["memory", "Git needed too much memory"],
+  ["time", "Git needed too long"],
+]);
+
+// Why the files of a folder came without their history.
+const NO_HISTORY = new Map([
+  ["index", "Git's list of files has a path in it that is not allowed"],
+  ["replace", "it has commits that take the place of others"],
+  ["git", "Git could not read it here"],
+  ["memory", "Git needed too much memory"],
+  ["time", "Git needed too long"],
+  ["no-repository", "the history of the repository that it belongs to did not come"],
+]);
+
+// Why a folder is not in its place.
+const NOT_PLACED = new Map([
+  ["damaged", "It did not arrive whole."],
+  ["in-the-way", "No name was free for it."],
+  ["no-repository", "The repository that it belongs to could not be put into its place."],
+  ["lost", "Somebody removed it here before it had its place."],
+  ["unknown", "The system does not know what became of it. Look in this folder yourself: what is there is yours, and stays."],
+]);
+
+// Why something of the files stayed when the copy was taken back.
+const STAYED = new Map([
+  ["in-use", "It stayed, because a program is working in it. Close its terminals, then take it back once more."],
+  ["changed", "It stayed, because something in it was changed, added or removed."],
+  ["borrowed", "It stayed, because another repository uses its history."],
+  ["unsure", "It stayed, because it could not be found out whether something was changed. You can try once more."],
+]);
+
 const LEFT = new Map([
   ["other", "Another one of this name is here, and stays as it is."],
   ["left-out", "There are notes here already, and it was chosen in the app to leave these out."],
   ["in-the-way", "Something else is in its place, and stays there."],
   ["no-conversation", "The conversation that it belongs to did not come."],
   ["damaged", "It is damaged."],
+  ["repository", "With it, the whole workspace would become a Git repository."],
 ]);
 
 // One, and several.
@@ -82,7 +141,10 @@ const THINGS = new Map([
   ["agent", ["agent", "agents"]],
   ["command", ["command", "commands"]],
   ["instructions", ["file with instructions", "files with instructions"]],
+  ["folder", ["folder of the project", "folders of the project"]],
+  ["file", ["file beside the folders", "files beside the folders"]],
 ]);
+const isOfProject = ({ kind }) => kind === "folder" || kind === "file";
 
 const inOne = (texts) => new Intl.ListFormat("en").format(texts);
 const severalOf = (count, [one, several]) => `${count.toLocaleString("en")} ${count === 1 ? one : several}`;
@@ -105,6 +167,8 @@ function thingsWith(placed, status) {
 const isHalfPlaced = (copy) => copy.is_placing && !copy.placed && !copy.back;
 const isStuck = (copy) => isHalfPlaced(copy) && Boolean(copy.failure);
 const isComing = (copy) => copy.state === "waiting" || copy.state === "open" || Boolean(copy.work) || isHalfPlaced(copy);
+// Whether files of the project have come, or could not get their place.
+const hasFiles = ({ placed }) => Boolean(placed?.counts?.folder || placed?.counts?.file);
 const isQuiet = ({ used_at }, now) => now - new Date(used_at) > QUIET;
 // Whether something went wrong that somebody can do something about, or that is still tried.
 // That it had failed once is kept also of one that has ended since.
@@ -133,11 +197,34 @@ function isGoingOn(copy, { now, trouble }) {
   return copy.state === "waiting" || Boolean(copy.work) || !isQuiet(copy, new Date(now));
 }
 
-function whyItFailed({ error, needed, free }) {
-  const text = FAULTS.get(error) ?? "The system could not do it.";
+const DISKS = new Map([
+  ["home", "There is not enough room on the disk with the home folder of the system."],
+  ["workspace", "There is not enough room on the disk with the projects of the system."],
+]);
+
+function whyItFailed({ error, needed, free, disk }) {
+  const text = (error === "no-room" && DISKS.get(disk)) || (FAULTS.get(error) ?? "The system could not do it.");
   if (error !== "no-room") return text;
   const room = needed ? `${amount(needed)} are needed, and ${amount(free ?? 0)} are free.` : "";
   return `${text} ${room} Delete what you do not need any more, in a terminal.`.replace("  ", " ");
+}
+
+// How far each was when it last did something, since this page is open.
+const lastSteps = new Map();
+
+// What there is to say of how much is done: only that it goes on, since nobody knows how much
+// there will be. Only a copy with files of the project says it.
+function howItGoesOn({ id, steps, work }, now) {
+  if (steps === undefined) {
+    lastSteps.delete(id);
+    return null;
+  }
+  const last = lastSteps.get(id);
+  if (last?.steps !== steps || last.work !== work) lastSteps.set(id, { steps, work, since: now });
+  else if (now - last.since >= STANDS_STILL) {
+    return "Nothing has happened for about an hour. Restarting the system helps then: what has come is kept, and it goes on by itself.";
+  }
+  return `${severalOf(steps, ["step", "steps"])} so far. Git checks the folders, which can take long with a large repository.`;
 }
 
 // Says how a copy is: a title, sentences, what the system says of a failure, and what can be
@@ -152,13 +239,19 @@ function describeCopy(copy, { now: at, trouble }) {
     can,
     isBad: isInTrouble(copy),
   });
+  const goesOn = !trouble && work && howItGoesOn(copy, now);
   const waits = trouble && `This waits: ${sentence(trouble.error)}`;
   if (back) {
     const gone = back.removed > 0 ? `${severalOf(back.removed, ["file was", "files were"])} removed.` : "There was nothing to remove.";
     const stays =
-      back.stayed > 0 && `${severalOf(back.stayed, ["thing stays, because it was", "things stay, because they were"])} changed since.`;
+      back.stayed > 0 &&
+      (copy.can_take_back_again
+        ? `${severalOf(back.stayed, ["thing stays", "things stay"])}.`
+        : `${severalOf(back.stayed, ["thing stays, because it was", "things stay, because they were"])} changed since.`);
     const unknown = back.unknown > 0 && `It is not known what became of ${severalOf(back.unknown, ["more", "more"])}. Whatever of that is here stays.`;
-    return is("A copy was taken back", [gone, stays, unknown], placed ? { show: true } : {});
+    const again = copy.can_take_back_again && "“Show what came” says why. You can take it back once more.";
+    if (work === "take-back") return is("The copy is being taken back once more", [waits, goesOn, "It goes on if you close this page."]);
+    return is("A copy was taken back", [gone, stays, unknown, again], { show: Boolean(placed), back: Boolean(copy.can_take_back_again) });
   }
   if (failure?.work === "take-back") {
     const isOver = failure.error === "gone";
@@ -169,7 +262,7 @@ function describeCopy(copy, { now: at, trouble }) {
         : "What is here of it stays until you try again.";
     return is("The copy could not be taken back", [whyItFailed(failure), next], { back: !isOver, show: Boolean(placed) && !isOver });
   }
-  if (work === "take-back") return is("The copy is being taken back", [waits, "It goes on if you close this page."]);
+  if (work === "take-back") return is("The copy is being taken back", [waits, goesOn, "It goes on if you close this page."]);
   if (placed) {
     const [came, same, kept, failed] = ["placed", "same", "kept", "failed"].map((status) => thingsWith(placed, status));
     return is(
@@ -191,7 +284,7 @@ function describeCopy(copy, { now: at, trouble }) {
   if (is_placing) {
     if (!failure) {
       const how = "It goes on without the app too, and if you close this page. It is too late to cancel it. You can take it back afterwards.";
-      return is("The project is being put into its place", [waits, how]);
+      return is("The project is being put into its place", [waits, goesOn, how]);
     }
     return is(
       "The copy could not be put into its place",
@@ -418,9 +511,11 @@ function addCopies(above, actions, system, isInList) {
           ? `This goes: of ${came}, all that nobody has changed since. So does the line about the notes in MEMORY.md.`
           : "This goes: whatever is in its place already and nobody has changed since.",
         "This stays: each conversation that was continued here, and whatever else was changed or added to.",
+        hasFiles(copy) &&
+          "A folder of the project goes only if nothing in it was changed, added or removed. Otherwise all of it stays. Close the terminals and programs that work in these folders first.",
         "A conversation that is open in Claude now goes too if nothing was written in it since the copy. Close it first, or write something in it if it is to stay.",
         `What was here before stays too. ${UNTOUCHED}`,
-      ],
+      ].filter(Boolean),
       action: "Take it back",
       doing: "Taking it back",
       isDanger: true,
@@ -552,8 +647,10 @@ function askForCopy(system, path, watch, takeBack) {
   const dialog = added(document.body, "dialog", "", "confirm copying");
   const heading = added(dialog, "h2", `Copy a project into ${system.name}`);
   dialog.ariaLabelledByElements = [heading];
-  const what = "Its conversations come, with Claude's notes, plans, and your own skills, agents and commands. Its files do not.";
-  added(dialog, "p", `${what} ${UNTOUCHED}`);
+  const knows = "Its conversations come, with Claude's notes, plans, and your own skills, agents and commands";
+  const what = added(dialog, "p", "");
+  const sayWhat = () => setText(what, `${knows}${watch.now()?.with_files ? ", and the folders of the project that you choose in the app." : ". Its files do not."} ${UNTOUCHED}`);
+  sayWhat();
   const how = added(dialog, "div", "", "with-code");
   how.hidden = true;
   const steps = added(how, "ol", "");
@@ -610,6 +707,7 @@ function askForCopy(system, path, watch, takeBack) {
   const draw = () => {
     if (!isHere()) return;
     const found = watch.now();
+    sayWhat();
     if (isBusy || !found) return;
     if (inTheWay) return drawInTheWay(found);
     if (!copyId) return;
@@ -836,10 +934,11 @@ const GROUPS_THAT_CAME = [
   { title: "Taken back, and not here any more", has: ({ back }) => back === "removed" },
   {
     title: "These can run something",
-    about: "Claude uses them as if you had written them here. This is what was seen in them. It is no guarantee that there is nothing else.",
-    has: (item) => isBrought(item) && item.brings?.length > 0,
+    about: "Claude and other programs use them as if you had written them here. This is what was seen in them. It is no guarantee that there is nothing else.",
+    has: (item) => isBrought(item) && (item.brings?.length > 0 || item.runs?.length > 0),
     isWhole: true,
   },
+  { title: "Folders and files of the project", has: (item) => isBrought(item) && isOfProject(item) },
   { title: "Conversations", has: (item) => item.kind === "conversation" && ["placed", "same"].includes(item.status) },
   { title: "Claude's notes, and instructions", has: (item) => isBrought(item) && ["memory", "instructions"].includes(item.kind) },
   { title: "Plans, skills, agents and commands", has: isBrought },
@@ -848,7 +947,47 @@ const GROUPS_THAT_CAME = [
   { title: "Could not be put into place", has: () => true },
 ];
 
+// The same of a folder of the project, or of a file beside the folders.
+function whatOfProject(item) {
+  const { kind, status, why, to, files, bytes, repositories, git, filtered, differs, differs_more, history, runs, back, back_why, left, rest } = item;
+  const said = [];
+  if (status === "placed") {
+    const parts = [severalOf(files, ["file", "files"]), amount(bytes)];
+    if (repositories > 0) parts.push(severalOf(repositories, ["Git repository", "Git repositories"]));
+    if (git?.branch) said.push([`${parts.join(", ")}, on the branch `, git.branch, "."]);
+    else said.push(`${parts.join(", ")}.`);
+  }
+  if (runs?.length > 0) said.push(`It has ${inOne(runs.map((word) => RUNS_BY_ITSELF.get(word) ?? "something that this page does not know"))}.`);
+  if (to && status === "placed" && why === "taken") said.push(["There was something of this name here, which stays as it is. So it is beside it, in ", to, "."]);
+  if (to && status === "placed" && why === "differs") said.push(["Git finds something else in it than on the computer, so it is in ", to, ". Look at it before you go on with it."]);
+  for (const { repository, what } of differs ?? []) said.push(["In ", repository, ` this is different: ${inOne(what.map((word) => DIFFERS.get(word) ?? "something else"))}.`]);
+  if (differs_more > 0) said.push(`${severalOf(differs_more, ["more repository differs", "more repositories differ"])}.`);
+  if (history) said.push(`Its files came without their Git history: ${NO_HISTORY.get(history) ?? "Git could not take it"}.`);
+  if (filtered > 0) said.push(`${severalOf(filtered, ["file is", "files are"])} kept by Git LFS. If they are only short texts here, install git-lfs in the system.`);
+  if (status === "kept") said.push(LEFT.get(why) ?? "What was here stays as it is.");
+  if (status === "failed") said.push((kind === "folder" && NOT_PLACED.get(why)) || LEFT.get(why) || `The system could not put it there${/^[A-Z0-9]+$/.test(why ?? "") ? ` (${why})` : ""}.`);
+  const where = to ?? item.name;
+  if (back === "removed") said.push("It was taken back.");
+  if (back === "gone") said.push("It was moved or removed before the copy was taken back.");
+  if (back === "stayed") {
+    const some = severalOf(left ?? 0, ["file is", "files are"]);
+    if (back_why === "left") said.push([`Most of it was removed. ${some} still here, because of a change, in `, where, "."]);
+    else if (back_why === "given-up") said.push([left ? `Taking it back did not come to its end. ${some} still here, in ` : "Taking it back did not come to its end. What is still here is in ", where, "."]);
+    else said.push(STAYED.get(back_why) ?? "It stayed when the copy was taken back.");
+  }
+  if (rest) said.push(["Some files could not go back into their folder. They are in ", rest, ". Nobody removes them there."]);
+  return said;
+}
+
+// Whether somebody should know of it, or do something about it.
+const isToBeRead = (item) =>
+  item.brings?.length > 0 ||
+  item.pointer === false ||
+  item.status === "failed" ||
+  (isOfProject(item) && Boolean(item.runs?.length || item.to || item.differs?.length || item.history || item.back === "stayed" || item.rest));
+
 function whatOf(item) {
+  if (isOfProject(item)) return whatOfProject(item);
   const { kind, status, why, to, pointer, brings, about, back } = item;
   const said = [];
   if (brings?.length > 0) said.push(`It brings ${inOne(brings.map((word) => BRINGS.get(word) ?? "something that this page does not know"))}.`);
@@ -919,7 +1058,8 @@ function showWhatCame(system, path, isConnected) {
     const text = added(row, "div", "");
     const isTalk = kind === "conversation";
     const title = isTalk ? about?.title ?? "Without a title" : name;
-    if (!isTalk) added(text, "span", `${THINGS.get(kind)?.[0] ?? kind} `, "seen");
+    // Of these the group says it.
+    if (!isTalk && !(isOfProject(item) && isBrought(item) && !item.runs?.length)) added(text, "span", `${isOfProject(item) ? kind : (THINGS.get(kind)?.[0] ?? kind)} `, "seen");
     added(text, "bdi", title, "title");
     if (isTalk && (about?.cwd || about?.last)) {
       const where = added(text, "p", "", "seen");
@@ -927,7 +1067,7 @@ function showWhatCame(system, path, isConnected) {
       where.append(`${about.cwd && about.last ? ", " : ""}${about.last ? moment(about.last) : ""}`);
     }
     for (const said of whatOf(item)) {
-      const line = added(text, "p", "", item.brings?.length > 0 || item.pointer === false || item.status === "failed" ? "why" : "seen");
+      const line = added(text, "p", "", isToBeRead(item) ? "why" : "seen");
       if (typeof said === "string") line.textContent = said;
       else {
         const [before, path, after] = said;

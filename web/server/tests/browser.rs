@@ -260,6 +260,7 @@ in_a_browser! {
     copies_of_a_system_that_is_away_are_still_looked_at
     a_copy_that_is_over_can_be_hidden
     each_state_of_a_copy_is_said_in_words
+    files_of_a_project_that_come_with_a_copy_are_said_in_words
     cancelling_and_taking_back_ask_first_and_say_what_goes
     what_a_copy_has_brought_is_listed_as_text
     copies_are_looked_at_gently
