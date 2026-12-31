@@ -1012,6 +1012,24 @@ print(json.dumps({one: zip.read(one).decode('latin-1') for one in zip.namelist()
 
 const NOT_HERE: &str = "What is not in this zip.txt";
 
+/// A folder makes room for a call as a file does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zip_makes_room_for_a_call_on_its_system() {
+    let world = World::new().await;
+    let hub = world.setup.state.hub.clone();
+    let is_called = || hub.agent(world.system).unwrap().is_called();
+    let mut answer = world.packing().await;
+    let size = takes(&mut answer).await;
+    assert!(size > 2 << 20, "{size}");
+    // What was on its way by then still comes.
+    is_called();
+    takes(&mut answer).await;
+    is_called();
+    let size = takes(&mut answer).await;
+    assert!(size > 0 && size < 2 << 20, "{size}");
+    world.setup.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_comes_as_a_zip_with_a_list_of_what_is_not_in_it() {
     let world = World::new().await;

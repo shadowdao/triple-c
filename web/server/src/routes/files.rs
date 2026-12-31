@@ -396,7 +396,7 @@ pub async fn zip(
                 &agent,
                 of_stream,
                 &link,
-                user.id,
+                (user.id, system),
                 (&state.downloads, &state.hub),
                 (state.file_timing, state.terminal_timing.stuck),
             );

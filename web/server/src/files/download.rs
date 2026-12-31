@@ -241,6 +241,7 @@ impl Download {
             left: part.1 - part.0,
             is_open: false,
             owner,
+            system,
             next: downloads.next(owner),
             hub: hub.clone(),
             timing,
@@ -253,7 +254,7 @@ impl Download {
         agent: &AgentClient,
         room: TerminalRoom,
         link: &FolderLink,
-        owner: Uuid,
+        (owner, system): (Uuid, SystemId),
         (downloads, hub): (&Downloads, &Hub),
         (timing, stuck): (FileTiming, Duration),
     ) -> Result<Download, Refused> {
