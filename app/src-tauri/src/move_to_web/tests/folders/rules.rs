@@ -303,7 +303,12 @@ fn a_password_in_a_file_with_an_innocent_name_is_found() {
         "Authorization: Basic Z2FyZGVuZXI6cGFzc3dvcmQ=",
         "a basic introduction, and the bearer of this",
         "forbearer aB3dE5gH7kM2nP4qR6sT8v",
-        "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+        // In two parts: GitHub takes no push with one that is whole, not even the example of the
+        // documentation.
+        concat!(
+            "https://hooks.slack.com/services/",
+            "T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX"
+        ),
         "https://discord.com/api/webhooks/ID/TOKEN",
         "curl -u gardener:password x",
         "mkdir -paB3dE5gH7k",

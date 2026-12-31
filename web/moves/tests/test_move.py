@@ -11,7 +11,6 @@ It runs with any Python from 3.9 on: run.sh does that.
 import ast
 import contextlib
 import errno
-import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -27,6 +26,7 @@ import time
 import types
 import unittest
 import unittest.mock
+import zlib
 from collections import Counter
 from contextlib import redirect_stdout
 from io import StringIO
@@ -167,6 +167,16 @@ class Test(unittest.TestCase):
         return path
 
 
+def unpacked(data):
+    """What is in each archive and whether that has its end, and at last what is none."""
+    found = []
+    while data.startswith(b"\x1f\x8b"):
+        archive = zlib.decompressobj(wbits=31)
+        found.append((archive.decompress(data), archive.eof))
+        data = archive.unused_data
+    return [*found, data]
+
+
 class Format(Test):
     def test_the_samples_are_those_that_are_made_here(self):
         there = {str(path.relative_to(archives.SAMPLES)) for path in archives.SAMPLES.rglob("*.gz")}
@@ -174,9 +184,13 @@ class Format(Test):
         self.assertEqual(there, set(made))
         for name, data in made.items():
             kept = (archives.SAMPLES / name).read_bytes()
-            # Packed they may differ, with another zlib.
-            with contextlib.suppress(OSError, EOFError):
-                data, kept = gzip.decompress(data), gzip.decompress(kept)
+            # Packed they may differ, with another Python or zlib.
+            data, kept = unpacked(data), unpacked(kept)
+            if name == "hostile/cut-off.tar.gz":
+                # And so end elsewhere.
+                ((data, is_whole), _), ((kept, _), _) = data, kept
+                self.assertFalse(is_whole)
+                data, kept = data[: len(kept)], kept[: len(data)]
             self.assertEqual(kept == data, True, name)
 
     def test_the_good_samples_arrive_as_they_are(self):
