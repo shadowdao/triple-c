@@ -21,6 +21,18 @@ pub enum MoveError {
     TooMuch,
     /// There are more files, or longer names, than the app takes in.
     TooManyFiles,
+    /// The same for the folders of the project.
+    TooManyProjectFiles,
+    /// The same, and this folder has the most.
+    TooManyThings {
+        name: String,
+    },
+    /// What git says of this repository has no end.
+    TooMuchOfGit {
+        name: String,
+    },
+    /// What is chosen of the project is more than a copy can hold.
+    OverLimit(OverLimit),
     NothingChosen,
     /// The person has not said yes to what conversations can contain.
     NotAgreed,
@@ -37,6 +49,59 @@ pub enum MoveError {
     Disk {
         kind: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Limit {
+    /// Files and links.
+    Files,
+    Bytes,
+    /// Folders in folders.
+    Folders,
+    /// The length of all their paths.
+    Names,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverLimit {
+    pub what: Limit,
+    pub has: u64,
+    pub most: u64,
+    /// The folder that has the most of it.
+    pub name: String,
+}
+
+/// `1,234,567`
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut found = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            found.push(',');
+        }
+        found.push(digit);
+    }
+    found
+}
+
+impl std::fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let amount = |number: u64| match self.what {
+            Limit::Files => format!("{} files", grouped(number)),
+            Limit::Folders => format!("{} folders", grouped(number)),
+            Limit::Bytes => format!("{:.1} GB", number as f64 / 1e9),
+            Limit::Names => format!("{:.0} MB of names of folders", number as f64 / 1e6),
+        };
+        write!(
+            f,
+            "What you have chosen of the project's folders has {}, and one copy can hold {}. The most is in {}. \
+             Leave out something there, or copy it later by itself.",
+            amount(self.has),
+            amount(self.most),
+            self.name
+        )
+    }
 }
 
 impl std::fmt::Display for MoveError {
@@ -56,6 +121,25 @@ impl std::fmt::Display for MoveError {
             MoveError::TooManyFiles => {
                 "Claude's folder in this project has more files than can be looked through, so it cannot be copied."
             }
+            MoveError::TooManyProjectFiles => {
+                "This project's folders have more files than can be looked through, so they cannot be copied."
+            }
+            MoveError::TooManyThings { name } => {
+                return write!(
+                    f,
+                    "This project has more than 2,000,000 files and folders, so its folders cannot be looked through. \
+                     The most are in {name}. Folders that can be made again, such as node_modules, count too: \
+                     remove them, then look again."
+                )
+            }
+            MoveError::TooMuchOfGit { name } => {
+                return write!(
+                    f,
+                    "Git has more to say about the repository {name} than can be looked through, \
+                     so the project's folders cannot be copied."
+                )
+            }
+            MoveError::OverLimit(over) => return over.fmt(f),
             MoveError::NothingChosen => "Nothing is chosen that could be copied.",
             MoveError::NotAgreed => "What you have chosen can contain passwords and keys. Confirm that first.",
             MoveError::Changed { name } => {

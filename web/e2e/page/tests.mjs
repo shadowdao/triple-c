@@ -3589,7 +3589,11 @@ const TESTS = {
     await isRead(page);
     const pressAtOnce = (name) => page.evaluate((name) => new MutationObserver((_, all) => {
       const one = [...document.querySelectorAll("#pages button")].find((one) => one.textContent === name);
-      if (one) all.disconnect(), one.click();
+      if (!one) return;
+      all.disconnect();
+      one.click();
+      // The page counts from this press, and not from when the offer came.
+      globalThis.newSince = performance.now();
     }).observe(document.getElementById("pages"), { childList: true, subtree: true }), name);
     await pressAtOnce("Dismiss");
     await asksFor(page, CLAUDE);
@@ -3608,6 +3612,7 @@ const TESTS = {
     check((await dialog(page).count()) === 0 || !(await dialog(page).isVisible()), "a sign-in was begun");
     check(await finish.evaluate((one) => one === document.activeElement), "the keyboard has lost its place");
     await areOffered(page, "claude.example");
+    await isRead(page);
     await page.keyboard.press("Enter");
     await dialog(page).getByRole("heading", { name: "Finish a sign-in on box" }).waitFor();
   },
@@ -16528,6 +16533,25 @@ const TESTS = {
     await isAt(page, "Reading aloud");
   },
 
+  async a_browser_that_keeps_nothing_is_not_switched_on(world) {
+    const { way, open, context } = world;
+    await withVoices(context);
+    await context.addInitScript(() => {
+      const refuse = () => {
+        throw new Error("it is switched off");
+      };
+      Object.defineProperty(globalThis, "localStorage", { get: refuse });
+    });
+    const page = await open("#aloud");
+    const part = partOf(page, "Announcements");
+    await reads(part, "They are off.");
+    const asked = count(way, "PUT", "/api/me/voice/speaker");
+    await button(page, "Switch on for this device").click();
+    await reads(part, "This browser does not let this page keep anything, so this device cannot be switched on.");
+    await reads(part, "They are off.");
+    check(count(way, "PUT", "/api/me/voice/speaker") === asked, "the service was told that it speaks here");
+  },
+
   async one_device_speaks(world) {
     const { way, api } = world;
     const page = await readsAloud(world);
@@ -18053,11 +18077,17 @@ const TESTS = {
 
       const other = await world.open();
       await knowsOfWaking(other);
+      await other.evaluate(() => {
+        const open = window.open;
+        window.open = (...how) => (window.opened = open.apply(window, how));
+      });
       await button(other, "New terminal").click();
       await nameField(other).fill("unwanted");
       const [tab] = await Promise.all([context.waitForEvent("page"), button(other, "Create terminal").click()]);
       await until("it is looked", () => held.length === 2 * at + 2);
       await tab.close();
+      // The page hears of it from the browser, a moment later on a busy computer.
+      await until("the page can know it", () => other.evaluate(() => window.opened.closed));
       // Before the page looks whether the tab is there.
       held.at(-1)(answer);
       await sees(other, "The terminal was not created: its tab was closed.");

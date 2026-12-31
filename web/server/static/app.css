@@ -2504,24 +2504,24 @@ main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
     display: none;
   }
 
-  /* With this button there is no room for "Attached". Its sign has a shape for each. */
-  main:has(#write:not([hidden])) .bar {
+  /* There is no room for "Attached" beside the name. Its sign has a shape for each. */
+  main:has(#terminal:not([hidden])) .bar {
     padding-right: 2.5rem;
   }
 
-  main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) {
+  main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) {
     right: var(--space-1);
     gap: 0;
     padding-left: var(--space-2);
   }
 
-  main:has(#write:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) #status {
+  main:has(#terminal:not([hidden])) #notice:is([data-tone="ok"], [data-tone="busy"]) #status {
     overflow: hidden;
     width: 0.625rem;
     white-space: nowrap;
   }
 
-  main:has(#terminal:not([hidden])) #write:not([hidden]) + #finish {
+  main:has(#terminal:not([hidden])) #write:not([hidden]) ~ #finish {
     margin-right: 0;
   }
 }
@@ -2692,6 +2692,644 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
 
   #writing .keys {
     display: none;
+  }
+}
+
+/* The files of a system: a folder, and below it what is on its way into the system. */
+
+.files,
+.folder,
+.away {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+.files {
+  margin-top: var(--space-4);
+  border-radius: var(--radius-panel);
+}
+
+.files.is-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: var(--space-2);
+}
+
+.away {
+  justify-items: start;
+}
+
+.away .none,
+.folder > .none {
+  max-width: 65ch;
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+}
+
+.folder > .none:empty,
+.folder > .hint:empty {
+  display: none;
+}
+
+.folder > button {
+  justify-self: start;
+}
+
+.crumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 0 calc(-1 * var(--space-1));
+  padding: 0;
+  list-style: none;
+}
+
+.crumbs li {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.crumbs li + li::before {
+  content: "/";
+  color: var(--text-secondary);
+}
+
+.crumb {
+  min-width: 2rem;
+  max-width: 100%;
+  padding: 0 var(--space-1);
+  border-color: transparent;
+  background: none;
+  color: var(--accent);
+  font-size: var(--text-body);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.crumb[aria-current] {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.places {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.entries {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-small);
+}
+
+.entries th {
+  padding: var(--space-1) var(--space-2);
+  color: var(--text-secondary);
+  font-weight: 400;
+  text-align: left;
+}
+
+.entries td {
+  padding: 0;
+  border-top: 1px solid var(--border-color);
+}
+
+.entries tbody tr:hover {
+  background: var(--bg-secondary);
+}
+
+.entries .of-name {
+  width: 100%;
+}
+
+.entries :is(.of-size, .of-time) {
+  padding: 0 var(--space-3);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.entries .of-size {
+  text-align: right;
+}
+
+.entry {
+  justify-content: flex-start;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 2.75rem;
+  padding: var(--space-2);
+  border-color: transparent;
+  background: none;
+  font-size: var(--text-body);
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+}
+
+.entry > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A folder and a sheet, drawn here, so that nothing has to be loaded. */
+.entry::before {
+  content: "";
+  flex: none;
+  width: 1.125rem;
+  height: 0.875rem;
+  background: var(--text-secondary);
+}
+
+.entry[data-kind="folder"]::before {
+  background: var(--accent);
+  clip-path: polygon(0 0, 40% 0, 52% 18%, 100% 18%, 100% 100%, 0 100%);
+}
+
+.entry:not([data-kind="folder"])::before {
+  width: 0.8125rem;
+  height: 1.0625rem;
+  margin: 0 0.15625rem;
+  clip-path: polygon(0 0, 65% 0, 100% 28%, 100% 100%, 0 100%);
+}
+
+.entry[data-kind="folder"] bdi {
+  font-weight: 600;
+}
+
+.leads {
+  color: var(--text-secondary);
+  font-size: var(--text-small);
+  font-weight: 400;
+}
+
+.entry .leads {
+  display: block;
+}
+
+.more-of {
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  border-color: transparent;
+  background: none;
+  color: var(--text-secondary);
+  font-size: var(--text-large);
+}
+
+.confirm.viewer {
+  width: min(70rem, calc(100vw - 2 * var(--space-4)));
+  max-width: none;
+}
+
+.viewer .content {
+  max-height: calc(100dvh - 14rem);
+  overflow: auto;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-control);
+  background: var(--bg-primary);
+}
+
+.viewer pre {
+  margin: 0;
+  padding: var(--space-3);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: var(--text-small);
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  white-space: pre-wrap;
+}
+
+.viewer canvas {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+/* Another folder is on its way, and this one takes no clicks any more. Not of one that is quick. */
+.entries.is-left {
+  opacity: 0.5;
+  transition: opacity 0.1s 0.3s;
+}
+
+/* It stays in sight while somebody looks through the folders. */
+.uploads {
+  position: sticky;
+  z-index: 5;
+  bottom: calc(-1 * var(--space-8));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  max-height: 50dvh;
+  margin-top: var(--space-6);
+  padding: var(--space-4);
+  overflow-y: auto;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-panel);
+  background: var(--bg-overlay);
+  font-size: var(--text-small);
+}
+
+.uploads-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+}
+
+.uploads.is-short {
+  padding-block: var(--space-2);
+}
+
+.is-short .uploads-head {
+  flex-wrap: nowrap;
+}
+
+.is-short .uploads-head .actions {
+  flex: none;
+}
+
+.uploads-head h2 {
+  font-size: var(--text-body);
+}
+
+.uploads-head h2:focus {
+  outline: none;
+}
+
+.uploads-head .actions {
+  margin-left: auto;
+}
+
+.uploads .lost:not([hidden]) {
+  justify-content: space-between;
+}
+
+.upload-rows:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  padding: 0;
+  list-style: none;
+}
+
+.upload {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-1) var(--space-4);
+  align-items: center;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-color);
+}
+
+.upload > :is(.title, .seen, .choice, progress) {
+  grid-column: 1;
+  overflow-wrap: anywhere;
+}
+
+.upload > .title {
+  font-weight: 600;
+}
+
+.upload > .actions {
+  grid-row: 1 / 4;
+  grid-column: 2;
+}
+
+.upload:is([data-state="asks"], [data-state="lost"]) > .seen {
+  color: var(--warning);
+}
+
+.upload[data-state="failed"] > .seen {
+  color: var(--error);
+}
+
+.upload[data-state="done"] > .seen {
+  color: var(--success);
+}
+
+main:has(#terminal:not([hidden])) :is(#files, #files-beside) {
+  flex: none;
+  order: 3;
+  min-height: 2rem;
+  margin-left: auto;
+}
+
+main:has(#terminal:not([hidden])) :is(#aloud, #write):not([hidden]) ~ :is(#files, #files-beside),
+main:has(#terminal:not([hidden])) #files-beside:not([hidden]) + #finish {
+  margin-left: 0;
+}
+
+/* On a phone, and beside a terminal. */
+@container files (max-width: 40rem) {
+  /* Size and time are below the name. */
+  .entries thead {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+
+  .entries tr {
+    display: grid;
+    grid-template-columns: fit-content(40%) minmax(0, 1fr) auto;
+    border-top: 1px solid var(--border-color);
+  }
+
+  .entries tbody {
+    display: block;
+  }
+
+  .entries,
+  .entries td {
+    display: block;
+    border: 0;
+  }
+
+  .entries .of-name {
+    grid-column: 1 / 3;
+  }
+
+  .entries .of-more {
+    grid-row: 1 / 3;
+    grid-column: 3;
+    align-self: center;
+  }
+
+  .entries :is(.of-size, .of-time) {
+    grid-row: 2;
+    padding: 0 0 var(--space-2);
+    text-align: left;
+  }
+
+  /* Below the name, not below its sign. */
+  .entries .of-size {
+    padding-left: 2.4375rem;
+  }
+
+  .entries .of-size:not(:empty) + .of-time {
+    padding-left: var(--space-3);
+  }
+
+  .upload {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .upload > .actions {
+    grid-row: auto;
+    grid-column: 1;
+  }
+
+  /* All of a row can be pressed, also below the name. */
+  .entries tbody tr {
+    position: relative;
+  }
+
+  .entry::after {
+    position: absolute;
+    inset: 0;
+    content: "";
+  }
+
+  .more-of {
+    position: relative;
+  }
+}
+
+@media (max-width: 40rem) {
+  .uploads {
+    bottom: calc(-1 * var(--space-6));
+    padding: var(--space-3);
+  }
+
+  .viewer .content {
+    max-height: calc(100dvh - 12rem);
+  }
+
+  /* There is only room for a sign. */
+  main:has(#terminal:not([hidden])) #files {
+    padding-inline: var(--space-2);
+  }
+
+  #files .whole {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+
+  #files::before {
+    width: 1.125rem;
+    height: 0.875rem;
+    background: currentcolor;
+    clip-path: polygon(0 0, 40% 0, 52% 18%, 100% 18%, 100% 100%, 0 100%);
+    content: "";
+  }
+}
+
+.files,
+.uploads {
+  container: files / inline-size;
+}
+
+/* Files beside a terminal. Where there is no room for that, their page is opened. */
+#files-beside {
+  display: none;
+}
+
+#beside:not([hidden]) {
+  position: absolute;
+  z-index: 5;
+  top: var(--bar-height);
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  padding: 0 var(--space-4) var(--space-4);
+  overflow-y: auto;
+  border-top: 2px solid var(--border-color);
+  background: var(--bg-primary);
+}
+
+@media (min-width: 64rem) {
+  main:has(#terminal:not([hidden])) #files {
+    display: none;
+  }
+
+  #files-beside:not([hidden]) {
+    display: inline-flex;
+  }
+
+  #beside:not([hidden]) {
+    width: var(--beside);
+    border-left: 1px solid var(--border-color);
+  }
+
+  main:has(#beside:not([hidden])) {
+    --beside: clamp(24rem, 34vw, 36rem);
+  }
+
+  main:has(#beside:not([hidden])) > :not(.bar, #notice, #over, #beside) {
+    margin-right: var(--beside);
+  }
+}
+
+.beside-head {
+  position: sticky;
+  z-index: 6;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 calc(-1 * var(--space-4));
+  padding: var(--space-2) var(--space-4);
+  background: var(--bg-primary);
+}
+
+.beside-head h2 {
+  margin-right: auto;
+  font-size: var(--text-body);
+}
+
+.beside-head h2:focus {
+  outline: none;
+}
+
+#beside .files {
+  margin-top: var(--space-2);
+}
+
+#beside .uploads {
+  bottom: calc(-1 * var(--space-4));
+}
+
+/* It has one button more there. */
+#beside .is-short .uploads-head,
+#beside .uploads-head .actions {
+  flex-wrap: wrap;
+}
+
+#beside .uploads-head .actions {
+  margin-left: 0;
+}
+
+#files-beside .news:not(:empty) {
+  margin-left: 0.35em;
+}
+
+/* A phone on its side: something of the list is seen, also while files are uploaded. */
+@media (max-height: 30rem) {
+  main:has(.files) {
+    padding-block: var(--space-2);
+  }
+
+  main:has(.files) .bar h1 {
+    font-size: var(--text-large);
+  }
+
+  .files {
+    margin-top: var(--space-1);
+  }
+
+  .folder {
+    gap: var(--space-1);
+  }
+
+  .files .actions,
+  .files .places {
+    gap: var(--space-1);
+  }
+
+  .files .entries thead {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+
+  .uploads {
+    bottom: calc(-1 * var(--space-2));
+    gap: var(--space-2);
+    max-height: 35dvh;
+    margin-top: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .upload {
+    padding-top: var(--space-2);
+  }
+
+  /* The buttons stay above the keyboard. */
+  .naming {
+    padding: var(--space-2) var(--space-4);
+  }
+
+  .naming form {
+    gap: var(--space-1);
+  }
+
+  .naming h2 {
+    font-size: var(--text-body);
+  }
+}
+
+/* The path and the buttons are in one line there. */
+@media (min-width: 40.01rem) and (max-height: 30rem) {
+  .folder {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+
+  .folder > :not(nav, .actions) {
+    grid-column: 1 / -1;
+  }
+}
+
+/* With all buttons there would be no room for the name. The way back is a sign then, and its
+   words are still there for those who hear them. */
+@media (max-width: 26rem) {
+  main:has(#terminal:not([hidden])):has(#aloud:not([hidden])):has(#write:not([hidden])) #list {
+    gap: 0;
+    min-width: 2.25rem;
+    padding-inline: var(--space-2);
+    font-size: 0;
+  }
+
+  main:has(#terminal:not([hidden])):has(#aloud:not([hidden])):has(#write:not([hidden])) #list::before {
+    width: 0.625rem;
+    height: 0.625rem;
+    margin-left: 0.25rem;
+    border: solid currentcolor;
+    border-width: 0 0 2px 2px;
+    content: "";
+    transform: rotate(45deg);
+  }
+}
+
+/* There is no room for five. The files are at the system too. */
+@media (max-width: 22rem) {
+  main:has(#terminal:not([hidden])):has(#aloud:not([hidden])):has(#write:not([hidden])) #files {
+    display: none;
+  }
+}
+
+/* Where one works with a finger. */
+@media (pointer: coarse) {
+  .files :is(.actions, .places) button,
+  .files .crumb,
+  .files .away button,
+  .folder > button,
+  .uploads button,
+  .entry-menu .actions button,
+  .viewer .actions button {
+    min-height: 2.75rem;
   }
 }
 

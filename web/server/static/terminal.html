@@ -29,6 +29,8 @@
 <script src="/sign-in.js" defer></script>
 <script src="/open-page.js" defer></script>
 <script src="/ports.js" defer></script>
+<script src="/files.js" defer></script>
+<script src="/uploads.js" defer></script>
 <script src="/editor.js" defer></script>
 <script src="/copies.js" defer></script>
 <script src="/agents.js" defer></script>
@@ -62,6 +64,9 @@
 <p id="place"></p>
 <button id="aloud" type="button" aria-keyshortcuts="Control+Shift+," hidden><span class="whole"></span><span class="count"></span></button>
 <button id="write" type="button" aria-controls="writing" aria-expanded="false" hidden>Write</button>
+<a id="files" class="button" href="/terminal" hidden><span class="whole">Files</span></a>
+<!-- In place of the one before, where there is room for both. -->
+<button id="files-beside" type="button" aria-controls="beside" aria-expanded="false" hidden><span>Files</span><span class="news"></span></button>
 <button id="finish" type="button" aria-label="Finish a sign-in" hidden><span class="whole">Finish a sign-in</span><span class="short">Sign-in</span></button>
 <a id="new" class="button primary" href="#new" hidden>New system</a>
 </div>
@@ -91,6 +96,7 @@
 <noscript><p>This page needs JavaScript.</p></noscript>
 <div id="systems"></div>
 <div id="terminal" hidden></div>
+<section id="beside" aria-labelledby="beside-title" hidden></section>
 <!-- Seen only where one works with a finger. -->
 <div id="touch-keys" role="group" aria-label="Keys for the terminal">
 <button type="button" data-key="up" aria-label="Arrow up">↑</button>

@@ -1,7 +1,8 @@
 "use strict";
 
 // The list of the user's systems, and which part of the page is shown: the list,
-// creating a system (#new), the settings of one (#system=ID), the user's
+// creating a system (#new), the settings of one (#system=ID), its files
+// (#files=ID, files.js), the user's
 // backends (#backends, #backend=ID, #new-backend=WHOSE), or how Claude Code works
 // for them (#settings), their variables and secrets (variables.js), or a terminal
 // (#terminal=SYSTEM/ID). As in the other scripts, all that comes from the service is
@@ -352,6 +353,8 @@ function addSystem(place, first, heading = null, asked = null) {
     settings.href = `#system=${encodeURIComponent(first.id)}`;
     settings.ariaLabel = `Settings of ${first.name}`;
   }
+  const files = added(actions, "a", "Files", "button");
+  leadToFiles(files, first);
   const copies = addCopies(terminals, actions, first, !heading);
 
   let listAgain = null;
@@ -390,13 +393,13 @@ function addSystem(place, first, heading = null, asked = null) {
     if (ports) ports.hidden = ["creating", "deleting", "failed"].includes(system.state);
 
     // Before it is hidden, which takes the focus from it at once.
-    const focused = [start, stop, finish].find((button) => button === document.activeElement);
+    const focused = [start, stop, finish, files].find((button) => button === document.activeElement);
     // Refused until that is done.
     const isBusy = isAtSnapshot(system) || isUpdating(system);
     start.hidden = isBusy || !system.size || system.state !== "stopped" || system.is_shut_out || system.is_lost;
     stop.hidden =
       isBusy || !system.size || !(["running", "shut", "unreachable"].includes(system.state) || (system.state === "starting" && !system.step));
-    finish.hidden = !system.connected || !isRunning;
+    finish.hidden = files.hidden = !system.connected || !isRunning;
     if (focused?.hidden) ([start, stop].find((button) => !button.hidden) ?? settings ?? element("title")).focus();
 
     // It may be back in a moment, so what somebody types for a new terminal stays.
@@ -712,6 +715,7 @@ function showPart() {
   if (isPartWithNotes(part)) return showMyNotes(part);
   if (part === "aloud") return showAloud();
   if (part.startsWith("terminal=")) return showTerminal(part);
+  if (part.startsWith("files=")) return showFiles(part);
   if (part === "new") return showCreation();
   if (part.startsWith("system=")) return showSettings(part.slice("system=".length));
   return showList();
@@ -728,10 +732,11 @@ let left = null;
 // The address may be that of what was to come. It goes with what is shown, but only once
 // that stays: it would be one more step on the way back.
 function stayHere() {
-  if (left?.listing === listing) history.pushState(null, "", left.url);
+  if (left?.listing === listing) history.pushState(stepOfFiles(), "", left.url);
   left = null;
 }
 window.addEventListener("hashchange", ({ oldURL, newURL }) => {
+  if (hasStayedInFiles(newURL)) return;
   let isHere = false;
   const go = () => {
     if (isHere) history.pushState(null, "", newURL);
@@ -765,11 +770,11 @@ element("sign-in").addEventListener("click", (event) => {
   const { currentTarget } = event;
   const isTyping = hasDraft() || element("systems").querySelector(".new-terminal:not([hidden])");
   currentTarget.target = isTyping ? "_blank" : "";
-  if (!isTyping) sessionStorage.setItem(BACK, location.hash);
+  if (!isTyping) ifItCan(() => sessionStorage.setItem(BACK, location.hash));
 });
 function takeBack() {
-  const back = sessionStorage.getItem(BACK);
-  sessionStorage.removeItem(BACK);
+  const back = ifItCan(() => sessionStorage.getItem(BACK));
+  ifItCan(() => sessionStorage.removeItem(BACK));
   if (back && !location.hash) history.replaceState(null, "", back);
 }
 element("reload").addEventListener("click", () => location.reload());
@@ -812,6 +817,8 @@ const canRun =
   typeof askForAddress === "function" &&
   typeof listenForPages === "function" &&
   typeof addPorts === "function" &&
+  typeof showFiles === "function" &&
+  typeof addUploads === "function" &&
   typeof addEditor === "function" &&
   typeof addCopies === "function" &&
   typeof addOverview === "function" &&

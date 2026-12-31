@@ -23,6 +23,8 @@ use crate::host::{AttachedExec, ExecChunk};
 
 mod against_the_program;
 #[cfg(target_os = "linux")]
+mod folders;
+#[cfg(target_os = "linux")]
 mod hostile;
 mod keys;
 mod live;

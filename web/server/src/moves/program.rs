@@ -162,7 +162,12 @@ pub(super) enum Runs {
     Mcp,
     VscodeTasks,
     Envrc,
+    Mise,
+    CodeWorkspace,
     BareRepository,
+    ClaudeSkill,
+    ClaudeAgent,
+    ClaudeCommand,
 }
 
 /// What of a repository is not as it was, or why nobody could look.
@@ -391,7 +396,7 @@ impl Items {
             cleaned(&mut item.why, TEXT);
             cleaned(&mut item.rest, NAME);
             cleaned(&mut item.history, TEXT);
-            item.runs.truncate(8);
+            item.runs.truncate(16);
             item.differs.truncate(8);
             for one in &mut item.differs {
                 one.repository = clean(&one.repository, NAME);
@@ -563,6 +568,27 @@ mod tests {
         }
         // As many bytes, but not of digits.
         assert_eq!(Digest::parse(&"é".repeat(32)), None);
+    }
+
+    #[test]
+    fn every_word_for_what_can_run_something_reaches_the_page() {
+        // As the program has them, of one folder that has all.
+        let words = serde_json::json!([
+            "bare-repository",
+            "claude-agent",
+            "claude-command",
+            "claude-settings",
+            "claude-skill",
+            "code-workspace",
+            "envrc",
+            "mcp",
+            "mise",
+            "vscode-tasks"
+        ]);
+        let item = serde_json::json!({"kind": "folder", "name": "shop", "status": "placed", "files": 1, "bytes": 1, "runs": words});
+        let all: Items = serde_json::from_value(serde_json::json!({"items": [item]})).unwrap();
+        let shown = serde_json::to_value(all.clean()).unwrap();
+        assert_eq!(shown["items"][0]["runs"], words);
     }
 
     #[test]

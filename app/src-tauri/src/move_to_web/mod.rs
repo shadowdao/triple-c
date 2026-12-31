@@ -33,6 +33,9 @@ pub mod copies;
 pub mod copying;
 mod doubt;
 pub mod error;
+// Nothing calls it yet: the sending of files comes next.
+#[allow(dead_code)]
+pub mod folders;
 pub mod git;
 mod inside;
 pub mod inventory;

@@ -207,7 +207,8 @@ pub async fn download(
     stream
 }
 
-/// Uploads as a page does, and counts what has come.
+/// Uploads as a page does, and counts what has come: in pieces of `most` KiB, and of `typing`
+/// while somebody types. More than 512 only while the line is quick enough for them.
 pub async fn upload(
     ann: Client,
     (system, folder): (SystemId, String),
@@ -227,7 +228,9 @@ pub async fn upload(
         headers += &format!("{name}: {}\r\n", value.to_str().unwrap());
     }
     let (mut from, mut sum, mut is_typing) = (0, [0; 32], false);
+    let mut is_quick = false;
     loop {
+        let most = if is_quick { most } else { most.min(512) };
         let size = 1024 * if is_typing { typing } else { most };
         let hex = |sum: &[u8]| sum.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let before = hex(&sum);
@@ -241,6 +244,7 @@ pub async fn upload(
             "PUT {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n{headers}\r\n",
             body.len()
         );
+        let begin = Instant::now();
         stream.write_all(head.as_bytes()).await.unwrap();
         stream.write_all(&body).await.unwrap();
         let mut said = Vec::new();
@@ -253,6 +257,8 @@ pub async fn upload(
         let mut answer = vec![0; length];
         stream.read_exact(&mut answer).await.unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let most = if is_quick { 500 } else { 250 };
+        is_quick = begin.elapsed() < Duration::from_millis(most) && (is_quick || size == 512 << 10);
         from += size;
         assert_eq!(answer["received"], from, "{answer}");
         is_typing = answer["typing"].as_bool().unwrap();

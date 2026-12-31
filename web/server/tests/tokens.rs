@@ -1462,6 +1462,7 @@ async fn revoking_waits_for_a_change_that_is_under_way() {
         object: false,
         body_limit: NO_BODY,
         is_streamed: false,
+        is_upload: false,
         sign_in_limit: false,
         is_use: true,
         handler: post(handler),

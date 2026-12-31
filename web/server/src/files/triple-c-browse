@@ -76,7 +76,7 @@ UPLOADS = b".triple-c-uploads"
 # In front of the name of what waits elsewhere.
 BESIDE = b".triple-c-upload-"
 MOST_UPLOAD = 4 << 30
-MOST_ADDED = 512 << 10
+MOST_ADDED = 992 << 10
 BLOCK = 32 << 10
 NOTHING = bytes(32)
 # So much stays free, or the system itself could not go on.
@@ -474,11 +474,14 @@ def waiting_in(folder, before):
 
 def clear(folder, before):
     """Removes what somebody has given up."""
-    for name, _ in waiting_in(folder, before):
+    for name, what in waiting_in(folder, before):
         about = os.stat(name, dir_fd=folder, follow_symlinks=False)
-        # Since it got this name, however old its content is: it can be a file of the user's
-        # that was just taken out of its place.
-        if stat.S_ISREG(about.st_mode) and time.time() - about.st_ctime > KEPT:
+        # Since its last piece came: a backup with hard links changes the other time each night.
+        since = about.st_mtime
+        if b"-old-" in what[0]:
+            # A file of the user's that was just taken out of its place, however old it is.
+            since = about.st_ctime
+        if stat.S_ISREG(about.st_mode) and time.time() - since > KEPT:
             os.unlink(name, dir_fd=folder)
 
 
@@ -577,8 +580,10 @@ def added(waiting, name, size, start, data, before, after, version):
     try:
         is_replaced = finish(waiting, descriptor, name, version)
     except (Stop, OSError):
-        # It waits on, and is written again.
-        os.fchmod(descriptor, 0o600)
+        # It waits on, and is written again. Not so if it has its name: then it keeps its rights.
+        with contextlib.suppress(OSError):
+            os.stat(waiting.name, dir_fd=waiting.folder, follow_symlinks=False)
+            os.fchmod(descriptor, 0o600)
         raise
     return {"received": size, "chain": after.hex(), "done": True, "replaced": is_replaced}
 
@@ -646,14 +651,14 @@ def is_there(folder, name, size, chain):
 
 
 def is_safe(folder, descriptor):
-    """The new name of a file outlasts a power cut from here on."""
-    try:
-        opened = os.open(b"/proc/self/fd/%d" % folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except PermissionError:
-        # A folder that nobody may look into. Most disks do the same for this.
-        opened = descriptor
-    # The name is given. That a disk cannot promise it is no reason to say that it is not.
+    """The new name of a file outlasts a power cut from here on. The name is given: that a disk
+    cannot promise this is no reason to say that it is not."""
     with contextlib.suppress(OSError):
+        try:
+            opened = os.open(b"/proc/self/fd/%d" % folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except PermissionError:
+            # A folder that nobody may look into. Most disks do the same for this.
+            opened = descriptor
         os.fsync(opened)
 
 
@@ -683,7 +688,12 @@ def finish(waiting, descriptor, name, version):
     except (Stop, OSError) as error:
         os.rename(between, kept, src_dir_fd=waiting.folder, dst_dir_fd=waiting.folder)
         raise Stop("changed") if isinstance(error, FileNotFoundError) else error
-    out = os.stat(between, dir_fd=waiting.folder, follow_symlinks=False)
+    try:
+        out = os.stat(between, dir_fd=waiting.folder, follow_symlinks=False)
+    except FileNotFoundError:
+        # Somebody has cleared the folder. The new one has the name.
+        is_safe(waiting.target, descriptor)
+        return True
     # Not the time of any change: another name is one.
     out, was = [(one.st_ino, one.st_mtime_ns, one.st_size) for one in (out, was)]
     if out != was:
@@ -691,7 +701,9 @@ def finish(waiting, descriptor, name, version):
         os.rename(between, kept, src_dir_fd=waiting.folder, dst_dir_fd=waiting.folder)
         raise Stop("changed")
     is_safe(waiting.target, descriptor)
-    os.unlink(between, dir_fd=waiting.folder)
+    # If it stays, it goes after a day.
+    with contextlib.suppress(OSError):
+        os.unlink(between, dir_fd=waiting.folder)
     return True
 
 
