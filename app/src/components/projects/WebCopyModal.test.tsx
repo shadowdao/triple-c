@@ -159,6 +159,8 @@ function show(copy: WebCopy, isRunning = true, name = "api") {
       isRunning={runs}
       copy={now}
       onClose={onClose}
+      // What is the same with and without them. The rest is in WebCopyFiles.test.tsx.
+      withFiles={false}
     />
   );
   const { rerender } = render(modal(copy));
