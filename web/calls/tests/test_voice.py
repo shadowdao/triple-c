@@ -6,6 +6,7 @@ It needs no sound card and no PulseAudio, and runs with any Python from 3.9 on: 
 What it does with the real ones is measured by web/e2e/calls/measure.sh.
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -70,12 +71,7 @@ elif me == "pacat":
     note(sys.argv[1:])
     server = connect()
     with open(os.path.join(here, "mic"), "ab", buffering=0) as file:
-        at = time.monotonic()
         while True:
-            if is_so("paced"):
-                # As quickly as it is played, and never quicker.
-                at = max(at + 0.02, time.monotonic() - 0.02)
-                time.sleep(max(0, at - time.monotonic()))
             data = os.read(0, 1920)
             if not data:
                 break
@@ -339,21 +335,20 @@ class Carrying(Case):
         self.assertEqual(self.sound()[-3:], [piece(many - 3), piece(many - 2), piece(many - 1)])
 
     def test_what_waits_for_long_without_need_is_made_shorter(self):
-        (self.bin / "paced").touch()
         page = Page(self, [("STANDS = 10", "STANDS = 1")]).ready()
-        # As after a moment in which nothing came: four are there at once, and then all goes on.
-        page.sends(b"".join(record(SOUND, piece(number)) for number in range(4)))
-        number, at = 4, time.monotonic()
-        end = at + HANGS
-        while True:
-            at += 0.02
-            time.sleep(max(0, at - time.monotonic()))
-            page.sends(record(SOUND, piece(number)))
-            number += 1
-            had = [int.from_bytes(one[:4], "big") for one in self.sound()]
-            if any(two > one + 1 for one, two in zip(had, had[1:])):
-                break
-            self.assertLess(time.monotonic(), end)
+        page.sends(record(SOUND, piece(0)))
+        until(self.sound, "the first piece")
+        pid = self.stops("pacat")
+        # From the third on one has waited all the time, which takes two of these times to be seen.
+        for number in range(1, 4):
+            page.sends(record(SOUND, piece(number)) + text(type="echo", at=number))
+            until(lambda: len(page.of("echo")) == number, "it has been read")
+            time.sleep(1.2)
+        os.kill(pid, signal.SIGCONT)
+        until(lambda: len(self.sound()) == 3, "what waited")
+        page.sends(record(SOUND, piece(4)))
+        until(lambda: piece(4) in self.sound(), "the next one")
+        self.assertEqual(self.sound(), [piece(0), piece(1), piece(2), piece(4)])
 
     def test_a_page_that_takes_nothing_holds_up_nothing_and_gets_no_late_sound(self):
         page = Page(self).ready()
@@ -373,6 +368,23 @@ class Carrying(Case):
         self.assertGreater(numbers[hole], begin)
         self.assertLessEqual(numbers[hole - 1] - begin, 12)
 
+    def test_echoes_do_not_pile_up_for_a_page_that_reads_none(self):
+        page = Page(self).ready()
+        goes_on = self.stops_reading(page)
+        until(lambda: page.pieces, "sound")
+        many = 20_000
+        for _ in range(many // 100):
+            page.sends(text(type="echo", at=1) * 100)
+        # All of that is read, and the microphone goes on.
+        page.sends(record(SOUND, piece(1)))
+        until(self.sound, "the piece")
+        goes_on.set()
+        until(lambda: page.of("echo"), "some of them")
+        page.program.stdin.close()
+        self.assertEqual(page.ends(), 0)
+        # The pipes hold some hundreds, on both sides.
+        self.assertLess(len(page.of("echo")), many / 4)
+
     def stops_reading(self, page):
         """What lets it go on, when it is set."""
         goes_on = threading.Event()
@@ -389,6 +401,8 @@ class Carrying(Case):
     def test_the_echo_comes_back_and_what_is_unknown_is_left_out(self):
         page = Page(self).ready()
         page.sends(record(9, b"what") + record(TEXT, b"{") + record(TEXT, b"[1]") + record(TEXT, b"") + record(TEXT, b"\xff"))
+        for at in (b"1e999", b"-1e999", b"NaN", b"1" + b"0" * 400):
+            page.sends(record(TEXT, b'{"type": "echo", "at": ' + at + b"}"))
         page.sends(record(TEXT, b"[" * 60000) + text(type="used") + text(type="echo", at="now") + text(type="echo", at=True))
         page.sends(record(SOUND, b"x" * 960) + record(SOUND, b"") + record(SOUND, bytes(PIECE + 2)) + text(type="echo", at=12.5))
         until(lambda: page.of("echo"), "the echo")
@@ -489,6 +503,23 @@ class Ending(Case):
                 self.assertEqual(page.of("problem"), [{"type": "problem", "word": "sound"}])
                 until(lambda: not self.running(), "all is gone")
 
+    def test_a_microphone_that_ends_with_something_left_in_its_pipe_is_a_problem(self):
+        page = Page(self, SHORT).ready()
+        pid = self.stops("pacat")
+
+        def waits():
+            pipe = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                return int.from_bytes(fcntl.ioctl(pipe, 0x541B, bytes(4)), sys.byteorder)
+            finally:
+                # Or it would have a reader still.
+                os.close(pipe)
+
+        until(waits, "a piece in the pipe")
+        os.kill(pid, signal.SIGKILL)
+        self.assertEqual(page.ends(), 1)
+        self.assertEqual(page.of("problem"), [{"type": "problem", "word": "sound"}])
+
     def test_a_server_that_hangs_is_replaced_also_if_its_keeper_does(self):
         for both in (False, True):
             with self.subTest(both=both):
@@ -575,22 +606,27 @@ class Users(Case):
             said.append({"type": "users", "claude": claude, "others": others})
             until(lambda: page.of("users") == said, f"{said[-1]}, and not {page.of('users')}")
 
-        comes(False, 0)
+        comes(0, 0)
         # It has looked again by then.
         time.sleep(2.5)
-        claude, one, two = self.program("claude"), self.program("arecord"), self.program("sox")
+        claude, second, one, two = self.program("claude"), self.program("claude"), self.program("arecord"), self.program("sox")
         self.has("sink-inputs", claude)
-        comes(True, 0)
+        comes(1, 0)
         # Its own two are never others, and one with two streams is one.
         self.has("source-outputs", claude, one, one, two, self.calls("parec")[0][0], self.calls("pacat")[0][0])
-        comes(True, 2)
+        comes(1, 2)
+        # One that has both open is one.
+        self.has("source-outputs", claude)
+        comes(1, 0)
+        self.has("source-outputs", claude, second)
+        comes(2, 0)
         self.has("sink-inputs", one)
         self.has("source-outputs", two)
-        comes(False, 1)
+        comes(0, 1)
         (self.bin / "source-outputs").write_text("no JSON")
         time.sleep(2.5)
         self.has("source-outputs")
-        comes(False, 0)
+        comes(0, 0)
 
     def test_it_says_which_claude_is_installed(self):
         self.assertIsNone(Page(self).ready().of("ready")[0]["claude"])

@@ -18,10 +18,10 @@ first, and that much data.
        {"type": "ready", "claude": VERSION}
               from now on nothing of the sound is lost. VERSION is that of the Claude Code that is
               installed, or null
-       {"type": "users", "claude": BOOL, "others": NUMBER}
-              whether Claude has the microphone or the speaker open, and how many other programs
-              can hear something. Once at first, and then when it changes
-       {"type": "echo", "at": NUMBER}
+       {"type": "users", "claude": NUMBER, "others": NUMBER}
+              how many Claudes have the microphone or the speaker open, and how many other
+              programs can hear something. Once at first, and then when it changes
+       {"type": "echo", "at": NUMBER}     left out if the page is far behind with reading
        {"type": "problem", "word": WORD}  the last thing it says
 
     missing   the sound programs are not installed
@@ -59,9 +59,11 @@ PIECE = 1920
 LASTS = 0.02
 # So many pieces may wait for a sound program that takes none.
 MOST_WAITING = 3
-# What never went below two pieces for this long keeps nothing from breaking off, and only makes
-# all that comes later. A connection that stood still for a moment leaves that behind.
+# A piece that was never needed for this long keeps nothing from breaking off, and only makes all
+# that comes later. A connection that stood still for a moment leaves that behind.
 STANDS = 10
+# So many records may wait for a page that reads none, before echoes are left out.
+MOST_RECORDS = 50
 # What a pipe holds: two pieces. A smaller one there cannot be.
 PIPE = 4096
 SET_PIPE_SIZE, COUNT_UNREAD = 1031, 0x541B
@@ -263,7 +265,7 @@ class Users:
             if now() < self.at:
                 return
             self.at = now() + 1
-            self.is_claude, self.others = False, set()
+            self.claudes, self.others = set(), set()
             self.ask("source-outputs")
         elif now() > self.until:
             self.asks.kill()
@@ -295,7 +297,7 @@ class Users:
         if self.what == "source-outputs":
             self.ask("sink-inputs")
             return
-        said = {"claude": self.is_claude, "others": len(self.others)}
+        said = {"claude": len(self.claudes), "others": len(self.others)}
         if said != self.said:
             self.said = said
             self.voice.say(type="users", **said)
@@ -309,7 +311,7 @@ class Users:
             if pid in self.voice.own():
                 continue
             if pid and pid.isdigit() and is_claude(pid):
-                self.is_claude = True
+                self.claudes.add(pid)
             elif self.what == "source-outputs":
                 self.others.add(pid or stream["index"])
 
@@ -429,7 +431,9 @@ class Voice:
             if what == "end":
                 self.end_sound()
                 raise Over
-            if what == "echo" and type(at) in (int, float):
+            # Neither what is no number in JSON, nor more than a page can want.
+            is_number = type(at) in (int, float) and -1e300 < at < 1e300
+            if what == "echo" and is_number and len(self.output) < MOST_RECORDS:
                 self.say(type="echo", at=at)
 
     def say(self, **what):
@@ -469,7 +473,7 @@ class Voice:
         self.least = min(self.least, self.unread())
         if now() < self.least_since + STANDS:
             return False
-        is_so = self.least >= 2 * PIECE
+        is_so = self.least >= PIECE
         self.least, self.least_since = self.unread(), now()
         return is_so
 
@@ -564,6 +568,10 @@ class Voice:
         steady_since = None
         while True:
             self.step(LASTS / 2 if self.fills else 0.25)
+            if self.mic.poll() is not None:
+                # What it had not taken yet stays in its pipe, so that no more silence comes, and
+                # nothing is written that would say so. That `parec` ends is heard: see `hear`.
+                raise Problem("sound")
             if self.fills and now() > given_at + LASTS / 2 and not self.unread():
                 # Only once the piece before is taken: what waits here now would do so for good,
                 # since all is taken as quickly as it comes, and no quicker. And not much more than
