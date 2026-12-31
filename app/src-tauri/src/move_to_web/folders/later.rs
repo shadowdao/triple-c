@@ -562,10 +562,9 @@ impl Folders {
             }
             match (self.fate(id), self.sorted.lines.get(&id)) {
                 (Fate::Key(_), _) => keys.push(id),
-                (_, Some(why)) if !choice.more.contains(&tree.path(id)) => match why {
-                    Why::Remade => found.again.add(|| name(&tree.path(id))),
-                    _ => ignored.push(id),
-                },
+                // Those that are ticked are no lines any more.
+                (_, Some(Why::Remade)) => found.again.add(|| name(&tree.path(id))),
+                (_, Some(_)) => ignored.push(id),
                 _ => {}
             }
         }

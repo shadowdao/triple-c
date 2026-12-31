@@ -456,7 +456,12 @@ fn each_limit_of_a_copy_is_looked_at() {
 #[tokio::test]
 async fn a_history_that_was_not_looked_through_to_its_end_needs_a_yes() {
     let first = "head -c 400000000";
-    for (from, to) in [(first, "head -c 3"), ("T=$4 L=$5", "T=$4 L=0.000000001")] {
+    let all =
+        "{ T=$L g rev-list --all --reflog; echo \"$?\" >&5; } |\n        { T=$L told diff-tree";
+    // However fast git is, its time is over before there is anything to read.
+    let late = all.replace("{ T=$L g", "{ sleep 4; T=$L g");
+    let late = late.replace("T=$L told", "T=1 told");
+    for (from, to) in [(first, "head -c 3"), (all, &late)] {
         let world = World::new();
         sh(&world, ONE);
         assert!(
@@ -869,7 +874,7 @@ async fn without_a_yes_nothing_comes_that_can_run_something_in_other_places_eith
         ..choice.clone()
     };
     world.arrives_as(&chosen, &left);
-    // The line that is ticked does not stay.
+    // A line that is ticked does not stay.
     assert_eq!(folders.here(&chosen, &left).again.count, 0);
     // If nothing else is chosen, there is still the question.
     let choice = only(&["bare"]);
