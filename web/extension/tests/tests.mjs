@@ -1415,7 +1415,7 @@ const TESTS = {
     await until("time goes on", () => Date.now() > first - 10 * 60_000);
     check(await isBlocked(other, end, STATE), "it is forgotten");
     const both = await times();
-    check(both.length === 2 && both[0] === both[1] && both[0] > first, "it is over when the first one is");
+    check(both.length === 2 && both[0] === first && both[1] > first, "the first one is noted for longer");
     if (browser.restart) {
       await browser.restart();
       own = await browser.openOwn("setup.html");
@@ -1447,6 +1447,46 @@ const TESTS = {
     const tab = await browser.open();
     await tab.go(address);
     await isGiven(tab, address);
+  },
+
+  // As with a program that has one port, and is used in two services.
+  async whoever_tries_again_is_not_blocked_for_longer({ browser, servers, local }) {
+    const own = await setUp(browser, servers, servers.service, servers.other);
+    const [one, other] = [await openTerminal(browser, servers.service), await openTerminal(browser, servers.other)];
+    const end = `${local}/callback`;
+    const at = (state) => `${end}?code=1&state=${state}`;
+    const blocked = () => own.evaluate(async () => (await (await import(chrome.runtime.getURL("waiting.js"))).settle()).blocked);
+    await expects(other, end, "of-the-other-one-01");
+    check(await isBlocked(one, end, "of-the-first-one-01"), "both are waited for");
+    await reachNobody(browser, [at("of-the-first-one-01"), at("of-the-other-one-01")]);
+    // Most of its ten minutes are over, and it is removed.
+    await remove(own, servers.other);
+    await until("it is removed", async () => (await servicesOf(own)).length === 1);
+    const over = Date.now() + 20_000;
+    await own.evaluate(
+      async ([service, until]) => {
+        const { ports } = await chrome.storage.local.get("ports");
+        await chrome.storage.local.set({ ports: ports.map((all) => (all.service === service ? { ...all, until } : all)) });
+      },
+      [servers.other, over],
+    );
+    let tries = 0;
+    await until("it is waited for", async () => {
+      const state = `of-the-first-one-${10 + tries}`;
+      if (await isExpected(one, end, state)) return true;
+      tries += 1;
+      const [{ until } = {}] = await blocked();
+      check(until === undefined || until === over, "it is blocked for longer than the other one has it");
+      if (Date.now() < over) await reachNobody(browser, [at(state)]);
+      return false;
+    });
+    check(Date.now() >= over && tries > 1, `after ${tries} tries, ${over - Date.now()} ms too early`);
+    // What the other one opened before is not brought to this one.
+    await reachNobody(browser, [at("of-the-other-one-01"), at("of-the-first-one-10")]);
+    const tab = await browser.open();
+    await tab.go(at(`of-the-first-one-${10 + tries}`));
+    await isGiven(tab, at(`of-the-first-one-${10 + tries}`));
+    check((await tab.url()) === `${servers.service}/finish`, "it went elsewhere");
   },
 
   async a_service_with_many_ports_has_all_of_them({ browser, servers, local }) {
@@ -1826,6 +1866,7 @@ const NEEDS = {
   both_pages_and_the_popup_say_that_a_port_is_left_alone: TWO,
   the_button_counts_as_every_port: TWO,
   a_port_stays_noted_until_its_time_is_over: TWO,
+  whoever_tries_again_is_not_blocked_for_longer: TWO,
   a_service_with_many_ports_has_all_of_them: TWO,
   nothing_is_caught_if_the_disk_does_not_answer: TWO,
   each_service_has_five_of_its_own: TWO,

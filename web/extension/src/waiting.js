@@ -7,8 +7,8 @@
 // outlives this extension's background, and is gone when the browser ends.
 //
 // A port belongs to one service for ten minutes. Whichever sign-in a page opens, its port is noted
-// for its service on the disk, also if this cannot wait for it. If two services have the same port
-// in that time, nothing is caught there for anybody until it is over. The button waits for any
+// for its service on the disk, also if this cannot wait for it. As long as two services have noted
+// the same port in the last ten minutes, nothing is caught there for anybody. The button waits for any
 // port, so it counts as having each that another service has. That needs no trust in what a page
 // says of its sign-in: a page can open one without a press.
 //
@@ -184,11 +184,14 @@ async function readPorts() {
 const writePorts = (ports) => onDisk(() => (ports.length > 0 ? chrome.storage.local.set({ ports }) : chrome.storage.local.remove("ports")));
 
 const isSamePort = (one, other) => one === other || one === ANY_PORT || other === ANY_PORT;
-const isDisputed = (one, other) => one.service !== other.service && isSamePort(one.port, other.port);
-// The ports that two services have, `{ port, until }`.
+// The ports that two services have, `{ port, until }`: until only one has it. Each service has at
+// most one note for a port.
 function blockedOf(ports) {
-  const isBlocked = (one) => ports.some((other) => isDisputed(one, other) && (one.port !== ANY_PORT || other.port === ANY_PORT));
-  return [...new Map(ports.filter(isBlocked).map(({ port, until }) => [port, { port, until }])).values()];
+  return [...new Set(ports.map(({ port }) => port))].flatMap((port) => {
+    const notes = ports.filter((one) => [port, ANY_PORT].includes(one.port));
+    const [, until] = notes.map((one) => one.until).sort((one, other) => other - one);
+    return until ? [{ port, until }] : [];
+  });
 }
 const isBlockedAt = (blocked, port) => blocked.some((one) => isSamePort(one.port, port));
 
@@ -225,9 +228,7 @@ async function take(wanted) {
     const isAny = left.length > MOST_PORTS || left.some((one) => one.port === ANY_PORT);
     ports = [...others, ...(isAny ? [{ port: ANY_PORT, service, until }] : left)];
   }
-  // One that two have is blocked until the longer time is over.
-  const longest = (one) => Math.max(one.until, ...ports.filter((other) => isDisputed(one, other)).map((other) => other.until));
-  await writePorts(ports.map((one) => ({ ...one, until: longest(one) })));
+  await writePorts(ports);
   const { blocked } = await tidy();
   // The pages that opened them have said that it goes by itself.
   for (const { at, service, tab } of expected) {

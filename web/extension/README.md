@@ -32,15 +32,17 @@ Nothing is published, and no address is built in.
   could be that of any program. The page of the service then says that the button is needed.
 - **It goes to the service whose page has opened it**, and never to another. Who that is says the browser, not the page.
 - **A port belongs to one service for ten minutes.** If a second service opens a sign-in that ends at the same port in
-  that time, neither is brought, and nothing else is taken there until ten minutes after the last one, also after a
-  restart of the browser. The button waits for any port: while it waits for one service, or if another has opened a
+  that time, neither is brought. Nothing else is taken there either, until only one of the two has opened one there in the
+  last ten minutes. That holds after a restart of the browser too. The button waits for any port: while it waits for one service, or if another has opened a
   sign-in in the last ten minutes, that one's port is left alone too. Both pages and the popup say so: copy the address
   and finish it by hand. Most programs, Claude too, take a port by chance, so this is rare.
 - A service on the list can bring that about on purpose, as its page can open sign-ins without a press. Then nothing
   goes to a wrong place, but nothing is taken there either: remove that service, and wait ten minutes.
 - Twenty ports are noted for each service. One with more counts as having every port.
-- It knows only of sign-ins that were opened with "Open", in a page that it could hear. One that was opened in another
-  way, and has the port, path and `state` of one that a service has opened, goes to that service.
+- **List only services that you trust.** One that means harm, and knows the port, the path and the beginning of the
+  `state`, could still be brought a sign-in of another one. The extension notes only those that were opened with "Open" and
+  say in their address where they end (`redirect_uri`), and after ten minutes it knows nothing of them any more. After its
+  button it takes whatever opens next, also a page that a listed service opens.
 - The page of the service that has opened it compares the whole `state`, and hands the address to the program. If that
   page was closed or loaded again, if the `state` has fewer than 16 characters, or if the program that asked does not
   itself wait for the sign-in (it may only have opened a link), `/finish` asks as it does after the button.
