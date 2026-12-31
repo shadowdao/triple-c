@@ -449,8 +449,10 @@ updates by the service. Update them yourself: `sudo apt-get update && sudo apt-g
 
 If you use Triple-C on your computer, you can bring the conversations of a project along, and go on with them here.
 
-**What comes:** conversations, Claude's notes and plans, and your own skills, agents and commands. **What does not come:** the files
-of the project, and your logins. Get the files with Git, best before you copy.
+**What comes:** conversations, Claude's notes and plans, and your own skills, agents and commands. **What does not come:** your logins.
+
+**The files of the project** come too, if your service offers it: the app then has a step for them. If it does not, get them with Git, best
+before you copy.
 
 1. Here: press **Copy a project here…** at a system that runs, and then **Copy the line**.
 2. In the app: choose "Copy to Triple-C Web" in the menu of the project, and paste the line.
@@ -460,7 +462,11 @@ of the project, and your logins. Get the files with Git, best before you copy.
 **Give the line to nobody.** Whoever has it can put something into your system. It is good for 10 minutes and works once. Did you copy it by
 mistake? Press **Withdraw the code**.
 
-Nothing in the system is overwritten. **Take back** removes what came, for 30 days. [More about copies](../README.md#copies-from-the-desktop-app)
+Nothing in the system is overwritten. A folder whose name is there already is put beside it, such as `shop-desktop`.
+
+After that there are two copies. Neither sees what you do in the other: use `git push` and `git pull` to bring work across.
+
+**Take back** removes what came, for 30 days. A folder goes only if nothing in it was changed since. [More about copies](../README.md#copies-from-the-desktop-app)
 
 ## For managers and admins
 

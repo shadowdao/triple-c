@@ -539,8 +539,8 @@ this app. It is a **copy**: the project here stays as it is, and from then on th
 4. **Check** the address, the account and the system that are shown. Nothing has been sent up to here. Press **Start**.
 
 **Not copied** are sign-ins, keys, tokens and environment variables, settings and hooks, MCP servers and plugins, scheduled
-tasks, and your files. The dialog lists what there is, and which repositories have something that is not pushed. Push it,
-and clone it there.
+tasks, and your files (but see below). The dialog lists what there is, and which repositories have something that is not
+pushed. Push it, and clone it there.
 
 > **Conversations can contain passwords and keys** that Claude has seen, such as from an `.env` file. They are copied as
 > they are, and are then in the system there, in its snapshots, and in reach of whoever runs that server. Leave out
@@ -558,8 +558,33 @@ gets into its place, and names what is missing. You can copy the rest, begin ane
 there. Claude's notes are put beside those that are there, or left out, as you choose. At the end you see what came and what
 was left as it was; that stays until you close it. On the page of the system you can also take a copy back.
 
+### The files of the project
+
+If your service offers it, the dialog has a step more, **Files of the project**. You choose folders there, and they come as they
+are now, also with work that is not committed. The folders here stay as they are.
+
+- **What looks like a key or a password is not ticked**, such as `.env`. Tick only what you need there. This search is a help and no
+  promise: look yourself if you are not sure.
+- **What can be made again, or is ignored by Git, is not ticked**, such as `node_modules`. Install it again there.
+- **The Git history** is what Git keeps of earlier work: commits, branches, tags and stashes. If something in it may be a key, the dialog
+  says what, and the history only comes if you tick it. Without it the files come all the same. In a history only the
+  names of files are looked at, not what was in older versions.
+- **What can run something by itself**, such as `.envrc`, `.mcp.json` or tasks of VS Code, is shown before you go on. It only comes if you
+  tick it. The rest comes without it.
+- **If a folder of the same name is in the system already**, it stays as it is. Yours is put beside it, such as `shop-desktop`, and you are
+  asked first.
+- **If a new large file (more than 16 MB) appears while it copies**, it stays here, since nobody could look into it for keys. The
+  end says so. Upload it on the page **Files** of the system if you need it there.
+
+Close terminals that work in these folders before you start. With a large repository the end takes long, because Git checks everything
+there. If nothing happens for about an hour, restart the system on its page: what has arrived is kept, and it goes on by itself.
+
+At the end the dialog says how each folder came, and what stayed here and why. From then on there are two copies: bring work from one to the
+other with `git push` and `git pull`.
+
 | It says | What to do |
 |---|---|
+| This service cannot take files of the project | Copy the rest without files. An administrator can change that |
 | This code has been used or has ended | Get a new line in Triple-C Web |
 | The service cannot be reached | Check the address, and whether you need a VPN for it |
 | This computer does not trust the certificate | A company's own certificate authority has to be in the certificate store of this computer |
