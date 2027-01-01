@@ -34,6 +34,12 @@ const TMUX_CONF: &str = "/etc/triple-c/tmux.conf";
 const SOCKET_PREFIX: &str = "triple-c-";
 /// The terminal that tmux draws on: xterm.js.
 const OUTER_TERM: &str = "TERM=xterm-256color";
+/// The session that a terminal is: tmux counts them from the start of its server, and never
+/// gives one again. What runs in a terminal can begin others beside it, and where nobody
+/// says which one is meant, tmux takes the newest.
+const OURS: &str = "$0";
+/// tmux says in this language why it cannot do something.
+const PLAIN: &str = "LC_ALL=C.UTF-8";
 /// The tmux option that holds a terminal's name.
 const NAME_OPTION: &str = "@triple_c_name";
 /// And the one that holds the name of its backend, if that is not Claude.
@@ -185,13 +191,43 @@ pub async fn list(agent: &AgentClient) -> Result<Vec<Terminal>, AgentError> {
     Ok(read_listing(&String::from_utf8_lossy(&listing.stdout)))
 }
 
-/// What a terminal runs, or `None` if there is no such terminal.
+/// What a terminal runs, or `None` if there is no such terminal. Only tmux itself can say
+/// that: if it cannot be asked, or if the session has another name by now, that is an error.
 pub async fn find(agent: &AgentClient, id: TerminalId) -> Result<Option<Kind>, AgentError> {
-    let command = ["display-message", "-p", "#{session_name}"];
-    let found = run(agent, tmux(id, &command), &[]).await?;
-    let name = String::from_utf8_lossy(&found.stdout);
-    let kind = Kind::parse(name.trim_end());
-    Ok(kind.filter(|_| found.exit_code == 0))
+    let target = format!("{OURS}:");
+    let command = ["display-message", "-p", "-t", &target, "#{session_name}"];
+    let Some(said) = ask(agent, id, &command).await? else {
+        return Ok(None);
+    };
+    match said.trim_end() {
+        // It has ended, and others that were begun in it go on.
+        "" => Ok(None),
+        name => Kind::parse(name).map(Some).ok_or(AgentError::Broken),
+    }
+}
+
+/// What the tmux of this terminal answers, or `None` if it says that it is gone.
+async fn ask(
+    agent: &AgentClient,
+    id: TerminalId,
+    command: &[&str],
+) -> Result<Option<String>, AgentError> {
+    let env = [Zeroizing::new(PLAIN.to_owned())];
+    let done = run(agent, tmux(id, command), &env).await?;
+    if done.exit_code == 0 {
+        return Ok(Some(String::from_utf8_lossy(&done.stdout).into_owned()));
+    }
+    match String::from_utf8_lossy(&done.stderr).lines().any(is_gone) {
+        true => Ok(None),
+        false => Err(AgentError::Broken),
+    }
+}
+
+/// Whether tmux says with this that it has no server there, as `reports/look.sh` reads it.
+fn is_gone(line: &str) -> bool {
+    line.starts_with("no server running on ")
+        || (line.starts_with("error connecting to ")
+            && line.ends_with("(No such file or directory)"))
 }
 
 /// Starts a terminal. The id must be a new one.
@@ -227,10 +263,10 @@ pub async fn create(
     }
 }
 
-/// Ends a terminal and all that runs in it. Says whether it was there.
+/// Ends a terminal and all that runs in it. Says whether it was there; it is an error if
+/// tmux does not say that.
 pub async fn end(agent: &AgentClient, id: TerminalId) -> Result<bool, AgentError> {
-    let ended = run(agent, tmux(id, &["kill-server"]), &[]).await?;
-    Ok(ended.exit_code == 0)
+    Ok(ask(agent, id, &["kill-server"]).await?.is_some())
 }
 
 /// Attaches to a terminal. If there is none, that ends at once and creates
@@ -242,7 +278,7 @@ pub async fn attach(
     cols: u16,
     rows: u16,
 ) -> Result<Attached, AgentError> {
-    let command = tmux(id, &["-f", TMUX_CONF, "attach-session"]);
+    let command = tmux(id, &["-f", TMUX_CONF, "attach-session", "-t", OURS]);
     agent.attach_in(room, &spec(command, &[]), cols, rows).await
 }
 
@@ -366,7 +402,7 @@ command -v tmux >/dev/null 2>&1 || exit 0
 for s in "$d"/{SOCKET_PREFIX}*; do
   [ -S "$s" ] || continue
   n=${{s##*/}}
-  line=$(tmux -L "$n" display-message -p '#{{session_name}}	#{{session_created}}	#{{session_attached}}	#{{{BACKEND_OPTION}}}	#{{{NAME_OPTION}}}' 2>/dev/null) || continue
+  line=$(tmux -L "$n" display-message -p -t '{OURS}:' '#{{session_name}}	#{{session_created}}	#{{session_attached}}	#{{{BACKEND_OPTION}}}	#{{{NAME_OPTION}}}' 2>/dev/null) || continue
   printf '%s\t%s\n' "${{n#{SOCKET_PREFIX}}}" "$line"
 done
 exit 0"#
