@@ -197,6 +197,15 @@ in_a_browser! {
     a_browser_that_the_service_does_not_know_gives_up_its_address
     a_middle_click_in_a_moving_overview_opens_no_other_tab
     a_press_in_a_list_of_terminals_is_for_the_one_that_was_under_it
+    a_terminal_of_claude_is_ended_from_the_overview
+    a_shell_is_ended_from_its_system
+    no_terminal_is_ended_without_a_yes
+    a_terminal_that_is_over_already_counts_as_ended
+    a_terminal_that_could_not_be_ended_stays
+    only_the_terminal_that_was_pressed_is_ended
+    terminals_are_ended_by_keyboard
+    the_buttons_that_end_terminals_fit_every_screen
+    ending_the_set_up_says_what_that_means
     a_new_terminal_gets_the_tab_that_was_opened_for_it
     without_tabs_a_terminal_is_shown_in_the_page
     a_tab_comes_back_to_its_terminal_after_signing_in
