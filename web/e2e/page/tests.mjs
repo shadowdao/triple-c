@@ -554,6 +554,25 @@ const lookNow = (page) =>
 const agentRows = (page) => page.locator(".agent-row");
 const agentNames = async (page) => String(await agentRows(page).locator(".name").allTextContents());
 const agentRow = (page, name) => agentRows(page).filter({ has: page.getByText(name, { exact: true }) });
+// The terminals as their systems have them, and the buttons beside them: those of Claude are
+// in the overview too.
+const cardRow = (page, name) => page.locator(".system .terminal-row", { has: page.getByText(name, { exact: true }) });
+const cardNames = async (page) => String(await page.locator(".system .terminal-row .name").allTextContents());
+// A click on one waits until the rows have rested, as somebody does who aims.
+const endIn = (page, place, name, system = "box") => {
+  const found = button(page.locator(place), `End ${name} on ${system}`);
+  const { click } = found;
+  found.click = async (options) => {
+    await found.waitFor();
+    await until("the rows rest", () =>
+      page.evaluate(() => [...document.querySelectorAll(LISTS)].every((list) => performance.now() - (movedAt.get(list) ?? -Infinity) >= MOVED)),
+    );
+    return click(options);
+  };
+  return found;
+};
+const hasFocusOn = (page, one) =>
+  until(`the focus is on ${one}`, async () => (await one.count()) === 1 && one.evaluate((found) => found === document.activeElement));
 // A program that is not real draws nothing by itself.
 const isAttached = async (page) => {
   await until("the connection is there", () => page.evaluate(() => isOpen(shown?.socket)));
@@ -12796,6 +12815,394 @@ const TESTS = {
     await page.clock.runFor(1000);
     await row(page, "a").click();
     await until("a is opened", () => page.url().endsWith(one("a").id));
+  },
+
+  async a_terminal_of_claude_is_ended_from_the_overview(world) {
+    const { way, open, api } = world;
+    const { id, claude, part } = await withClaude(world);
+    const { id: shell } = await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const beside = await open(part);
+    await isAttached(beside);
+    // This goes on saying that it is there, as an answer of before would.
+    const talk = agent("talk", "working", { system: id, terminal: claude });
+    agentsAre(way, [talk, asks("other")], 5);
+    const page = await open();
+    await cardRow(page, "talk").waitFor();
+    await sees(page, "And 3 more");
+    await endIn(page, ".agents", "talk").click();
+    await dialog(page).getByRole("heading", { name: "End talk on box?" }).waitFor();
+    const asked = await dialog(page).innerText();
+    for (const words of ["Claude is working in it at the moment", "ends", "files are kept", "“Continue a conversation”"]) {
+      check(asked.includes(words), `"${words}" is not in: ${asked}`);
+    }
+    await hasFocus(page, "Cancel");
+    check(changes(way).length === 0, `done before the answer: ${changes(way)}`);
+    await button(dialog(page), "End it").hover();
+    // As if a pointer were still there, for which the list otherwise keeps what is gone.
+    await page.evaluate(() => document.querySelector(".agent-rows").dispatchEvent(new PointerEvent("pointermove")));
+    await button(dialog(page), "End it").click();
+    await dialog(page).waitFor({ state: "detached" });
+    // From both at once, and it does not come back.
+    for (let at = 0; at < 2; at += 1) {
+      check((await agentNames(page)) === "other", `the overview has ${await agentNames(page)}`);
+      check((await cardRow(page, "talk").count()) === 0, "its system still has it");
+      await lookNow(page);
+    }
+    await sees(page, "And 3 more");
+    await hasFocusOn(page, endIn(page, ".agents", "other"));
+    check(String(changes(way)) === `DELETE /api/systems/${id}/terminals/${claude}`, `it changed: ${changes(way)}`);
+    const left = await api("GET", `/api/systems/${id}/terminals`);
+    check(String(left.map((one) => one.id)) === shell, "another one is gone");
+    // The tab that was attached says so, and leaves it at that.
+    await until("the other tab says so", async () => /has ended|is gone/.test(await beside.locator("#status").textContent()));
+    check((await beside.locator("#notice").getAttribute("data-tone")) === "stop", "it goes on trying");
+    check(await beside.evaluate(() => shown.timer === undefined && shown.socket.readyState === WebSocket.CLOSED), "it attaches again");
+  },
+
+  async a_shell_is_ended_from_its_system({ way, open, api, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    await api("POST", path, { kind: "bash", name: "logs" });
+    await api("POST", path, { kind: "bash", name: "work" });
+    const page = await open();
+    await cardRow(page, "work").waitFor();
+    await endIn(page, ".system", "logs").click();
+    await dialog(page).getByRole("heading", { name: "End logs on box?" }).waitFor();
+    const asked = await dialog(page).innerText();
+    check(asked.includes("files are kept") && !/Claude|conversation/.test(asked), `it asks: ${asked}`);
+    // What is being sent is said, and cannot be taken back.
+    let goOn;
+    way.meddle = ({ method }) => (method === "DELETE" ? new Promise((resolve) => (goOn = resolve)) : undefined);
+    await button(dialog(page), "End it").click();
+    await button(dialog(page), "Ending").waitFor();
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    check(await dialog(page).isVisible(), "it looks as if nothing was sent");
+    await until("it is sent", () => goOn);
+    goOn();
+    way.meddle = () => undefined;
+    await dialog(page).waitFor({ state: "detached" });
+    check((await cardNames(page)) === "work", await cardNames(page));
+    await hasFocusOn(page, endIn(page, ".system", "work"));
+    // The last one leaves a list that says so.
+    await endIn(page, ".system", "work").click();
+    await button(dialog(page), "End it").click();
+    await sees(page, "No terminals.");
+    await hasFocus(page, "title");
+    check((await api("GET", path)).length === 0, "one is still there");
+  },
+
+  async no_terminal_is_ended_without_a_yes({ way, open, api, create }) {
+    const id = await create("box");
+    await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    const page = await open();
+    const end = endIn(page, ".system", "logs");
+    await end.click();
+    await button(dialog(page), "Cancel").click();
+    await dialog(page).waitFor({ state: "detached" });
+    await hasFocusOn(page, end);
+    await end.click();
+    await page.keyboard.press("Escape");
+    await dialog(page).waitFor({ state: "detached" });
+    // Two quick clicks are one that asks.
+    await end.click();
+    await button(dialog(page), "End it").click({ isAtOnce: true });
+    await sees(page, TOO_SOON);
+    await button(dialog(page), "Cancel").click();
+    await dialog(page).waitFor({ state: "detached" });
+    // Nor does it open the terminal, whichever keys are held.
+    await end.click({ modifiers: ["Shift"] });
+    await button(dialog(page), "Cancel").click();
+    await isAt(page, "Systems");
+    check((await cardNames(page)) === "logs", await cardNames(page));
+    check(changes(way).length === 0, `it changed: ${changes(way)}`);
+  },
+
+  async a_terminal_that_is_over_already_counts_as_ended({ way, open, api, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const { id: logs } = await api("POST", path, { kind: "bash", name: "logs" });
+    const page = await open();
+    await endIn(page, ".system", "logs").click();
+    await api("DELETE", `${path}/${logs}`);
+    await button(dialog(page), "End it").click();
+    await dialog(page).waitFor({ state: "detached" });
+    await sees(page, "No terminals.");
+    check(way.asked.find(({ method }) => method === "DELETE").status === 404, "it was not over");
+    // Nothing is to be ended where nothing runs any more, or nobody gets to it.
+    agentsAre(way, [agent("over", "ended"), agent("away", "not_connected"), agent("odd", "unknown")]);
+    await lookNow(page);
+    await agentRow(page, "odd").waitFor();
+    const offered = page.locator(".agents").getByRole("button");
+    check((await offered.count()) === 1, `${await offered.count()} can be ended`);
+    await endIn(page, ".agents", "odd").waitFor();
+  },
+
+  async a_terminal_that_could_not_be_ended_stays(world) {
+    const { way, open, api } = world;
+    const { id, claude } = await withClaude(world);
+    const page = await open();
+    const talk = agent("talk", "ready", { system: id, terminal: claude });
+    const answers = (answer) => {
+      agentsAre(way, [talk]);
+      const { meddle } = way;
+      way.meddle = (asked) => (asked.method === "DELETE" ? answer : meddle(asked));
+    };
+    answers({ status: 429, body: { error: "too many changes" } });
+    await lookNow(page);
+    await endIn(page, ".agents", "talk").click();
+    check(!(await dialog(page).innerText()).includes("at the moment"), "it is said to work");
+    const end = button(dialog(page), "End it");
+    const isThere = async () => {
+      check((await agentNames(page)) === "talk", "the overview lost it");
+      check((await cardNames(page)) === "talk", "its system lost it");
+    };
+    await end.click();
+    await dialog(page).getByText("This was not done: too many changes.").waitFor();
+    await isThere();
+    // The system may have been asked before this.
+    answers({ status: 503, body: { error: "the system is not connected" } });
+    await end.click();
+    await dialog(page).getByText("It is not known whether this was done: the system is not connected.").waitFor();
+    await isThere();
+    // A page of a proxy does not say that it is over.
+    answers({ status: 404, body: "a proxy's" });
+    await end.click();
+    await dialog(page).getByText("This was not done: the service answered 404.").waitFor();
+    await isThere();
+    // It is done, and nobody hears of it: then the lists are asked.
+    answers("lose");
+    await end.click();
+    await dialog(page).getByText("It is not known whether this was done").waitFor();
+    await until("its system says that it is gone", async () => (await cardNames(page)) === "");
+    check((await api("GET", `/api/systems/${id}/terminals`)).length === 0, "it did not arrive");
+    answers(undefined);
+    await end.click();
+    await dialog(page).waitFor({ state: "detached" });
+    check((await agentRows(page).count()) === 0, "the overview still has it");
+    await hasFocus(page, "title");
+  },
+
+  async an_end_whose_answer_comes_too_late_is_not_said_to_have_failed(world) {
+    const { way, open, api } = world;
+    const { id, claude } = await withClaude(world);
+    const path = `/api/systems/${id}/terminals`;
+    const page = await open();
+    await endIn(page, ".system", "talk").click();
+    // The system does it, and the service does not hear of it in time.
+    way.meddle = async ({ method }) => {
+      if (method !== "DELETE") return undefined;
+      await api("DELETE", `${path}/${claude}`);
+      return { status: 503, body: { error: "the system did not answer in time" } };
+    };
+    const [looks, lists] = [count(way, "GET", "/api/agents"), count(way, "GET", path)];
+    await button(dialog(page), "End it").click();
+    await dialog(page).getByText("It is not known whether this was done: the system did not answer in time. Look at what is shown now").waitFor();
+    check(!(await dialog(page).innerText()).includes("This was not done"), "it is said to have failed");
+    await until("its system says that it is gone", async () => (await cardNames(page)) === "");
+    await until("both lists are asked", () => count(way, "GET", "/api/agents") > looks && count(way, "GET", path) > lists);
+    way.meddle = () => undefined;
+    await button(dialog(page), "End it").click();
+    await dialog(page).waitFor({ state: "detached" });
+    await sees(page, "No terminals.");
+  },
+
+  async terminals_of_the_same_name_are_told_apart_by_their_system(world) {
+    const { way, open, api, create } = world;
+    const { id: box, claude: kept } = await withClaude(world);
+    const crate = await create("crate");
+    const { id: ended } = await api("POST", `/api/systems/${crate}/terminals`, { kind: "claude", name: "talk" });
+    agentsAre(way, [
+      agent("talk", "ready", { system: box, terminal: kept }),
+      agent("talk", "ready", { system: crate, system_name: "crate", terminal: ended }),
+    ]);
+    // The machines here share one tmux, so each system is given its own.
+    const { meddle } = way;
+    way.meddle = (asked) => {
+      const id = { [`/api/systems/${box}/terminals`]: kept, [`/api/systems/${crate}/terminals`]: ended }[asked.path];
+      if (asked.method !== "GET" || !id) return meddle(asked);
+      return { status: 200, body: [{ id, kind: "claude", name: "talk", backend: null, attached: false }] };
+    };
+    const page = await open();
+    await until("both are listed", async () => (await cardNames(page)) === "talk,talk" && (await agentNames(page)) === "talk,talk");
+    await endIn(page, ".agents", "talk", "crate").click();
+    await dialog(page).getByRole("heading", { name: "End talk on crate?" }).waitFor();
+    await button(dialog(page), "End it").click();
+    await dialog(page).waitFor({ state: "detached" });
+    check(String(changes(way)) === `DELETE /api/systems/${crate}/terminals/${ended}`, `it changed: ${changes(way)}`);
+    for (const place of [".agents", ".system"]) {
+      check((await endIn(page, place, "talk", "crate").count()) === 0, `${place} still has it`);
+      check((await endIn(page, place, "talk").count()) === 1, `${place} has lost the other one`);
+    }
+    const left = await api("GET", `/api/systems/${box}/terminals`);
+    check(String(left.map(({ id }) => id)) === kept, "the other one is ended");
+  },
+
+  async only_the_terminal_that_was_pressed_is_ended({ way, open, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    const idOf = (name) => agent(name, "ready").terminal;
+    let list;
+    const ended = [];
+    const are = (...names) => {
+      list = names;
+      const agents = names.map((name) => agent(name, "ready", { system: id }));
+      way.meddle = ({ method, path: asked }) => {
+        if (method === "DELETE") return ended.push(asked) && { status: 200, body: {} };
+        if (asked === "/api/agents") return { status: 200, body: { agents, all: agents.length, count: 0, left_out: 0 } };
+        if (method !== "GET" || asked !== path) return undefined;
+        return { status: 200, body: list.map((name) => ({ id: idOf(name), kind: "claude", name, backend: null, attached: false })) };
+      };
+    };
+    for (const [place, names, again] of [
+      [".agents", agentNames, lookNow],
+      [".system", cardNames, (page) => page.evaluate((id) => listsOf.get(id)(), id)],
+    ]) {
+      are("a", "b", "c");
+      const page = await open("", true);
+      await endIn(page, place, "c").waitFor();
+      await until("both lists are there", async () => (await cardNames(page)) === "a,b,c" && (await agentNames(page)) === "a,b,c");
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
+      const { x, y } = await middleOf(endIn(page, place, "b"));
+      // Nothing holds the order of the overview, as with a finger.
+      const letGo = () =>
+        page.evaluate(() => document.querySelector(".agent-rows").dispatchEvent(new PointerEvent("pointerleave", { pointerType: "touch" })));
+      // It changes between pressing and letting go, and again while the question is there.
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.clock.runFor(50);
+      await letGo();
+      are("new", "c", "b");
+      await again(page);
+      check((await names(page)) === "new,c,b", await names(page));
+      await page.mouse.up();
+      await dialog(page).getByRole("heading", { name: "End b on box?" }).waitFor();
+      are("b", "new", "c");
+      await again(page);
+      await page.clock.runFor(1000);
+      await dialog(page).getByRole("button", { name: "End it" }).click();
+      await until("it is sent", () => ended.length === 1);
+      check(ended.pop() === `${path}/${idOf("b")}`, "another one was ended");
+      await until("it is gone", async () => (await names(page)) === "new,c");
+      // Nor does an answer of before bring it back.
+      await again(page);
+      check((await names(page)) === "new,c", await names(page));
+      await page.clock.runFor(1000);
+      // They have just moved when it is pressed: that was meant for what was there.
+      const at = await middleOf(endIn(page, place, "new"));
+      await page.mouse.move(1, 1);
+      await letGo();
+      are("c", "new");
+      await again(page);
+      check((await names(page)) === "c,new", await names(page));
+      await page.mouse.click(at.x, at.y);
+      await sees(page, TOO_SOON);
+      check((await dialog(page).count()) === 0, "it asks about another one");
+      await page.clock.runFor(1000);
+      // Whoever goes elsewhere before letting go has thought better of it.
+      const other = await middleOf(endIn(page, place, "new"));
+      await page.mouse.move(at.x, at.y);
+      await page.mouse.down();
+      await page.mouse.move(other.x, other.y, { steps: 5 });
+      await page.mouse.up();
+      check((await dialog(page).count()) === 0, "it asks all the same");
+      check(ended.length === 0, `it ended ${ended}`);
+      await isAt(page, "Systems");
+      await page.close();
+    }
+  },
+
+  async terminals_are_ended_by_keyboard({ way, open, api, create }) {
+    const id = await create("box");
+    const path = `/api/systems/${id}/terminals`;
+    for (const name of ["one", "two", "three"]) await api("POST", path, { kind: "bash", name });
+    const page = await open();
+    await cardRow(page, "three").waitFor();
+    const end = (name) => endIn(page, ".system", name);
+    const names = (await cardNames(page)).split(",");
+    const confirm = async () => {
+      await hasFocus(page, "Cancel");
+      await isRead(page);
+      await page.keyboard.press("Shift+Tab");
+      await hasFocus(page, "End it");
+      await page.keyboard.press("Enter");
+      await dialog(page).waitFor({ state: "detached" });
+    };
+    // Each comes after its own terminal.
+    await cardRow(page, names[1]).focus();
+    await page.keyboard.press("Tab");
+    await hasFocusOn(page, end(names[1]));
+    await page.keyboard.press("Enter");
+    await confirm();
+    await hasFocusOn(page, end(names[2]));
+    await page.keyboard.press("Space");
+    await confirm();
+    // Without one below it is the one above.
+    await hasFocusOn(page, end(names[0]));
+    await page.keyboard.press("Enter");
+    await confirm();
+    await hasFocus(page, "title");
+    check(changes(way).length === 3, `it changed: ${changes(way)}`);
+    check((await api("GET", path)).length === 0, "one is still there");
+  },
+
+  async the_buttons_that_end_terminals_fit_every_screen({ way, open, api, create }) {
+    const id = await create("box");
+    const long = "W".repeat(80);
+    await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: long });
+    await api("POST", `/api/systems/${id}/terminals`, { kind: "bash", name: "logs" });
+    agentsAre(way, [
+      asks(long, { system_name: long }),
+      agent("docs", "done", { message: "All links checked. ".repeat(10) }),
+      agent("over", "ended"),
+    ]);
+    const page = await open();
+    await cardRow(page, "logs").waitFor();
+    await agentRow(page, "docs").waitFor();
+    for (const [width, size] of [[320, ""], [320, "200%"], [390, ""], [700, ""], [1280, ""]]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate((value) => (document.documentElement.style.fontSize = value), size);
+      const found = await page.locator(".end-terminal:not([hidden])").evaluateAll((all, isBelow) =>
+        all.map((one) => {
+          const [end, row] = [one, one.parentElement.querySelector("a")].map((part) => part.getBoundingClientRect());
+          const over = document.elementFromPoint(end.x + end.width / 2, end.y + end.height / 2);
+          return {
+            isBig: end.width >= 44 && end.height >= 44,
+            isApart: isBelow ? end.top >= row.bottom : row.right <= end.left && end.top >= row.top - 0.5 && end.bottom <= row.bottom + 0.5,
+            isOnPage: end.right <= document.documentElement.clientWidth,
+            isWhole: one.scrollWidth <= one.clientWidth,
+            // Only what is on the screen can be asked for.
+            isSeen: over === null || over === one,
+          };
+        }),
+        // Large letters leave no room beside it.
+        size !== "",
+      );
+      check(found.length === 4, `there are ${found.length}`);
+      for (const one of found) check(Object.values(one).every(Boolean), `at ${width} ${size}: ${JSON.stringify(one)}`);
+      // All links end at the same place, also beside one that cannot be ended.
+      const ends = await agentRows(page).evaluateAll((rows) => rows.map((row) => Math.round(row.getBoundingClientRect().right)));
+      check(new Set(ends).size === 1, `at ${width} ${size} they end at ${ends}`);
+      const out = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      check(out <= 0, `at ${width} ${size} the page is ${out} px too wide`);
+    }
+    await shots(page, "end-from-list");
+    // The whole name is in the question, and that fits too.
+    await page.setViewportSize({ width: 320, height: 900 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = ""));
+    await endIn(page, ".agents", long, long).click();
+    check(await dialog(page).evaluate((one) => one.scrollWidth <= one.clientWidth), "the question is too wide");
+    await shots(page, "end-question");
+  },
+
+  async ending_the_set_up_says_what_that_means({ way, open, create }) {
+    const id = await create("box");
+    const setUp = { id: agent("Setup", "ready").terminal, kind: "setup", name: "Setup", backend: null, attached: false };
+    way.meddle = undefinedBut(({ method, path }) => method === "GET" && path === `/api/systems/${id}/terminals`, { status: 200, body: [setUp] });
+    const page = await open();
+    await endIn(page, ".system", "Setup").click();
+    const asked = await dialog(page).innerText();
+    check(/still being set up/.test(asked) && asked.includes("“Run set-up again”"), `it asks: ${asked}`);
   },
 
   async a_new_terminal_gets_the_tab_that_was_opened_for_it({ way, context, open, create, api }) {

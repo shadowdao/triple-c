@@ -607,6 +607,91 @@ async fn a_machine_is_set_up_in_a_terminal_that_stays() {
     assert!(soon(terminals::end(&client, id)).await.unwrap());
 }
 
+/// What runs in a terminal finds its tmux in $TMUX, and can begin sessions there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a container of its own, see the top of the file"]
+async fn a_terminal_is_found_whatever_else_its_tmux_has() {
+    assert_disposable();
+    let (client, _live) = connect(AGENT_TOKEN).await;
+    let given = Injected::default();
+    let on = async |id: TerminalId, order: &str| {
+        let order = format!("tmux -L triple-c-{} {order} 2>&1; echo $?", id.0);
+        says(&client, &order).await
+    };
+    let new = async || {
+        let id = TerminalId(Uuid::new_v4());
+        let made = terminals::create(&client, id, Kind::Bash, None, "work", &given);
+        soon(made).await.unwrap();
+        types(&client, id, "tmux new-session -d -s dev sleep 900").await;
+        let began = Instant::now();
+        while on(id, "has-session -t dev").await != "0\n" {
+            assert!(began.elapsed() < HANGS, "it begins nothing");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        id
+    };
+    let is_listed = async |id: TerminalId| {
+        let all = soon(terminals::list(&client)).await.unwrap();
+        let one = all.into_iter().find(|terminal| terminal.id == id);
+        one.map(|one| (one.kind, one.name))
+    };
+    let find = async |id| soon(terminals::find(&client, id)).await;
+
+    let id = new().await;
+    // What tmux says if nobody tells it which one is meant.
+    let newest = on(id, "display-message -p '#{session_name}'").await;
+    assert_eq!(newest, "dev\n0\n");
+    assert_eq!(find(id).await, Ok(Some(Kind::Bash)));
+    let name = Some("work".to_owned());
+    assert_eq!(is_listed(id).await, Some((Kind::Bash, name)));
+    // It is the one that a page is attached to.
+    let (room, size) = (client.terminal_room().unwrap(), (80, 24));
+    let attached = terminals::attach(&client, room, id, size.0, size.1);
+    let attached = soon(attached).await.unwrap();
+    let mut clients = String::new();
+    let began = Instant::now();
+    while clients.is_empty() && began.elapsed() < HANGS {
+        let order = "list-clients -F '#{session_name}' | head -n 1 #";
+        clients = on(id, order).await;
+    }
+    assert_eq!(clients, "bash\n");
+    drop(attached);
+    // With another name it still runs.
+    on(id, "rename-session -t '$0' other").await;
+    assert_eq!(find(id).await, Err(AgentError::Broken));
+    on(id, "rename-session -t other bash").await;
+    assert_eq!(soon(terminals::end(&client, id)).await, Ok(true));
+    // Its socket is still there, with nobody behind it.
+    assert_eq!(find(id).await, Ok(None));
+    assert_eq!(soon(terminals::end(&client, id)).await, Ok(false));
+
+    // It ends by itself, and what it has begun goes on.
+    let id = new().await;
+    on(id, "send-keys -t '$0:' exit Enter").await;
+    let began = Instant::now();
+    while find(id).await != Ok(None) {
+        assert!(began.elapsed() < HANGS, "it does not end");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(on(id, "has-session -t dev").await, "0\n");
+    assert_eq!(is_listed(id).await, None);
+    on(id, "kill-server").await;
+    // One that never was has no socket.
+    let never = TerminalId(Uuid::new_v4());
+    assert_eq!(find(never).await, Ok(None));
+    assert_eq!(soon(terminals::end(&client, never)).await, Ok(false));
+
+    // It runs, and tmux cannot ask it.
+    let id = new().await;
+    let socket = format!("/tmp/tmux-$(id -u)/triple-c-{}", id.0);
+    says(&client, &format!("chmod 000 {socket}")).await;
+    assert_eq!(find(id).await, Err(AgentError::Broken));
+    let ended = soon(terminals::end(&client, id)).await;
+    assert_eq!(ended, Err(AgentError::Broken));
+    says(&client, &format!("chmod 700 {socket}")).await;
+    assert_eq!(soon(terminals::end(&client, id)).await, Ok(true));
+}
+
 /// Answers one request like a program that waits for a browser, writes what it
 /// was sent to `/tmp/asked-PORT`, and ends.
 const LISTENER: &str = r#"

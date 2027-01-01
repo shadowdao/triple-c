@@ -131,6 +131,9 @@ pub struct Tmux {
     pub listing: Option<String>,
     /// So many more terminals do not start.
     pub fails_to_start: usize,
+    /// Somebody has begun another session beside each terminal, on the same tmux server. It
+    /// is newer, so tmux takes it where nobody says which one is meant.
+    pub has_newer: bool,
     /// Commands with this word fail.
     pub broken: Option<&'static str>,
     /// Commands with this word are run, but their answer makes no sense.
@@ -585,7 +588,11 @@ impl Fake {
         }
         if let ["sh", "-c", script] = words[..] {
             assert!(script.contains("display-message"), "not the listing");
+            let is_other = tmux.has_newer && !script.contains("-t '$0:'");
             let line = |(key, session): (&String, &Session)| {
+                if is_other {
+                    return format!("{key}\tdev\t1766500001\t0\t\t\n");
+                }
                 let Session {
                     kind,
                     name,
@@ -632,20 +639,33 @@ impl Fake {
                 assert!(tmux.sessions.insert(key, session).is_none());
                 (String::new(), 0)
             }
-            ["display-message", "-p", "#{session_name}"] => match tmux.sessions.get(&key) {
-                Some(session) => (format!("{}\n", session.kind), 0),
-                None => ("no server running".into(), 1),
-            },
+            ["display-message", "-p", ref which @ .., "#{session_name}"] => {
+                let is_ours = match which {
+                    ["-t", "$0:"] => true,
+                    [] => !tmux.has_newer,
+                    _ => panic!("{which:?}"),
+                };
+                match tmux.sessions.get(&key) {
+                    Some(session) if is_ours => (format!("{}\n", session.kind), 0),
+                    Some(_) => ("dev\n".into(), 0),
+                    None => (no_server(&key), 1),
+                }
+            }
             ["kill-server"] => match tmux.sessions.remove(&key) {
                 Some(session) => {
                     let _ = session.shown.send(Shown::Exit);
                     (String::new(), 0)
                 }
-                None => ("no server running".into(), 1),
+                None => (no_server(&key), 1),
             },
             _ => panic!("an unexpected command: {command:?}"),
         }
     }
+}
+
+/// As tmux says it, on its standard error.
+fn no_server(key: &str) -> String {
+    format!("no server running on /tmp/tmux-1000/triple-c-{key}\n")
 }
 
 /// The same with the time of its hook, which is `ago` seconds, instead of that: it
@@ -769,6 +789,7 @@ async fn exec_here(fake: Fake, headers: HeaderMap, spec: Value) -> Result<Json<V
         true => (String::new(), 0),
         false => fake.run(&command, &env),
     };
+    let command_is_of_tmux = command[0] == "tmux";
     let is_for_answer = command.iter().any(|word| word == "triple-c-said");
     fake.tmux().commands.push((user, command));
     fake.tmux().environments.push(env);
@@ -783,8 +804,10 @@ async fn exec_here(fake: Fake, headers: HeaderMap, spec: Value) -> Result<Json<V
     if is_lost {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
+    let is_error = command_is_of_tmux && code != 0;
     let output = STANDARD.encode(output);
-    let answer = json!({ "chunks": [{ "s": "out", "d": output }], "exit_code": code });
+    let stream = if is_error { "err" } else { "out" };
+    let answer = json!({ "chunks": [{ "s": stream, "d": output }], "exit_code": code });
     Ok(Json(answer))
 }
 
@@ -829,7 +852,7 @@ async fn attach(State(fake): State<Fake>, upgrade: WebSocketUpgrade) -> Response
             return voice.run(socket, &command).await;
         }
         let key = command[2].strip_prefix("triple-c-").unwrap().to_owned();
-        assert_eq!(command.last().unwrap(), "attach-session");
+        assert!(command.iter().any(|word| word == "attach-session"));
         let (id, shown) = {
             let mut tmux = fake.tmux();
             tmux.attached.push(spec);

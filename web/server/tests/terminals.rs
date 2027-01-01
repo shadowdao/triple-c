@@ -99,7 +99,9 @@ async fn typing_reaches_the_terminal_and_output_returns() {
             socket,
             "-f",
             "/etc/triple-c/tmux.conf",
-            "attach-session"
+            "attach-session",
+            "-t",
+            "$0"
         ]);
         assert_eq!(spec["cmd"], attach);
         let session = &tmux.sessions[&terminal.to_string()];
@@ -291,7 +293,8 @@ async fn attaching_to_a_missing_terminal_creates_nothing() {
         let [(_, command)] = &tmux.commands[..] else {
             panic!("{:?}", tmux.commands)
         };
-        assert_eq!(command[3..], ["display-message", "-p", "#{session_name}"]);
+        let question = ["display-message", "-p", "-t", "$0:", "#{session_name}"];
+        assert_eq!(command[3..], question);
     }
     let path = format!("{}/{missing}", setup.path());
     let reply = ann.send(Method::DELETE, &path, None).await;
@@ -311,7 +314,56 @@ async fn attaching_to_a_missing_terminal_creates_nothing() {
     setup.finish().await;
 }
 
-/// Something somebody ran under a name like ours is not ours to touch.
+/// A program in a terminal can begin a session beside it, as `tmux new-session -d` does there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_session_beside_a_terminal_hides_nothing() {
+    let setup = Setup::new().await;
+    let terminal = setup.terminal().await;
+    setup.fake.tmux().has_newer = true;
+    let ann = setup.ann().await;
+
+    let listed = ann.get(&setup.path()).await.json();
+    assert_eq!(listed[0]["id"], json!(terminal), "{listed}");
+    assert_eq!(listed[0]["name"], "work");
+    let mut browser = setup.attached(terminal).await;
+    let path = format!("{}/{terminal}", setup.path());
+    let reply = ann.send(Method::DELETE, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert!(setup.fake.tmux().sessions.is_empty());
+    assert_eq!(browser.closed().await, 4404);
+    setup.finish().await;
+}
+
+/// Whoever hears that it is gone hides it. So only tmux's own word counts for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_is_gone_only_if_tmux_says_so() {
+    let setup = Setup::new().await;
+    let terminal = setup.terminal().await;
+    let ann = setup.ann().await;
+    let path = format!("{}/{terminal}", setup.path());
+    for broken in ["display-message", "kill-server"] {
+        setup.fake.tmux().broken = Some(broken);
+        let reply = ann.send(Method::DELETE, &path, None).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{broken}");
+        let expected = json!({ "error": "the system did not answer as expected" });
+        assert_eq!(reply.json(), expected, "{broken}");
+    }
+    setup.fake.tmux().broken = Some("display-message");
+    let mut browser = setup.open(&ann, &setup.attach_path(terminal)).await;
+    assert_eq!(browser.as_mut().unwrap().closed().await, 4503);
+    setup.fake.tmux().broken = None;
+    // It ended, and the answer came too late.
+    setup.fake.tmux().lost = Some("kill-server");
+    let reply = ann.send(Method::DELETE, &path, None).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    setup.fake.tmux().lost = None;
+    let reply = ann.send(Method::DELETE, &path, None).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    setup.finish().await;
+}
+
+/// Somebody has renamed it, or runs something under a name like ours. It is not ours to
+/// touch, but it is not gone either.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_of_no_known_kind_is_no_terminal() {
     let setup = Setup::new().await;
@@ -323,10 +375,10 @@ async fn a_session_of_no_known_kind_is_no_terminal() {
 
     assert_eq!(ann.get(&setup.path()).await.json(), json!([]));
     let mut browser = setup.open(&ann, &setup.attach_path(terminal)).await;
-    assert_eq!(browser.as_mut().unwrap().closed().await, 4404);
+    assert_eq!(browser.as_mut().unwrap().closed().await, 4503);
     let path = format!("{}/{terminal}", setup.path());
     let reply = ann.send(Method::DELETE, &path, None).await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(setup.fake.clients(terminal), Some(0));
     assert_eq!(setup.activity().await.len(), 1);
     setup.finish().await;

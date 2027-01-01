@@ -44,6 +44,15 @@ const keyOfAgent = ({ system, terminal }) => `/api/systems/${system}/terminals/$
 // Whether somebody should look at it. Being seen answers no question.
 const isWanted = (agent) => agent.counts && (agent.state === "needs_you" || seenHere.get(keyOfAgent(agent)) !== agent.change);
 
+// Without those that were ended here, of which an answer of before still says something.
+function withoutEnded(found) {
+  const over = found?.agents.filter((agent) => endedHere.has(keyOfAgent(agent))) ?? [];
+  if (over.length === 0) return found;
+  const counted = over.filter(({ counts }) => counts).length;
+  const left = found.agents.filter((agent) => !over.includes(agent));
+  return { ...found, agents: left, all: found.all - over.length, count: found.count - counted };
+}
+
 function ageInWords(since) {
   const minutes = Math.floor((Date.now() + clockAhead - new Date(since)) / 60000);
   if (minutes < 1) return "now";
@@ -110,7 +119,7 @@ function askForAgents() {
   clearTimeout(agentTimer);
   agentLook ??= (async () => {
     try {
-      const found = await lookAtAgents();
+      const found = withoutEnded(await lookAtAgents());
       [agents, agentFailure, agentFailures] = [found, null, 0];
       hearOfAgents(found);
     } catch (error) {
@@ -159,6 +168,7 @@ function openAgent({ system, system_name, terminal, name }) {
 
 function addAgentRow({ system: id, terminal }) {
   const item = document.createElement("li");
+  item.className = "with-end";
   const row = addTerminalLink(item, id, terminal, "agent-row");
   row.open = () => openAgent(item.agent);
   item.row = row;
@@ -177,6 +187,10 @@ function addAgentRow({ system: id, terminal }) {
   const system = added(where, "bdi", "");
   const note = part("note");
   const age = part("age");
+  const end = addEnd(item, () => {
+    const { system, system_name, name } = item.agent;
+    return { id: terminal, name, kind: "claude", system: { id: system, name: system_name } };
+  });
   const update = (agent) => {
     item.agent = agent;
     row.dataset.state = agent.state;
@@ -194,6 +208,11 @@ function addAgentRow({ system: id, terminal }) {
     }
     note.classList.toggle("said-by-agent", agent.message !== null);
     setText(age, ageInWords(agent.since));
+    nameEnd(end, agent.name, agent.system_name);
+    // Nothing runs there, or nobody gets to it.
+    const isOver = ["ended", "not_connected"].includes(agent.state);
+    if (isOver && end === document.activeElement) row.focus({ preventScroll: true });
+    end.hidden = isOver;
   };
   return { item, row, update };
 }
@@ -238,13 +257,14 @@ function addOverview(place, mine) {
     const keys = found.map(keyOfAgent);
     const isStill = isHeld() && rows.size > 0;
     const had = document.activeElement;
-    for (const [key, { item, row, update }] of rows) {
+    for (const [key, { item, update }] of rows) {
       if (keys.includes(key)) continue;
-      if (isStill) {
+      // Whoever has ended it here knows.
+      if (isStill && !endedHere.has(key)) {
         update({ ...item.agent, state: "ended", reason: null, message: null, counts: false });
         continue;
       }
-      if (row === had) element("title").focus();
+      if (item.contains(had)) element("title").focus();
       item.remove();
       rows.delete(key);
     }

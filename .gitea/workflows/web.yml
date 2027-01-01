@@ -96,8 +96,9 @@ jobs:
 
       # In a browser. The versions are pinned in web/e2e/page, and the last step
       # removes what was fetched, whatever happened.
+      # It takes 35 minutes on a runner that has other work too.
       - name: Test the page
-        timeout-minutes: 40
+        timeout-minutes: 70
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           PAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/tcw-ci-page-XXXXXX")

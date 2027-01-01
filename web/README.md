@@ -1700,6 +1700,8 @@ use one it takes every key; `Ctrl+Shift+Up` moves to the button that leads back 
   terminal is shown in the same window. Going back leads to the list.
 - A terminal has an address, `/terminal#terminal=SYSTEM/TERMINAL`, which works only for its owner. Loading the
   tab again, or signing in again in it, leads to the same terminal.
+- **"End"** beside a terminal, in the list of its system and in the [overview](#how-the-claude-terminals-are-doing), ends it
+  and what runs in it, after a question. Files are kept, and so is a conversation with Claude, which can be continued.
 - **"Continue a conversation"**, beside "New terminal", lists the conversations with Claude that are on the system, the
   newest first, with their title or first words, their folder and their age. Choose one, and Claude goes on with it in a
   new terminal, in the folder where it was begun. If that folder is not there any more, cannot be used, or is neither in
