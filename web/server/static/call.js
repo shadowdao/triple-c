@@ -79,28 +79,31 @@ const NOT_INSTALLED = {
     `Something that you have installed would have to go${packages.length > 0 ? `: ${packages.join(", ")}` : ""}. So nothing was changed. If you do not need it, remove it, then try again.`,
   failed: () => "Installing the sound has failed, and it is not known why. Try again. If that does not help, restart the system.",
 };
-// Where the sound of a system goes, if not to the call. It is the best guess there is: the system
-// says which files there are, and not which of them it was.
+// Where the sound of a system goes, if not to the call. The system says which files there are, and
+// not that it was one of them: so what else it can be is named as well.
 const inOneOf = (files) => [files.slice(0, -1).join(", "), files.at(-1)].filter(Boolean).join(" or ");
 function whyUnheard({ goes, own }) {
-  if (own.length > 0) return `${inOneOf(own)} seems to send this system's sound somewhere else.`;
+  if (own.length > 0) return `${inOneOf([...own, goes === "pulse" ? "another sound server" : "a file in /etc/alsa/conf.d"])} seems to send this system's sound somewhere else.`;
   if (goes === "pulse") return "another sound server seems to take this system's sound.";
   // The other two are no names of ALSA.
   return `this system's sound goes somewhere else${goes && !["nothing", "something"].includes(goes) ? ` (${goes})` : ""}.`;
 }
 // The same beside an open microphone, where a phone has little room.
 function inShort({ goes, own }) {
-  if (own.length > 0) return `because of ${inOneOf(own)}`;
-  return goes === "pulse" ? "because of another sound server" : "because this system's sound goes somewhere else";
+  if (own.length > 0) return `probably because of ${inOneOf(own)}`;
+  return goes === "pulse" ? "probably because of another sound server" : "probably because this system's sound goes somewhere else";
 }
 const USED_BY_OTHERS = "Other programs use that too, and somebody may want it so.";
 // A Claude Code that runs may have read the setting before.
 const CALL_ANEW = "open a new terminal of Claude Code, and press Call there.";
-// ALSA reads no file by the new name. One that has it already is kept as well.
-const movesAside = (file) => `${file.startsWith("~") ? "" : "sudo "}mv --backup=numbered ${file} ${file}.off`;
+// ALSA reads no file by the new name. One that has it already is kept as well, and so is a folder,
+// which would take the file in without -T.
+const movesAside = (file) => `${file.startsWith("~") ? "" : "sudo "}mv -T --backup=numbered ${file} ${file}.off`;
 // What became of the command for Claude's prompt. The service presses Enter only if it is sure that
 // nothing else can come of it. For all but the first, somebody has to do something in the terminal.
 const TYPE_IT = "then type /voice call there and press Enter.";
+// Claude Code can have begun the call all the same, and hear nobody in it.
+const END_IT_THERE = "If Claude is in a call in the terminal, end it there.";
 const WAITS_FOR_CLAUDE = "Waiting for Claude.";
 const PICKS_UP = "Claude picks up in a moment.";
 const PRESS_ENTER = "Press Enter in the terminal";
@@ -467,7 +470,11 @@ function endCall() {
 }
 
 const rateOf = (one) => (one.isOnPhone ? PHONE_RATE : CALL_RATE);
-const END = ["End", () => stopCall("The call is over.", [], true), "danger"];
+function pressEnd() {
+  const isLeftThere = calling?.elsewhere && calling.isAsked && !calling.wasIn;
+  stopCall(isLeftThere ? `The call is over. ${END_IT_THERE}` : "The call is over.", [], !isLeftThere);
+}
+const END = ["End", pressEnd, "danger"];
 const CANCEL = ["Cancel", () => (freeCall(), hideCall())];
 // Only where that terminal is shown.
 const againAt = (mine) => (callOf === mine ? [["Try again", pressCall]] : []);
@@ -523,9 +530,9 @@ function sayWhereItGoes(mine, found) {
   const buttons = [["Call, most likely unheard", () => isCalling() || beginCall(mine, true)]];
   if (own.length > 0) {
     const line = document.createElement("code");
-    line.textContent = own.map(movesAside).join(" && ");
-    const [it, is] = own.length > 1 ? ["them", "They are"] : ["it", "It is"];
-    words.push(`If nobody needs it, move ${it} aside with this line, in a terminal with Shell on this system: `, line, ` ${is} kept, with .off at the end of the name. Then ${CALL_ANEW}`);
+    line.textContent = own.map(movesAside).join("; ");
+    const [files, it, is] = own.length > 1 ? ["these files", "them", "They are"] : ["this file", "it", "It is"];
+    words.push(`If nobody needs ${files}, move ${it} aside with this line, in a terminal with Shell on this system: `, line, ` ${is} kept, with .off at the end of the name. Then ${CALL_ANEW} If that does not help, move ${it} back.`);
     buttons.unshift(["Copy the line", () => copyLine(line), "primary"]);
   } else if (goes === "pulse") {
     words.push(`Calls only work while it does not run. How to stop it depends on how it was started, so there is no line for that here. After that, ${CALL_ANEW}`);
@@ -536,10 +543,12 @@ function sayWhereItGoes(mine, found) {
 async function copyLine(line) {
   const said = element("call-copied");
   setText(said, "");
+  // By then something else can be said.
   try {
     await navigator.clipboard.writeText(line.textContent);
-    said.textContent = "Copied.";
+    if (line.isConnected) said.textContent = "Copied.";
   } catch {
+    if (!line.isConnected) return;
     getSelection().selectAllChildren(line);
     said.textContent = "It could not be copied. It is selected now: copy it with the keys or the menu of your browser.";
   }
@@ -787,8 +796,8 @@ function whatItWaitsFor(one) {
 function whyNobodyPicksUp({ asked, elsewhere }) {
   const isSent = asked === PICKS_UP;
   if (!elsewhere) return `Claude did not pick up. The terminal says why${isSent ? "" : ", if you have pressed Enter there"}.`;
-  const why = `${whyUnheard(elsewhere)} ${TO_CALL} to read more.`;
-  return isSent ? `Claude did not pick up: ${why}` : `Claude did not pick up. Either nobody has pressed Enter in the terminal, or ${why}`;
+  const orNobody = isSent ? "" : ", or because nobody has pressed Enter in the terminal";
+  return `Claude did not pick up, ${inShort(elsewhere)}${orNobody}. The terminal may say why. If Claude is in a call there, end it. ${TO_CALL} to read more.`;
 }
 
 // Names the terminal of the Claude that listens, which need not be the one where Call was pressed.
@@ -823,6 +832,8 @@ async function learnNames(one) {
 async function askClaude(one) {
   if (one.isAsked) return;
   one.isAsked = true;
+  // From here on nobody takes Claude for being there.
+  showClaude();
   let said = null;
   try {
     const answer = await change("POST", `${one.path}/call`);

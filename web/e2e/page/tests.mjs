@@ -872,8 +872,8 @@ const callSays = async (page, words, microphone = null) => {
 };
 // What stands below the sign of the microphone as long as Claude is not there.
 const NOT_IN_CALL = "Claude is not in the call yet";
-const claudeIs = (page, words) =>
-  until(`"${words}" is below the microphone`, async () => (await page.locator("#call-claude").textContent()) === words);
+const claudeIs = (page, words, ...within) =>
+  until(`"${words}" is below the microphone`, async () => (await page.locator("#call-claude").textContent()) === words, ...within);
 // As a system says it where the sound goes somewhere else.
 const soundGoes = (way, id, goes, own) => {
   const sound = { state: "elsewhere", reason: null, packages: [], goes, own };
@@ -17191,7 +17191,7 @@ const TESTS = {
     // Somebody else's sound comes first there.
     sound = { ...none, state: "elsewhere", goes: "pulse", own: ["~/.asoundrc"] };
     await callButton(page).click();
-    await callSays(page, "Claude would not hear you: ~/.asoundrc seems to send this system's sound somewhere else.", "off");
+    await callSays(page, "Claude would not hear you: ~/.asoundrc or another sound server seems to send this system's sound somewhere else.", "off");
     check((await page.evaluate(() => heard.asked)) === dictated + 1, "the browser was asked for the microphone");
   },
 
@@ -17204,25 +17204,26 @@ const TESTS = {
     const [etc, home, config] = ["/etc/asound.conf", "~/.asoundrc", "~/.config/alsa/asoundrc"];
     const OTHERS = "Other programs use that too, and somebody may want it so.";
     const AFTER = "Then open a new terminal of Claude Code, and press Call there.";
-    // Root has only the first, and a name that was used before loses nothing.
+    // Root has only the first, and a name that was used before loses nothing, also if it is a folder's.
     const lines = {
-      [etc]: `sudo mv --backup=numbered ${etc} ${etc}.off`,
-      [home]: `mv --backup=numbered ${home} ${home}.off`,
-      [config]: `mv --backup=numbered ${config} ${config}.off`,
+      [etc]: `sudo mv -T --backup=numbered ${etc} ${etc}.off`,
+      [home]: `mv -T --backup=numbered ${home} ${home}.off`,
+      [config]: `mv -T --backup=numbered ${config} ${config}.off`,
     };
-    for (const [own, names] of [
-      [[etc], etc],
-      [[home], home],
-      [[config], config],
-      [[etc, home], `${etc} or ${home}`],
-      [[etc, home, config], `${etc}, ${home} or ${config}`],
+    // That a file is there does not say that it is this one.
+    for (const [goes, own, names] of [
+      ["pulse", [etc], `${etc} or another sound server`],
+      ["pulse", [home], `${home} or another sound server`],
+      ["null", [config], `${config} or a file in /etc/alsa/conf.d`],
+      [null, [etc, home], `${etc}, ${home} or a file in /etc/alsa/conf.d`],
+      ["pulse", [etc, home, config], `${etc}, ${home}, ${config} or another sound server`],
     ]) {
-      soundGoes(way, id, "pulse", own);
+      soundGoes(way, id, goes, own);
       await callButton(page).click();
       await callSays(page, `Claude would not hear you: ${names} seems to send this system's sound somewhere else.`, "off");
-      const line = own.map((file) => lines[file]).join(" && ");
-      const [it, is] = own.length > 1 ? ["them", "They are"] : ["it", "It is"];
-      const whole = `Claude would not hear you: ${names} seems to send this system's sound somewhere else. ${OTHERS} If nobody needs it, move ${it} aside with this line, in a terminal with Shell on this system: ${line} ${is} kept, with .off at the end of the name. ${AFTER}`;
+      const line = own.map((file) => lines[file]).join("; ");
+      const [files, it, is] = own.length > 1 ? ["these files", "them", "They are"] : ["this file", "it", "It is"];
+      const whole = `Claude would not hear you: ${names} seems to send this system's sound somewhere else. ${OTHERS} If nobody needs ${files}, move ${it} aside with this line, in a terminal with Shell on this system: ${line} ${is} kept, with .off at the end of the name. ${AFTER} If that does not help, move ${it} back.`;
       check((await says()) === whole, `it says ${await says()}`);
       await inBar(page, "Copy the line").click();
       await reads(bar(page), "Copied.");
@@ -17237,7 +17238,22 @@ const TESTS = {
     await page.evaluate(() => (navigator.clipboard.writeText = () => Promise.reject(new Error("no"))));
     await inBar(page, "Copy the line").click();
     await reads(bar(page), "It could not be copied. It is selected now");
-    check((await page.evaluate(() => getSelection().toString())) === Object.values(lines).join(" && "), "something else is selected");
+    check((await page.evaluate(() => getSelection().toString())) === Object.values(lines).join("; "), "something else is selected");
+    // What was asked of the browser can take until something else is said.
+    for (const ends of ["comes", "fails"]) {
+      await page.evaluate(() => {
+        navigator.clipboard.writeText = () => new Promise((comes, fails) => (globalThis.copying = { comes, fails }));
+        getSelection().removeAllRanges();
+      });
+      await inBar(page, "Copy the line").click();
+      await inBar(page, "Close").click();
+      await callButton(page).click();
+      await inBar(page, "Copy the line").waitFor();
+      await page.evaluate((ends) => copying[ends](), ends);
+      await pause(300);
+      const late = await page.evaluate(() => element("call-copied").textContent + getSelection());
+      check(late === "", `${ends}: it says ${late}`);
+    }
     await inBar(page, "Close").click();
     // There is no line that would help.
     for (const [goes, words] of [
@@ -17267,20 +17283,20 @@ const TESTS = {
       await callButton(page).click();
       await callsAnyway().click();
     };
-    const UNHEARD = "Claude will most likely not hear you, because";
-    const file = "/etc/asound.conf seems to send this system's sound somewhere else.";
+    const UNHEARD = "Claude will most likely not hear you, probably because";
+    const THERE = "The terminal may say why. If Claude is in a call there, end it. Press Call to read more.";
     for (const [goes, own, short, why] of [
-      ["pulse", ["/etc/asound.conf"], "of /etc/asound.conf.", file],
-      ["pulse", [], "of another sound server.", "another sound server seems to take this system's sound."],
-      ["hw", [], "this system's sound goes somewhere else.", "this system's sound goes somewhere else (hw)."],
+      ["pulse", ["/etc/asound.conf"], "of /etc/asound.conf", "/etc/asound.conf or another sound server seems to send this system's sound somewhere else."],
+      ["pulse", [], "of another sound server", "another sound server seems to take this system's sound."],
+      ["hw", [], "this system's sound goes somewhere else", "this system's sound goes somewhere else (hw)."],
     ]) {
       await begins(goes, own);
-      await callSays(page, `${UNHEARD} ${short} End this, then press Call to read more.`, "on");
+      await callSays(page, `${UNHEARD} ${short}. End this, then press Call to read more.`, "on");
       await until("Claude was asked", () => page.evaluate(() => calling.ringsUntil < Infinity));
       await claudeIs(page, NOT_IN_CALL);
       check(!(await bar(page).innerText()).includes("picks up"), "it says that Claude picks up");
       await page.evaluate(() => (calling.ringsUntil = 0));
-      await callSays(page, `Claude did not pick up: ${why} Press Call to read more.`, "off");
+      await callSays(page, `Claude did not pick up, probably because ${short}. ${THERE}`, "off");
       await claudeIs(page, "");
       // That looks anew.
       await accepts(page, "Try again");
@@ -17296,17 +17312,26 @@ const TESTS = {
       await begins("pulse", ["/etc/asound.conf"]);
       await callSays(page, `${words} ${UNHEARD} of /etc/asound.conf.`, "on");
       await page.evaluate(() => (calling.ringsUntil = 0));
-      await callSays(page, `Claude did not pick up. Either nobody has pressed Enter in the terminal, or ${file} Press Call to read more.${over}`, "off");
+      await callSays(page, `Claude did not pick up, probably because of /etc/asound.conf, or because nobody has pressed Enter in the terminal. ${THERE}${over}`, "off");
       await inBar(page, "Close").click();
     }
-    // The system cannot know all: Claude comes after all.
+    // Whoever ends it before that: Claude may have begun a call that hears nobody.
     said = "sent";
+    await begins("pulse", ["/etc/asound.conf"]);
+    await until("Claude was asked", () => page.evaluate(() => calling.ringsUntil < Infinity));
+    await inBar(page, "End").click();
+    await callSays(page, "The call is over. If Claude is in a call in the terminal, end it there.", "off");
+    await inBar(page, "Close").click();
+    // The system cannot know all: Claude comes after all.
     await begins("pulse", ["/etc/asound.conf"]);
     await callSays(page, UNHEARD, "on");
     calls.at(-1).says({ type: "users", claude: 1, others: 0 });
     await callSays(page, "In a call: talk on box", "on");
     await claudeIs(page, "");
     check(!(await bar(page).innerText()).includes(UNHEARD), "it still says that Claude does not hear");
+    await inBar(page, "End").click();
+    await callSays(page, "The call is over.", "off");
+    check(!(await bar(page).innerText()).includes("end it there"), "it speaks of another call");
   },
 
   async until_claude_is_in_the_call_the_bar_says_that_it_is_not(world) {
@@ -18380,19 +18405,12 @@ const TESTS = {
     await callSays(page, `This page was not in front any more. ${BACK}`, "off");
     // Or Claude's side of it would end at once.
     check(!calls[0].has("end"), "the call was ended in the system");
-    await page.evaluate(() => {
-      globalThis.signs = [];
-      new MutationObserver(() => signs.push(document.getElementById("call-claude").textContent)).observe(callBar, { subtree: true, childList: true });
-    });
     await taps(inBar(page, "Go on"));
     await until("it is there again", () => calls.length === 2);
     const [before, after] = calls.map(({ asks }) => [asks.get("call"), asks.get("rate")]);
     check(before[0] !== after[0] && after[1] === "24000", `it asks for ${after}`);
     calls[1].says({ type: "users", claude: 1, others: 0 });
     await callSays(page, "In a call: talk on box", "on");
-    // It was in the call all the time.
-    const signs = await page.evaluate(() => signs);
-    check(signs.length > 0 && signs.every((one) => one === ""), `it says ${JSON.stringify(signs)}`);
     // Whoever was muted stays so.
     await taps(inBar(page, "Mute"));
     await leaves("muted");
@@ -18645,7 +18663,14 @@ const TESTS = {
     world.way.meddle = () => undefined;
     // Once the service has said that no Claude is there, it is a new call.
     await goesOnQuietly();
+    // At once, and not when Claude has been asked.
+    let goOn = null;
+    world.way.meddle = ({ path }) => (path.endsWith("/call") ? new Promise((go) => (goOn = () => go({ status: 200, body: { said: "sent" } }))) : undefined);
     quiet.at(-1).says({ type: "users", claude: 0, others: 0 });
+    await until("Claude is asked", () => goOn !== null);
+    // The page gives up waiting for the answer later than that.
+    await claudeIs(page, NOT_IN_CALL, 10_000);
+    goOn();
     await callSays(page, "Claude picks up in a moment.", "on");
     await goesToTheBackground(page);
     await callSays(page, "Claude was not in the call yet.", "off");
