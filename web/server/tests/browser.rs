@@ -773,6 +773,9 @@ calling! {
     a_call_begins_only_after_a_press_and_a_notice
     the_button_for_calls_is_only_where_one_can_call
     what_a_system_lacks_for_calls_is_installed_after_a_press
+    where_the_sound_goes_somewhere_else_it_says_what_to_do
+    a_call_that_is_most_likely_unheard_says_so_until_claude_is_there
+    until_claude_is_in_the_call_the_bar_says_that_it_is_not
     each_end_of_a_call_has_words
     a_lost_call_comes_back_and_not_for_ever
     a_call_that_is_refused_to_nobody_says_so

@@ -79,14 +79,35 @@ const NOT_INSTALLED = {
     `Something that you have installed would have to go${packages.length > 0 ? `: ${packages.join(", ")}` : ""}. So nothing was changed. If you do not need it, remove it, then try again.`,
   failed: () => "Installing the sound has failed, and it is not known why. Try again. If that does not help, restart the system.",
 };
+// Where the sound of a system goes, if not to the call. It is the best guess there is: the system
+// says which files there are, and not which of them it was.
+const inOneOf = (files) => [files.slice(0, -1).join(", "), files.at(-1)].filter(Boolean).join(" or ");
+function whyUnheard({ goes, own }) {
+  if (own.length > 0) return `${inOneOf(own)} seems to send this system's sound somewhere else.`;
+  if (goes === "pulse") return "another sound server seems to take this system's sound.";
+  // The other two are no names of ALSA.
+  return `this system's sound goes somewhere else${goes && !["nothing", "something"].includes(goes) ? ` (${goes})` : ""}.`;
+}
+// The same beside an open microphone, where a phone has little room.
+function inShort({ goes, own }) {
+  if (own.length > 0) return `because of ${inOneOf(own)}`;
+  return goes === "pulse" ? "because of another sound server" : "because this system's sound goes somewhere else";
+}
+const USED_BY_OTHERS = "Other programs use that too, and somebody may want it so.";
+// A Claude Code that runs may have read the setting before.
+const CALL_ANEW = "open a new terminal of Claude Code, and press Call there.";
+// ALSA reads no file by the new name. One that has it already is kept as well.
+const movesAside = (file) => `${file.startsWith("~") ? "" : "sudo "}mv --backup=numbered ${file} ${file}.off`;
 // What became of the command for Claude's prompt. The service presses Enter only if it is sure that
 // nothing else can come of it. For all but the first, somebody has to do something in the terminal.
 const TYPE_IT = "then type /voice call there and press Enter.";
+const WAITS_FOR_CLAUDE = "Waiting for Claude.";
 const PICKS_UP = "Claude picks up in a moment.";
+const PRESS_ENTER = "Press Enter in the terminal";
 const LOOK_THERE = `Look at Claude's prompt in the terminal. If only /voice call stands there, press Enter. If not, clear it, ${TYPE_IT}`;
 const ASKED_CLAUDE = {
   sent: PICKS_UP,
-  put: "Press Enter in the terminal: Claude picks up then.",
+  put: `${PRESS_ENTER}: Claude picks up then.`,
   left: LOOK_THERE,
   busy: "Claude is working. /voice call stands in its prompt: press Enter in the terminal once it is done.",
   draft: `Something is already typed in Claude's prompt. Send or clear it, ${TYPE_IT}`,
@@ -99,6 +120,7 @@ const OWN_COMMAND = "Not called: this project or you may have a command or skill
 const CANNOT_CALL = "Claude says that it cannot call here: see the terminal. It needs a login with a Claude account that has a plan, not an API key, and a Claude Code that has voice calls.";
 const NOT_ASKED = "The page could not type for you. In the terminal, type /voice call and press Enter.";
 const MICROPHONE = { off: "Microphone off", on: "Microphone on", muted: "Microphone muted" };
+const NOT_IN_CALL = "Claude is not in the call yet";
 const IN_A_CALL = "You are in a call. End it, then dictate.";
 // On a phone. Its browser may stop a page that is not in front at any time, or let it listen on
 // where nobody sees the bar. So it is the same each time: then the microphone goes off.
@@ -167,10 +189,18 @@ const callClock = (() => {
 
 // The bar
 
+// Whether Claude is in the call, as far as it is known. Who comes back in time to one that was
+// paused finds Claude there, unless the service says something else.
+const isClaudeThere = (one) => one.wasIn || (!one.isAsked && callClock() < one.thereUntil);
+
+// An open microphone alone looks like a call that works.
+const showClaude = () => setText(element("call-claude"), calling?.stream && !isClaudeThere(calling) ? NOT_IN_CALL : "");
+
 function showMicrophone(state) {
   if (state === "muted") mutedAt = performance.now();
   callBar.dataset.microphone = state;
   setText(element("call-microphone"), MICROPHONE[state]);
+  showClaude();
   // It would be nowhere once the button is gone.
   if (state === "off" && document.activeElement === callMute) callBar.focus();
   callMute.hidden = state === "off";
@@ -189,6 +219,8 @@ function showCall(words, buttons) {
   const leadsTo = text.find((one) => one.href)?.href;
   const isSame = callSays.textContent === said && callSays.querySelector("a")?.href === leadsTo;
   if (!isSame) callSays.replaceChildren(...text);
+  showClaude();
+  setText(element("call-copied"), "");
   callActions.replaceChildren();
   for (const [name, act, className = ""] of buttons) addedButton(callActions, name, className, act);
   callBar.hidden = false;
@@ -353,7 +385,9 @@ function newCall(mine, { name = element("title").textContent, isMuted = false, t
     shownWho: "",
     isAsked: false,
     isTypedOnly: false,
-    asked: "Waiting for Claude.",
+    asked: WAITS_FOR_CLAUDE,
+    // What the system says of its sound, if that goes somewhere else.
+    elsewhere: null,
     countUntil: Infinity,
     ringsUntil: Infinity,
     wasIn: false,
@@ -413,7 +447,7 @@ function pauseCall(one, why) {
   const now = callClock();
   // Or it was left again before the service has said who is there. Once Claude was asked to call,
   // it was not.
-  const isThere = one.wasIn || (!one.isAsked && now < one.thereUntil);
+  const isThere = isClaudeThere(one);
   const isNewWait = one.wasIn || one.thereUntil === Infinity;
   const thereUntil = !isThere ? -Infinity : isNewWait ? now + CALL_KEPT : one.thereUntil;
   const goOn = () => {
@@ -453,6 +487,7 @@ async function beginCall(mine, isWhatever = false, before = {}) {
   const found = await askAboutSound(one);
   if (calling !== one || !found) return;
   const { state } = found;
+  if (state === "elsewhere") one.elsewhere = found;
   if (state === "ready" || (state === "elsewhere" && isWhatever)) return openCall(one);
   freeCall();
   if (state === "elsewhere") return sayWhereItGoes(mine, found);
@@ -481,12 +516,33 @@ async function askAboutSound(one, method = "GET") {
 
 // What a system needs
 
-function sayWhereItGoes(mine, { goes, own }) {
-  const files = own.length > 0 ? ` That is set in ${own.join(" and ")}.` : "";
-  sayCallIsOver(
-    `Claude would not hear you: on this system sound goes somewhere else${goes ? ` (${goes})` : ""}.${files} Change that, then press Call.`,
-    [["Call all the same", () => isCalling() || beginCall(mine, true)]],
-  );
+// It can still be called: the system does not know what a terminal has set for itself.
+function sayWhereItGoes(mine, found) {
+  const { goes, own } = found;
+  const words = [`Claude would not hear you: ${whyUnheard(found)} ${USED_BY_OTHERS} `];
+  const buttons = [["Call, most likely unheard", () => isCalling() || beginCall(mine, true)]];
+  if (own.length > 0) {
+    const line = document.createElement("code");
+    line.textContent = own.map(movesAside).join(" && ");
+    const [it, is] = own.length > 1 ? ["them", "They are"] : ["it", "It is"];
+    words.push(`If nobody needs it, move ${it} aside with this line, in a terminal with Shell on this system: `, line, ` ${is} kept, with .off at the end of the name. Then ${CALL_ANEW}`);
+    buttons.unshift(["Copy the line", () => copyLine(line), "primary"]);
+  } else if (goes === "pulse") {
+    words.push(`Calls only work while it does not run. How to stop it depends on how it was started, so there is no line for that here. After that, ${CALL_ANEW}`);
+  } else words.push("It is not known here what leads it there: it can be a file in /etc/alsa/conf.d. Calls do not work as long as it is so.");
+  sayCallIsOver(words, buttons);
+}
+
+async function copyLine(line) {
+  const said = element("call-copied");
+  setText(said, "");
+  try {
+    await navigator.clipboard.writeText(line.textContent);
+    said.textContent = "Copied.";
+  } catch {
+    getSelection().selectAllChildren(line);
+    said.textContent = "It could not be copied. It is selected now: copy it with the keys or the menu of your browser.";
+  }
 }
 
 function offerToInstall(mine, { state, reason, packages }) {
@@ -716,8 +772,23 @@ function showHowItGoes(one) {
   if (one.stream.getAudioTracks()[0].muted) {
     return showCall("The microphone gives no sound now. Is it switched off, or does another program use it?", [END]);
   }
-  if (!one.wasIn) return showCall(one.asked, [END]);
-  showCall(whoHears(one), [END]);
+  showCall(one.wasIn ? whoHears(one) : whatItWaitsFor(one), [END]);
+}
+
+// Nobody is promised a Claude who most likely does not come.
+function whatItWaitsFor(one) {
+  const { asked, elsewhere } = one;
+  if (!elsewhere || isClaudeThere(one)) return asked;
+  const why = `Claude will most likely not hear you, ${inShort(elsewhere)}.`;
+  if ([WAITS_FOR_CLAUDE, PICKS_UP].includes(asked)) return `${why} End this, then press Call to read more.`;
+  return `${asked === ASKED_CLAUDE.put ? `${PRESS_ENTER}.` : asked} ${why}`;
+}
+
+function whyNobodyPicksUp({ asked, elsewhere }) {
+  const isSent = asked === PICKS_UP;
+  if (!elsewhere) return `Claude did not pick up. The terminal says why${isSent ? "" : ", if you have pressed Enter there"}.`;
+  const why = `${whyUnheard(elsewhere)} ${TO_CALL} to read more.`;
+  return isSent ? `Claude did not pick up: ${why}` : `Claude did not pick up. Either nobody has pressed Enter in the terminal, or ${why}`;
 }
 
 // Names the terminal of the Claude that listens, which need not be the one where Call was pressed.
@@ -791,7 +862,7 @@ function tick(one) {
     if (!one.wasIn) askClaude(one);
   }
   if (one.goneAt !== null && now - one.goneAt >= LONGEST_GONE) return stopCall("Claude has ended the call.", [], true);
-  if (!one.wasIn && now >= one.ringsUntil) return stopCall(`Claude did not pick up. The terminal says why${one.asked === PICKS_UP ? "" : ", if you have pressed Enter there"}.`, againAt(one.of));
+  if (!one.wasIn && now >= one.ringsUntil) return stopCall(whyNobodyPicksUp(one), againAt(one.of));
   if (now - one.echoAt >= ECHO_EVERY) {
     one.echoAt = now;
     one.socket.send(JSON.stringify({ type: "echo", at: now }));
