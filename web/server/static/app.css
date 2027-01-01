@@ -1933,6 +1933,37 @@ ul.rows {
   display: none;
 }
 
+/* A terminal, and beside it the button that ends it. That is below it where large letters
+   leave too little room. */
+.with-end {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-1) var(--space-2);
+  width: 100%;
+}
+
+.with-end > a {
+  flex: 1 1 13rem;
+  min-width: 0;
+}
+
+.end-terminal {
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  color: var(--text-secondary);
+}
+
+.end-terminal:hover {
+  color: var(--text-primary);
+}
+
+/* Its place stays, or the links would not end where the others do. */
+.end-terminal[hidden] {
+  display: inline-flex !important;
+  visibility: hidden;
+}
+
 .terminal-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto 6.5rem;

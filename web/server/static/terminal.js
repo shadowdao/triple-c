@@ -525,6 +525,8 @@ function addTerminalLink(place, system, id, className) {
 // Presses on rows that can move
 
 const ROWS = ".agent-row, .terminal-row";
+// What can be pressed in such a list: a row, or the button beside it.
+const PRESSED = `${ROWS}, .end-terminal`;
 const LISTS = ".agent-rows, .rows";
 // How long after rows have moved a press does not count: it was meant for what
 // was there.
@@ -554,12 +556,12 @@ function noteMoves(draw) {
   }
 }
 
-// Makes presses on the rows of `list` count for the row that was under them when
-// they began, or not at all. Each row has an `open`. Returns whether that row is
-// being pressed.
+// Makes presses on the rows of `list`, and on the buttons beside them, count for what
+// was under them when they began, or not at all. Each has an `open`. Returns whether
+// something in that item of the list is being pressed.
 function addPresses(list) {
   let pressed = null;
-  const rowOf = (target) => target.closest(ROWS);
+  const rowOf = (target) => target.closest(PRESSED);
   // It lets go elsewhere. A finger leaves the list before each click.
   list.addEventListener("pointercancel", () => (pressed = null));
   list.addEventListener("pointerleave", ({ pointerType }) => {
@@ -590,10 +592,12 @@ function addPresses(list) {
   };
   list.addEventListener("click", (event) => {
     const row = meantBy(event);
+    // It does nothing of its own with a button.
+    const isLeftToIt = isForBrowser(event) && row?.matches(ROWS);
     // It would open the link that is there now, which has to be the one.
-    if (isForBrowser(event) && row && row === rowOf(event.target)) return;
+    if (isLeftToIt && row === rowOf(event.target)) return;
     event.preventDefault();
-    if (row && !isForBrowser(event)) row.open();
+    if (row && !isLeftToIt) row.open();
   });
   // The middle button. For the right one there is a menu, and no press.
   list.addEventListener("auxclick", (event) => {
@@ -601,7 +605,83 @@ function addPresses(list) {
     const row = meantBy(event);
     if (!row || row !== rowOf(event.target)) event.preventDefault();
   });
-  return (row) => pressed?.row === row && performance.now() - pressed.at < LONGEST_PRESS;
+  return (item) => Boolean(pressed && item?.contains(pressed.row)) && performance.now() - pressed.at < LONGEST_PRESS;
+}
+
+// Ending a terminal from a list
+
+const pathOfTerminal = (system, id) => `/api/systems/${encodeURIComponent(system)}/terminals/${encodeURIComponent(id)}`;
+// The paths of those that are known here to be over. No other ever gets the same one, and
+// an answer that is still on its way may be of before.
+const endedHere = new Set();
+// What takes a terminal out of the list of its system, by the ID of that.
+const dropsOf = new Map();
+
+// The button beside a link to a terminal, in an item of a list that has `addPresses`. What
+// `about` gives when it is pressed is what is ended, whatever the list shows after that.
+function addEnd(item, about) {
+  const end = added(item, "button", "End", "end-terminal");
+  end.type = "button";
+  end.open = () => {
+    // Not every browser does that at a press, and the question gives it back.
+    end.focus({ preventScroll: true });
+    askToEnd(item, about());
+  };
+  return end;
+}
+
+const nameEnd = (end, name, system) => (end.ariaLabel = `End ${name ?? "Unnamed"} on ${system}`);
+
+function askToEnd(item, { id, name, kind, system }) {
+  const path = pathOfTerminal(system.id, id);
+  const isWorking = agents?.agents.some((agent) => keyOfAgent(agent) === path && agent.state === "working");
+  const texts = ["What runs in it ends, and what it shows is gone. All files are kept."];
+  if (isWorking) texts.unshift("Claude is working in it at the moment.");
+  if (kind === "claude") {
+    texts.push("What you have asked Claude in it is kept too: with “Continue a conversation”, beside “New terminal”, you can go on with it later.");
+  }
+  if (kind === SET_UP_KIND) {
+    texts.push("If the system is still being set up, that stops halfway. “Run set-up again” in the settings of the system does it once more.");
+  }
+  let beside = null;
+  confirmFirst({
+    title: `End ${name ?? "Unnamed"} on ${system.name}?`,
+    texts,
+    action: "End it",
+    doing: "Ending",
+    isDanger: true,
+    next: () => beside,
+    run: async () => {
+      if (!(await endTerminal(system.id, path))) return null;
+      beside = itemAfter(item);
+      endedHere.add(path);
+      dropsOf.get(system.id)?.(id);
+      agents = withoutEnded(agents);
+      showAgents();
+      return {};
+    },
+  });
+}
+
+// Null if nobody is signed in. One that is over already is what was asked for.
+async function endTerminal(system, path) {
+  try {
+    return await change("DELETE", path);
+  } catch (error) {
+    if (isGone(error)) return {};
+    if (error.isUnknown) {
+      // What is shown now is to say it. A look that is under way may be of before.
+      listsOf.get(system)?.();
+      Promise.resolve(agentLook).then(askForAgents);
+    }
+    throw error;
+  }
+}
+
+// Where somebody goes on once this item is gone: at the next one, or the one before.
+function itemAfter({ nextElementSibling, previousElementSibling }) {
+  const item = [nextElementSibling, previousElementSibling].find((one) => one?.matches(".with-end"));
+  return item?.querySelector(".end-terminal:not([hidden])") ?? item?.querySelector("a");
 }
 
 // Only in a press itself, or browsers take it for a pop-up. Null if one does all
@@ -830,7 +910,8 @@ function addTerminals(place, system, latest, first = null) {
   // another that is in its place by then.
   const rows = new Map();
   const addRow = ({ id, kind }) => {
-    const row = addTerminalLink(list, system.id, id, "terminal-row");
+    const item = added(list, "div", "", "with-end");
+    const row = addTerminalLink(item, system.id, id, "terminal-row");
     const name = added(row, "span", "", "name");
     // The spaces are for those who hear it.
     row.append(" ");
@@ -839,22 +920,31 @@ function addTerminals(place, system, latest, first = null) {
     backend.className = "with";
     row.append(" ");
     const attached = added(row, "span", "", "attached");
-    row.show = (now) => {
+    let latest = null;
+    const end = addEnd(item, () => ({ ...latest, system }));
+    item.show = (now) => {
+      latest = now;
       row.open = () => goToTerminal({ ...now, system });
+      nameEnd(end, now.name, system.name);
       setText(name, now.name ?? "Unnamed");
       setText(backend, withBackend(now.backend));
       if (!now.backend) backend.remove();
       else if (!backend.parentNode) attached.before(backend, " ");
       setText(attached, now.attached ? "Attached" : "");
     };
-    return row;
+    return item;
   };
-  const show = (terminals) => {
+  const sayHowMany = () => {
+    setText(note, rows.size === 0 ? "No terminals." : "");
+    note.hidden = rows.size > 0;
+  };
+  const show = (all) => {
+    const terminals = all.filter(({ id }) => !endedHere.has(pathOfTerminal(system.id, id)));
     const had = document.activeElement;
     const ids = new Set(terminals.map(({ id }) => id));
     for (const [id, row] of rows) {
       if (ids.has(id) || isPressed(row)) continue;
-      if (row === had) element("title").focus();
+      if (row.contains(had)) element("title").focus();
       row.remove();
       rows.delete(id);
     }
@@ -877,8 +967,7 @@ function addTerminals(place, system, latest, first = null) {
       if (last.nextElementSibling !== row) last.after(row);
       last = row;
     }
-    setText(note, terminals.length === 0 ? "No terminals." : "");
-    note.hidden = terminals.length > 0;
+    sayHowMany();
     // One that is moved loses it.
     if (list.contains(had) && had !== document.activeElement) had.focus({ preventScroll: true });
   };
@@ -926,6 +1015,14 @@ function addTerminals(place, system, latest, first = null) {
     return look();
   };
   listsOf.set(system.id, load);
+  dropsOf.set(system.id, (id) => {
+    if (listing !== mine || !rows.has(id)) return;
+    noteMoves(() => {
+      rows.get(id).remove();
+      rows.delete(id);
+      sayHowMany();
+    });
+  });
   load();
   return load;
 }

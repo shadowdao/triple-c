@@ -96,8 +96,9 @@ function addProblem(place) {
 }
 
 // Asks before something is done, and does it. With `name`, that has to be typed
-// first. What goes wrong is said there, where it can be tried again.
-function confirmFirst({ title, texts, action, doing, isDanger = false, name = null, otherwise = "Cancel", run }) {
+// first. What goes wrong is said there, where it can be tried again. `next` gives what gets
+// the focus if the button that asked is gone afterwards.
+function confirmFirst({ title, texts, action, doing, isDanger = false, name = null, otherwise = "Cancel", next = () => null, run }) {
   const asker = document.activeElement;
   // What it has asked for before is not shown yet.
   if (asker.ariaDisabled === "true") return;
@@ -151,7 +152,7 @@ function confirmFirst({ title, texts, action, doing, isDanger = false, name = nu
     dialog.remove();
     // The button that asked may be gone by now, and the focus with it.
     if (document.activeElement !== document.body) return;
-    const beside = asker.isConnected ? asker.parentElement.querySelector(":scope > :is(a, button):not([hidden])") : null;
+    const beside = asker.isConnected ? asker.parentElement.querySelector(":scope > :is(a, button):not([hidden])") : next();
     beside?.focus();
     // Nor can one in a menu that has closed take it.
     if (document.activeElement === document.body) element("title").focus();
