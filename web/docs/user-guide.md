@@ -199,7 +199,7 @@ This is how it goes:
 The page presses Enter only if Claude waits at an empty prompt. If something is typed there, or Claude asks something, the page types nothing. While Claude works, it
 types the command and leaves Enter to you. If you or the project have a command or skill named `voice`, that would get the call, so nothing is typed either. The bar says each time what to do. If Claude says that it cannot call, the bar says that too.
 
-The bar at the top says all the time whether the microphone is on, muted or off, and the tab has a dot in its title. **Mute** switches it to silence, and you still hear Claude.
+The bar at the top says all the time whether the microphone is on, muted or off, and the tab has a dot in its title. **Claude is not in the call yet** stands below that until Claude hears you. **Mute** switches it to silence, and you still hear Claude.
 You can go to other terminals and parts of the page meanwhile, and answer Claude's questions in the terminal. The call goes on.
 
 **To end it** press **End** in the bar. It ends too if you close the page, sign out, or end the terminal, and Claude can end it. The microphone closes at once.
@@ -656,6 +656,7 @@ updates. The emergency ends by itself once all are done, or with **End the emerg
 | "The browser did not let this page copy." | A setting of your browser | Press Ctrl+Shift+C |
 | "This browser does not let the page use the microphone" | You or your browser have refused it for this address | Click the sign to the left of the address, allow the microphone, and press **Call** again |
 | "Claude did not pick up" | Nobody pressed Enter in the terminal, or Claude cannot call with this login | Look in the terminal: Claude says there why |
+| "Claude would not hear you" | A file on the system, such as `/etc/asound.conf`, or a sound server of your own leads the sound somewhere else | If nobody needs the file, press **Copy the line** and run it in a terminal with **Shell**: it moves the file aside. Then open a new terminal of Claude Code, and press **Call** there |
 | "This page was not in front any more." | The phone was locked, or another app or tab was in front | Press **Go on** |
 | "The phone gives this page no sound any more" | Somebody phones, or another app has the microphone | End that, then press **Go on** |
 | "There is no answer to read yet" | Claude has not finished an answer in this terminal | Wait for one. If it stays, open a new terminal |
