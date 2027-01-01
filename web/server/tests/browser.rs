@@ -202,6 +202,8 @@ in_a_browser! {
     no_terminal_is_ended_without_a_yes
     a_terminal_that_is_over_already_counts_as_ended
     a_terminal_that_could_not_be_ended_stays
+    an_end_whose_answer_comes_too_late_is_not_said_to_have_failed
+    terminals_of_the_same_name_are_told_apart_by_their_system
     only_the_terminal_that_was_pressed_is_ended
     terminals_are_ended_by_keyboard
     the_buttons_that_end_terminals_fit_every_screen

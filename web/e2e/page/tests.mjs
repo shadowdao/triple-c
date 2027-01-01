@@ -12948,7 +12948,7 @@ const TESTS = {
       const { meddle } = way;
       way.meddle = (asked) => (asked.method === "DELETE" ? answer : meddle(asked));
     };
-    answers({ status: 503, body: { error: "the system is not connected" } });
+    answers({ status: 429, body: { error: "too many changes" } });
     await lookNow(page);
     await endIn(page, ".agents", "talk").click();
     check(!(await dialog(page).innerText()).includes("at the moment"), "it is said to work");
@@ -12958,7 +12958,12 @@ const TESTS = {
       check((await cardNames(page)) === "talk", "its system lost it");
     };
     await end.click();
-    await dialog(page).getByText("This was not done: the system is not connected.").waitFor();
+    await dialog(page).getByText("This was not done: too many changes.").waitFor();
+    await isThere();
+    // The system may have been asked before this.
+    answers({ status: 503, body: { error: "the system is not connected" } });
+    await end.click();
+    await dialog(page).getByText("It is not known whether this was done: the system is not connected.").waitFor();
     await isThere();
     // A page of a proxy does not say that it is over.
     answers({ status: 404, body: "a proxy's" });
@@ -12976,6 +12981,61 @@ const TESTS = {
     await dialog(page).waitFor({ state: "detached" });
     check((await agentRows(page).count()) === 0, "the overview still has it");
     await hasFocus(page, "title");
+  },
+
+  async an_end_whose_answer_comes_too_late_is_not_said_to_have_failed(world) {
+    const { way, open, api } = world;
+    const { id, claude } = await withClaude(world);
+    const path = `/api/systems/${id}/terminals`;
+    const page = await open();
+    await endIn(page, ".system", "talk").click();
+    // The system does it, and the service does not hear of it in time.
+    way.meddle = async ({ method }) => {
+      if (method !== "DELETE") return undefined;
+      await api("DELETE", `${path}/${claude}`);
+      return { status: 503, body: { error: "the system did not answer in time" } };
+    };
+    const [looks, lists] = [count(way, "GET", "/api/agents"), count(way, "GET", path)];
+    await button(dialog(page), "End it").click();
+    await dialog(page).getByText("It is not known whether this was done: the system did not answer in time. Look at what is shown now").waitFor();
+    check(!(await dialog(page).innerText()).includes("This was not done"), "it is said to have failed");
+    await until("its system says that it is gone", async () => (await cardNames(page)) === "");
+    await until("both lists are asked", () => count(way, "GET", "/api/agents") > looks && count(way, "GET", path) > lists);
+    way.meddle = () => undefined;
+    await button(dialog(page), "End it").click();
+    await dialog(page).waitFor({ state: "detached" });
+    await sees(page, "No terminals.");
+  },
+
+  async terminals_of_the_same_name_are_told_apart_by_their_system(world) {
+    const { way, open, api, create } = world;
+    const { id: box, claude: kept } = await withClaude(world);
+    const crate = await create("crate");
+    const { id: ended } = await api("POST", `/api/systems/${crate}/terminals`, { kind: "claude", name: "talk" });
+    agentsAre(way, [
+      agent("talk", "ready", { system: box, terminal: kept }),
+      agent("talk", "ready", { system: crate, system_name: "crate", terminal: ended }),
+    ]);
+    // The machines here share one tmux, so each system is given its own.
+    const { meddle } = way;
+    way.meddle = (asked) => {
+      const id = { [`/api/systems/${box}/terminals`]: kept, [`/api/systems/${crate}/terminals`]: ended }[asked.path];
+      if (asked.method !== "GET" || !id) return meddle(asked);
+      return { status: 200, body: [{ id, kind: "claude", name: "talk", backend: null, attached: false }] };
+    };
+    const page = await open();
+    await until("both are listed", async () => (await cardNames(page)) === "talk,talk" && (await agentNames(page)) === "talk,talk");
+    await endIn(page, ".agents", "talk", "crate").click();
+    await dialog(page).getByRole("heading", { name: "End talk on crate?" }).waitFor();
+    await button(dialog(page), "End it").click();
+    await dialog(page).waitFor({ state: "detached" });
+    check(String(changes(way)) === `DELETE /api/systems/${crate}/terminals/${ended}`, `it changed: ${changes(way)}`);
+    for (const place of [".agents", ".system"]) {
+      check((await endIn(page, place, "talk", "crate").count()) === 0, `${place} still has it`);
+      check((await endIn(page, place, "talk").count()) === 1, `${place} has lost the other one`);
+    }
+    const left = await api("GET", `/api/systems/${box}/terminals`);
+    check(String(left.map(({ id }) => id)) === kept, "the other one is ended");
   },
 
   async only_the_terminal_that_was_pressed_is_ended({ way, open, create }) {

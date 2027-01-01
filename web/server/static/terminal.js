@@ -669,6 +669,8 @@ async function endTerminal(system, path) {
     return await change("DELETE", path);
   } catch (error) {
     if (isGone(error)) return {};
+    // The service also says so of a system that took too long, or went away meanwhile.
+    error.isUnknown ||= error.status >= 500;
     if (error.isUnknown) {
       // What is shown now is to say it. A look that is under way may be of before.
       listsOf.get(system)?.();
