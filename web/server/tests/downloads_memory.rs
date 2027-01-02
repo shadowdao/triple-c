@@ -110,6 +110,13 @@ async fn settled() -> usize {
     .await
 }
 
+/// The same once there is more than `least`. A busy machine may send nothing for longer than
+/// [`settled`] waits, and not all would have come.
+async fn settled_above(least: usize) -> usize {
+    until(|| HELD.load(Relaxed) > least).await;
+    settled().await
+}
+
 #[tokio::test]
 async fn downloads_and_uploads_hold_no_more_than_is_counted_for_them() {
     let other = elsewhere();
@@ -175,13 +182,14 @@ async fn downloads_and_uploads_hold_no_more_than_is_counted_for_them() {
         browsers.push(browser.await.unwrap());
     }
     until(|| tree.knobs().sending == MOST_DOWNLOADS).await;
-    let each = settled().await.saturating_sub(before) / MOST_DOWNLOADS;
+    // Something of the file waits in the service, or nothing was measured.
+    let held = settled_above(before + MOST_DOWNLOADS * 64 * KIB).await;
+    let each = held.saturating_sub(before) / MOST_DOWNLOADS;
     println!(
         "{} KiB of {} for each",
         each / KIB,
         (STREAM + REQUEST) / KIB
     );
-    // Something of the file waits in the service, or nothing was measured.
     assert!((64 * KIB..STREAM + REQUEST).contains(&each), "{each}");
     drop(browsers);
     until(|| tree.knobs().sending == 0).await;
@@ -200,7 +208,8 @@ async fn downloads_and_uploads_hold_no_more_than_is_counted_for_them() {
         browsers.push(browser.await.unwrap());
     }
     until(|| tree.knobs().sending == MOST_UPLOADS).await;
-    let each = settled().await.saturating_sub(before) / MOST_UPLOADS;
+    let held = settled_above(before + MOST_UPLOADS * 64 * KIB).await;
+    let each = held.saturating_sub(before) / MOST_UPLOADS;
     let counted = STREAM + REQUEST + BODY * UPLOAD_BODY;
     println!("{} KiB of {} for each upload", each / KIB, counted / KIB);
     assert!((64 * KIB..counted).contains(&each), "{each}");
