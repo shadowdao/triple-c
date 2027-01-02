@@ -7,11 +7,24 @@
 
 Triple-C is a cross-platform desktop application that sandboxes Claude Code inside Docker containers. Each project chooses its own **permission mode** — from Plan (read-only) through to Bypass (`--dangerously-skip-permissions`), which gives Claude unrestricted access within the sandbox.
 
-This file is the architectural tour: what each subsystem is and why it works the way it does.
+## Desktop app or web version
 
-There is also an early [multi-user web service](web/README.md), built and deployed separately from the desktop app.
-Setting it up: [web/docs/deploy.md](web/docs/deploy.md).
-Using it: [web/docs/user-guide.md](web/docs/user-guide.md).
+Triple-C comes in two versions, which are built and deployed separately:
+
+| | Desktop app | Triple-C Web |
+|---|---|---|
+| **What it is** | An app for Linux, macOS and Windows | A service that you host, used in a browser, also on a phone |
+| **Where Claude Code runs** | In Docker containers, on your computer or on an AWS host | On a virtual machine for each system, on Proxmox or AWS |
+| **Who it is for** | One person | One person or many, who sign in through your identity provider |
+| **Start here** | [HOW-TO-USE.md](HOW-TO-USE.md) | **[Triple-C Web README](web/README.md)** |
+| **Set it up** | [BUILDING.md](BUILDING.md), to build it from source | [Deployment guide](web/docs/deploy.md) |
+| **Use it** | [HOW-TO-USE.md](HOW-TO-USE.md) | [User guide](web/docs/user-guide.md), with pictures |
+
+The desktop app can [copy a project to Triple-C Web](web/README.md#copies-from-the-desktop-app). Its own
+[web terminal](#web-terminal-remote-access) is something else: that shows the terminals of the desktop app in a browser.
+
+The rest of this file is about the desktop app. It is the architectural tour: what each subsystem is and why it works the way
+it does.
 
 | Document | For |
 |---|---|
@@ -20,6 +33,7 @@ Using it: [web/docs/user-guide.md](web/docs/user-guide.md).
 | [TECHNICAL.md](TECHNICAL.md) | Technology choices and the dependency inventory |
 | [ROADMAP.md](ROADMAP.md) | Claude Code feature parity, gaps and sequencing |
 | [CLAUDE.md](CLAUDE.md) | Working *on* this repo, for Claude Code |
+| [web/README.md](web/README.md) | Triple-C Web: the reference for its set-up, settings and interface |
 | [branding/](branding/README.md) | The mark, the palette, and how the icons are generated |
 
 ## Contents

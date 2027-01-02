@@ -1,17 +1,28 @@
 # Triple-C web service
 
-A multi-user version of Triple-C that runs in a browser. It is being built in stages. So far there
-is sign-in through your identity provider, users, teams, stored secrets, an activity log, and
-terminals on systems that connect to the service with the [connector](connector/README.md). It
-creates, starts, stops, [rebuilds](#rebuild-a-system) and deletes systems as VMs on Proxmox, and
-takes them back to a [snapshot](#snapshots). `/` is the sign-in page, and `/terminal` has your
-systems: creating and managing them, and their terminals.
-Your [variables and secrets](#variables-and-secrets) are there too, and the
-[notes](#shared-memory) that your agents keep for each other. `/admin` is for admins. All of it, and
-the rest, is in the JSON API under `/api/`.
+Triple-C Web is the version of [Triple-C](../README.md) that you host yourself and use in a browser. People sign in through
+your identity provider and get *systems*: virtual machines of their own, on Proxmox or AWS, where Claude Code goes on working when the
+browser is closed.
 
-**Setting it up: [web/docs/deploy.md](docs/deploy.md)**, from the first command to the first system.\
-**Using it: [web/docs/user-guide.md](docs/user-guide.md).** This file is the reference.
+| Document | For |
+|---|---|
+| **[Deployment guide](docs/deploy.md)** | Setting it up, from the first command to the first system |
+| **[User guide](docs/user-guide.md)** | Using it, and what managers and admins do on the page |
+| This file | The reference: settings, how each part works, the API, backups and development |
+
+## The interface
+
+- `/` is the sign-in page.
+- `/terminal` has your systems and their [terminals](#terminals). There you create, start, stop,
+  [rebuild](#rebuild-a-system) and delete systems, and take them back to a [snapshot](#snapshots). Your
+  [variables and secrets](#variables-and-secrets) are there too, and the [notes](#shared-memory) that your agents keep for each
+  other.
+- `/admin` is for admins: platforms, limits, teams, backends, settings and updates.
+- `/api/` is the JSON API, with all of it and the rest.
+
+Systems connect to the service with the [connector](connector/README.md).
+
+## How it is deployed
 
 It is one container (`triple-c-web`) with a PostgreSQL database, behind your reverse proxy. It has
 no TLS of its own and writes no files.
