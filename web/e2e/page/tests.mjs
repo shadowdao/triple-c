@@ -20064,6 +20064,8 @@ const TESTS = {
     await saidAloud(terminal, words);
     await hasPlayed(terminal, 2);
     check((await terminal.evaluate(() => loud.waits)) === 1, "it waits for voices again and again");
+    // Any tab that somebody has used may be the one that says announcements.
+    await terminal.close();
     const page = await open("#aloud");
     const part = partOf(page, "Voice");
     const select = listOf(page, "Voice");
