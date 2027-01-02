@@ -119,10 +119,10 @@ pub async fn check(
     match tokio::time::timeout(TIMEOUT, look).await {
         Ok(checked) => checked,
         Err(_) => Checked {
-            findings: vec![Finding {
-                level: Level::Error,
-                text: "AWS took too long to answer all that was asked. Check again".into(),
-            }],
+            findings: vec![Finding::new(
+                Level::Error,
+                "AWS took too long to answer all that was asked. Check again",
+            )],
             account: None,
         },
     }
@@ -467,14 +467,14 @@ async fn offered(
         Ok(all) => all,
         // Of a policy from before this was asked. It is no reason for a system not to start.
         Err(Ec2Error::Denied) => {
-            findings.warning(format!(
+            findings.unsure(format!(
                 "the policy does not let this service see which types a zone has: {AGAIN}, which \
                  adds that"
             ));
             return;
         }
         Err(error) => {
-            findings.warning(format!("AWS does not say which types a zone has: {error}"));
+            findings.unsure(format!("AWS does not say which types a zone has: {error}"));
             return;
         }
     };
@@ -559,7 +559,7 @@ async fn try_out(
             ),
             // That says nothing about the systems.
             Err(error @ Ec2Error::Throttled) => {
-                findings.warning(format!(
+                findings.unsure(format!(
                     "it is not known whether AWS would make all these systems: {error}. Check \
                      again in a minute"
                 ));
@@ -588,7 +588,7 @@ async fn try_out(
              there than it needs. Take the user or role of setup.sh access, and no other policy \
              for it; or {AGAIN}"
         )),
-        Err(error) => findings.warning(format!(
+        Err(error) => findings.unsure(format!(
             "it is not known whether machines without our tags are refused: {error}"
         )),
     }

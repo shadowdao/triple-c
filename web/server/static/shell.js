@@ -126,6 +126,16 @@
   const LONGEST_HINT = 10 * 1000;
   // Since when somebody can see this page and use it.
   let inFrontSince = Infinity;
+  // Since when the mouse has been seen on the page. Whoever clicks into it from another
+  // window brings it to the front with that click, however long it was there to be seen.
+  // But nothing lay over it where the mouse moved. One move is not enough: a browser also
+  // tells of one when a window over the page closes and the mouse rests.
+  let mouseSince = Infinity;
+  let mouseAt = "";
+  // What was last pressed, and whether the last click was one of the mouse: not one of a key, nor
+  // the second of a double click. Not every browser says that of the click itself.
+  let pressedWith = "";
+  let isByMouse = false;
   let lastTooSoon = -Infinity;
   let hint = null;
   let hintEnds = 0;
@@ -137,11 +147,30 @@
   for (const kind of ["focus", "blur"]) window.addEventListener(kind, look);
   document.addEventListener("visibilitychange", look);
 
+  // Another window may have come in front of it, or the mouse is elsewhere.
+  const forgetMouse = () => {
+    mouseSince = Infinity;
+    mouseAt = "";
+  };
+  window.addEventListener("blur", forgetMouse);
+  document.addEventListener("visibilitychange", forgetMouse);
+  document.documentElement.addEventListener("pointerleave", forgetMouse);
+  window.addEventListener("pointermove", ({ pointerType, screenX, screenY }) => {
+    if (pointerType !== "mouse") return;
+    const at = `${screenX} ${screenY}`;
+    if (mouseAt && at !== mouseAt && mouseSince === Infinity) mouseSince = performance.now();
+    mouseAt = at;
+  }, { capture: true, passive: true });
+  window.addEventListener("pointerdown", ({ pointerType }) => (pressedWith = pointerType), { capture: true, passive: true });
+
   function isEarly(since) {
     // By now it is in front, also if the browser did not say so.
     if (inFrontSince === Infinity) look();
     const now = performance.now();
-    if (now - Math.max(inFrontSince, lastTooSoon, since) >= TOO_SOON) return false;
+    // A form is sent by the click on its button.
+    const isClick = ["click", "submit"].includes(globalThis.event?.type);
+    const seenSince = isClick && isByMouse ? Math.min(inFrontSince, mouseSince) : inFrontSince;
+    if (now - Math.max(seenSince, lastTooSoon, since) >= TOO_SOON) return false;
     lastTooSoon = now;
     return true;
   }
@@ -152,7 +181,8 @@
   }
   // Before the button hears of the click, which may bring the next hint. A row
   // of clicks can also begin beside the buttons that ask.
-  document.addEventListener("click", () => {
+  document.addEventListener("click", ({ detail }) => {
+    isByMouse = detail === 1 && pressedWith === "mouse";
     dropHint();
     isEarly(-Infinity);
   }, true);

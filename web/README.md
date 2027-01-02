@@ -1397,7 +1397,8 @@ The service cannot look this up itself: Proxmox tells it only to a token with `S
 datacenter, which this one should not have. What it does instead: each new system tries to connect to
 the Proxmox API. If one could, the next [check](#add-a-platform) of the platform warns that "a system
 could reach the Proxmox API". Without that warning, the API is out of reach from there; it does not
-say that anything else is.
+say that anything else is. If you accept that, such as at home where nobody else has a system, you can
+[acknowledge the warning](#add-a-platform).
 
 ### Add a platform
 
@@ -1417,6 +1418,13 @@ Then, on the page:
 3. Add **sizes**, which users choose from. A size cannot be changed, only deleted and added anew;
    systems that have it stay as they are.
 4. **Open to users.** Read [what must be so before](#before-anybody-but-you-gets-a-system).
+
+**A warning that you know of and accept** can be acknowledged with the button beside it. It counts no more, and
+is under *Acknowledged warnings* with who did that and when; **Show as a warning again** takes it back. That holds for this
+warning on this platform, for all admins. It is a warning again if it is about something else, also if that is not among
+the first ten that the text names; if it comes back after a check that could look at everything did not find it; and if the
+platform moves to another host, node, pool, storage or bridge. Nothing else changes by it, and an error cannot be acknowledged.
+Through the API that is `PUT /api/platforms/ID/known-warnings` with the `text` and `known`, not for API tokens.
 
 Settings are changed in the same form, and the platform is checked again. The token stays if its
 field is left empty, unless the URL or the certificate changes: then it has to be entered again.
@@ -3888,13 +3896,19 @@ line get the older source and run `docker compose up -d --build`. The older imag
 it does not start on a database that the newer version has changed. What was saved since the backup is
 lost. The newer version can be started on the restored database at any time, and changes it again.
 
-**To go back to the version from before voice calls**, no backup is needed, as long as no later version has changed the database.
+**To go back to the version in which no warning of a platform could be acknowledged**, no backup is needed, as long as no later version has
+changed the database. Stop the service (`docker compose stop web`), and in the database run
+`DROP TABLE known_warnings; DELETE FROM _sqlx_migrations WHERE description = 'known warnings';`.
+Then get the older source and run `docker compose up -d --build`. All of them are plain warnings again, and nothing else is lost.
+
+**To go back to the version from before voice calls**, no backup is needed, as long as no later version has changed the database, or what it
+changed is taken back: first acknowledged warnings, as above.
 Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE voice_rules DROP COLUMN calls; DELETE FROM _sqlx_migrations WHERE description = 'voice calls';`.
 Then get the older source and run `docker compose up -d --build`. Who may call is lost, and nothing else.
 
 **To go back to the version whose copies from the desktop app could not bring the files of a project**, no backup is needed, as
-long as no later version has changed the database, or what it changed is taken back: first voice calls, as above.
+long as no later version has changed the database, or what it changed is taken back: first acknowledged warnings and voice calls, as above.
 **First finish, cancel or take back every copy that brings files**, with
 its system running, and wait until its page says that this is done: the older
 version cannot go on with one or take it back, and what it left in a system stays there, in `/workspace/.triple-c-moves`, and can be as
@@ -3904,33 +3918,33 @@ the service (`docker compose stop web`), and in the database run
 Then get the older source and run `docker compose up -d --build`. Copies without files that are under way go on.
 
 **To go back to the version from before SSH keys**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first voice calls and what copies of files need, as above. Stop the service (`docker compose stop web`), and in the database run
+database, or what it changed is taken back: first acknowledged warnings, voice calls and what copies of files need, as above. Stop the service (`docker compose stop web`), and in the database run
 `DELETE FROM secrets WHERE kind = 'ssh_key'; ALTER TABLE system_secrets DROP COLUMN chosen_for; ALTER TABLE secrets DROP CONSTRAINT secrets_kind_check, ADD CONSTRAINT secrets_kind_check CHECK (kind IN ('anthropic_api_key', 'bedrock', 'git', 'env')); DELETE FROM _sqlx_migrations WHERE description = 'ssh keys';`.
 Then get the older source and run `docker compose up -d --build`. The SSH keys that were saved are lost, also those that were
 made here and are nowhere else. Systems that are running keep them in memory until they are restarted.
 
 **To go back to the version from before [waking the computer of a backend](#waking-the-computer-of-a-backend)**, no backup is
-needed, as long as no later version has changed the database, or what it changed is taken back: first voice calls, what copies of files need and SSH keys, as above. Stop the service (`docker compose stop web`), and in the database run
+needed, as long as no later version has changed the database, or what it changed is taken back: first acknowledged warnings, voice calls, what copies of files need and SSH keys, as above. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE backends DROP COLUMN mac_address; DELETE FROM _sqlx_migrations WHERE description = 'waking';`.
 If the [helper](#waking-the-computer-of-a-backend) runs, end it with `docker compose stop wake` and take `compose.wake.yml` out of
 `COMPOSE_FILE`. Then get the older source and run `docker compose up -d --build`. The hardware addresses of backends are lost, and
 nothing else.
 
 **To go back to the version whose copies from the desktop app had only a code and a pass**, but could not send anything yet, no backup is
-needed, as long as no later version has changed the database, or what it changed is taken back: first voice calls, what copies of files need, SSH keys and the hardware
+needed, as long as no later version has changed the database, or what it changed is taken back: first acknowledged warnings, voice calls, what copies of files need, SSH keys and the hardware
 addresses of backends, as above. Cancel or finish all copies first: what they left in a system is else
 removed only by the next copy into it. Stop the service (`docker compose stop web`), and in the database run
 `ALTER TABLE moves DROP COLUMN plan_files, DROP COLUMN plan_bytes, DROP COLUMN unpacked, DROP COLUMN sent, DROP COLUMN bundle_sha256, DROP COLUMN bundle_size, DROP COLUMN received, DROP COLUMN work, DROP COLUMN tries, DROP COLUMN begun_at, DROP COLUMN failed_at, DROP COLUMN look_at, DROP COLUMN is_placing, DROP COLUMN left_over, DROP COLUMN failure, DROP COLUMN failure_noted, DROP COLUMN placed, DROP COLUMN back; DELETE FROM _sqlx_migrations WHERE description = 'move progress';`.
 Then get the older source and run `docker compose up -d --build`.
 
 **To go back to the version from before copies from the desktop app** ("Copy to Triple-C Web"), no backup is needed, as long as
-no later version has changed the database, or what it changed is taken back: first voice calls, what copies of files need, SSH keys, the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
+no later version has changed the database, or what it changed is taken back: first acknowledged warnings, voice calls, what copies of files need, SSH keys, the hardware addresses of backends and how far the copies are, as above. Stop the service (`docker compose stop web`), and in the database run
 `DROP TABLE moves; DELETE FROM _sqlx_migrations WHERE description = 'moves';`.
 Then get the older source and run `docker compose up -d --build`. Copies that were not finished cannot go on, and which there were is
 only in the activity log.
 
 **To go back to the version from before systems at AWS**, no backup is needed, as long as no later version has changed the
-database, or what it changed is taken back: first voice calls, SSH keys, the hardware addresses of backends and the three of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
+database, or what it changed is taken back: first acknowledged warnings, voice calls, SSH keys, the hardware addresses of backends and the three of copies from the desktop app, as above. **First delete all systems at AWS**, and look in the AWS console that no machine is left with the tag
 `triple-c-installation` of this service: the older version does not show them, and they would run on and cost money. Then stop the
 service (`docker compose stop web`), and save this as `before-aws-systems.sql`:
 
@@ -3970,7 +3984,7 @@ AWS first**, and look in the console: a restored database does not know them. Th
 so for every version before it: the ways below begin only once a database is restored that does not have the change. An update from a version
 before platforms at AWS brings both changes at once, and then only the backup leads back.
 
-**If you go back by more than one of the ways in this file**, take the newest first: voice calls, what copies of files need, SSH keys, waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
+**If you go back by more than one of the ways in this file**, take the newest first: acknowledged warnings, voice calls, what copies of files need, SSH keys, waking the computer of a backend, how far copies from the desktop app are, copies from the desktop app, emergencies, the editor, this server's own voice, Amazon Polly, updates of systems, "only these backends", voice services, reading aloud,
 dictation, Bedrock, snapshots, the box, web ports, shared memory. Further back only a backup helps: notifications and what came with them have no way of their own. The numbers of their migrations are not in that order. Each older version starts only
 once all that it does not know is taken back. After the last of them, get the older source
 and run `docker compose up -d --build`, also where a way does not say so.
@@ -4262,7 +4276,9 @@ the address out of the page's. `/extension/privacy` has the text of `extension/S
 Another page can lie in front of one of these and be gone at the first click of a double click, so that
 the second lands on what is below. So a click that changes something at once begins with
 `if (isTooSoon(button)) return;`, from `shell.js`. It drops a click within half a second after the page
-came to the front, or after the question that it answers appeared, and says so. A click that is too soon
+came to the front, or after the question that it answers appeared, and says so. A click of the mouse also counts
+if the mouse was seen moving over the page half a second before, as nothing lay over it there: whoever clicks into the
+page from another window brings it to the front with that very click. A click that is too soon
 begins the half second again, so a quick row of clicks does nothing however long it is. What asks first
 has it in `confirmFirst`. Opening a terminal and typing into one do not wait.
 

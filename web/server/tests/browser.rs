@@ -105,6 +105,7 @@ in_a_browser! {
     a_run_of_quick_clicks_starts_nothing
     what_is_said_about_a_click_goes_by_itself
     a_click_that_comes_too_soon_changes_nothing_for_admins
+    a_click_from_another_window_counts_if_the_mouse_was_here
     what_was_typed_stays_until_somebody_gives_it_up
     a_lost_answer_is_not_taken_for_a_no
     a_system_that_is_shut_out_or_lost_gets_honest_advice
@@ -114,6 +115,7 @@ in_a_browser! {
     a_platform_keeps_what_an_admin_does_not_change
     closing_and_deleting_a_platform_ask_first
     an_admin_sees_what_a_platform_has_and_needs
+    an_admin_acknowledges_a_warning
     an_admin_says_what_users_may_have
     the_number_of_snapshots_is_set_without_a_mouse_on_a_small_screen
     an_admin_stops_deletes_and_forgets_systems

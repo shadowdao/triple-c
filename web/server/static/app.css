@@ -1736,6 +1736,11 @@ ul.rows {
   overflow-wrap: anywhere;
 }
 
+.findings button {
+  display: block;
+  margin: var(--space-1) 0 var(--space-2);
+}
+
 .fields .attention {
   width: 100%;
   margin-top: 0;
