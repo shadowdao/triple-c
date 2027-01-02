@@ -1427,8 +1427,10 @@ const TESTS = {
     }
     const store = (until) =>
       own.evaluate(async (until) => {
-        const { ports } = await chrome.storage.local.get("ports");
-        await chrome.storage.local.set({ ports: ports.map((one) => ({ ...one, until })) });
+        await navigator.locks.request("waiting", async () => {
+          const { ports } = await chrome.storage.local.get("ports");
+          await chrome.storage.local.set({ ports: ports.map((one) => ({ ...one, until })) });
+        });
         // The browser rings this whenever it wakes up.
         await chrome.alarms.create("port-over", { when: Date.now() });
       }, until);
@@ -1465,8 +1467,11 @@ const TESTS = {
     const over = Date.now() + 20_000;
     await own.evaluate(
       async ([service, until]) => {
-        const { ports } = await chrome.storage.local.get("ports");
-        await chrome.storage.local.set({ ports: ports.map((all) => (all.service === service ? { ...all, until } : all)) });
+        // Under the lock of the extension, which would otherwise write back what it has just read.
+        await navigator.locks.request("waiting", async () => {
+          const { ports } = await chrome.storage.local.get("ports");
+          await chrome.storage.local.set({ ports: ports.map((all) => (all.service === service ? { ...all, until } : all)) });
+        });
       },
       [servers.other, over],
     );

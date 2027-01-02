@@ -279,7 +279,9 @@ async fn every_call_may_be_the_last() {
         assert_eq!(state, "done", "{case}: {error:?}");
         cloud.assert_whole(system, &case).await;
         let runs = run(&cloud);
-        assert!(runs.len() <= 2, "{case}");
+        // One that got no connection may have asked again before it was ended.
+        let most = if matches!(dies, Dies::Before) { 3 } else { 2 };
+        assert!(runs.len() <= most, "{case}: {}", runs.len());
         assert!(runs.iter().all(|run| run.body == runs[0].body), "{case}");
         cloud.finish().await;
         None

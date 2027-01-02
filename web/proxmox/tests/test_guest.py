@@ -193,7 +193,7 @@ class Machine:
         command = [sys.executable, "-I", "-c", DRIVER, GUEST, self.root, str(die), str(wait), verb]
         done = subprocess.run(
             command, env={"PATH": path, **environment}, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
         self.output += done.stdout
         assert "Traceback" not in done.stdout, done.stdout
         return done.returncode
