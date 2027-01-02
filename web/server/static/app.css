@@ -2749,6 +2749,12 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   --tone: var(--error);
 }
 
+/* Below the sign of the microphone, which alone looks like a call that works. */
+#call-claude {
+  color: var(--warning);
+  font-weight: 600;
+}
+
 #call-microphone {
   display: flex;
   align-items: center;
@@ -2789,12 +2795,24 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
   color: var(--accent);
 }
 
+/* A line for a shell, which one press marks as a whole. */
+#call-says code {
+  display: block;
+  width: fit-content;
+  margin: var(--space-1) 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--bg-tertiary);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  user-select: all;
+}
+
 :is(#call-others, #call-phone):not(:empty) {
   color: var(--warning);
 }
 
 /* It is there for what a screen reader says, and takes no room. */
-#call-phone:empty {
+:is(#call-phone, #call-copied):empty {
   position: absolute;
 }
 
@@ -2867,6 +2885,12 @@ main:has(#terminal:not([hidden])) #aloud:not([hidden]) ~ :is(#write, #finish) {
 @media (pointer: coarse) and (max-width: 34rem) {
   #in-call :is(#call-says, #call-others, #call-phone, #call-levels, #call-details) {
     order: 1;
+  }
+
+  /* Beside the buttons, where its lines take hardly any room of their own. */
+  #call-signs {
+    flex: 1 1 7rem;
+    line-height: 1.3;
   }
 
   #in-call #call-says {
