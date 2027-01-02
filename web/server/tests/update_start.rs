@@ -377,12 +377,14 @@ async fn a_new_system_is_updated_first() {
         let (mut site, _) = on().await;
         site.setup.state.update_timing = quick();
         site.setup.fake.tmux().kit.waits(1);
-        plays(&site, &[&[Stage::Installing, script]]);
+        // It goes on installing until the test has looked.
+        plays(&site, &[&[Stage::Installing]]);
         let _doors = Doors::of(&site);
         let system = site.create("second").await;
         let worker = site.worker();
-        common::restore::until_step(&site, system, "wait").await;
+        until_waits_for(&site, system, "wait", "the installation").await;
         assert!(site.state().hub.shut(system).is_some());
+        goes_to(&site, script);
         assert_eq!(ended(site.pool(), system).await, done());
         until_shut(&site, system, None).await;
         worker.stop().await;
