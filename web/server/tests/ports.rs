@@ -1,5 +1,6 @@
 //! Ports of systems with addresses of their own: who gets one, and who is let in there.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -1259,10 +1260,20 @@ async fn a_database_that_hangs_shuts_nobody_else_out() {
         .execute(&mut *lock)
         .await
         .unwrap();
+    // They keep coming, or on a busy machine all would have given up before the end.
+    let is_over = Cell::new(false);
+    let is_over = &is_over;
     let strangers = (0..40).map(|number| {
         let stranger = world.browser().at(&format!("198.51.100.{number}"));
         let (stranger, name) = (stranger.with_token(&wrong(number)), name.clone());
-        async move { stranger.file(&name).await }
+        async move {
+            let mut statuses = vec![stranger.file(&name).await];
+            while !is_over.get() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                statuses.push(stranger.file(&name).await);
+            }
+            statuses
+        }
     });
     let others = async {
         // Of the page's way in too.
@@ -1277,10 +1288,11 @@ async fn a_database_that_hangs_shuts_nobody_else_out() {
             let all = join_all((0..8).map(|_| world.client.get("/api/systems"))).await;
             assert!(all.iter().all(|reply| reply.status == StatusCode::OK));
         }
+        is_over.set(true);
     };
     let waiting = async { tokio::join!(join_all(strangers), others) };
     let ((strangers, (enter, redeem)), ()) = soon(async { tokio::join!(waiting, meanwhile) }).await;
-    for status in strangers {
+    for status in strangers.into_iter().flatten() {
         assert!(
             [StatusCode::SERVICE_UNAVAILABLE, LIMITED].contains(&status),
             "{status}"
