@@ -30,9 +30,10 @@ use crate::error::ApiError;
 use crate::limits;
 use crate::machines::{self, By};
 use crate::platforms::aws::check::{Asks, Checked};
+use crate::platforms::known::{self, Known};
 use crate::platforms::{
-    self, AwsPlatform, Chooses, Kind, Network, NetworkFields, OfKind, Place, Platform,
-    ProxmoxPlace, ProxmoxPlatform, SealedKey, SealedToken, Size,
+    self, AwsPlatform, Chooses, Finding, Kind, Level, Network, NetworkFields, OfKind, Place,
+    Platform, ProxmoxPlace, ProxmoxPlatform, SealedKey, SealedToken, Size,
 };
 use crate::proxmox::{ApiToken, Malformed, Proxmox, Vmid};
 use crate::AppState;
@@ -47,6 +48,7 @@ const MAX_URL: usize = 500;
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let platforms = platforms::list(&state.pool).await?;
     let sizes = platforms::sizes(&state.pool, Chooses::Everything).await?;
+    let known = known::list(&state.pool).await?;
     let mut in_use = HashMap::new();
     for platform in &platforms {
         let taken = machines::taken(&state.pool, By::Platform(platform.id)).await?;
@@ -56,6 +58,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         .iter()
         .map(|platform| {
             let mut shown = shown(platform, &sizes);
+            shown["findings"] = with_known(platform.id, &platform.findings, &known);
             let taken = &in_use[&platform.id];
             // As the limits are called that they count towards.
             shown["in_use"] = json!({
@@ -403,6 +406,7 @@ pub async fn update(
         if platforms::systems(&mut tx, id).await? > 0 {
             return Err(ApiError::Conflict(refusal.into()));
         }
+        known::forget(&mut tx, id).await?;
     }
     check_addresses(&mut tx, &new).await?;
     platforms::save(&mut tx, &new).await?;
@@ -493,7 +497,9 @@ pub async fn check(
     let findings = match asked.of_kind() {
         OfKind::Proxmox(asked) => {
             let proxmox = platforms::client(&state, &asked)?;
-            platforms::check(&proxmox, &asked, state.installation, &connect_url).await
+            let all = platforms::list(&state.pool).await?;
+            let all: Vec<_> = all.iter().filter_map(|one| one.on_proxmox().ok()).collect();
+            platforms::check(&proxmox, &asked, &all, state.installation, &connect_url).await
         }
         OfKind::Aws(asked) => {
             let checked = check_at_aws(&state, &asked, &sizes, &connect_url).await?;
@@ -529,8 +535,70 @@ pub async fn check(
         place.account = Some(account);
     }
     platforms::save(&mut tx, &checked).await?;
+    known::keep_found(&mut tx, id, &checked.findings, checked.api_reachable).await?;
+    let known = known::list(&mut *tx).await?;
     tx.commit().await.context(context)?;
-    Ok(Json(json!(checked.findings)))
+    Ok(Json(with_known(id, &checked.findings, &known)))
+}
+
+/// What a check has found, and who has acknowledged which warning.
+fn with_known(platform: Uuid, findings: &[Finding], known: &[Known]) -> Value {
+    let shown = findings.iter().map(|finding| {
+        let mut shown = json!(finding);
+        let is_it =
+            |one: &&Known| one.platform_id == platform && one.warning == known::key(finding);
+        if let Some(known) = known.iter().find(is_it) {
+            if finding.level == Level::Warning {
+                shown["known"] = json!(known);
+            }
+        }
+        shown
+    });
+    shown.collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Acknowledged {
+    /// The warning's, as it was shown.
+    text: String,
+    known: bool,
+}
+
+/// Acknowledges a warning of the last check, or takes that back. It changes only how the
+/// warning is shown. An error cannot be acknowledged: systems do not work with one.
+pub async fn acknowledge(
+    State(state): State<AppState>,
+    admin: Principal,
+    Id(id): Id,
+    ApiJson(asked): ApiJson<Acknowledged>,
+) -> Result<StatusCode, ApiError> {
+    let context = "cannot acknowledge a warning";
+    let mut tx = state.pool.begin().await.context(context)?;
+    let admin = authorize_change_in_area(&mut tx, &admin, Access::Admin, None).await?;
+    state.activity_limit.change(admin.id(), Instant::now())?;
+    let platform = platforms::find_for_update(&mut tx, id).await?;
+    let is_it = |one: &&Finding| one.level == Level::Warning && one.text == asked.text;
+    let warning = platform
+        .findings
+        .iter()
+        .find(is_it)
+        .ok_or(ApiError::Conflict(
+            "the last check has no such warning; look again".into(),
+        ))?;
+    let (is_changed, action) = if asked.known {
+        let is_new = known::add(&mut tx, id, warning, &admin.label()).await?;
+        (is_new, "acknowledge_warning")
+    } else {
+        let was_known = known::remove(&mut tx, id, warning).await?;
+        (was_known, "unacknowledge_warning")
+    };
+    if is_changed {
+        let entry = entry(admin, action, &platform, json!({ "warning": asked.text }));
+        activity::record(&mut tx, entry).await?;
+    }
+    tx.commit().await.context(context)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn sizes_of(db: impl PgExecutor<'_>, platform: Uuid) -> Result<Vec<Size>, ApiError> {

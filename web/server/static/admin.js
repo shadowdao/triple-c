@@ -398,8 +398,11 @@ async function replaceSettings({ id, version }, settings) {
   }
 }
 
+// A warning that an admin has acknowledged. It counts no more.
+const isKnown = (finding) => finding.level === "warning" && Boolean(finding.known);
+
 function countOf(platform, level) {
-  return platform.findings.filter((finding) => finding.level === level).length;
+  return platform.findings.filter((finding) => finding.level === level && !isKnown(finding)).length;
 }
 
 // Asks Proxmox or AWS whether systems could work there. What it finds is with the
@@ -484,6 +487,34 @@ function addAttention(place, title, found) {
   }
 }
 
+// Acknowledges a warning, or takes that back.
+function addAcknowledge(item, { id, name }, finding) {
+  const { text } = finding;
+  const known = !isKnown(finding);
+  const keyOf = (isToAdd) => (isToAdd ? `acknowledge:${id}:${text}` : `known:${id}`);
+  const button = addKeyed(item, known ? "Acknowledge" : "Show as a warning again", "", `${known ? "acknowledge" : "again"}:${id}:${text}`, async () => {
+    if (button.ariaDisabled === "true" || isTooSoon(button)) return;
+    button.ariaDisabled = "true";
+    try {
+      if (!(await changeAsAdmin("PUT", `${pathOf(id)}/known-warnings`, { text, known }))) return;
+      say(known ? `${name}: the warning is acknowledged.` : `${name}: it is shown as a warning again.`, "ok");
+    } catch (error) {
+      say(`${name}: that was not saved: ${error.message}.`, "stop");
+    } finally {
+      button.ariaDisabled = null;
+    }
+    // Another look may have drawn the button anew in the meantime.
+    const hasFocus = () => document.activeElement?.dataset.key === button.dataset.key;
+    const hadFocus = hasFocus();
+    await lookAgain();
+    // The button is gone: on to where the warning is now.
+    if (!hadFocus || hasFocus()) return;
+    const keyed = [...document.querySelectorAll("[data-key]")];
+    keyed.find((one) => one.dataset.key === keyOf(!known))?.focus();
+  });
+  button.ariaLabel = `${button.textContent}: ${sentence(text)}`;
+}
+
 function addFindings(place, platform, state) {
   const { checked_at, findings } = platform;
   if (state?.isRunning) {
@@ -495,16 +526,19 @@ function addFindings(place, platform, state) {
     added(place, "p", "Not checked since its settings were changed.", "why");
     return;
   }
+  const known = findings.filter(isKnown);
   const [errors, warnings, good] = ["error", "warning", "ok"].map((level) => countOf(platform, level));
   const words = [errors ? count(errors, "error") : "no errors", warnings ? count(warnings, "warning") : "no warnings"];
+  if (known.length > 0) words.push(`${known.length} acknowledged`);
   added(place, "p", `Checked ${moment(checked_at)}: ${words.join(", ")}.`, errors ? "problem" : warnings ? "why" : "done");
   const list = (inside, levels) => {
     const items = added(inside, "ul", "", "findings");
     for (const [level, title, className] of levels) {
-      for (const finding of findings.filter((one) => one.level === level)) {
+      for (const finding of findings.filter((one) => one.level === level && !isKnown(one))) {
         const item = added(items, "li", "");
         if (title) added(item, "strong", `${title}: `, className);
         item.append(sentence(finding.text));
+        if (level === "warning") addAcknowledge(item, platform, finding);
       }
     }
   };
@@ -513,6 +547,17 @@ function addFindings(place, platform, state) {
       ["error", "Error", "problem"],
       ["warning", "Warning", "why"],
     ]);
+  }
+  if (known.length > 0) {
+    const more = added(place, "details", "", "more");
+    added(more, "summary", `Acknowledged warnings (${known.length})`).dataset.key = `known:${platform.id}`;
+    const items = added(more, "ul", "", "findings");
+    for (const finding of known) {
+      const item = added(items, "li", sentence(finding.text));
+      item.append(" ");
+      added(item, "span", `Acknowledged by ${finding.known.by}, ${moment(finding.known.at)}.`, "advice");
+      addAcknowledge(item, platform, finding);
+    }
   }
   if (good > 0) {
     const more = added(place, "details", "", "more");

@@ -20,6 +20,7 @@ use crate::systems::SystemId;
 use crate::AppState;
 
 pub mod aws;
+pub mod known;
 mod proxmox;
 
 pub use aws::{AwsPlace, SealedKey};
@@ -256,6 +257,23 @@ pub enum Level {
 pub struct Finding {
     pub level: Level,
     pub text: String,
+    /// The SHA-256 of all that it is about, if the text names only the first of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// It says that something could not be looked at.
+    #[serde(skip)]
+    pub is_unsure: bool,
+}
+
+impl Finding {
+    pub fn new(level: Level, text: impl Into<String>) -> Finding {
+        Finding {
+            level,
+            text: text.into(),
+            digest: None,
+            is_unsure: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]

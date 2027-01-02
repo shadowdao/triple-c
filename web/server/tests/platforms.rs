@@ -514,6 +514,259 @@ async fn the_check_warns_about_other_guests_in_the_pool() {
     setup.finish().await;
 }
 
+/// Two platforms of one cluster are in the same pool, each with a template of its own.
+#[tokio::test]
+async fn the_check_knows_the_templates_of_the_other_platforms() {
+    let setup = Setup::new().await;
+    let id = setup.create(setup.fake.platform("Home")).await;
+    setup.fake.add_guest(TEMPLATE + 1, Some(POOL), &[]);
+    let stranger = format!("can delete them: {}", TEMPLATE + 1);
+    let is_named = |findings: &[String]| problems(findings).iter().any(|p| p.contains(&stranger));
+    assert!(is_named(&setup.check(id).await));
+
+    let mut other = setup.fake.platform("Fast");
+    for (field, value) in [
+        ("template_vmid", json!(TEMPLATE + 1)),
+        ("vmid_first", json!(8600)),
+        ("vmid_last", json!(8609)),
+    ] {
+        other = with(other, field, value);
+    }
+    let other = setup.create(other).await;
+
+    assert_eq!(problems(&setup.check(id).await), [""; 0]);
+    // With another pool, or of a cluster that is neither at this address nor has this node,
+    // the number says nothing.
+    for (change, is_stranger) in [
+        ("UPDATE platforms SET pool = 'other' WHERE id = $1", true),
+        ("UPDATE platforms SET pool = 'tcw' WHERE id = $1", false),
+        (
+            "UPDATE platforms SET url = 'https://192.0.2.1:8006/' WHERE id = $1",
+            false,
+        ),
+        ("UPDATE platforms SET node = 'node9' WHERE id = $1", true),
+    ] {
+        sqlx::query(change)
+            .bind(other)
+            .execute(&setup.pool)
+            .await
+            .unwrap();
+        assert_eq!(is_named(&setup.check(id).await), is_stranger, "{change}");
+    }
+    setup.finish().await;
+}
+
+const REACHES: &str = "reach the Proxmox API";
+
+/// The warning that a system could reach the API, as the page gets it.
+async fn reaches(setup: &Setup) -> Value {
+    let shown = &setup.admin.get("/api/platforms").await.json()[0];
+    let findings = shown["findings"].as_array().unwrap();
+    let is_it = |one: &&Value| one["text"].as_str().unwrap().contains(REACHES);
+    findings.iter().find(is_it).unwrap().clone()
+}
+
+async fn reachable(setup: &Setup, is_reachable: bool) {
+    sqlx::query("UPDATE platforms SET api_reachable = $1")
+        .bind(is_reachable)
+        .execute(&setup.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_warning_can_be_acknowledged_until_it_goes() {
+    let setup = Setup::new().await;
+    let id = setup.create(setup.fake.platform("Home")).await;
+    let path = format!("/api/platforms/{id}/known-warnings");
+    let say = |text: &Value, known: bool| {
+        let body = json!({ "text": text, "known": known });
+        setup.admin.send(Method::PUT, &path, Some(body))
+    };
+    reachable(&setup, true).await;
+    setup.check(id).await;
+    let text = reaches(&setup).await["text"].clone();
+    assert!(reaches(&setup).await["known"].is_null());
+
+    // Twice is as good as once.
+    for _ in 0..2 {
+        assert_eq!(say(&text, true).await.status, StatusCode::NO_CONTENT);
+    }
+    let known = reaches(&setup).await;
+    assert_eq!(known["level"], "warning");
+    assert_eq!(known["known"]["by"], "root@example.com");
+    assert!(known["known"]["at"].is_string());
+
+    // It stays so after a check, and when that did not get as far.
+    setup.check(id).await;
+    assert!(reaches(&setup).await["known"].is_object());
+    setup
+        .fake
+        .fail(setup.fake.calls().len() + 1, How::Refuse(500));
+    assert!(setup
+        .check(id)
+        .await
+        .iter()
+        .any(|f| f.starts_with("error: ")));
+    setup.check(id).await;
+    assert!(reaches(&setup).await["known"].is_object());
+
+    // Nor is it forgotten if only some of it could not be looked at.
+    reachable(&setup, false).await;
+    setup.fake.refuse("/access/permissions", 1);
+    let found = setup.check(id).await;
+    let has = |text: &str| found.iter().any(|one| one.contains(text));
+    assert!(has("privileges cannot be listed"), "{found:?}");
+    assert!(!has("error: "), "{found:?}");
+    setup.fake.recover();
+    reachable(&setup, true).await;
+    setup.check(id).await;
+    assert!(reaches(&setup).await["known"].is_object());
+
+    // Once it was gone, it is news again.
+    reachable(&setup, false).await;
+    setup.check(id).await;
+    assert!(reaches(&setup).await["known"].is_null());
+    reachable(&setup, true).await;
+    setup.check(id).await;
+    assert!(reaches(&setup).await["known"].is_null());
+
+    // And it can be taken back.
+    assert_eq!(say(&text, true).await.status, StatusCode::NO_CONTENT);
+    for _ in 0..2 {
+        assert_eq!(say(&text, false).await.status, StatusCode::NO_CONTENT);
+    }
+    assert!(reaches(&setup).await["known"].is_null());
+    let actions = setup.actions().await;
+    let about = actions
+        .iter()
+        .filter(|a| a.ends_with("acknowledge_warning"));
+    assert_eq!(
+        about.collect::<Vec<_>>(),
+        [
+            "acknowledge_warning",
+            "acknowledge_warning",
+            "unacknowledge_warning"
+        ]
+    );
+    setup.finish().await;
+}
+
+/// The text names the first ten and how many more: another one among those is news.
+#[tokio::test]
+async fn an_acknowledged_list_is_all_that_is_on_it() {
+    let setup = Setup::new().await;
+    let id = setup.create(setup.fake.platform("Home")).await;
+    for vmid in 7000..7012 {
+        setup.fake.add_guest(vmid, Some(POOL), &[]);
+    }
+    let strangers = async || {
+        setup.check(id).await;
+        let shown = setup.admin.get("/api/platforms").await.json()[0]["findings"].clone();
+        let all = shown.as_array().unwrap();
+        let is_it = |one: &&Value| one["text"].as_str().unwrap().contains("7000, 7001");
+        all.iter().find(is_it).unwrap().clone()
+    };
+    let before = strangers().await;
+    let text = before["text"].as_str().unwrap();
+    assert!(text.ends_with("7009 and 2 more"), "{text}");
+    let path = format!("/api/platforms/{id}/known-warnings");
+    let body = json!({ "text": text, "known": true });
+    let done = setup.admin.send(Method::PUT, &path, Some(body)).await;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{}", done.text());
+    assert!(strangers().await["known"].is_object());
+
+    // It goes to another pool.
+    setup.fake.add_guest(7011, None, &[]);
+    setup.fake.add_guest(7012, Some(POOL), &[]);
+    let after = strangers().await;
+    assert_eq!(after["text"], before["text"]);
+    assert!(after["known"].is_null(), "{after}");
+    setup.finish().await;
+}
+
+/// Whether a system reaches the API is known again only after the next new system.
+#[tokio::test]
+async fn what_is_acknowledged_outlasts_other_settings_but_not_another_place() {
+    let setup = Setup::new().await;
+    let fields = setup.fake.platform("Home");
+    let id = setup.create(fields.clone()).await;
+    reachable(&setup, true).await;
+    setup.check(id).await;
+    let text = reaches(&setup).await["text"].clone();
+    let path = format!("/api/platforms/{id}/known-warnings");
+    let body = json!({ "text": text, "known": true });
+    let done = setup.admin.send(Method::PUT, &path, Some(body)).await;
+    assert_eq!(done.status, StatusCode::NO_CONTENT, "{}", done.text());
+
+    for (field, value, stays) in [
+        ("enabled", json!(true), true),
+        ("storage", json!("other"), false),
+    ] {
+        let changed = setup.put(id, with(fields.clone(), field, value)).await;
+        assert_eq!(changed.status, StatusCode::NO_CONTENT, "{}", changed.text());
+        // Nobody knows now, and this check has no error.
+        let back = with(fields.clone(), "enabled", json!(true));
+        setup.put(id, back).await;
+        let found = setup.check(id).await;
+        assert!(!found.iter().any(|one| one.contains(REACHES)), "{found:?}");
+        assert!(
+            !found.iter().any(|one| one.starts_with("error: ")),
+            "{found:?}"
+        );
+        reachable(&setup, true).await;
+        setup.check(id).await;
+        assert_eq!(reaches(&setup).await["known"].is_object(), stays, "{field}");
+    }
+    setup.finish().await;
+}
+
+#[tokio::test]
+async fn only_a_warning_that_is_there_can_be_acknowledged() {
+    let setup = Setup::new().await;
+    let id = setup.create(setup.fake.platform("Home")).await;
+    let fields = with(setup.fake.platform("Other"), "storage", json!("none"));
+    let other = with(fields, "vmid_first", json!(8600));
+    let other = setup.create(with(other, "vmid_last", json!(8609))).await;
+    reachable(&setup, true).await;
+    setup.check(id).await;
+    let findings = setup.check(other).await;
+    let text = |begin: &str| {
+        let found = findings.iter().find_map(|one| one.strip_prefix(begin));
+        found.unwrap().to_owned()
+    };
+    let warning = findings.iter().find(|one| one.contains(REACHES)).unwrap();
+    let warning = warning.strip_prefix("warning: ").unwrap().to_owned();
+    let send = |id: Uuid, text: String| {
+        let path = format!("/api/platforms/{id}/known-warnings");
+        let body = json!({ "text": text, "known": true });
+        let admin = &setup.admin;
+        async move { admin.send(Method::PUT, &path, Some(body)).await.status }
+    };
+    for text in [text("error: "), text("ok: "), "another".into()] {
+        assert_eq!(
+            send(other, text.clone()).await,
+            StatusCode::CONFLICT,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        send(Uuid::new_v4(), warning.clone()).await,
+        StatusCode::NOT_FOUND
+    );
+    // It is known of this platform only, and goes with it.
+    assert_eq!(send(other, warning).await, StatusCode::NO_CONTENT);
+    let platforms = setup.admin.get("/api/platforms").await.json();
+    for platform in platforms.as_array().unwrap() {
+        let findings = platform["findings"].as_array().unwrap();
+        let is_any = findings.iter().any(|one| one["known"].is_object());
+        assert_eq!(is_any, platform["id"] == json!(other));
+    }
+    let gone = setup.delete(format!("/api/platforms/{other}")).await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.text());
+    setup.finish().await;
+}
+
 #[tokio::test]
 async fn the_check_warns_about_privileges_outside_the_pool() {
     let setup = Setup::new().await;

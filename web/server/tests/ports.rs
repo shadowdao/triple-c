@@ -1588,6 +1588,8 @@ async fn the_way_back_keeps_the_rest() {
     };
     // The later migrations first. That of platforms at AWS has no way back in the README, only a
     // backup.
+    let known = command("DROP TABLE known_warnings;");
+    known.execute(&world.pool).await.unwrap();
     let calls = command("ALTER TABLE voice_rules DROP COLUMN calls;");
     calls.execute(&world.pool).await.unwrap();
     let move_files = command("ALTER TABLE moves DROP COLUMN format");

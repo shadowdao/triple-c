@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
+use sha2::{Digest, Sha256};
 use url::{Host, Url};
 use uuid::Uuid;
 
@@ -53,13 +54,40 @@ pub const REQUIRED_ON_STORAGE: [&str; 2] = ["Datastore.Audit", "Datastore.Alloca
 /// On the bridge's path, see [`bridge_path`].
 pub const REQUIRED_ON_BRIDGE: [&str; 1] = ["SDN.Use"];
 
+/// Only a new system finds that out.
+pub const REACHES_API: &str = "a system could reach the Proxmox API: the firewall of Proxmox is \
+                               off or does not apply to systems";
+
 #[derive(Default)]
 pub(in crate::platforms) struct Findings(pub Vec<Finding>);
 
 impl Findings {
     pub fn add(&mut self, level: Level, text: impl Into<String>) {
-        let text = text.into();
-        self.0.push(Finding { level, text });
+        self.0.push(Finding::new(level, text));
+    }
+
+    /// `begin` and the first of `items`, then `end`. Should another of them change that the
+    /// text does not name, it is another finding all the same.
+    fn listing(&mut self, level: Level, begin: String, items: &[String], end: &str) {
+        let mut finding = Finding::new(level, format!("{begin}{}{end}", named(items)));
+        if items.len() > MAX_NAMED {
+            let mut all = items.to_vec();
+            all.sort();
+            finding.digest = Some(
+                Sha256::digest(all.join("\n"))
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            );
+        }
+        self.0.push(finding);
+    }
+
+    /// A warning that something could not be looked at.
+    pub fn unsure(&mut self, text: impl Into<String>) {
+        let mut finding = Finding::new(Level::Warning, text);
+        finding.is_unsure = true;
+        self.0.push(finding);
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
@@ -75,26 +103,28 @@ impl Findings {
     }
 }
 
-/// `connect_url` is where the platform's systems will call.
+/// `connect_url` is where the platform's systems will call. `all` are this service's platforms.
 pub async fn check(
     proxmox: &Proxmox,
     platform: &ProxmoxPlatform,
+    all: &[ProxmoxPlatform],
     installation: Uuid,
     connect_url: &Url,
 ) -> Vec<Finding> {
-    let look = look(proxmox, platform, installation, connect_url);
+    let look = look(proxmox, platform, all, installation, connect_url);
     match tokio::time::timeout(TIMEOUT, look).await {
         Ok(findings) => findings,
-        Err(_) => vec![Finding {
-            level: Level::Error,
-            text: "Proxmox took too long to answer all that was asked".into(),
-        }],
+        Err(_) => vec![Finding::new(
+            Level::Error,
+            "Proxmox took too long to answer all that was asked",
+        )],
     }
 }
 
 async fn look(
     proxmox: &Proxmox,
     platform: &ProxmoxPlatform,
+    all: &[ProxmoxPlatform],
     installation: Uuid,
     connect_url: &Url,
 ) -> Vec<Finding> {
@@ -127,7 +157,7 @@ async fn look(
             found = template(&mut findings, proxmox, platform, &guests).await;
             tags(&mut findings, proxmox, &guests).await;
             numbers(&mut findings, proxmox, platform, installation, &guests).await;
-            others(&mut findings, platform, installation, &guests);
+            others(&mut findings, platform, all, installation, &guests);
         }
         Err(error) => findings.error(format!("the guests cannot be listed: {error}")),
     }
@@ -262,7 +292,7 @@ async fn privileges_elsewhere(
     let permissions = match proxmox.permissions().await {
         Ok(permissions) => permissions,
         Err(error) => {
-            findings.warning(format!("the token's privileges cannot be listed: {error}"));
+            findings.unsure(format!("the token's privileges cannot be listed: {error}"));
             return;
         }
     };
@@ -270,20 +300,24 @@ async fn privileges_elsewhere(
     let storages = storages.filter(|(_, names)| names.contains("Datastore.Allocate"));
     let storages: Vec<String> = storages.map(|(path, _)| path.clone()).collect();
     if !storages.is_empty() {
-        findings.warning(format!(
-            "the token has Datastore.Allocate on {}: it could delete the volumes of any guest \
-             there, and does not need it",
-            named(&storages)
-        ));
+        findings.listing(
+            Level::Warning,
+            "the token has Datastore.Allocate on ".into(),
+            &storages,
+            ": it could delete the volumes of any guest there, and does not need it",
+        );
     }
     let elsewhere = with_vm_privileges(&permissions, platform, guests);
     if !elsewhere.is_empty() {
-        findings.warning(format!(
-            "the token has privileges on VMs outside the pool {}, on {}: it could change or \
-             delete them",
-            platform.pool,
-            named(&elsewhere)
-        ));
+        findings.listing(
+            Level::Warning,
+            format!(
+                "the token has privileges on VMs outside the pool {}, on ",
+                platform.pool
+            ),
+            &elsewhere,
+            ": it could change or delete them",
+        );
     }
 }
 
@@ -492,20 +526,31 @@ async fn numbers(
         } else {
             Level::Warning
         };
-        findings.add(
+        findings.listing(
             level,
-            format!(
-                "Proxmox gives out no more the VMIDs {}: by the datacenter's next-id they were \
-                 used before or are out of range{rest}",
-                named(&forbidden)
+            "Proxmox gives out no more the VMIDs ".into(),
+            &forbidden,
+            &format!(
+                ": by the datacenter's next-id they were used before or are out of range{rest}"
             ),
         );
     }
 }
 
+/// Whether a guest is the template of one of these. Another platform can be another cluster,
+/// where the same number is somebody else's, so it has to have the same API or the guest's node.
+fn is_template_of(all: &[ProxmoxPlatform], platform: &ProxmoxPlatform, guest: &Listed) -> bool {
+    all.iter().any(|other| {
+        guest.vmid == other.template_vmid
+            && guest.pool.as_ref() == Some(&other.pool)
+            && (other.url == platform.url || other.node == guest.node)
+    })
+}
+
 fn others(
     findings: &mut Findings,
     platform: &ProxmoxPlatform,
+    all: &[ProxmoxPlatform],
     installation: Uuid,
     guests: &[Listed],
 ) {
@@ -513,14 +558,20 @@ fn others(
         .iter()
         .filter(|guest| guest.pool.as_ref() == Some(&platform.pool))
         .filter(|guest| guest.vmid != platform.template_vmid && !is_ours(guest, installation))
+        .filter(|guest| !is_template_of(all, platform, guest))
         .map(|guest| guest.vmid.to_string())
         .collect();
     if !others.is_empty() {
-        findings.warning(format!(
-            "the pool {} has guests that are not this service's, and this token can delete them: {}",
-            platform.pool,
-            named(&others)
-        ));
+        findings.listing(
+            Level::Warning,
+            format!(
+                "the pool {} has guests that are not this service's, and this token can delete \
+                 them: ",
+                platform.pool
+            ),
+            &others,
+            "",
+        );
     }
 }
 
@@ -587,10 +638,7 @@ async fn network(findings: &mut Findings, platform: &ProxmoxPlatform, connect_ur
         );
     }
     match platform.api_reachable {
-        Some(true) => findings.warning(
-            "a system could reach the Proxmox API: the firewall of Proxmox is off or does not \
-             apply to systems",
-        ),
+        Some(true) => findings.warning(REACHES_API),
         Some(false) => findings.ok("a system could not reach the Proxmox API"),
         None => {}
     }

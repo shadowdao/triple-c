@@ -935,6 +935,7 @@ fn body_for(method: &Method, path: &str) -> Value {
         ("POST", "/api/platforms/{id}/sizes") => {
             json!({ "name": "New", "cores": 1, "memory_mib": 2048, "data_gib": 1 })
         }
+        ("PUT", "/api/platforms/{id}/known-warnings") => json!({ "text": "x", "known": true }),
         ("PUT", "/api/update-window") => window(),
         ("PUT", "/api/admin/update-windows/everybody") => {
             json!({ "window": window(), "enforced": false })

@@ -1858,6 +1858,16 @@ pub fn table() -> Vec<Route> {
                 post(platforms::check),
             )
         },
+        // Only a person can say that they know of something, so no token has it.
+        Route {
+            body_limit: JSON_BODY,
+            ..route(
+                Method::PUT,
+                "/api/platforms/{id}/known-warnings",
+                Access::Admin,
+                put(platforms::acknowledge),
+            )
+        },
         Route {
             area: Some(Area::Platforms),
             body_limit: JSON_BODY,

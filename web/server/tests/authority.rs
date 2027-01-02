@@ -156,7 +156,7 @@ fn changes(
     team: Uuid,
     (secret, backend): (Uuid, Uuid),
     (platform, size): (Uuid, Uuid),
-) -> [(Method, String, &'static str); 36] {
+) -> [(Method, String, &'static str); 37] {
     let blocked = |id| format!("/api/users/{id}/blocked");
     let end = |id| format!("/api/users/{id}/end-sessions");
     [
@@ -218,6 +218,11 @@ fn changes(
         ),
         (Method::DELETE, "/api/backend-rules?group=old".into(), ""),
         // The rest is for no token.
+        (
+            Method::PUT,
+            format!("/api/platforms/{platform}/known-warnings"),
+            r#"{"text": "x", "known": true}"#,
+        ),
         (
             Method::POST,
             "/api/tokens".into(),
@@ -343,7 +348,7 @@ async fn changes_need_authority(losses: &[(&str, StatusCode)], with_token: bool)
         let indexes = match (with_token, n) {
             (true, 0) => 0..27,
             (true, _) => 5..6,
-            (false, _) => 0..36,
+            (false, _) => 0..37,
         };
         for index in indexes {
             let pool = common::test_db().await;

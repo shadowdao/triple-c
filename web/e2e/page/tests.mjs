@@ -2044,14 +2044,105 @@ const TESTS = {
     await isDropped(page, way, save);
     // The time of the first hint is not that of the next.
     await page.clock.runFor(5000);
+    await setInFront(page, false);
     await isDropped(page, way, save);
     await page.clock.runFor(9000);
     check(await page.getByText(TOO_SOON).isVisible(), "nobody can read it in that time");
     await page.clock.runFor(1000);
     check((await page.getByText(TOO_SOON).count()) === 0, "it stays over the page");
+    await setInFront(page, false);
     await isDropped(page, way, save);
     await script(page).press("a");
     check((await page.getByText(TOO_SOON).count()) === 0, "it stays while somebody types");
+  },
+
+  async a_click_from_another_window_counts_if_the_mouse_was_here(world) {
+    const { way, create, api } = world;
+    const id = await create("box");
+    const page = await openStill(world, "/terminal");
+    // The press itself brings the page to the front.
+    const pressed = async () => {
+      await page.mouse.down();
+      await setInFront(page, true);
+      await page.mouse.up();
+    };
+    const start = () => button(page, "Start");
+    await api("POST", `/api/systems/${id}/stop`);
+    await until("it has stopped", async () => {
+      await page.clock.runFor(1000);
+      return start().isVisible();
+    });
+    const at = await start().boundingBox();
+    const [there, down] = [at.x + at.width / 2, at.y + at.height / 2];
+    const starts = () => changes(way).filter((one) => one === `POST /api/systems/${id}/start`).length;
+
+    // Seen all the time, but the mouse has only just come: something else may have been there.
+    await setInFront(page, false);
+    await page.clock.runFor(5000);
+    await page.mouse.move(there - 50, down);
+    await page.mouse.move(there - 40, down);
+    await page.clock.runFor(499);
+    await page.mouse.move(there, down);
+    await pressed();
+    await sees(page, TOO_SOON);
+    check(starts() === 0, "it was started");
+
+    // It was here, and then another window came in front: that it was here says nothing.
+    await page.clock.runFor(5000);
+    await setInFront(page, false);
+    await page.clock.runFor(5000);
+    await pressed();
+    await sees(page, TOO_SOON);
+    check(starts() === 0, "it was started under another window");
+
+    // One move is not enough, however long ago: a browser makes one up when a window closes.
+    await page.clock.runFor(5000);
+    await setInFront(page, false);
+    await page.mouse.move(there - 1, down);
+    await page.clock.runFor(5000);
+    await pressed();
+    await sees(page, TOO_SOON);
+    check(starts() === 0, "it was started by a mouse that did not move");
+
+    // It left the page, and came back just now.
+    await page.clock.runFor(5000);
+    await setInFront(page, false);
+    await page.mouse.move(there - 50, down);
+    await page.mouse.move(there - 40, down);
+    await page.clock.runFor(5000);
+    await page.evaluate(() => document.documentElement.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" })));
+    await page.mouse.move(there, down);
+    await pressed();
+    await sees(page, TOO_SOON);
+    check(starts() === 0, "it was started by a mouse that had left");
+
+    // For half a second nothing was over the page where the mouse is.
+    const comesAndWaits = async () => {
+      await page.clock.runFor(5000);
+      await setInFront(page, false);
+      await page.clock.runFor(5000);
+      await page.mouse.move(there - 50, down);
+      await page.mouse.move(there - 40, down);
+      await page.clock.runFor(500);
+      await page.mouse.move(there, down);
+    };
+    // That does not help the second click of a double click, nor a key.
+    await comesAndWaits();
+    await page.mouse.down({ clickCount: 2 });
+    await setInFront(page, true);
+    await page.mouse.up({ clickCount: 2 });
+    await sees(page, TOO_SOON);
+    check(starts() === 0, "it was started by the second of two clicks");
+    await comesAndWaits();
+    await start().focus();
+    await setInFront(page, true);
+    await page.keyboard.press("Enter");
+    await sees(page, TOO_SOON);
+    check(starts() === 0, "it was started by a key");
+    await comesAndWaits();
+    await pressed();
+    await until("it is started", () => starts() === 1);
+    check((await page.getByText(TOO_SOON).count()) === 0, "it says that the click came too soon");
   },
 
   async a_click_that_comes_too_soon_changes_nothing_for_admins(world) {
@@ -5995,6 +6086,60 @@ const TESTS = {
     way.meddle = ({ method }) => (method === "POST" ? { status: 409, body: { error: "the platform was changed during the check" } } : undefined);
     await page.getByRole("button", { name: /^Check Home/ }).click();
     await sees(page, "The check did not work: the platform was changed during the check.");
+  },
+
+  async an_admin_acknowledges_a_warning(world) {
+    const { way } = world;
+    way.session = process.env.ADMIN_SESSION;
+    const [{ id }] = await world.api("GET", "/api/platforms");
+    const path = `/api/platforms/${id}/known-warnings`;
+    const [mark, other] = [`a system could reach <b>it</b>`, "the token may do too much"];
+    let known;
+    let refuses = true;
+    way.meddle = ({ method, path: asked, body }) => {
+      if (method === "GET" && asked === "/api/platforms") {
+        const findings = [
+          { level: "warning", text: mark, ...(known && { known }) },
+          { level: "warning", text: other },
+        ];
+        const more = { checked_at: "2026-01-02T03:04:05Z", findings };
+        return (answer) => JSON.stringify(JSON.parse(answer).map((one) => ({ ...one, ...more })));
+      }
+      if (method !== "PUT" || asked !== path) return undefined;
+      if (refuses) return { status: 409, body: { error: "the last check has no such warning; look again" } };
+      const given = JSON.parse(body);
+      check(given.text === mark, `it was about ${given.text}`);
+      known = given.known ? { by: "root <i>@example.com", at: "2026-01-02T03:04:05Z" } : undefined;
+      return { status: 204 };
+    };
+    const page = await openAsAdmin(world);
+    await sees(page, "no errors, 2 warnings.");
+    const acknowledge = page.getByRole("button", { name: /^Acknowledge: A system could reach/ });
+    const again = page.getByRole("button", { name: /^Show as a warning again: A system could reach/ });
+    const folded = page.locator("summary", { hasText: "Acknowledged warnings (1)" });
+    const has = (one) => one.evaluate((at) => at === document.activeElement);
+
+    await pause(1000);
+    await acknowledge.click();
+    await sees(page, "that was not saved: the last check has no such warning; look again.");
+    await sees(page, "no errors, 2 warnings.");
+
+    refuses = false;
+    await pause(1000);
+    await acknowledge.focus();
+    await page.keyboard.press("Enter");
+    await sees(page, "no errors, 1 warning, 1 acknowledged.");
+    await until("the focus is where the warning is now", () => has(folded));
+    check((await page.getByRole("button", { name: /^Acknowledge: / }).count()) === 1, "the other one went too");
+    check(!(await again.isVisible()), "it is not folded");
+
+    await page.keyboard.press("Enter");
+    await sees(page, "Acknowledged by root <i>@example.com");
+    await pause(1000);
+    await again.click();
+    await sees(page, "no errors, 2 warnings.");
+    await until("the focus is at the warning", () => has(acknowledge));
+    check((await page.evaluate(() => document.querySelectorAll("main li b, main li i").length)) === 0, "a text made elements");
   },
 
   async an_admin_says_what_users_may_have(world) {
