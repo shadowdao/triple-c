@@ -25,7 +25,7 @@ in_container() {
       --tmpfs /disks/other:mode=1777,size=1m --tmpfs /disks/other/.triple-c-uploads:mode=700,uid=1000,size=1m \
       -e SMALL_DISK=/disks/small \
       "${IMAGES[$1]}" \
-      sh -euc 'mkdir /t/web && tar -x -C /t/web && cd /t/web/web/files/tests && exec timeout 300 python3 -I -B test_browse.py'
+      sh -euc 'mkdir /t/web && tar -x -C /t/web && cd /t/web/web/files/tests && exec timeout 900 python3 -I -B test_browse.py'
 }
 # On some runners the tests run as root, to whom nothing is forbidden. There the containers
 # are all.

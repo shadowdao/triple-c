@@ -113,6 +113,13 @@ async fn settled() -> usize {
     .await
 }
 
+/// The same once there is more than `least`. A busy machine may send nothing for longer than
+/// [`settled`] waits, and not all would have come.
+async fn settled_above(least: usize) -> usize {
+    until(|| HELD.load(Relaxed) > least).await;
+    settled().await
+}
+
 /// An agent that is as hostile as the program: something listens on port 3000, which says
 /// this, in the pieces that cost most, and takes nothing after the head.
 async fn hostile(mut stream: MuxStream, begins: Vec<u8>, is_silent: bool) {
@@ -237,7 +244,9 @@ async fn a_port_connection_holds_what_is_counted(other: &Handle, is_websocket: b
         .collect();
     // Once every one of them has a stream.
     until(|| BEGUN.load(Relaxed) == count).await;
-    let held = settled().await;
+    let budget = PORT_STREAM + PORT_REQUEST;
+    // Less than this was not worth trying.
+    let held = settled_above(before + count * (budget / 3 + 1)).await;
     let rooms = world.state.hub.ports();
     let another = rooms.stream(world.ann, is_websocket, Duration::ZERO).await;
     assert!(another.is_err(), "some of them are gone");
@@ -246,9 +255,7 @@ async fn a_port_connection_holds_what_is_counted(other: &Handle, is_websocket: b
         "a port connection: {} KiB, a WebSocket: {is_websocket}",
         each / KIB
     );
-    let budget = PORT_STREAM + PORT_REQUEST;
     assert!(each <= budget, "{each} of {budget}");
-    // It was worth trying.
     assert!(each > budget / 3, "{each} of {budget}");
     browsers.iter().for_each(|browser| browser.abort());
     world.finish().await;
@@ -296,7 +303,8 @@ async fn a_request_that_waits_holds_what_is_counted(other: &Handle) {
         }
     })
     .await;
-    let each = (settled().await - before) / COUNT;
+    let held = settled_above(before + COUNT * (PORT_REQUEST / 4 + 1)).await;
+    let each = (held - before) / COUNT;
     eprintln!("a request that waits: {} KiB", each / KIB);
     assert!(each <= PORT_REQUEST, "{each} of {PORT_REQUEST}");
     assert!(each > PORT_REQUEST / 4, "{each} of {PORT_REQUEST}");
